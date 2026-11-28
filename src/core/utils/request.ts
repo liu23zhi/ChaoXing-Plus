@@ -13,7 +13,7 @@ import {
   recoverDeviceIdAfterConflict,
   matchesOrdinaryDeviceProvider, tikuAdapterAdmittedDeviceHeaders, usesOrdinaryDeviceAdmission
 } from '../../runtime/device-identity.js';
-import { hasTikuAgreement, usesBrowserAgreementGate } from '../../runtime/agreement-gate.js';
+import { hasTikuAgreement } from '../../runtime/agreement-gate.js';
 
 export async function request<T extends 'json' | 'text'>(
   url: string,
@@ -101,7 +101,12 @@ export async function request<T extends 'json' | 'text'>(
       }
       const attemptHeaders = isTikuAdapterRequest ? { ...scopedHeaders, ...headers } : headers;
       if (controller.signal.aborted) throw controller.signal.reason;
-      if (conflictReplay && attemptHeaders[DEVICE_ID_HEADER] !== conflictReplay.deviceId) throw conflictReplay.error;
+      if (conflictReplay) {
+        if (attemptHeaders[DEVICE_ID_HEADER] !== conflictReplay.deviceId
+          || (ordinary && (!tikuIdentity || !(await hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key,
+            () => !controller.signal.aborted && Date.now() < deadlineAt))))) throw conflictReplay.error;
+        if (controller.signal.aborted) throw controller.signal.reason;
+      }
       const response = await fetch(url, {
         method: upperMethod,
         headers: Object.keys(attemptHeaders).length ? attemptHeaders : undefined,
@@ -127,10 +132,7 @@ export async function request<T extends 'json' | 'text'>(
               const deviceId = await beforeConflictDeadline(deadlineAt, signal,
                 () => recoverDeviceIdAfterConflict(attemptHeaders[DEVICE_ID_HEADER], tikuIdentity,
                   () => !signal?.aborted && Date.now() < deadlineAt));
-              const allowed = deviceId && (!usesBrowserAgreementGate() || (tikuIdentity
-                && await beforeConflictDeadline(deadlineAt, signal, () => hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key,
-                  () => !signal?.aborted && Date.now() < deadlineAt))));
-              if (allowed && deviceId && Date.now() < deadlineAt) {
+              if (deviceId && Date.now() < deadlineAt) {
                 conflictReplay = { deviceId, error };
                 attempt--;
                 continue;

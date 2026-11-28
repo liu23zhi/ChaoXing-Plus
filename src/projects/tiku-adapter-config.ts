@@ -266,7 +266,6 @@ export async function requestTikuAdapterAnswerEvidence(
   const scriptIdentity = String(config.scriptIdentity ?? '').trim();
   const problem = getTikuAdapterConfigProblem({ baseurl, key });
   if (problem) throw new Error(problem);
-  if (!(await hasTikuAgreement(baseurl, key))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
 
   const body = normalizeTikuAdapterAnswerEvidencePayload(payload);
   const idempotencyKey = String(options.idempotencyKey ?? createStableEvidenceIdempotencyKey(body));
@@ -274,11 +273,15 @@ export async function requestTikuAdapterAnswerEvidence(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const mayDispatch = () => !controller.signal.aborted;
+    const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { mayDispatch });
+    if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
+    if (controller.signal.aborted) throw controller.signal.reason;
     const response = await fetch(createTikuAdapterEvidenceUrl(baseurl), {
       method: 'POST',
       headers: {
         // 141 §7 入口 3：上传答题证据。设备头放在最前，业务头覆盖它。
-        ...await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { mayDispatch: () => !controller.signal.aborted }),
+        ...deviceHeaders,
         Authorization: createTikuAdapterAuthorizationHeader(key),
         ...(scriptIdentity ? { 'X-Script-Identity': scriptIdentity } : {}),
         'Content-Type': 'application/json',
@@ -855,17 +858,19 @@ async function requestTikuAdapterJSON<T>(
     if (!scriptIdentity && !existingTaskDelivery && !sameOperationRetry && isTikuAdapterBalanceBlocked(identity.baseurl, identity.key)) {
       throw createTikuAdapterRequestError({ code: 'INSUFFICIENT_BALANCE' });
     }
-    // Check at the point of each possible write, AFTER health, polling and retry waits.
-    if (usesBrowserAgreementGate() && (options.method === 'POST' || deviceConflictRetried) && !(await hasTikuAgreement(identity.baseurl, key))) {
-      throw new Error(AGREEMENT_REQUIRED_MESSAGE);
-    }
     const remainingMs = options.deadlineAt === undefined ? Infinity : options.deadlineAt - Date.now();
     if (remainingMs <= 0) throw new Error('tikuAdapter request timed out');
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), Math.min(options.timeoutMs, remainingMs));
     try {
-      const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders(identity,
-        { mayDispatch: () => !controller.signal.aborted });
+      const mayDispatch = () => !controller.signal.aborted;
+      const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders(identity, { mayDispatch });
+      // The device reservation is not an agreement grant. Check immediately
+      // before each possible write, after probes, receipt waits and retries.
+      if (usesBrowserAgreementGate() && (options.method === 'POST' || deviceConflictRetried)
+        && !(await hasTikuAgreement(identity.baseurl, key, mayDispatch))) {
+        throw new Error(AGREEMENT_REQUIRED_MESSAGE);
+      }
       if (controller.signal.aborted) throw controller.signal.reason;
       const response = await fetch(url, {
         method: options.method,
