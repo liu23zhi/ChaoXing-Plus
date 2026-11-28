@@ -1,6 +1,14 @@
 import { AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, createAgreementController } from './extension-agreement-core.js';
 import { isNativeContent, readNativeAuthorization } from './ordinary-native-authority.js';
 
+function isOrdinaryDeviceContent(sender) {
+  if (isNativeContent(sender)) return true;
+  // Chrome reports the inherited origin independently of the document URL.
+  // Only a non-opaque child within the existing origin scope may use this route.
+  return sender.frameId > 0 && (sender.url === 'about:blank' || sender.url === 'about:srcdoc')
+    && typeof sender.origin === 'string' && isNativeContent({ ...sender, url: sender.origin + '/' });
+}
+
 export function registerAgreement(chrome, defaultBase, { ordinaryNative = false, timeoutMs } = {}) {
   const writes = chrome.storage.local;
   const controller = createAgreementController({
@@ -34,6 +42,19 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
         }));
       } else if (op === 'abandon') {
         result = Promise.resolve(null);
+      }
+    } else if (op === 'admit-device') {
+      if (!(internal || isOrdinaryDeviceContent(sender)) || typeof message.base !== 'string' || message.base.length > 2048
+        || typeof message.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(message.keyHash)
+        || (message.readOnly !== undefined && typeof message.readOnly !== 'boolean')
+        || (message.rejectedId !== undefined && (message.readOnly || typeof message.rejectedId !== 'string'
+          || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(message.rejectedId)))
+        || Object.keys(message).some(key => !['kind', 'operation', 'base', 'keyHash', 'readOnly', 'rejectedId'].includes(key))) return false;
+      const check = JSON.stringify([op, message.base, message.keyHash, message.readOnly === true, message.rejectedId]);
+      result = authorizations.get(check);
+      if (!result) {
+        result = controller.run(op, message).finally(() => authorizations.delete(check));
+        authorizations.set(check, result);
       }
     } else if (op === 'authorize' && !internal && Number.isInteger(sender.tab?.id)
       && typeof message.base === 'string' && message.base.length <= 2048

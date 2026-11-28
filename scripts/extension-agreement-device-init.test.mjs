@@ -10,6 +10,8 @@ const source = 'common.settings.tiku-adapter.baseurl';
 const access = 'common.settings.tiku-adapter.key';
 const privateId = 'agreement.local-device.v1';
 const replacement = 'agreement.last-device-replacement.v1';
+const pending = 'agreement.pending-device-admission.v1';
+const admitted = 'agreement.device-admission.v1';
 const base = 'https://owned.invalid/tiku';
 const key = 'owned-account-one';
 const body = 'Local-only agreement fixture.';
@@ -20,7 +22,7 @@ const statusPath = '/api/agreements/status';
 function fixture(initial = {}) {
   const memory = { [access]: key, ...initial };
   const agreements = new Map(), calls = [], writes = [];
-  let time = 100, controller;
+  let time = 100, controller, admissionReply;
   const response = data => Response.json(data);
   function enroll() {
     const deviceId = randomUUID(), credential = 'agd_' + String(agreements.size + 1).padStart(43, '0');
@@ -39,6 +41,14 @@ function fixture(initial = {}) {
         const endpoint = u.pathname.split('/api/').at(-1);
         calls.push({ url, endpoint, headers: init.headers });
         assert.equal(u.origin, new URL(base).origin, 'fixture policy rejects any other endpoint');
+        if (endpoint === 'user/device-admission') {
+          assert.equal(init.method, 'POST');
+          assert.equal(init.redirect, 'error');
+          assert.equal(init.credentials, 'omit');
+          assert.equal(init.headers.Authorization, 'Bearer ' + memory[access]);
+          assert.equal(init.headers['X-Agreement-Device'], undefined);
+          return admissionReply(JSON.parse(init.body));
+        }
         if (endpoint === 'agreements/devices') {
           const { deviceId, credential } = enroll();
           return response({ deviceId, deviceCredential: credential });
@@ -79,7 +89,9 @@ function fixture(initial = {}) {
   }
   const authorize = (token = key, url = base) => run('authorize', { base: url, keyHash: hash(token) });
   const count = name => calls.filter(row => row.endpoint === name).length;
-  return { memory, agreements, calls, writes, enroll, restart, set, run, sign, authorize, count };
+  const admit = (options = {}) => run('admit-device', { base, keyHash: hash(key), ...options });
+  const onAdmission = reply => { admissionReply = reply; };
+  return { memory, agreements, calls, writes, enroll, restart, set, run, sign, authorize, count, admit, onAdmission };
 }
 
 test('fresh agreement never writes shared ID; first business ID keeps the signed subject, subsequent conflict does not', async () => {
@@ -175,4 +187,101 @@ test('host and disabled profiles never authorize or initialize a normal agreemen
   assert.equal((await f.authorize()).allowed, false);
   assert.equal(f.calls.length, before);
   assert.equal(f.memory[shared], 'owned-managed-host');
+});
+
+
+test('first ordinary registration publishes only after a matched receipt', async () => {
+  const f = fixture();
+  f.onAdmission(() => { assert.fail('registration without acceptance'); });
+  assert.equal(await f.admit(), null);
+  assert.equal(f.count('user/device-admission'), 0);
+  const originalScope = await f.sign();
+  let attempted;
+  f.onAdmission(({ deviceId, clientInstance }) => {
+    assert.equal(f.memory[shared], undefined);
+    assert.equal(f.memory[admitted], undefined);
+    attempted = { deviceId, clientInstance };
+    return Response.json({ admitted: true, deviceId: randomUUID() });
+  });
+  assert.equal(await f.admit(), null);
+  assert.equal(f.memory[shared], undefined, 'mismatched success never confirms');
+  assert.equal(f.memory[pending]?.device, attempted.deviceId);
+  assert.equal(f.memory[pending]?.clientInstance, undefined, 'an instance must not survive a copied profile');
+  f.onAdmission(({ deviceId }) => Response.json({ admitted: true, deviceId }));
+  assert.equal((await f.admit()).deviceId, attempted.deviceId);
+  assert.equal(f.memory[shared], attempted.deviceId);
+  assert.equal((await f.run('refresh')).scope, originalScope);
+  f.restart();
+  assert.equal((await f.admit({ readOnly: true })).deviceId, attempted.deviceId);
+  assert.equal((await f.admit()).deviceId, attempted.deviceId);
+  assert.equal(f.count('user/device-admission'), 2, 'cold confirmed state is not a second registration');
+});
+
+test('explicit admission conflict changes ID at most once even after a restart', async () => {
+  const f = fixture();
+  await f.sign();
+  const tried = [];
+  f.onAdmission(({ deviceId }) => {
+    assert.equal(f.memory[shared], undefined, 'neither unconfirmed candidate may be published');
+    tried.push(deviceId);
+    return Response.json({ code: 'DEVICE_ID_CONFLICT' }, { status: 409 });
+  });
+  assert.equal(await f.admit(), null);
+  assert.equal(tried.length, 2);
+  assert.notEqual(tried[0], tried[1]);
+  f.restart();
+  assert.equal(await f.admit(), null);
+  assert.equal(tried.length, 2, 'cold restart cannot start a third registration');
+  assert.equal(f.memory[shared], undefined);
+});
+
+test('unrelated 409 or a lost reply does not spend the one conflict rotation', async () => {
+  const f = fixture();
+  await f.sign();
+  const tried = [];
+  f.onAdmission(packet => {
+    tried.push(packet);
+    if (tried.length === 1) return Response.json({ code: 'UNRELATED' }, { status: 409 });
+    if (tried.length === 2) throw Error('lost receipt');
+    return Response.json({ admitted: true, deviceId: packet.deviceId });
+  });
+  assert.equal(await f.admit(), null);
+  assert.equal(await f.admit(), null);
+  f.restart();
+  assert.equal((await f.admit()).deviceId, tried[0].deviceId);
+  assert.equal(new Set(tried.map(x => x.deviceId)).size, 1);
+  assert.notEqual(tried[1].clientInstance, tried[2].clientInstance);
+});
+
+test('a legacy confirmed subject cannot silently authorize a new device after conflict', async () => {
+  const legacy = randomUUID();
+  const f = fixture({ [shared]: legacy });
+  const firstScope = await f.sign();
+  let calls = 0;
+  f.onAdmission(({ deviceId }) => {
+    calls++;
+    if (deviceId === legacy) return Response.json({ code: 'DEVICE_ID_CONFLICT' }, { status: 409 });
+    return Response.json({ admitted: true, deviceId });
+  });
+  assert.equal(await f.admit(), null);
+  assert.equal(f.memory[shared], legacy);
+  assert.equal(calls, 1);
+  assert.notEqual(await f.sign(), firstScope, 'replacement has its own approval subject');
+  assert.notEqual((await f.admit()).deviceId, legacy);
+  assert.equal(calls, 2);
+});
+
+test('source changes in flight and native sessions cannot confirm or stage an ordinary registration', async () => {
+  const f = fixture();
+  await f.sign();
+  f.onAdmission(({ deviceId }) => {
+    f.set({ [access]: 'new-fixture-account' });
+    return Response.json({ admitted: true, deviceId });
+  });
+  assert.equal(await f.admit(), null);
+  assert.equal(f.memory[shared], undefined);
+  const host = fixture({ [browser]: randomUUID(), [shared]: randomUUID() });
+  assert.equal(await host.admit(), null);
+  assert.equal(host.count('user/device-admission'), 0);
+  assert.equal(host.memory[pending], undefined);
 });
