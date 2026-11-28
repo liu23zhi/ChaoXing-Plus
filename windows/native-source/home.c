@@ -645,7 +645,11 @@ static BOOL home_build_settings(const HOME_STATE *state, const CX_HOME_CONFIG *c
     device = patch + CX_OPTIONS_JSON_CAP;
     base[0] = '{'; CopyMemory(base + 1, state->options->sharedSettingsJson, shared); base[shared + 1] = '}';
     converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, config->settingsJson, -1, custom, CX_OPTIONS_JSON_CAP, NULL, NULL);
-    if (!converted || !cx_config_merge_settings(base, shared + 2, custom, (DWORD)converted - 1,
+    if (!converted) goto done;
+    if (state->injectDeviceKeys) {
+        if (!cx_options_merge_ordinary_panel_settings(state->options, base, shared + 2, custom,
+            (DWORD)converted - 1, out, cap, &merged, error, errorCap)) goto done;
+    } else if (!cx_config_merge_settings(base, shared + 2, custom, (DWORD)converted - 1,
         out, cap, &merged, error, errorCap)) goto done;
     if (!home_adapter_patch(config, patch, CX_OPTIONS_JSON_CAP)) goto done;
     if (!cx_config_merge_settings(out, merged, patch, (DWORD)lstrlenA(patch), out, cap, &merged, error, errorCap)) goto done;

@@ -317,6 +317,78 @@ static BOOL cx_take_value(const WCHAR *inlineValue, int argc, WCHAR **argv, int 
     return cx_next_arg(argc, argv, i, raw, error, errorCap);
 }
 
+static BOOL cx_export_path_sep(WCHAR ch) { return ch == L'\\' || ch == L'/'; }
+
+static BOOL cx_export_data_directory(const WCHAR *value) {
+    const WCHAR *p, *begin;
+    static const WCHAR rejected[] = L"\"<>|?*!%^&;$";
+    if (!value || !value[0] || value[0] == L'-' || lstrlenW(value) >= CX_OPTIONS_PATH_CAP) return FALSE;
+    for (p = value; *p; ++p) {
+        const WCHAR *invalid;
+        if (*p < 32 || *p == 127) return FALSE;
+        for (invalid = rejected; *invalid; ++invalid) if (*p == *invalid) return FALSE;
+    }
+    if (!cx_export_path_sep(value[0])) return TRUE;
+    if (!cx_export_path_sep(value[1])) return FALSE;
+    begin = value + 2;
+    for (p = begin; *p && !cx_export_path_sep(*p); ++p) {}
+    if (p == begin || !*p || (p == begin + 1 && *begin == L'.')) return FALSE;
+    begin = ++p;
+    while (*p && !cx_export_path_sep(*p)) ++p;
+    return p != begin
+        && CompareStringOrdinal(begin, (int)(p - begin), L"pipe", 4, TRUE) != CSTR_EQUAL
+        && CompareStringOrdinal(begin, (int)(p - begin), L"mailslot", 8, TRUE) != CSTR_EQUAL;
+}
+
+BOOL cx_options_is_ordinary_export_cli(int argc, WCHAR **argv) {
+    int i, value;
+    if (!argv || argc != 12) return FALSE;
+    for (i = 0; i < argc; ++i) if (!argv[i] || !argv[i][0]) return FALSE;
+    return cx_streq(argv[0], L"--data-dir") && cx_export_data_directory(argv[1])
+        && (cx_streq(argv[2], L"--panel") || cx_streq(argv[2], L"--no-panel"))
+        && (cx_streq(argv[3], L"--panel-collapsed") || cx_streq(argv[3], L"--panel-expanded"))
+        && cx_streq(argv[4], L"--panel-top") && cx_int_arg(argv[5], 0, 10000, &value, NULL, 0)
+        && cx_streq(argv[6], L"--panel-right") && cx_int_arg(argv[7], 0, 10000, &value, NULL, 0)
+        && cx_streq(argv[8], L"--panel-width") && cx_int_arg(argv[9], 320, 800, &value, NULL, 0)
+        && cx_streq(argv[10], L"--panel-theme")
+        && (cx_streq(argv[11], L"pink") || cx_streq(argv[11], L"blue") || cx_streq(argv[11], L"green"));
+}
+
+BOOL cx_options_ordinary_export_config_ok(const CX_OPTIONS *o) {
+    static const char *markers[] = {
+        "common.settings.tiku-adapter.script-activation-token",
+        "common.settings.tiku-adapter.script-session-url",
+        "common.settings.tiku-adapter.script-identity"
+    };
+    char *wrapped;
+    JT *tokens;
+    DWORD length, i;
+    BOOL ok = FALSE;
+    if (!o || o->silentScenario || o->attachPortSet || o->listClients || o->elevateOnStart
+        || o->stageRequest || o->stagedBoot || o->wipeOwnedFilesOnStart || !o->retainData
+        || o->deleteConfig || o->deleteSuspend || o->executionModeMemory || o->selfDestructKeyCount
+        || o->selfDestructFullscreenExit || o->stopClientOnExit) return FALSE;
+    length = o->sharedSettingsLength;
+    if (!length) return TRUE;
+    if (length > CX_OPTIONS_JSON_CAP - 3) return FALSE;
+    wrapped = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, length + 3);
+    tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, sizeof(JT) * 1024);
+    if (!wrapped || !tokens) goto done;
+    wrapped[0] = '{';
+    CopyMemory(wrapped + 1, o->sharedSettingsJson, length);
+    wrapped[length + 1] = '}';
+    if (jparse(wrapped, (int)length + 2, tokens, 1024) < 1 || tokens[0].type != '{') goto done;
+    for (i = 0; i < ARRAYSIZE(markers); ++i) {
+        int key = jkey(wrapped, tokens, 0, markers[i]);
+        if (key >= 0 && (tokens[key].type != 's' || tokens[key].end != tokens[key].start)) goto done;
+    }
+    ok = TRUE;
+done:
+    if (wrapped) { SecureZeroMemory(wrapped, length + 3); HeapFree(GetProcessHeap(), 0, wrapped); }
+    if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
+    return ok;
+}
+
 BOOL cx_options_parse_cli(CX_OPTIONS *o, int argc, WCHAR **argv,
                           WCHAR *error, DWORD errorCap) {
     int i; const WCHAR *raw;
@@ -1236,6 +1308,33 @@ static void cx_setting_bool(CX_JSON_OUT *o, BOOL *first, const char *name, BOOL 
 static void cx_setting_int(CX_JSON_OUT *o, BOOL *first, const char *name, int value) { cx_field_sep(o, first, name); cx_put_uint(o, value); }
 static void cx_setting_str(CX_JSON_OUT *o, BOOL *first, const char *name, const WCHAR *value) { cx_field_sep(o, first, name); cx_put_wstr(o, value); }
 
+static void cx_panel_fields(CX_JSON_OUT *out, BOOL *first, const CX_OPTIONS *o, BOOL explicitOnly) {
+    if (!explicitOnly || o->panelEnabledSet) cx_setting_bool(out, first, "common.settings.windows-panel-enabled", o->panelEnabled);
+    if (!explicitOnly || o->panelCollapsedSet) cx_setting_bool(out, first, "common.settings.windows-panel-collapsed", o->panelCollapsed);
+    if (!explicitOnly || o->panelTopSet) cx_setting_int(out, first, "common.settings.windows-panel-top", o->panelTop);
+    if (!explicitOnly || o->panelRightSet) cx_setting_int(out, first, "common.settings.windows-panel-right", o->panelRight);
+    if (!explicitOnly || o->panelWidthSet) cx_setting_int(out, first, "common.settings.windows-panel-width", o->panelWidth);
+    if (!explicitOnly || o->panelThemeSet) cx_setting_str(out, first, "common.settings.windows-panel-theme", o->panelTheme);
+}
+
+BOOL cx_options_merge_ordinary_panel_settings(const CX_OPTIONS *o,
+    const char *base, DWORD baseLength, const char *session, DWORD sessionLength,
+    char *out, DWORD capacity, DWORD *length, WCHAR *error, DWORD errorCap) {
+    char patch[2048];
+    CX_JSON_OUT result;
+    DWORD merged;
+    BOOL first = TRUE;
+    if (!o || !out || capacity < 2) return FALSE;
+    result.out = patch; result.cap = ARRAYSIZE(patch); result.n = 0; result.ok = TRUE;
+    cx_putc(&result, '{');
+    cx_panel_fields(&result, &first, o, TRUE);
+    cx_putc(&result, '}');
+    if (!result.ok || !cx_config_merge_settings(base, baseLength, patch, result.n, out, capacity, &merged, error, errorCap))
+        return FALSE;
+    // A user edit for this browser session has the final word on appearance.
+    return cx_config_merge_settings(out, merged, session, sessionLength, out, capacity, length, error, errorCap);
+}
+
 BOOL cx_options_effective_settings_json_utf8(const CX_OPTIONS *o, char *out,
                                              DWORD capacity, DWORD *length) {
     CX_JSON_OUT result; BOOL first = TRUE;
@@ -1247,12 +1346,7 @@ BOOL cx_options_effective_settings_json_utf8(const CX_OPTIONS *o, char *out,
         first = FALSE;
     }
     cx_setting_bool(&result, &first, "common.settings.extension-enabled", o->extensionEnabled);
-    cx_setting_bool(&result, &first, "common.settings.windows-panel-enabled", o->panelEnabled);
-    cx_setting_bool(&result, &first, "common.settings.windows-panel-collapsed", o->panelCollapsed);
-    cx_setting_int(&result, &first, "common.settings.windows-panel-top", o->panelTop);
-    cx_setting_int(&result, &first, "common.settings.windows-panel-right", o->panelRight);
-    cx_setting_int(&result, &first, "common.settings.windows-panel-width", o->panelWidth);
-    cx_setting_str(&result, &first, "common.settings.windows-panel-theme", o->panelTheme);
+    cx_panel_fields(&result, &first, o, FALSE);
     cx_setting_str(&result, &first, "common.settings.windows-answer-mode", o->answerModeAuto ? L"auto" : L"manual");
     cx_setting_str(&result, &first, "common.settings.windows-answer-key", o->answerKey);
     cx_setting_int(&result, &first, "common.settings.windows-answer-threads", o->answerThreads);
