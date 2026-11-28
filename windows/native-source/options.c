@@ -317,12 +317,34 @@ static BOOL cx_take_value(const WCHAR *inlineValue, int argc, WCHAR **argv, int 
     return cx_next_arg(argc, argv, i, raw, error, errorCap);
 }
 
+static BOOL cx_export_path_sep(WCHAR ch) { return ch == L'\\' || ch == L'/'; }
+
+static BOOL cx_export_data_directory(const WCHAR *value) {
+    const WCHAR *p, *begin;
+    static const WCHAR rejected[] = L"\"<>|?*!%^&;$";
+    if (!value || !value[0] || value[0] == L'-' || lstrlenW(value) >= CX_OPTIONS_PATH_CAP) return FALSE;
+    for (p = value; *p; ++p) {
+        const WCHAR *invalid;
+        if (*p < 32 || *p == 127) return FALSE;
+        for (invalid = rejected; *invalid; ++invalid) if (*p == *invalid) return FALSE;
+    }
+    if (!cx_export_path_sep(value[0])) return TRUE;
+    if (!cx_export_path_sep(value[1])) return FALSE;
+    begin = value + 2;
+    for (p = begin; *p && !cx_export_path_sep(*p); ++p) {}
+    if (p == begin || !*p || (p == begin + 1 && *begin == L'.')) return FALSE;
+    begin = ++p;
+    while (*p && !cx_export_path_sep(*p)) ++p;
+    return p != begin
+        && CompareStringOrdinal(begin, (int)(p - begin), L"pipe", 4, TRUE) != CSTR_EQUAL
+        && CompareStringOrdinal(begin, (int)(p - begin), L"mailslot", 8, TRUE) != CSTR_EQUAL;
+}
+
 BOOL cx_options_is_ordinary_export_cli(int argc, WCHAR **argv) {
     int i, value;
     if (!argv || argc != 12) return FALSE;
     for (i = 0; i < argc; ++i) if (!argv[i] || !argv[i][0]) return FALSE;
-    return cx_streq(argv[0], L"--data-dir") && argv[1][0] != L'-'
-        && lstrlenW(argv[1]) < CX_OPTIONS_PATH_CAP
+    return cx_streq(argv[0], L"--data-dir") && cx_export_data_directory(argv[1])
         && (cx_streq(argv[2], L"--panel") || cx_streq(argv[2], L"--no-panel"))
         && (cx_streq(argv[3], L"--panel-collapsed") || cx_streq(argv[3], L"--panel-expanded"))
         && cx_streq(argv[4], L"--panel-top") && cx_int_arg(argv[5], 0, 10000, &value, NULL, 0)
@@ -330,6 +352,41 @@ BOOL cx_options_is_ordinary_export_cli(int argc, WCHAR **argv) {
         && cx_streq(argv[8], L"--panel-width") && cx_int_arg(argv[9], 320, 800, &value, NULL, 0)
         && cx_streq(argv[10], L"--panel-theme")
         && (cx_streq(argv[11], L"pink") || cx_streq(argv[11], L"blue") || cx_streq(argv[11], L"green"));
+}
+
+BOOL cx_options_ordinary_export_config_ok(const CX_OPTIONS *o) {
+    static const char *markers[] = {
+        "common.settings.tiku-adapter.script-activation-token",
+        "common.settings.tiku-adapter.script-session-url",
+        "common.settings.tiku-adapter.script-identity"
+    };
+    char *wrapped;
+    JT *tokens;
+    DWORD length, i;
+    BOOL ok = FALSE;
+    if (!o || o->silentScenario || o->attachPortSet || o->listClients || o->elevateOnStart
+        || o->stageRequest || o->stagedBoot || o->wipeOwnedFilesOnStart || !o->retainData
+        || o->deleteConfig || o->deleteSuspend || o->executionModeMemory || o->selfDestructKeyCount
+        || o->selfDestructFullscreenExit || o->stopClientOnExit) return FALSE;
+    length = o->sharedSettingsLength;
+    if (!length) return TRUE;
+    if (length > CX_OPTIONS_JSON_CAP - 3) return FALSE;
+    wrapped = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, length + 3);
+    tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, sizeof(JT) * 1024);
+    if (!wrapped || !tokens) goto done;
+    wrapped[0] = '{';
+    CopyMemory(wrapped + 1, o->sharedSettingsJson, length);
+    wrapped[length + 1] = '}';
+    if (jparse(wrapped, (int)length + 2, tokens, 1024) < 1 || tokens[0].type != '{') goto done;
+    for (i = 0; i < ARRAYSIZE(markers); ++i) {
+        int key = jkey(wrapped, tokens, 0, markers[i]);
+        if (key >= 0 && (tokens[key].type != 's' || tokens[key].end != tokens[key].start)) goto done;
+    }
+    ok = TRUE;
+done:
+    if (wrapped) { SecureZeroMemory(wrapped, length + 3); HeapFree(GetProcessHeap(), 0, wrapped); }
+    if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
+    return ok;
 }
 
 BOOL cx_options_parse_cli(CX_OPTIONS *o, int argc, WCHAR **argv,

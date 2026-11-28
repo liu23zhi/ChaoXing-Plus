@@ -55,6 +55,8 @@ int wmain(int argc, WCHAR **argv) {
     WCHAR **args;
     int count, len;
     BOOL ok;
+    static const char incompatibleConfig[] =
+        "{\"settings\":{\"common.settings.tiku-adapter.script-activation-token\":\"fixture-rejected\"}}";
     static const char badJson[] = "{\"settings\":{\"common.settings.windows-panel-width\":801}}";
     static WCHAR *badArgs[] = { L"--panel-width", L"801" };
     static WCHAR *unknownArgs[] = { L"--owned-fixture-unknown" };
@@ -103,6 +105,15 @@ int wmain(int argc, WCHAR **argv) {
     if (!cx_options_load_default(&defaults, defaultExe, error, ARRAYSIZE(error))
         || !cx_options_finalize(&defaults, error, ARRAYSIZE(error)) || !expected(&defaults)) return 15;
     if (!panel_handoff(&cli) || !panel_handoff(&json) || !panel_handoff(&defaults)) return 12;
+    if (!cx_options_ordinary_export_config_ok(&cli) || !cx_options_ordinary_export_config_ok(&defaults)) return 16;
+    cx_options_init(&invalid);
+    if (!cx_options_apply_json_utf8(&invalid, incompatibleConfig, (int)sizeof(incompatibleConfig) - 1,
+        error, ARRAYSIZE(error)) || cx_options_ordinary_export_config_ok(&invalid)) return 17;
+    cx_options_init(&invalid);
+    invalid.silentScenario = TRUE;
+    if (cx_options_ordinary_export_config_ok(&invalid)) return 18;
+    puts("ORDINARY_CONFIG_SCOPE_OK exported CLI does not admit background/activation defaults.");
+
     puts("HOME_EXPORT_SCOPE_OK exact CLI is ordinary; incomplete/unknown argv are not; default JSON resolves beside the host; six panel settings reach the browser layer and session width wins.");
     puts("WIN32_NATIVE_EXPORT_OK CLI/JSON agree in all seven fields; Unicode, apostrophe and trailing backslash preserved.");
     puts("INVALID_EXPORT_REJECTED width 801 in CLI/JSON, unknown CLI flag; parsed as data, no generated command executed.");

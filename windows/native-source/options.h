@@ -223,6 +223,7 @@ BOOL cx_options_merge(CX_OPTIONS *destination, const CX_OPTIONS *layer,
 BOOL cx_options_finalize(CX_OPTIONS *options, WCHAR *error, DWORD errorCap);
 /* Exact, non-privileged argument sequence emitted by the offline ordinary exporter. */
 BOOL cx_options_is_ordinary_export_cli(int argc, WCHAR **argv);
+BOOL cx_options_ordinary_export_config_ok(const CX_OPTIONS *options);
 BOOL cx_options_merge_ordinary_panel_settings(const CX_OPTIONS *options,
     const char *base, DWORD baseLength, const char *session, DWORD sessionLength,
     char *out, DWORD capacity, DWORD *length, WCHAR *error, DWORD errorCap);

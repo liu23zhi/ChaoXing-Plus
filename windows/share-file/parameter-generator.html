@@ -88,7 +88,7 @@
     const backslash = text.replace(/\//g, '\\');
     const driveRoot = /^[A-Za-z]:\\/u.test(backslash);
     const unc = /^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$/u.exec(backslash);
-    const uncRoot = Boolean(unc && !['.', '..'].includes(unc[1]) && !['.', '..'].includes(unc[2]));
+    const uncRoot = Boolean(unc && !['.', '..'].includes(unc[1]) && !['.', '..', 'pipe', 'mailslot'].includes(unc[2].toLowerCase()));
     if ((backslash.startsWith('\\') && !uncRoot) || (backslash.includes(':') &&
       (!driveRoot || backslash.slice(2).includes(':'))) || text.startsWith('-')) {
       throw new Error(label + '须是普通目录路径，不接受驱动器相对、设备或参数形式。');

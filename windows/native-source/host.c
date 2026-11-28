@@ -3592,6 +3592,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     if (!cx_options_apply_pending_json(&h_json_options, &h_cli_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (!cx_options_merge(&h_base_options, &h_config_options, h_main_error, HOST_ERROR_CAP) || !cx_options_merge(&h_base_options, &h_json_options, h_main_error, HOST_ERROR_CAP) || !cx_options_merge(&h_base_options, &h_cli_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (!cx_options_finalize(&h_base_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
+    if (ordinaryExportCli && (h_exam_test || h_script_bootstrap_present || !cx_options_ordinary_export_config_ok(&h_base_options))) {
+        if (!h_base_options.quiet) h_print(L"普通参数导出不能与现有的非普通启动配置混用。");
+        return 2;
+    }
     /* A silent invocation is a one-shot exam run, even when --exam-test was
        stripped from argv or a default configuration requested a GUI. */
     if (h_base_options.silentScenario) h_default_gui = FALSE;

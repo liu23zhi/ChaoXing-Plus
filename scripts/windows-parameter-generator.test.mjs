@@ -131,6 +131,7 @@ test('invalid executable, path or value clears both previously valid exports', a
       { dataDir: 'C:相对' }, { dataDir: '"quoted"' }, { dataDir: '%HOME%\\temp' },
       { dataDir: '--not-a-directory' }, { dataDir: 'x'.repeat(1024) },
       { dataDir: 'C:\\tmp\\CON.txt' }, { dataDir: 'C:\\tmp.\\data' },
+      { dataDir: '\\\\owned-fixture\\pipe\\not-storage' }, { dataDir: '\\\\owned-fixture\\mailslot\\not-storage' },
       { panelTop: '10001' }, { panelWidth: '801' }, { panelWidth: '572.5' }, { panelWidth: '' },
     ]) {
       await set(page, { nativePath: exe, dataDir: '.data', panelTop: '16', panelWidth: '460', ...bad });
