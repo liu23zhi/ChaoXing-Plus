@@ -80,6 +80,9 @@ try {
         Build-OwnedFixture 'ordinary-browser' @('tests/ordinary-browser-tests.c', 'browser-extension.c', 'json.c') @(
             'shell32.lib', 'advapi32.lib'
         )
+        Build-OwnedFixture 'native-parameter-export' @('tests/native-parameter-export-tests.c', 'options.c', 'config-store.c', 'json.c') @(
+            'shell32.lib', 'advapi32.lib'
+        )
         Push-Location -LiteralPath $repo
         try {
             [Environment]::CurrentDirectory = $repo
@@ -87,6 +90,11 @@ try {
                 'scripts/ci/ordinary-native-browser.mjs', (Join-Path $scratch.FullName 'ordinary-browser.exe')
             )
             Invoke-Checked 'real Chrome first device admission and storage' $node @('--test', 'scripts/device-identity-persistence.browser.test.mjs')
+            $oldParameterParser = $env:CX_NATIVE_PARAMETER_PARSER_EXE
+            try {
+                $env:CX_NATIVE_PARAMETER_PARSER_EXE = Join-Path $scratch.FullName 'native-parameter-export.exe'
+                Invoke-Checked 'native-only offline export through the actual Win32 parser' $node @('--test', 'scripts/windows-parameter-generator.test.mjs')
+            } finally { $env:CX_NATIVE_PARAMETER_PARSER_EXE = $oldParameterParser }
         } finally {
             [Environment]::CurrentDirectory = $oldCwd
             Pop-Location

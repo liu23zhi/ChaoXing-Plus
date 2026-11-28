@@ -3,828 +3,198 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>超星学习助手 Windows 参数生成器</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>原生 EXE 参数生成器</title>
   <style>
-    :root { color-scheme: light; --ink: #20242a; --muted: #66717d; --line: #d8dee6; --panel: #fff; --bg: #f3f6f9; --accent: #c63f6c; --accent-dark: #8d2449; --ok: #176b47; --warn: #8a5600; --bad: #9d2626; --shadow: 0 16px 40px #21354718; }
+    :root { color-scheme: light; font: 16px/1.6 system-ui, sans-serif; color: #202235; background: #f6f7fc; }
     * { box-sizing: border-box; }
-    body { margin: 0; background: linear-gradient(135deg, #f7e8ee 0, #f4f7fa 42%, #e6f0f5 100%); color: var(--ink); font: 14px/1.55 "Microsoft YaHei", "Segoe UI", sans-serif; }
-    main { max-width: 1240px; margin: 0 auto; padding: 28px 20px 44px; }
-    header { display: flex; justify-content: space-between; gap: 18px; align-items: flex-end; margin-bottom: 20px; }
-    h1 { font-size: 28px; margin: 0 0 5px; } h2 { font-size: 17px; margin: 0 0 12px; } h3 { font-size: 14px; margin: 17px 0 8px; }
-    .sub, .hint { color: var(--muted); } .sub { margin: 0; } .hint { font-size: 12px; margin: 4px 0 0; }
-    .badge { border: 1px solid #efb3c6; border-radius: 99px; padding: 5px 10px; color: var(--accent-dark); background: #fff9fb; white-space: nowrap; }
-    .layout { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(360px, .9fr); gap: 18px; }
-    .card { background: #ffffffdd; border: 1px solid #fff; border-radius: 16px; box-shadow: var(--shadow); padding: 18px; }
-    .section { border-top: 1px solid var(--line); padding-top: 15px; margin-top: 18px; } .section:first-child { border-top: 0; padding-top: 0; margin-top: 0; }
-    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; } .full { grid-column: 1 / -1; }
-    label { display: block; font-weight: 600; margin: 0 0 4px; } label small { font-weight: 400; color: var(--muted); }
-    /* 表单控件最小高度 32px：键盘/低精度指针下更容易命中。 */
-    input, select, textarea { width: 100%; border: 1px solid #c8d0da; border-radius: 8px; padding: 8px 9px; min-height: 32px; background: #fff; color: var(--ink); font: inherit; }
-    textarea { min-height: 145px; resize: vertical; } input:disabled, select:disabled, textarea:disabled { background: #eef1f4; color: #6b7683; }
-    .checks { display: flex; flex-wrap: wrap; gap: 8px 14px; } .check { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-weight: 400; }
-    .check input { width: auto; min-height: 0; } button { border: 0; border-radius: 8px; padding: 8px 12px; min-height: 32px; background: #edf1f5; color: var(--ink); font: inherit; cursor: pointer; } button:hover { filter: brightness(.97); }
-    button.primary { background: var(--accent); color: #fff; } button.primary:hover { background: var(--accent-dark); } button.danger { background: #fde6e6; color: var(--bad); }
-    .buttons, .preset-list { display: flex; flex-wrap: wrap; gap: 8px; } .preset-list button { background: #fff; border: 1px solid #e9b5c6; color: var(--accent-dark); }
-    .out { display: flex; flex-direction: column; gap: 12px; position: sticky; top: 16px; align-self: start; } .out textarea { font: 12px/1.45 Consolas, "Courier New", monospace; min-height: 128px; }
-    .status { border-left: 4px solid var(--ok); padding: 9px 11px; background: #edf9f2; color: #145c3d; border-radius: 6px; }
-    .status.warn { border-color: var(--warn); background: #fff6e6; color: #704200; } .status.bad { border-color: var(--bad); background: #fff0f0; color: #7d1c1c; }
-    .status ul, .risk { margin: 5px 0 0 18px; padding: 0; } .risk li { margin: 3px 0; } .summary { white-space: pre-wrap; background: #f7f8fa; border: 1px solid var(--line); border-radius: 8px; padding: 10px; font-size: 12px; }
-    .capability { border: 1px dashed #d7a9b8; border-radius: 8px; padding: 9px; background: #fff8fa; color: #77304a; font-size: 12px; }
-    @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } .out { position: static; } header { align-items: flex-start; flex-direction: column; } }
-    @media (max-width: 560px) { main { padding: 18px 12px; } .grid { grid-template-columns: 1fr; } .full { grid-column: auto; } }
+    body { max-width: 1080px; margin: auto; padding: 24px; }
+    header { margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 1.65rem; }
+    h2 { margin: 0 0 8px; font-size: 1.1rem; }
+    p { margin: 6px 0; }
+    .muted { color: #526079; font-size: .89rem; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+    .card { background: white; border: 1px solid #d9dfed; border-radius: 12px; padding: 16px; min-width: 0; }
+    .row, .outputs { display: grid; gap: 12px; }
+    .row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .field { display: block; margin-bottom: 12px; }
+    input:not([type=checkbox]), select, textarea { width: 100%; font: inherit; color: inherit; border: 1px solid #aab6ce; border-radius: 6px; padding: 6px 8px; background: #fff; }
+    textarea { min-height: 110px; resize: vertical; font: .84rem/1.55 ui-monospace, monospace; }
+    #json { min-height: 205px; }
+    button { font: inherit; margin-right: 6px; margin-top: 5px; border: 1px solid #9daed1; border-radius: 6px; padding: 5px 10px; background: #edf2ff; color: #233964; }
+    button:not([disabled]) { cursor: pointer; }
+    button[disabled] { opacity: .55; }
+    #status { color: #245d34; margin-top: 14px; }
+    #status.bad { color: #922832; }
+    @media (max-width: 720px) { body { padding: 14px; } .layout { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
-<main>
-  <header><div><h1>超星学习助手</h1><p class="sub">Windows 启动参数生成器（离线运行，不执行命令，不保存输入）</p></div><div class="badge">原生 EXE 版本 0.1.0</div></header>
-  <div class="layout">
-    <section class="card">
-      <div class="section"><h2>预设</h2><div class="preset-list">
-        <button data-preset="silent">绝对静默型（安全子集）</button><button data-preset="friendly">友好交互型</button><button data-preset="lazy">懒人型（普通启动）</button><button data-preset="manual">手动答题型</button><button data-preset="startupClean">启动清理型（设计）</button><button data-preset="scan">仅扫描型</button><button data-preset="path">直接路径型</button><button data-preset="all">全盘扫描型</button>
-      </div><p class="hint">默认生成原生单文件 EXE 的普通运行参数。内存执行表示宿主不写日志、配置、诊断或报告，客户端仍正常可见启动。启动清理型只展示设计，本页不导出通用启动清理、删除挂起或自毁参数；原生已有的固定静默场景与这些通用参数不同。</p></div>
-      <div class="section"><h2>加载已有配置</h2><div class="grid">
-        <div class="field full"><label for="configFile">选择 chaoxing-plus.json</label><input id="configFile" type="file" accept=".json,application/json"><p class="hint">读取本地配置并填回表单（顶层字段与 settings 共享设置）；不上传、不保存文件。</p></div>
-        <div class="field full"><button id="loadConfig" type="button">加载配置</button> <span id="loadStatus" class="hint"></span></div>
-      </div></div>
-      <div class="section"><h2>客户端扫描</h2><div class="grid">
-        <div class="field full"><label for="clientPath">直接指定客户端路径</label><input id="clientPath" placeholder="例如 D:\\Exam\\CXExam.exe"><p class="hint">与扫描序号、首个候选互斥。</p></div>
-        <div class="field"><label for="scanMode">扫描模式</label><select id="scanMode"><option value="common">仅常规路径</option><option value="fallback-all" selected>常规无结果才全盘</option><option value="all">强制全盘扫描</option></select></div>
-        <div class="field"><label for="clientIndex">扫描结果序号</label><input id="clientIndex" type="number" min="1" step="1" placeholder="留空"></div>
-        <div class="field"><label for="selection">选择策略</label><select id="selection"><option value="first">首个推荐（x86 优先）</option><option value="interactive" selected>交互选择</option><option value="none">只扫描，不选择客户端</option></select></div>
-        <div class="field"><label for="ui">界面</label><select id="ui"><option value="auto" selected>自动</option><option value="gui">GUI（Windows 原生选择窗口）</option><option value="cli">CLI</option></select></div>
-        <div class="field full"><div class="checks"><label class="check"><input id="listClients" type="checkbox">只列出候选后退出</label><label class="check"><input id="rescan" type="checkbox">忽略配置路径，强制扫描客户端</label><label class="check"><input id="noScanCache" type="checkbox">禁用扫描缓存</label></div></div>
-        <div class="field full"><p class="hint">Windows 上“GUI”与“交互选择”对应 <code>--select-client</code>，会弹出原生选择窗口（含手动浏览）；窗口不可用时回退终端提示。</p></div>
-      </div></div>
-      <div class="section"><h2>配置与数据</h2><div class="grid">
-        <div class="field"><label for="configPath">配置文件</label><input id="configPath" placeholder="可选 JSON 路径"></div>
-        <div class="field"><label for="dataDir">数据目录</label><input id="dataDir" value=".data"><p class="hint" id="dataDirectoryHint">原生 EXE 默认 .data，以 EXE 所在目录为工作目录；Node 兼容入口默认 windows\data，以项目根目录为工作目录。</p></div>
-        <div class="field full"><label for="optionsJson">内联 JSON 或 @JSON 文件</label><textarea id="optionsJson" placeholder='例如 {"panelTop":24,"panelWidth":520} 或 @C:\\Tools\\options.json'></textarea><p class="hint">支持 JSON 对象或 @文件路径；独立命令行参数优先级更高。</p></div>
-        <div class="field"><label for="report">运行报告</label><input id="report" placeholder="可选路径"></div>
-        <div class="field full"><div class="checks"><label class="check"><input id="noDiskWrite" type="checkbox">禁止宿主日志/诊断/报告/配置写入</label><label class="check"><input id="retainData" type="checkbox" checked>退出后保留本次运行数据（默认）</label><label class="check"><input id="deleteConfig" type="checkbox">退出时删除外部配置（需 --config）</label></div><p class="hint">两种宿主都支持数据生命周期：--no-retain-data 只删除本次运行创建的日志/报告/诊断，--delete-config 只删除显式 --config 文件且不能与 --no-disk-write 同用。两者都不影响 CXExam 自身的浏览器存储。启动错误或系统权限提示仍可能输出。</p></div>
-        <div class="field full"><p class="hint">支持内联 JSON 对象和 @JSON 文件；内联 JSON 不能改变配置文件路径；未被独立命令行参数覆盖的字段会按宿主规则校验范围/枚举/类型，executionMode 支持 normal、memory 与 delete-suspend，启动清理/自毁字段也会导出。</p></div>
-      </div></div>
-      <div class="section"><h2>执行模式</h2><div class="grid">
-        <div class="field full"><label for="hostType">宿主类型</label><select id="hostType"><option value="native" selected>原生单文件 EXE（默认，无需 Node.js）</option><option value="node">Node 兼容入口（已冻结，需要 Node.js 22+）</option></select><p class="hint">默认使用原生客户端。Node 入口仅供历史兼容和排障；切换宿主不会自动降级功能。</p></div>
-        <div class="field full" id="nodeLauncherField" hidden><label for="launcherPath">Node 宿主脚本绝对路径</label><input id="launcherPath" placeholder="自动定位到 windows\node-source\main.mjs"><p class="hint">需安装 Node.js 22+。默认根据此 HTML 的位置定位宿主；单独复制 HTML 后请填写实际的 windows\node-source\main.mjs 绝对路径，支持驱动器路径（含 C:/ 写法）或完整 UNC 路径。PowerShell 5.1/7 直接启动 Node，避免经批处理转交后破坏 JSON；路径只用于命令文本。</p></div>
-        <div class="field full" id="nativeLauncherField"><label for="nativePath">原生宿主 EXE 绝对路径</label><input id="nativePath" autofocus placeholder="请选择或粘贴 chaoxing_plus.exe 的完整路径，例如 C:\Tools\chaoxing_plus.exe"><div class="checks"><button type="button" class="primary" id="pickNativeExe">选择 EXE…</button><input id="nativeExeFile" type="file" accept=".exe,application/x-msdownload" hidden><span class="hint" id="nativePickHint"></span></div><p class="hint">首次打开不预填路径：可直接粘贴完整路径，也可用“选择 EXE…”打开文件选择器。浏览器安全模型通常只返回文件名，若页面提示缺少完整路径，请把路径输入框补全为实际目录（例如 C:\Tools\chaoxing_plus.exe）。填好之前不会生成可运行命令。命令直接启动 EXE，无需 Node.js，并以 EXE 所在目录为工作目录；相对配置与数据路径均由此解析。原生诊断包含页面布局、页面 PNG、窗口 DPI、BMP/PNG 和宿主摘要。</p></div>
-        <div class="field full"><p class="capability" id="nativeCapabilityHint">原生能力：普通运行、宿主零写盘、扫描与选择、共享配置、面板、答题设置、日志与诊断已接入。input 方式已放弃开发，不再规划；cdp-pipe 仍是诊断通道，未完成常驻会话与重连；本页不为这两种方式生成启动命令。真实 CEF75 登录后及旧 Windows 环境仍需人工验收。</p></div>
-        <div class="field"><label for="executionMode">执行模式</label><select id="executionMode"><option value="normal" selected>普通可审计运行</option><option value="memory">内存执行（宿主侧零落盘，客户端正常可见启动）</option><option value="delete-suspend">删除挂起（客户端启动后删除程序痕迹并继续运行）</option></select></div>
-        <div class="field"><label for="stopClient"><span>客户端退出行为</span></label><label class="check"><input id="stopClient" type="checkbox">宿主退出时结束本次 CXExam</label></div>
-        <div class="field full"><label class="check"><input id="elevateOnStart" type="checkbox">启动宿主时先申请管理员权限（--elevate-on-start）</label><p class="hint">默认不提前申请；只在启动所选 CXExam.exe 确实需要管理员权限时请求 UAC。勾选后在扫描、显示 GUI 前申请；已是管理员时直接继续。帮助、自检、仅扫描和 attach 不申请。</p></div>
-        <div class="field full" id="hideConsoleField" hidden><label class="check"><input id="hideConsole" type="checkbox">静默启动：隐藏 Node 控制台窗口（--hide-console，仅 Node 宿主）</label><p class="hint">只影响 Node 宿主控制台显示；原生 EXE 是 GUI 子系统，没有控制台。隐藏窗口不等于关闭日志、报告或系统权限提示。</p></div>
-      </div></div>
-      <div class="section"><h2>CEF 注入兼容性</h2><div class="grid">
-        <div class="field full"><label for="expectedBrowser">调试端点 Browser 校验文本</label><input id="expectedBrowser" value="Chrome/" placeholder="例如 Chrome/75"><p class="hint">只连接本次启动客户端的本机 CDP 端点；不匹配时中止，避免误连其它浏览器。</p></div>
-        <div class="field"><label for="injectStrategy">注入策略</label><select id="injectStrategy"><option value="hybrid" selected>hybrid（Runtime 优先，script 回退）</option><option value="runtime">runtime（CDP 主世界）</option><option value="script">script（DOM script，Runtime 回退）</option></select></div>
-        <div class="field"><label for="injectMode">注入方式 <small>仅原生宿主</small></label><select id="injectMode"><option value="auto" selected>沿用宿主默认</option><option value="cdp-port">cdp-port（显式指定）</option><option value="cdp-pipe" disabled>cdp-pipe（仅诊断，未完成常驻会话）</option><option value="input" disabled>input（已放弃开发）</option></select><p class="hint">沿用默认时不传 --inject-mode，由宿主与选择窗口判定方式；不保证采用端口方式，也不等同于显式 auto。</p></div>
-<div class="field"><label for="injectRetries">注入重试次数 <small>0-5</small></label><input id="injectRetries" type="number" min="0" max="5" step="1" value="2"></div>
-        <div class="field"><label for="debugTimeout">调试端点超时（毫秒）</label><input id="debugTimeout" type="number" min="1000" max="120000" value="30000"></div>
-        <div class="field"><label for="targetPollInterval">target 轮询间隔（毫秒）</label><input id="targetPollInterval" type="number" min="250" max="10000" value="1000"></div>
-        <div class="field"><label for="bundleTimeout">bundle 执行超时（毫秒）</label><input id="bundleTimeout" type="number" min="1000" max="300000" value="120000"></div>
-        <div class="field full"><div class="checks"><label class="check"><input id="injectBlankFrames" type="checkbox" checked>注入 about:blank/srcdoc frame</label><label class="check"><input id="captureConsole" type="checkbox" checked>捕获页面 console/异常</label><label class="check"><input id="dpiAware" type="checkbox">本次启动为客户端临时启用 HIGHDPIAWARE（修复系统缩放导致的整体模糊）</label></div><p class="hint">hybrid 是默认推荐策略；script 路径用于部分 CEF 页面 Runtime.evaluate 被拦截或执行上下文不稳定时的回退。</p></div>
-      </div></div>
-      <div class="section"><h2>面板</h2><div class="grid">
-        <div class="field full"><div class="checks"><label class="check"><input id="panel" type="checkbox" checked>显示悬浮面板</label><label class="check"><input id="panelExpanded" type="checkbox">默认展开</label></div></div>
-        <div class="field"><label for="panelTop">顶部距离</label><input id="panelTop" type="number" value="16" min="0" max="10000"></div><div class="field"><label for="panelRight">右侧距离</label><input id="panelRight" type="number" value="16" min="0" max="10000"></div><div class="field"><label for="panelWidth">宽度 <small>320-800</small></label><input id="panelWidth" type="number" value="460" min="320" max="800"></div>
-        <div class="field"><label for="panelTheme">主题名 <small>pink/blue/green</small></label><input id="panelTheme" list="panelThemeList" placeholder="留空使用 pink"><datalist id="panelThemeList"><option value="pink">pink（默认粉色）</option><option value="blue">blue（蓝色）</option><option value="green">green（绿色）</option></datalist><p class="hint">内置浅色主题；未知名称由页面回退 pink，建议留空或从列表选择。</p></div>
-      </div></div>
-      <div class="section"><h2>答题</h2><div class="grid">
-        <div class="field"><label for="answerMode">答题模式</label><select id="answerMode"><option value="auto" selected>自动答题</option><option value="manual">快捷键逐题放行</option></select></div>
-        <div class="field"><label for="answerKey">答题快捷键</label><input id="answerKey" value="F8" placeholder="例如 Ctrl+Alt+Shift+S"></div>
-        <div class="field"><label for="answerThreads">每次放行题数</label><input id="answerThreads" type="number" min="1" max="4" step="1" value="4"></div>
-        <div class="field"><label for="answerCountdown">自动答题倒计时（秒）</label><input id="answerCountdown" type="number" min="0" max="3600" step="1" value="5"></div>
-        <div class="field"><label for="answerRetry">单题重试次数</label><input id="answerRetry" type="number" min="0" max="20" step="1" placeholder="使用内置默认值"></div>
-        <div class="field full"><div class="checks"><label class="check"><input id="showAnswerDialog" type="checkbox" checked>显示自动答题弹窗</label><label class="check"><input id="noAutoSubmit" type="checkbox">不自动提交</label></div></div>
-        <div class="field full"><p class="hint">快捷键需包含一个基础按键；请仅在你有权操作的测试或练习环境使用。</p></div>
-      </div></div>
-      <div class="section"><h2>日志与诊断</h2><div class="grid">
-        <div class="field full"><div class="checks"><label class="check"><input id="log" type="checkbox" checked>写日志</label><label class="check"><input id="quiet" type="checkbox">不输出控制台</label><label class="check"><input id="diagnose" type="checkbox">诊断</label></div></div>
-        <div class="field"><label for="diagnosticsDir">诊断目录</label><input id="diagnosticsDir" value=".data\chaoxing\diagnostics"><p class="hint">原生默认位于数据目录的 chaoxing\diagnostics 子目录；修改数据目录时跟随调整，手动填写诊断路径后保留。</p></div>
-      </div></div>
-      <div class="section"><h2>启动清理</h2><div class="grid">
-        <div class="field"><label for="wipeOnStart">启动清理</label><label class="check"><input id="wipeOnStart" type="checkbox">清理宿主自有文件</label></div>
-        <div class="field"><label for="wipePolicy">删除失败策略</label><select id="wipePolicy"><option value="retry">retry（默认）</option><option value="background">background</option><option value="ignore">ignore</option><option value="abort">abort</option></select></div>
-        <div class="field"><label for="wipeRetries">启动重试次数（1-20）</label><input id="wipeRetries" type="number" min="1" max="20" value="5"></div>
-        <div class="field"><label for="wipeDelay">重试间隔（毫秒，50-5000）</label><input id="wipeDelay" type="number" min="50" max="5000" value="200"></div>
-        <div class="field"><label for="wipeInterval">运行期重试间隔（秒）</label><input id="wipeInterval" type="number" min="1" max="86400" value="30"></div>
-        <div class="field"><label class="check"><input id="wipeRuntimeRetry" type="checkbox" checked>运行期间继续重试</label></div>
-        <div class="field full"><p class="hint">只清理数据目录 chaoxing 下登记的扫描缓存、宿主日志与诊断产物；不会删除 CXExam、runtime、外部 --config 或用户报告。</p></div>
-      </div></div>
-      <div class="section"><h2>自毁</h2><div class="grid">
-        <div class="field"><label for="selfDestructKey">自毁快捷键（可重复）</label><input id="selfDestructKey" placeholder="例如 Ctrl+Alt+Shift+E"></div>
-        <div class="field"><label for="selfDestructDelay">自毁延迟（毫秒）</label><input id="selfDestructDelay" type="number" min="0" max="60000" value="0"></div>
-        <div class="field full"><div class="checks"><label class="check"><input id="selfDestructOnFullscreenExit" type="checkbox">退出全屏/客户端结束时自毁</label><label class="check"><input id="noSelfDestructConfirm" type="checkbox">静默自毁</label></div></div>
-        <div class="field full"><p class="hint">默认弹 MessageBox 确认；--no-self-destruct-confirm 跳过确认。答题快捷键不得与自毁快捷键相同。</p></div>
-      </div></div>
-      <div class="section"><h2>能力说明</h2><div class="capability" id="exportCapabilityHint">本页支持导出普通运行、内存执行、删除挂起、启动清理与自毁参数；破坏性操作只在发布布局（EXE 同级 SHA256SUMS.txt）执行。原生固定静默场景不在本页导出范围内。</div></div>
+  <header>
+    <h1>原生 EXE 参数生成器</h1>
+    <p>只生成普通 Windows 会话的原生 CLI 文本和 JSON。页面不会启动程序、执行命令或记住输入。</p>
+    <p class="muted">CLI 是 Win32 参数文本，不是 Shell 脚本。相对数据目录由实际宿主的工作目录解析；页面不改变工作目录。</p>
+    <p class="muted">JSON 使用原生宿主同目录的默认配置文件名 chaoxing-plus.json；此页面不会写入宿主配置。</p>
+  </header>
+  <main class="layout">
+    <section class="card" aria-labelledby="settings">
+      <h2 id="settings">普通会话设置</h2>
+      <label class="field">原生 EXE 绝对路径
+        <input id="nativePath" type="text" autocomplete="off" maxlength="1023" placeholder="C:\Tools\chaoxing_plus.exe">
+      </label>
+      <label class="field">数据目录
+        <input id="dataDir" type="text" autocomplete="off" maxlength="1023" value=".data">
+      </label>
+      <label class="field"><input id="panelEnabled" type="checkbox" checked> 显示面板</label>
+      <label class="field"><input id="panelCollapsed" type="checkbox" checked> 面板初始折叠</label>
+      <div class="row">
+        <label class="field">顶部距离 <input id="panelTop" type="number" min="0" max="10000" step="1" value="16"></label>
+        <label class="field">右侧距离 <input id="panelRight" type="number" min="0" max="10000" step="1" value="16"></label>
+        <label class="field">宽度 <input id="panelWidth" type="number" min="320" max="800" step="1" value="460"></label>
+      </div>
+      <label class="field">主题
+        <select id="panelTheme"><option value="pink">粉色</option><option value="blue">蓝色</option><option value="green">绿色</option></select>
+      </label>
+      <p id="status" role="status" aria-live="polite"></p>
     </section>
-    <aside class="out">
-      <section class="card"><h2>校验结果</h2><div id="status" class="status">配置有效，可以生成普通宿主参数。</div></section>
-      <section class="card"><h2>PowerShell</h2><textarea id="powershell" readonly></textarea><div class="buttons"><button class="primary" data-copy="powershell">复制 PowerShell</button></div></section>
-      <section class="card"><h2>cmd</h2><textarea id="cmd" readonly></textarea><div class="buttons"><button class="primary" data-copy="cmd">复制 cmd</button></div></section>
-      <section class="card"><h2>JSON 配置</h2><textarea id="json" readonly></textarea><div class="buttons"><button class="primary" data-copy="json">复制 JSON</button><button data-download="json">下载 JSON</button><button class="danger" id="reset">重置</button></div></section>
-      <section class="card"><h2>参数摘要</h2><div id="summary" class="summary"></div><h3>风险提示</h3><ul id="risks" class="risk"></ul></section>
-    </aside>
-  </div>
-</main>
+    <section class="outputs" aria-label="纯文本导出">
+      <div class="card">
+        <h2><label for="cli">原生 CLI</label></h2>
+        <textarea id="cli" readonly spellcheck="false"></textarea>
+        <button type="button" data-copy="cli" disabled>复制 CLI 文本</button>
+      </div>
+      <div class="card">
+        <h2><label for="json">原生 JSON</label></h2>
+        <textarea id="json" readonly spellcheck="false"></textarea>
+        <button type="button" data-copy="json" disabled>复制 JSON</button>
+        <button type="button" id="downloadJson" disabled>下载 JSON</button>
+      </div>
+    </section>
+  </main>
 <script>
 (function () {
   'use strict';
-  var ids = ['elevateOnStart','hideConsole','hostType','nativePath','clientPath','scanMode','clientIndex','selection','ui','listClients','rescan','noScanCache','configPath','dataDir','optionsJson','report','noDiskWrite','retainData','deleteConfig','launcherPath','executionMode','stopClient','expectedBrowser','injectStrategy','injectMode','injectRetries','debugTimeout','targetPollInterval','bundleTimeout','injectBlankFrames','captureConsole','dpiAware','panel','panelExpanded','panelTop','panelRight','panelWidth','panelTheme','log','quiet','diagnose','diagnosticsDir','answerMode','answerKey','answerThreads','answerCountdown','answerRetry','showAnswerDialog','noAutoSubmit','wipeOnStart','wipePolicy','wipeRetries','wipeDelay','wipeInterval','wipeRuntimeRetry','selfDestructKey','selfDestructDelay','selfDestructOnFullscreenExit','noSelfDestructConfirm'];
-  function el(id) { return document.getElementById(id); }
-  function value(id) { var node = el(id); return node.type === 'checkbox' ? node.checked : node.value.trim(); }
-  function setValue(id, next) { var node = el(id); if (!node) return; if (node.type === 'checkbox') node.checked = !!next; else node.value = next == null ? '' : next; }
-  function state() { var result = {}; ids.forEach(function (id) { result[id] = value(id); }); return result; }
-  function resetForm() { ids.forEach(function (id) { var node = el(id); if (node.disabled) return; if (node.type === 'checkbox') node.checked = node.defaultChecked; else node.value = node.defaultValue; }); }
-  function quotePowerShell(text) { return "'" + String(text).replace(/'/g, "''") + "'"; }
-  function quoteCmd(text) { return '"' + String(text) + '"'; }
-  function quoteWindowsArgument(text) { return '"' + String(text).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"'; }
-  function addArg(list, name, item, quote) { if (item === true) list.push(name); else if (item !== false && item !== '' && item != null) list.push(name + ' ' + quote(item)); }
-  function launcherProjectRoot(text) {
-    var match = String(text).match(/^(.*[\\/])windows[\\/]node-source[\\/]main\.mjs$/i);
-    return match && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])/i.test(match[1]) ? match[1] : '';
-  }
-  function nativeDirectory(text) {
-    var match = String(text || '').match(/^(.*[\\/])[^\\/]+\.exe$/i);
-    return match && /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/])/i.test(match[1]) ? match[1] : '';
-  }
-  function workingDirectory(s) { return s.hostType === 'native' ? nativeDirectory(s.nativePath) : launcherProjectRoot(s.launcherPath); }
-  function defaultDataDir(s) { return s.hostType === 'native' ? '.data' : 'windows\\data'; }
-  function defaultDiagnosticsDir(s) { return (s.hostType === 'native' ? (s.dataDir || defaultDataDir(s)) + '\\chaoxing' : defaultDataDir(s)) + '\\diagnostics'; }
-  function defaultLauncherPath() {
-    var pagePath;
-    try { pagePath = decodeURIComponent(window.location.pathname || ''); } catch (error) { return ''; }
-    pagePath = pagePath.replace(/^\/([a-z]:)/i, '$1');
-    var match = pagePath.match(/^(.*)[\\/]windows[\\/]share-file[\\/]parameter-generator\.html$/i);
-    return match ? match[1].replace(/[\\/]+$/u, '') + '\\windows\\node-source\\main.mjs' : '';
-  }
-  function defaultNativePath() { return ''; }
-  function parsedInlineConfig(s) {
-    var text = String(s.optionsJson || '').trim();
-    if (!text || text.charAt(0) === '@') return {};
-    try {
-      var parsed = JSON.parse(text);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-    } catch (error) { return {}; }
-  }
-  function setIfEmitted(config, key, value, emitted) {
-    if (emitted[key]) config[key] = value;
-  }
-  function configFor(s) {
-    if (capabilityBlocked(s)) return null;
-    if (s.hostType === 'native' && validate(s).errors.length) return null;
-    if (String(s.optionsJson || '').trim().charAt(0) === '@') return null;
-    var emitted = emittedCliOptionKeys(s);
-    var source = parsedInlineConfig(s);
-    var config = {};
-    Object.keys(source).forEach(function (key) { config[key] = source[key]; });
-    if (s.hostType === 'native') {
-      var selectionKeys = ['clientPath', 'clientIndex', 'clientFirst', 'listClients', 'selectClient'];
-      if (selectionKeys.some(function (key) { return emitted[key]; })) selectionKeys.forEach(function (key) { delete config[key]; });
-      if (emitted.clientPath) ['scanClients', 'scanMode', 'scanAll', 'rescan', 'noScanCache'].forEach(function (key) { delete config[key]; });
-      else if (emitted.scanMode || emitted.rescan || emitted.noScanCache || s.ui !== 'auto') delete config.clientPath;
-      if (emitted.diagnose) delete config.noDiagnose;
-      if (emitted.logFileEnabled) delete config.log;
-      if (emitted.panelEnabled) delete config.panel;
-      if (emitted.scanMode) delete config.scanAll;
+  const byId = id => document.getElementById(id);
+  const setting = 'common.settings.windows-panel-';
+  const themes = new Set(['pink', 'blue', 'green']);
+  const fields = ['nativePath', 'dataDir', 'panelEnabled', 'panelCollapsed', 'panelTop', 'panelRight', 'panelWidth', 'panelTheme'];
+  const buttons = [...document.querySelectorAll('[data-copy]'), byId('downloadJson')];
+
+  function winPath(text, label, isExe) {
+    if (!text || text.length >= 1024 || text.trim() !== text || /[\u0000-\u001f\u007f\uD800-\uDFFF"<>|?*!%^&;$]/u.test(text)) {
+      throw new Error(label + '无效：最多 1023 个 UTF-16 单元，不允许控制符或 Shell 扩展字符。');
     }
-    config.settings = Object.assign({}, source.settings && typeof source.settings === 'object' && !Array.isArray(source.settings) ? source.settings : {});
-    setIfEmitted(config, 'clientPath', s.clientPath || '', emitted);
-    setIfEmitted(config, 'clientIndex', s.clientIndex ? Number(s.clientIndex) : undefined, emitted);
-    setIfEmitted(config, 'clientFirst', s.selection === 'first', emitted);
-    setIfEmitted(config, 'listClients', Boolean(s.listClients), emitted);
-    setIfEmitted(config, 'selectClient', s.selection === 'interactive' && !s.listClients, emitted);
-    setIfEmitted(config, 'scanMode', s.scanMode, emitted);
-    setIfEmitted(config, 'ui', s.ui, emitted);
-    setIfEmitted(config, 'rescan', Boolean(s.rescan), emitted);
-    setIfEmitted(config, 'noScanCache', Boolean(s.noScanCache), emitted);
-    setIfEmitted(config, 'noDiskWrite', Boolean(s.noDiskWrite || String(s.executionMode || 'normal') === 'memory' || String(s.executionMode || 'normal') === 'delete-suspend'), emitted);
-    setIfEmitted(config, 'executionMode', String(s.executionMode || 'normal'), emitted);
-    setIfEmitted(config, 'quiet', Boolean(s.quiet), emitted);
-    setIfEmitted(config, 'logFileEnabled', Boolean(s.log && !s.noDiskWrite), emitted);
-    setIfEmitted(config, 'diagnose', Boolean(s.diagnose && !s.noDiskWrite), emitted);
-    setIfEmitted(config, 'reportPath', s.report || '', emitted);
-    setIfEmitted(config, 'diagnosticsDir', s.diagnosticsDir, emitted);
-    setIfEmitted(config, 'dataDir', s.dataDir, emitted);
-    setIfEmitted(config, 'retainData', Boolean(s.retainData), emitted);
-    setIfEmitted(config, 'deleteConfig', Boolean(s.deleteConfig), emitted);
-    setIfEmitted(config, 'stopClientOnExit', Boolean(s.stopClient), emitted);
-    setIfEmitted(config, 'dpiAware', Boolean(s.dpiAware), emitted);
-    setIfEmitted(config, 'elevateOnStart', Boolean(s.elevateOnStart), emitted);
-    setIfEmitted(config, 'expectedBrowser', s.expectedBrowser, emitted);
-    setIfEmitted(config, 'injectStrategy', s.injectStrategy, emitted);
-    if (s.hostType === 'native') setIfEmitted(config, 'injectMode', s.injectMode, emitted);
-    setIfEmitted(config, 'injectRetries', Number(s.injectRetries), emitted);
-    setIfEmitted(config, 'injectBlankFrames', Boolean(s.injectBlankFrames), emitted);
-    setIfEmitted(config, 'captureConsole', Boolean(s.captureConsole), emitted);
-    setIfEmitted(config, 'debugEndpointTimeoutMs', Number(s.debugTimeout), emitted);
-    setIfEmitted(config, 'targetPollIntervalMs', Number(s.targetPollInterval), emitted);
-    setIfEmitted(config, 'bundleTimeoutMs', Number(s.bundleTimeout), emitted);
-    setIfEmitted(config, 'panelEnabled', Boolean(s.panel), emitted);
-    setIfEmitted(config, 'panelCollapsed', !s.panelExpanded, emitted);
-    setIfEmitted(config, 'panelTop', Number(s.panelTop), emitted);
-    setIfEmitted(config, 'panelRight', Number(s.panelRight), emitted);
-    setIfEmitted(config, 'panelWidth', Number(s.panelWidth), emitted);
-    setIfEmitted(config, 'panelTheme', s.panelTheme, emitted);
-    setIfEmitted(config, 'answerMode', s.answerMode, emitted);
-    setIfEmitted(config, 'answerKey', s.answerKey, emitted);
-    setIfEmitted(config, 'answerThreads', Number(s.answerThreads), emitted);
-    setIfEmitted(config, 'answerCountdown', Number(s.answerCountdown), emitted);
-    setIfEmitted(config, 'answerRetry', s.answerRetry === '' ? undefined : Number(s.answerRetry), emitted);
-    setIfEmitted(config, 'wipeOwnedFilesOnStart', Boolean(s.wipeOnStart), emitted);
-    setIfEmitted(config, 'wipeFailurePolicy', s.wipePolicy, emitted);
-    setIfEmitted(config, 'wipeRetries', Number(s.wipeRetries), emitted);
-    setIfEmitted(config, 'wipeRetryDelayMs', Number(s.wipeDelay), emitted);
-    setIfEmitted(config, 'wipeRuntimeRetry', Boolean(s.wipeRuntimeRetry), emitted);
-    setIfEmitted(config, 'wipeRuntimeIntervalSec', Number(s.wipeInterval), emitted);
-    if (emitted.selfDestructKeys) config.selfDestructKeys = [s.selfDestructKey];
-    setIfEmitted(config, 'selfDestructOnFullscreenExit', Boolean(s.selfDestructOnFullscreenExit), emitted);
-    setIfEmitted(config, 'selfDestructDelayMs', Number(s.selfDestructDelay), emitted);
-    setIfEmitted(config, 'selfDestructConfirm', !s.noSelfDestructConfirm, emitted);
-    setIfEmitted(config, 'showAnswerDialog', Boolean(s.showAnswerDialog), emitted);
-    if (emitted.autoSubmit) config.autoSubmit = false;
-    if (emitted.panelEnabled) config.settings['common.settings.windows-panel-enabled'] = Boolean(s.panel);
-    if (emitted.panelCollapsed) config.settings['common.settings.windows-panel-collapsed'] = !s.panelExpanded;
-    if (emitted.panelTop) config.settings['common.settings.windows-panel-top'] = Number(s.panelTop);
-    if (emitted.panelRight) config.settings['common.settings.windows-panel-right'] = Number(s.panelRight);
-    if (emitted.panelWidth) config.settings['common.settings.windows-panel-width'] = Number(s.panelWidth);
-    if (emitted.panelTheme && s.panelTheme) config.settings['common.settings.windows-panel-theme'] = s.panelTheme;
-    if (emitted.logFileEnabled) config.settings['common.settings.windows-log-enabled'] = Boolean(s.log && !s.noDiskWrite && String(s.executionMode || 'normal') !== 'memory');
-    if (emitted.noDiskWrite) config.settings['common.settings.windows-no-disk-write'] = true;
-    if (emitted.answerMode) config.settings['common.settings.windows-answer-mode'] = s.answerMode;
-    if (emitted.answerKey) config.settings['common.settings.windows-answer-key'] = s.answerKey;
-    if (emitted.answerThreads) config.settings['common.settings.windows-answer-threads'] = Number(s.answerThreads);
-    if (emitted.answerCountdown) config.settings['common.settings.windows-answer-countdown'] = Number(s.answerCountdown);
-    if (emitted.showAnswerDialog) config.settings['common.settings.windows-show-answer-dialog'] = Boolean(s.showAnswerDialog);
-    if (emitted.autoSubmit) config.settings['common.settings.windows-auto-submit'] = false;
-    if (emitted.answerRetry && s.answerRetry !== '') config.settings['common.settings.windows-answer-retry'] = Number(s.answerRetry);
-    return config;
-  }
-  function validShortcut(value) {
-    var allowedModifiers = { ctrl: true, control: true, alt: true, shift: true, win: true, windows: true, meta: true, command: true };
-    var parts = String(value || '').split('+').map(function (part) { return part.trim(); }).filter(Boolean);
-    var keys = parts.filter(function (part) { return !allowedModifiers[part.toLowerCase()]; });
-    return keys.length === 1 && /^(?:[a-z0-9]|f(?:[1-9]|1[0-2])|space|enter|escape|esc|tab|delete|backspace|home|end|pageup|pagedown|(?:arrow)?(?:up|down|left|right))$/i.test(keys[0]);
-  }
-  // 考试客户端装了会话级 WH_KEYBOARD_LL 钩子（IG5: CXExam.exe FUN_004774b0），这些组合在按键到达
-  // 任何窗口之前就被吞掉，配成快捷键等于按了没反应；生成器提前拦下来，避免到宿主里才报错。
-  function swallowedShortcut(value) {
-    var ctrl = false, alt = false, win = false, base = '';
-    String(value || '').split('+').forEach(function (part) {
-      var lower = String(part || '').trim().toLowerCase();
-      if (lower === 'ctrl' || lower === 'control') ctrl = true;
-      else if (lower === 'alt') alt = true;
-      else if (lower === 'win' || lower === 'windows' || lower === 'meta' || lower === 'command') win = true;
-      else if (lower === 'shift') { /* 不影响判定 */ }
-      else if (lower) base = lower;
-    });
-    if (win) return true;
-    if (!base) return false;
-    if (base === 'escape' || base === 'esc') return true;
-    if (base === 'tab' || base === 'space') return alt;
-    if (base === 'w') return ctrl;
-    return alt && /^f(?:[1-9]|1[0-9]|2[0-4])$/.test(base);
-  }  function canonicalShortcut(value) {
-    var modifiers = { ctrl: 'ctrl', control: 'ctrl', alt: 'alt', shift: 'shift', win: 'win', windows: 'win', meta: 'win', command: 'win' };
-    var parts = [];
-    var base = '';
-    String(value || '').split('+').map(function (part) { return part.trim(); }).filter(Boolean).forEach(function (part) {
-      var lower = part.toLowerCase();
-      if (modifiers[lower]) parts.push(modifiers[lower]);
-      else base = lower;
-    });
-    if (/^(up|down|left|right)$/.test(base)) base = 'arrow' + base;
-    return parts.sort().join('+') + '+' + base;
-  }
-  function validNativeShortcut(value) {
-    var parts = String(value || '').split('+');
-    var modifiers = {}, bases = 0;
-    return parts.length > 0 && parts.every(function (part) {
-      var lower = part.toLowerCase();
-      if (/^(ctrl|alt|shift|win)$/.test(lower)) {
-        if (modifiers[lower]) return false;
-        modifiers[lower] = true;
-        return true;
-      }
-      bases += 1;
-      return /^(?:[a-z0-9]|f(?:[1-9]|1[0-9]|2[0-4])|space|enter|escape|tab|insert|delete|home|end|pageup|pagedown|(?:arrow)?(?:up|down|left|right))$/i.test(part);
-    }) && bases === 1;
-  }
-  var NATIVE_PATH_CAP = 1024;
-  var NATIVE_SHORT_CAP = 128;
-  var NATIVE_JSON_KEYS = ('elevateOnStart clientPath port expectedBrowser stopClientOnExit injectBlankFrames captureConsole injectStrategy injectMode injectRetries debugEndpointTimeoutMs targetPollIntervalMs bundleTimeoutMs dpiAwareness dpiAware dataDir diagnosticsDir reportPath assetsDir noDiskWrite retainData deleteConfig diagnose noDiagnose quiet log logFileEnabled panel panelEnabled panelCollapsed panelTop panelRight panelWidth panelTheme answerMode answerKey showAnswerDialog answerThreads answerCountdown answerRetry autoSubmit clientIndex clientFirst scanClients listClients selectClient scanMode scanAll rescan noScanCache ui settings executionMode memoryExec').split(' ');
-  function validateNativeJson(parsed, errors, s) {
-    Object.keys(parsed).forEach(function (key) {
-      var raw = parsed[key];
-      if (NATIVE_JSON_KEYS.indexOf(key) < 0) errors.push('原生宿主不接受内联 JSON 字段：' + key + '。');
-      if (key === 'injectMode' && raw !== 'cdp-port') errors.push('本页内联 JSON 的 injectMode 仅支持显式 cdp-port；其他方式请沿用宿主默认或查看能力说明。');
-      if (key === 'deleteConfig' && raw === true && !(s && s.configPath)) errors.push('原生宿主内联 JSON 的 deleteConfig 要求同时使用 --config 指定外部配置。');
-      if (key === 'deleteConfig' && raw === true && s && s.noDiskWrite) errors.push('原生宿主 --no-disk-write 不能与内联 JSON 的 deleteConfig 同时使用。');
-      if (['panelTop', 'panelRight', 'panelWidth', 'clientIndex', 'port', 'injectRetries', 'debugEndpointTimeoutMs', 'targetPollIntervalMs', 'bundleTimeoutMs', 'answerThreads', 'answerCountdown', 'answerRetry'].indexOf(key) >= 0 && (typeof raw !== 'number' || !Number.isInteger(raw))) errors.push('原生宿主内联 JSON 的 ' + key + ' 必须是整数。');
-      if (key === 'clientIndex' && (raw < 1 || raw > 2147483647)) errors.push('原生宿主内联 JSON 的 clientIndex 必须是 1 到 2147483647 的整数。');
-      if (key === 'answerKey' && (typeof raw !== 'string' || !validNativeShortcut(raw))) errors.push('原生宿主内联 JSON 的 answerKey 格式不支持。');
-      if (['panel', 'scanClients'].indexOf(key) >= 0 && typeof raw !== 'boolean') errors.push('原生宿主内联 JSON 的 ' + key + ' 必须是布尔值。');
-      if (key === 'assetsDir' && typeof raw !== 'string') errors.push('原生宿主内联 JSON 的 assetsDir 必须是字符串。');
-      if (key === 'dpiAwareness' && raw !== '' && raw !== 'system') errors.push('原生宿主的 dpiAwareness 只接受空字符串或 system。');
-      if (key === 'panelTheme' && typeof raw === 'string' && raw.trim() && ['pink', 'blue', 'green'].indexOf(raw.trim().toLowerCase()) < 0) errors.push('原生宿主内联 JSON 的 panelTheme 只支持 pink、blue 或 green。');
-      if (typeof raw === 'string' && raw.length >= (['clientPath', 'dataDir', 'diagnosticsDir', 'reportPath', 'assetsDir'].indexOf(key) >= 0 ? NATIVE_PATH_CAP : NATIVE_SHORT_CAP)) errors.push('原生宿主内联 JSON 的 ' + key + ' 超过参数容量。');
-    });
-    if (Object.prototype.hasOwnProperty.call(parsed, 'settings') && (!parsed.settings || typeof parsed.settings !== 'object' || Array.isArray(parsed.settings))) errors.push('原生宿主内联 JSON 的 settings 必须是对象。');
-    if (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)) {
-      var sharedFields = {};
-      var sharedOptionKeys = {
-        'panel-enabled': 'panelEnabled', 'panel-collapsed': 'panelCollapsed', 'panel-top': 'panelTop', 'panel-right': 'panelRight', 'panel-width': 'panelWidth', 'panel-theme': 'panelTheme',
-        'show-answer-dialog': 'showAnswerDialog', 'answer-key': 'answerKey', 'answer-threads': 'answerThreads', 'answer-countdown': 'answerCountdown', 'answer-retry': 'answerRetry', 'answer-mode': 'answerMode',
-        'auto-submit': 'autoSubmit', 'log-enabled': 'logFileEnabled', 'no-disk-write': 'noDiskWrite'
-      };
-      Object.keys(parsed.settings).forEach(function (key) {
-        var normalized = key.replace(/^common\.settings\.windows-/, '');
-        if (Object.prototype.hasOwnProperty.call(sharedOptionKeys, normalized)) sharedFields[sharedOptionKeys[normalized]] = parsed.settings[key];
-      });
-      validateInlineJsonOptions({ hostType: 'native' }, sharedFields, errors);
-      validateNativeJson(sharedFields, errors);
-      if (Object.prototype.hasOwnProperty.call(parsed.settings, 'common.settings.extension-enabled') && typeof parsed.settings['common.settings.extension-enabled'] !== 'boolean') errors.push('原生宿主的 common.settings.extension-enabled 必须是布尔值。');
+    const backslash = text.replace(/\//g, '\\');
+    const driveRoot = /^[A-Za-z]:\\/u.test(backslash);
+    const unc = /^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$/u.exec(backslash);
+    const uncRoot = Boolean(unc && !['.', '..'].includes(unc[1]) && !['.', '..'].includes(unc[2]));
+    if ((backslash.startsWith('\\') && !uncRoot) || (backslash.includes(':') &&
+      (!driveRoot || backslash.slice(2).includes(':'))) || text.startsWith('-')) {
+      throw new Error(label + '须是普通目录路径，不接受驱动器相对、设备或参数形式。');
     }
-  }
-  function validBoundedNumber(value, minimum, maximum) {
-    if (String(value).trim() === '') return false;
-    var parsed = Number(value);
-    return Number.isFinite(parsed) && parsed >= minimum && parsed <= maximum;
-  }
-  function validBoundedInteger(value, minimum, maximum) {
-    if (!/^\d+$/u.test(String(value).trim())) return false;
-    var parsed = Number(value);
-    return Number.isFinite(parsed) && parsed >= minimum && parsed <= maximum;
-  }
-  function startsWithOptionPrefix(value) {
-    return String(value || '').indexOf('--') === 0;
-  }
-  var JSON_OPTION_KEYS = {
-    elevateOnStart: 'elevateOnStart', noElevate: 'noElevate',
-    port: 'port',
-    clientPath: 'clientPath', clientIndex: 'clientIndex', clientFirst: 'clientFirst', listClients: 'listClients', selectClient: 'selectClient',
-    scanMode: 'scanMode', scanAll: 'scanMode', ui: 'ui', rescan: 'rescan', noScanCache: 'noScanCache', dataDir: 'dataDir', expectedBrowser: 'expectedBrowser', injectStrategy: 'injectStrategy', injectRetries: 'injectRetries', injectBlankFrames: 'injectBlankFrames', captureConsole: 'captureConsole', debugEndpointTimeoutMs: 'debugEndpointTimeoutMs', targetPollIntervalMs: 'targetPollIntervalMs', bundleTimeoutMs: 'bundleTimeoutMs',
-    noDiskWrite: 'noDiskWrite', retainData: 'retainData', deleteConfig: 'deleteConfig', executionMode: 'executionMode', memoryExec: 'memoryExec',
-    panel: 'panelEnabled', panelEnabled: 'panelEnabled', panelCollapsed: 'panelCollapsed', panelTop: 'panelTop', panelRight: 'panelRight', panelWidth: 'panelWidth', panelTheme: 'panelTheme',
-    answerMode: 'answerMode', answerKey: 'answerKey', showAnswerDialog: 'showAnswerDialog', answerThreads: 'answerThreads', answerCountdown: 'answerCountdown', answerRetry: 'answerRetry', autoSubmit: 'autoSubmit',
-    wipeOwnedFilesOnStart: 'wipeOwnedFilesOnStart', wipeFailurePolicy: 'wipeFailurePolicy', wipeRetries: 'wipeRetries', wipeRetryDelayMs: 'wipeRetryDelayMs', wipeRuntimeRetry: 'wipeRuntimeRetry', wipeRuntimeIntervalSec: 'wipeRuntimeIntervalSec',
-    log: 'logFileEnabled', logFileEnabled: 'logFileEnabled', quiet: 'quiet', diagnose: 'diagnose', noDiagnose: 'diagnose', diagnosticsDir: 'diagnosticsDir', report: 'reportPath', reportPath: 'reportPath', stopClientOnExit: 'stopClientOnExit', dpiAware: 'dpiAware'
-  };
-  var JSON_BOOLEAN_KEYS = ['elevateOnStart', 'noElevate', 'clientFirst', 'listClients', 'selectClient', 'scanAll', 'rescan', 'noScanCache', 'noDiskWrite', 'retainData', 'deleteConfig', 'panelEnabled', 'panelCollapsed', 'showAnswerDialog', 'autoSubmit', 'logFileEnabled', 'quiet', 'diagnose', 'stopClientOnExit', 'dpiAware', 'wipeOwnedFilesOnStart', 'wipeRuntimeRetry', 'injectBlankFrames', 'captureConsole', 'memoryExec'];
-  var JSON_NUMBER_KEYS = ['wipeRetries', 'wipeRetryDelayMs', 'wipeRuntimeIntervalSec', 'injectRetries', 'debugEndpointTimeoutMs', 'targetPollIntervalMs', 'bundleTimeoutMs'];
-  var JSON_ENUM_KEYS = ['wipeFailurePolicy', 'injectStrategy', 'executionMode'];
-  var JSON_STRING_KEYS = ['clientPath', 'dataDir', 'expectedBrowser', 'panelTheme', 'diagnosticsDir', 'reportPath'];
-  // 与宿主 windows/node-source/options.mjs 的 options-json 规则保持一致：
-  // 只有未被独立命令行参数覆盖的内联 JSON 字段才会被宿主真正应用，也才需要在这里校验。
-  function emittedCliOptionKeys(s) {
-    var keys = { ui: true, panelEnabled: true, panelCollapsed: true, answerMode: true, answerKey: true, answerThreads: true, answerCountdown: true, showAnswerDialog: true, logFileEnabled: true, diagnose: true };
-    if (s.clientPath) keys.clientPath = true;
-    else if (s.clientIndex) keys.clientIndex = true;
-    else if (s.listClients) keys.listClients = true;
-    else if (s.selection === 'first') keys.clientFirst = true;
-    else if (s.selection === 'interactive') keys.selectClient = true;
-    if (!s.clientPath) keys.scanMode = true;
-    if (s.configPath) keys.configPath = true;
-    if (s.deleteConfig && s.configPath) keys.deleteConfig = true;
-    if (s.noDiskWrite || String(s.executionMode || 'normal') === 'memory') keys.noDiskWrite = true;
-    if (String(s.executionMode || 'normal') !== 'normal') keys.executionMode = true;
-    if (!s.retainData) keys.retainData = true;
-    if (s.stopClient) keys.stopClientOnExit = true;
-    if (s.dpiAware) keys.dpiAware = true;
-    if (s.elevateOnStart) keys.elevateOnStart = true;
-    if (!s.clientPath && s.rescan) keys.rescan = true;
-    if (!s.clientPath && s.noScanCache) keys.noScanCache = true;
-    if (s.quiet) keys.quiet = true;
-    if (s.noAutoSubmit) keys.autoSubmit = true;
-    if (s.answerRetry !== '') keys.answerRetry = true;
-    if (Number(s.panelTop) !== 16) keys.panelTop = true;
-    if (Number(s.panelRight) !== 16) keys.panelRight = true;
-    if (Number(s.panelWidth) !== 460) keys.panelWidth = true;
-    if (s.panelTheme) keys.panelTheme = true;
-    if (s.report && !s.noDiskWrite) keys.reportPath = true;
-    if (s.dataDir !== defaultDataDir(s)) keys.dataDir = true;
-    if (s.diagnosticsDir !== defaultDiagnosticsDir(s) && !s.noDiskWrite) keys.diagnosticsDir = true;
-    if (s.wipeOnStart) keys.wipeOwnedFilesOnStart = true;
-    if (s.wipePolicy !== 'retry') keys.wipeFailurePolicy = true;
-    if (s.wipeRetries !== '5') keys.wipeRetries = true;
-    if (s.wipeDelay !== '200') keys.wipeRetryDelayMs = true;
-    if (!s.wipeRuntimeRetry) keys.wipeRuntimeRetry = true;
-    if (s.wipeInterval !== '30') keys.wipeRuntimeIntervalSec = true;
-    if (s.selfDestructKey) keys.selfDestructKeys = true;
-    if (s.selfDestructOnFullscreenExit) keys.selfDestructOnFullscreenExit = true;
-    if (String(s.selfDestructDelay) !== '0') keys.selfDestructDelayMs = true;
-    if (s.noSelfDestructConfirm) keys.selfDestructConfirm = true;
-    if (s.expectedBrowser !== 'Chrome/') keys.expectedBrowser = true;
-    if (s.injectStrategy !== 'hybrid') keys.injectStrategy = true;
-    if (s.hostType === 'native' && s.injectMode === 'cdp-port') keys.injectMode = true;
-    if (s.injectRetries !== '2') keys.injectRetries = true;
-    if (!s.injectBlankFrames) keys.injectBlankFrames = true;
-    if (!s.captureConsole) keys.captureConsole = true;
-    if (s.debugTimeout !== '30000') keys.debugEndpointTimeoutMs = true;
-    if (s.targetPollInterval !== '1000') keys.targetPollIntervalMs = true;
-    if (s.bundleTimeout !== '120000') keys.bundleTimeoutMs = true;
-    return keys;
-  }
-  function validateInlineJsonOptions(s, parsed, errors) {
-    if (parsed.noElevate === true && (s.elevateOnStart || parsed.elevateOnStart === true)) {
-      errors.push('--elevate-on-start 与 --no-elevate 不能同时使用。');
+    if (isExe && (!(driveRoot || (uncRoot && unc[3])) || !/\\chaoxing_plus\.exe$/iu.test(backslash))) {
+      throw new Error('请填写 chaoxing_plus.exe 的完整原生路径。');
     }
-    if (Object.prototype.hasOwnProperty.call(parsed, 'configPath')) {
-      errors.push('内联 JSON 不能改变配置文件路径，请使用 --config。');
-      return;
-    }
-    var overrides = s.hostType === 'native' ? {} : emittedCliOptionKeys(s);
-    Object.keys(parsed).forEach(function (key) {
-      if (!Object.prototype.hasOwnProperty.call(JSON_OPTION_KEYS, key)) return;
-      var optionKey = JSON_OPTION_KEYS[key];
-      if (overrides[optionKey]) return;
-      var raw = parsed[key];
-      if (JSON_BOOLEAN_KEYS.indexOf(optionKey) >= 0) {
-        if (typeof raw !== 'boolean') { errors.push('内联 JSON 的 ' + key + ' 必须是布尔值。'); return; }
-        if (optionKey === 'deleteConfig' && raw === true && !s.configPath) errors.push('内联 JSON 的 deleteConfig 要求同时使用 --config 指定外部配置。');
-        return;
-      }
-      if (JSON_STRING_KEYS.indexOf(optionKey) >= 0) {
-        if (typeof raw !== 'string') errors.push('内联 JSON 的 ' + key + ' 必须是字符串。');
-        else if (key === 'panelTheme' && raw.trim() && ['pink', 'blue', 'green'].indexOf(raw.trim().toLowerCase()) < 0) errors.push('内联 JSON 的 panelTheme 只支持 pink、blue 或 green。');
-        else if (key !== 'diagnosticsDir' && key !== 'reportPath' && key !== 'dataDir' && key !== 'panelTheme' && startsWithOptionPrefix(raw)) errors.push('内联 JSON 的 ' + key + ' 不能以 -- 开头。');
-        return;
-      }
-      if (JSON_NUMBER_KEYS.indexOf(optionKey) >= 0) {
-        var minimum = optionKey === 'wipeRetryDelayMs' ? 50 : optionKey === 'injectRetries' ? 0 : optionKey === 'targetPollIntervalMs' ? 250 : (optionKey === 'debugEndpointTimeoutMs' || optionKey === 'bundleTimeoutMs') ? 1000 : 1;
-        var maximum = optionKey === 'wipeRetryDelayMs' ? 5000 : optionKey === 'wipeRetries' ? 20 : optionKey === 'wipeRuntimeIntervalSec' ? 86400 : optionKey === 'debugEndpointTimeoutMs' ? 120000 : optionKey === 'targetPollIntervalMs' ? 10000 : optionKey === 'bundleTimeoutMs' ? 300000 : 5;
-        if (!validBoundedInteger(raw, minimum, maximum)) errors.push('内联 JSON 的 ' + key + ' 超出宿主允许范围。');
-        return;
-      }
-      if (JSON_ENUM_KEYS.indexOf(optionKey) >= 0) {
-        var enumValues = optionKey === 'injectStrategy' ? ['hybrid', 'runtime', 'script'] : optionKey === 'executionMode' ? ['normal', 'memory'] : ['retry', 'background', 'ignore', 'abort'];
-        if (enumValues.indexOf(raw) < 0) errors.push('内联 JSON 的 ' + key + ' 只支持 ' + enumValues.slice(0, -1).join('、') + ' 或 ' + enumValues[enumValues.length - 1] + '。');
-        return;
-      }
-      switch (optionKey) {
-        case 'port': if (!validBoundedInteger(raw, 0, 65535) || Number(raw) !== 0 && (Number(raw) < 1024 || Number(raw) > 65534)) errors.push('内联 JSON 的 CEF 75 启动端口 port 必须是 0（自动）或 1024 到 65534。'); break;
-        case 'clientIndex': if (!validBoundedInteger(raw, 1, Number.MAX_SAFE_INTEGER)) errors.push('内联 JSON 的 clientIndex 必须是大于等于 1 的整数。'); break;
-        case 'scanMode': if (['common', 'fallback-all', 'all'].indexOf(raw) < 0) errors.push('内联 JSON 的 scanMode 只支持 common、fallback-all 或 all。'); break;
-        case 'ui': if (['auto', 'gui', 'cli'].indexOf(raw) < 0) errors.push('内联 JSON 的 ui 只支持 auto、gui 或 cli。'); break;
-        case 'answerMode': if (['auto', 'manual'].indexOf(raw) < 0) errors.push('内联 JSON 的 answerMode 只支持 auto 或 manual。'); break;
-        case 'answerKey': if (typeof raw !== 'string' || !(s.hostType === 'native' ? validNativeShortcut(raw) : validShortcut(raw))) errors.push('内联 JSON 的 answerKey 必须是单个按键或组合键，例如 F8。'); break;
-        case 'injectStrategy': break;
-        case 'answerThreads': if (!validBoundedInteger(raw, 1, 4)) errors.push('内联 JSON 的 answerThreads 必须是 1 到 4 之间的整数。'); break;
-        case 'answerCountdown': if (!validBoundedInteger(raw, 0, 3600)) errors.push('内联 JSON 的 answerCountdown 必须是 0 到 3600 之间的整数。'); break;
-        case 'answerRetry': if (!validBoundedInteger(raw, 0, 20)) errors.push('内联 JSON 的 answerRetry 必须是 0 到 20 之间的整数。'); break;
-        case 'panelTop': if (!validBoundedNumber(raw, 0, 10000)) errors.push('内联 JSON 的 panelTop 必须是 0 到 10000 之间的数字。'); break;
-        case 'panelRight': if (!validBoundedNumber(raw, 0, 10000)) errors.push('内联 JSON 的 panelRight 必须是 0 到 10000 之间的数字。'); break;
-        case 'panelWidth': if (!validBoundedNumber(raw, 320, 800)) errors.push('内联 JSON 的 panelWidth 必须是 320 到 800 之间的数字。'); break;
-        default: break;
-      }
-    });
-  }
-  function validate(s) {
-    var errors = [], warnings = [];
-    if (['node', 'native'].indexOf(s.hostType) < 0) errors.push('请选择 Node 或原生 EXE 宿主。');
-    if (!workingDirectory(s)) errors.push(s.hostType === 'native' ? '请指定原生宿主 EXE 的 Windows 驱动器绝对路径或完整 UNC 路径。' : '请指定项目中 windows\\node-source\\main.mjs 的 Windows 驱动器绝对路径或完整 UNC 路径。');
-    if (s.hostType === 'native') {
-      if (['panelTop', 'panelRight', 'panelWidth'].some(function (key) { return !/^\d+$/u.test(String(s[key])); })) errors.push('原生宿主的面板位置与宽度必须是整数。');
-      if (s.clientIndex && Number(s.clientIndex) > 2147483647) errors.push('原生宿主的扫描序号不能超过 2147483647。');
-      if (!validNativeShortcut(s.answerKey)) errors.push('原生宿主快捷键需使用 Ctrl/Alt/Shift/Win 与一个基础按键，不能重复修饰键。');
-    if (swallowedShortcut(s.answerKey)) errors.push('答题快捷键会被考试客户端的键盘钩子吞掉，请换一个（Esc / Ctrl+W / Alt+Tab / Alt+Space / Alt+F1-F24 / 任何 Win 组合都不可用）。');
-      ['clientPath', 'configPath', 'dataDir', 'diagnosticsDir', 'report'].forEach(function (key) {
-        if (String(s[key] || '').length >= NATIVE_PATH_CAP) errors.push('原生宿主的 ' + key + ' 最多支持 1023 个 UTF-16 字符。');
-      });
-      ['expectedBrowser', 'panelTheme', 'answerKey'].forEach(function (key) {
-        if (String(s[key] || '').length >= NATIVE_SHORT_CAP) errors.push('原生宿主的 ' + key + ' 最多支持 127 个 UTF-16 字符。');
-      });
-      if (String(s.optionsJson || '').charAt(0) === '@' && s.optionsJson.length - 1 >= NATIVE_PATH_CAP) errors.push('原生宿主的 @JSON 文件路径最多支持 1023 个 UTF-16 字符。');
-    }
-    if (s.clientPath && (s.clientIndex || s.selection === 'first')) errors.push('--client 不能与 --client-index 或首个推荐同时指定。');
-    if (s.clientPath && (s.rescan || s.noScanCache)) errors.push('--client 不能与 --rescan 或 --no-scan-cache 同时指定。');
-    if (s.clientIndex && s.selection === 'first') errors.push('--client-index 不能与首个推荐同时指定。');
-    if (s.listClients && (s.clientPath || s.clientIndex || s.selection === 'first')) errors.push('--list-clients 不能同时指定启动客户端选择参数。');
-    if (s.clientIndex !== '' && !validBoundedInteger(s.clientIndex, 1, Number.MAX_SAFE_INTEGER)) errors.push('扫描结果序号必须是大于等于 1 的整数。');
-    if (!validBoundedNumber(s.panelWidth, 320, 800)) errors.push('面板宽度必须在 320 到 800 之间。');
-    if (String(s.panelTheme || '').trim() && ['pink', 'blue', 'green'].indexOf(String(s.panelTheme).trim().toLowerCase()) < 0) errors.push('面板主题只支持 pink、blue 或 green；留空使用 pink。');
-    if (!validBoundedNumber(s.panelTop, 0, 10000)) errors.push('面板顶部距离必须在 0 到 10000 之间。');
-    if (!validBoundedNumber(s.panelRight, 0, 10000)) errors.push('面板右侧距离必须在 0 到 10000 之间。');
-    if (!/^\d+$/u.test(String(s.answerThreads)) || Number(s.answerThreads) < 1 || Number(s.answerThreads) > 4) errors.push('每次放行题数必须是 1 到 4 之间的整数。');
-    if (!/^\d+$/u.test(String(s.answerCountdown)) || Number(s.answerCountdown) > 3600) errors.push('自动答题倒计时必须是 0 到 3600 之间的整数。');
-    if (s.answerRetry !== '' && (!/^\d+$/u.test(String(s.answerRetry)) || Number(s.answerRetry) > 20)) errors.push('单题重试次数必须是 0 到 20 之间的整数。');
-    if (!(s.hostType === 'native' ? validNativeShortcut(s.answerKey) : validShortcut(s.answerKey))) errors.push('答题快捷键必须包含一个基础按键，例如 F8 或 Ctrl+Alt+Shift+S。');
-    else if (swallowedShortcut(s.answerKey)) errors.push('答题快捷键会被考试客户端的键盘钩子吞掉，请换一个（Esc / Ctrl+W / Alt+Tab / Alt+Space / Alt+F1-F24 / 任何 Win 组合都不可用）。');
-    if (!s.expectedBrowser || startsWithOptionPrefix(s.expectedBrowser)) errors.push('调试端点 Browser 校验文本不能为空且不能以 -- 开头。');
-    if (['hybrid', 'runtime', 'script'].indexOf(s.injectStrategy) < 0) errors.push('注入策略只支持 hybrid、runtime 或 script。');
-    if (!validBoundedInteger(s.injectRetries, 0, 5)) errors.push('注入重试次数必须是 0 到 5 之间的整数。');
-    if (!validBoundedInteger(s.debugTimeout, 1000, 120000)) errors.push('调试端点超时必须是 1000 到 120000 之间的整数。');
-    if (!validBoundedInteger(s.targetPollInterval, 250, 10000)) errors.push('target 轮询间隔必须是 250 到 10000 之间的整数。');
-    if (!validBoundedInteger(s.bundleTimeout, 1000, 300000)) errors.push('bundle 执行超时必须是 1000 到 300000 之间的整数。');
-    var executionMode = String(s.executionMode || 'normal');
-    if (executionMode !== 'normal' && executionMode !== 'memory' && executionMode !== 'delete-suspend') errors.push('执行模式只支持 normal、memory 或 delete-suspend。');
-    if (executionMode === 'delete-suspend' && s.listClients) errors.push('删除挂起不能与 --list-clients 同时使用。');
-    var destructiveMode = executionMode === 'memory' || executionMode === 'delete-suspend';
-    if (destructiveMode && (s.log || s.diagnose || s.report)) errors.push('内存执行/删除挂起会强制宿主侧零落盘，不能同时请求日志、诊断或运行报告。');
-    if (s.wipeRetries !== '' && (!/^\d+$/u.test(String(s.wipeRetries)) || Number(s.wipeRetries) < 1 || Number(s.wipeRetries) > 20)) errors.push('启动清理重试次数必须是 1 到 20 之间的整数。');
-    if (s.wipeDelay !== '' && (!/^\d+$/u.test(String(s.wipeDelay)) || Number(s.wipeDelay) < 50 || Number(s.wipeDelay) > 5000)) errors.push('启动清理重试间隔必须是 50 到 5000 之间的整数。');
-    if (s.wipeInterval !== '' && (!/^\d+$/u.test(String(s.wipeInterval)) || Number(s.wipeInterval) < 1 || Number(s.wipeInterval) > 86400)) errors.push('运行期重试间隔必须是 1 到 86400 之间的整数。');
-    if (s.deleteConfig && !s.configPath) errors.push('删除外部配置必须指定 --config。');
-    if (s.selfDestructKey) {
-      if (!validShortcut(s.selfDestructKey)) errors.push('自毁快捷键必须包含一个基础按键，例如 F8 或 Ctrl+Alt+Shift+E。');
-      else if (s.answerKey && canonicalShortcut(s.selfDestructKey) === canonicalShortcut(s.answerKey)) errors.push('答题快捷键不能与自毁快捷键相同。');
-    }
-    if (s.clientPath && startsWithOptionPrefix(s.clientPath)) errors.push('客户端路径不能以 -- 开头（宿主会把它当成缺少参数值）。');
-    if (s.configPath && startsWithOptionPrefix(s.configPath)) errors.push('配置文件路径不能以 -- 开头（宿主会把它当成缺少参数值）。');
-    if (s.dataDir !== defaultDataDir(s) && startsWithOptionPrefix(s.dataDir)) errors.push('数据目录不能以 -- 开头（宿主会把它当成缺少参数值）。');
-    if (s.report && !s.noDiskWrite && startsWithOptionPrefix(s.report)) errors.push('运行报告路径不能以 -- 开头（宿主会把它当成缺少参数值）。');
-    if (s.diagnosticsDir !== defaultDiagnosticsDir(s) && !s.noDiskWrite && startsWithOptionPrefix(s.diagnosticsDir)) errors.push('诊断目录不能以 -- 开头（宿主会把它当成缺少参数值）。');
-    if (!s.wipeOnStart && requestedWipeOptions(s).length) errors.push('启动清理调优参数必须同时勾选“清理宿主自有文件”。');
-    if (!s.selfDestructKey && !s.selfDestructOnFullscreenExit && (Number(s.selfDestructDelay) > 0 || s.noSelfDestructConfirm)) errors.push('自毁延迟/跳过确认必须至少启用自毁快捷键或退出全屏触发。');
-    if (s.noDiskWrite && (s.log || s.diagnose || s.report)) errors.push('--no-disk-write 与日志、诊断或报告冲突。');
-    if (s.noDiskWrite && s.deleteConfig) errors.push('--no-disk-write 不能与 --delete-config 同时使用（禁止磁盘写入时不能删除外部配置）。');
-    if (s.hostType === 'native' && s.hideConsole) errors.push('原生宿主没有控制台窗口，不支持 --hide-console。');
-    if (s.hostType === 'native' && s.injectMode && ['auto', 'cdp-port'].indexOf(s.injectMode) < 0) errors.push('本页仅导出沿用宿主默认或 cdp-port 方式；cdp-pipe 常驻会话未完成，input 已放弃开发。');
-    if (s.hostType === 'native' && s.dpiAware && s.noDiskWrite) errors.push('原生宿主 --dpi-aware 不能与 --no-disk-write 同时使用。');
-    if (s.optionsJson) {
-      var input = s.optionsJson.trim();
-      if (input.charAt(0) === '@') {
-        if (input.length < 2) errors.push('@JSON 文件路径不能为空。');
-        else if (startsWithOptionPrefix(input.slice(1))) errors.push('@JSON 文件路径不能以 -- 开头。');
-      } else {
-        try {
-          var parsed = JSON.parse(input);
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) errors.push('内联 JSON 顶层必须是对象。');
-          else {
-            validateAdvancedJson(parsed, errors);
-            if (hasRestrictedOption(parsed)) errors.push('内联 JSON 含有未发布的启动清理、自毁或执行模式字段；启动清理等能力当前宿主不可执行，不会导出可运行命令。');
-            if (s.noDiskWrite && hasDiskWriteOption(parsed)) errors.push('--no-disk-write 与内联 JSON 的磁盘输出配置冲突。');
-            if (s.clientPath && ['scanMode', 'scanAll', 'rescan', 'noScanCache'].some(function (key) { return Object.prototype.hasOwnProperty.call(parsed, key); })) errors.push('--client 不能与内联 JSON 的扫描参数同时指定。');
-            validateInlineJsonOptions(s, parsed, errors);
-            if (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)) {
-              var sharedPanelTheme = parsed.settings['common.settings.windows-panel-theme'];
-              if (sharedPanelTheme !== undefined && (typeof sharedPanelTheme !== 'string' || (sharedPanelTheme.trim() && ['pink', 'blue', 'green'].indexOf(sharedPanelTheme.trim().toLowerCase()) < 0))) errors.push('内联 JSON 的 common.settings.windows-panel-theme 只支持 pink、blue 或 green。');
-            }
-            if (s.hostType === 'native') validateNativeJson(parsed, errors, s);
-            if (s.hostType === 'native' && (s.noDiskWrite || parsed.noDiskWrite || parsed.settings && parsed.settings['common.settings.windows-no-disk-write']) && (parsed.dpiAware === true || parsed.dpiAware == null && parsed.dpiAwareness === 'system')) errors.push('原生宿主的 DPI 兼容层不能与 --no-disk-write 同时使用。');
-          }
-        } catch (error) {
-          errors.push('内联 JSON 无法解析。');
-        }
+    const rest = driveRoot ? backslash.slice(3) : uncRoot ? unc[3] || '' : backslash;
+    for (const part of rest.split('\\')) {
+      if (!part || part === '.' || part === '..') continue;
+      if (/[ .]$/u.test(part) || /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(part)) {
+        throw new Error(label + '含 Windows 保留名称或组件末尾的空格、点。');
       }
     }
-    if (!s.clientPath && !s.clientIndex && s.selection !== 'first' && !s.listClients) warnings.push('未指定客户端，运行时将显示候选选择界面。');
-    return { errors: errors, warnings: warnings };
+    return text;
   }
-  function commandFor(s) {
-    if (capabilityBlocked(s) || !workingDirectory(s) || (s.hostType === 'native' && validate(s).errors.length)) return { powershell: '', cmd: '', cmdWarning: '', args: [] };
-    var native = s.hostType === 'native';
-    var psArguments = native ? [] : [quoteWindowsArgument(s.launcherPath)], cmd = [native ? quoteCmd(s.nativePath) : 'node.exe ' + quoteCmd(s.launcherPath)], args = [];
-    function both(name, item) { addArg(psArguments, name, item, quoteWindowsArgument); addArg(cmd, name, item, quoteCmd); if (item === true) args.push(name); else if (item !== false && item !== '' && item != null) args.push(name, String(item)); }
-    if (s.clientPath) both('--client', s.clientPath); else if (s.clientIndex) both('--client-index', s.clientIndex); else if (!s.listClients && s.selection === 'first') both('--client-first', true); else if (!s.listClients && s.selection === 'interactive') both('--select-client', true);
-    if (s.listClients) both('--list-clients', true); if (!s.clientPath) { both('--scan-mode', s.scanMode); if (s.rescan) both('--rescan', true); if (s.noScanCache) both('--no-scan-cache', true); }
-    both('--ui', s.ui);
-    both('--execution-mode', s.executionMode || 'normal');
-    var memoryMode = String(s.executionMode || 'normal') === 'memory' || String(s.executionMode || 'normal') === 'delete-suspend';
-    if (s.elevateOnStart) both('--elevate-on-start', true);
-    if (s.expectedBrowser !== 'Chrome/') both('--expected-browser', s.expectedBrowser); if (s.injectStrategy !== 'hybrid') both('--inject-strategy', s.injectStrategy); if (native && s.injectMode && s.injectMode !== 'auto') both('--inject-mode', s.injectMode); if (s.injectRetries !== '2') both('--inject-retries', s.injectRetries); if (!s.injectBlankFrames) both('--no-inject-blank-frames', true); if (!s.captureConsole) both('--no-capture-console', true); if (s.debugTimeout !== '30000') both('--debug-timeout', s.debugTimeout); if (s.targetPollInterval !== '1000') both('--target-poll-interval', s.targetPollInterval); if (s.bundleTimeout !== '120000') both('--bundle-timeout', s.bundleTimeout);
-    if (s.configPath) both('--config', s.configPath); if (s.deleteConfig && s.configPath) both('--delete-config', true); if (s.dataDir !== defaultDataDir(s)) both('--data-dir', s.dataDir); if (s.report && !s.noDiskWrite && !memoryMode) both('--report', s.report); if (s.stopClient) both('--stop-client-on-exit', true); if (s.dpiAware) both('--dpi-aware', true); if (s.hideConsole && !native) both('--hide-console', true); if (s.noDiskWrite || memoryMode) both('--no-disk-write', true); if (!s.retainData) both('--no-retain-data', true);
-    if (s.selfDestructKey) both('--self-destruct-key', s.selfDestructKey);
-    if (s.selfDestructOnFullscreenExit) both('--self-destruct-on-fullscreen-exit', true);
-    if (String(s.selfDestructDelay) !== '0') both('--self-destruct-delay', s.selfDestructDelay);
-    if (s.noSelfDestructConfirm) both('--no-self-destruct-confirm', true);
-    if (s.optionsJson) both('--options-json', s.optionsJson);
-    both('--answer-mode', s.answerMode); both('--answer-key', s.answerKey); both('--answer-threads', s.answerThreads); both('--answer-countdown', s.answerCountdown); if (s.answerRetry !== '') both('--answer-retry', s.answerRetry); both(s.showAnswerDialog ? '--show-answer-dialog' : '--hide-answer-dialog', true); if (s.noAutoSubmit) both('--no-auto-submit', true);
-    if (s.panel) both('--panel', true); else both('--no-panel', true); if (s.panelExpanded) both('--panel-expanded', true); else both('--panel-collapsed', true); if (Number(s.panelTop) !== 16) both('--panel-top', s.panelTop); if (Number(s.panelRight) !== 16) both('--panel-right', s.panelRight); if (Number(s.panelWidth) !== 460) both('--panel-width', s.panelWidth); if (s.panelTheme) both('--panel-theme', s.panelTheme);
-    if (s.log && !s.noDiskWrite && !memoryMode) both('--log', true); else both('--no-log', true); if (s.quiet) both('--quiet', true); if (s.diagnose && !s.noDiskWrite && !memoryMode) both('--diagnose', true); else both('--no-diagnose', true); if (s.diagnosticsDir !== defaultDiagnosticsDir(s) && !s.noDiskWrite && !memoryMode) both('--diagnostics-dir', s.diagnosticsDir);
-    if (s.wipeOnStart) both('--wipe-owned-files-on-start', true); if (s.wipePolicy !== 'retry') both('--wipe-failure-policy', s.wipePolicy); if (s.wipeRetries !== '5') both('--wipe-retries', s.wipeRetries); if (s.wipeDelay !== '200') both('--wipe-retry-delay', s.wipeDelay); if (!s.wipeRuntimeRetry) both('--no-wipe-runtime-retry', true); if (s.wipeInterval !== '30') both('--wipe-runtime-interval', s.wipeInterval);
-    var optionsText = String(s.optionsJson || '').trim();
-    var inlineJson = optionsText && optionsText.charAt(0) !== '@';
-    var unsafeTrailingPath = args.some(function (argument) { return /[\\/]$/u.test(argument); });
-    var projectRoot = workingDirectory(s);
-    var cmdSafe = !inlineJson && !unsafeTrailingPath && !/^[\\/]{2}/u.test(projectRoot) && !/[!%&|<>^()\r\n"]/u.test(native ? s.nativePath : s.launcherPath) && args.every(function (argument) { return !/[!%&|<>^()\r\n"]/u.test(argument); });
-    // Use a Win32 command line directly; PowerShell 5.1 native quoting drops JSON quotes.
-    var ps = ['& {', '  $global:LASTEXITCODE = 1', '  $cxStart = New-Object System.Diagnostics.ProcessStartInfo', native ? '  $cxStart.FileName = ' + quotePowerShell(s.nativePath) : '  $cxStart.FileName = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source', '  $cxStart.UseShellExecute = $false', '  $cxStart.WorkingDirectory = ' + quotePowerShell(projectRoot), '  $cxStart.Arguments = @('];
-    psArguments.forEach(function (argument) { ps.push('    ' + quotePowerShell(argument)); });
-    ps.push("  ) -join ' '", '  $cxProcess = $null', '  try {', '    $cxProcess = [System.Diagnostics.Process]::Start($cxStart)', '    $cxProcess.WaitForExit()', '    $global:LASTEXITCODE = $cxProcess.ExitCode', '  } finally {', '    if ($null -ne $cxProcess) { $cxProcess.Dispose() }', '  }', '}');
-    return { powershell: ps.join('\n'), cmd: cmdSafe ? 'cd /d ' + quoteCmd(projectRoot) + ' && ' + cmd.join(' ') : '', cmdWarning: cmdSafe ? '' : 'cmd 输出不可安全表示当前参数（含内联 JSON、命令解释符、路径末尾反斜杠、UNC 项目目录、百分号、感叹号、引号或换行）；请使用 PowerShell 或配置文件。', args: args };
-  }
-  function validateAdvancedJson(parsed, errors) {
-    if (!parsed || typeof parsed !== 'object') return;
-    if (parsed.wipeRetries !== undefined && (!Number.isInteger(parsed.wipeRetries) || parsed.wipeRetries < 1 || parsed.wipeRetries > 20)) errors.push('内联 JSON 的 wipeRetries 必须是 1 到 20 之间的整数。');
-    if (parsed.wipeRetryDelayMs !== undefined && (!Number.isInteger(parsed.wipeRetryDelayMs) || parsed.wipeRetryDelayMs < 50 || parsed.wipeRetryDelayMs > 5000)) errors.push('内联 JSON 的 wipeRetryDelayMs 必须是 50 到 5000 之间的整数。');
-    if (parsed.wipeRuntimeIntervalSec !== undefined && (!Number.isInteger(parsed.wipeRuntimeIntervalSec) || parsed.wipeRuntimeIntervalSec < 1 || parsed.wipeRuntimeIntervalSec > 86400)) errors.push('内联 JSON 的 wipeRuntimeIntervalSec 必须是 1 到 86400 之间的整数。');
-    if (parsed.wipeFailurePolicy !== undefined && ['retry', 'background', 'ignore', 'abort'].indexOf(parsed.wipeFailurePolicy) < 0) errors.push('内联 JSON 的 wipeFailurePolicy 只支持 retry、background、ignore 或 abort。');
-    if (parsed.selfDestructDelayMs !== undefined && (!Number.isInteger(parsed.selfDestructDelayMs) || parsed.selfDestructDelayMs < 0 || parsed.selfDestructDelayMs > 60000)) errors.push('内联 JSON 的 selfDestructDelayMs 必须是 0 到 60000 之间的整数。');
-  }
-  function hasRestrictedOption(value) {
-    function visit(item, inSettings) {
-      if (!item || typeof item !== 'object') return false;
-      return Object.keys(item).some(function (key) {
-        var prefixed = /^common\.settings\.windows-/i.test(key);
-        if (!prefixed && !inSettings) return visit(item[key], false);
-        var normalized = key.replace(/^common\.settings\.windows-/i, '').replace(/[-_]/g, '').toLowerCase();
-        if (/^wipe/i.test(normalized)) return true;
-        if (/^(?:selfdestruct.*|deletesuspend)$/i.test(normalized) && item[key] !== false) return true;
-        if (normalized === 'executionmode' && item[key] !== 'normal' && item[key] !== 'memory' && item[key] !== 'delete-suspend') return true;
-        if (normalized === 'memoryexec' && typeof item[key] !== 'boolean') return true;
-        return visit(item[key], true);
-      });
+
+  function numberField(id, label, min, max) {
+    const raw = byId(id).value;
+    const value = Number(raw);
+    if (!/^\d+$/u.test(raw) || !Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(label + '须为 ' + min + '–' + max + ' 的整数。');
     }
-    return visit(value, false);
+    return value;
   }
-  function requestedWipeOptions(s) {
-    var requested = [];
-    if (s.wipeOnStart) requested.push('--wipe-owned-files-on-start');
-    if (s.wipePolicy !== 'retry') requested.push('--wipe-failure-policy');
-    if (String(s.wipeRetries) !== '5') requested.push('--wipe-retries');
-    if (String(s.wipeDelay) !== '200') requested.push('--wipe-retry-delay');
-    if (!s.wipeRuntimeRetry) requested.push('--no-wipe-runtime-retry');
-    if (String(s.wipeInterval) !== '30') requested.push('--wipe-runtime-interval');
-    return requested;
+
+  // Keep the raw Win32 representation, not a command interpreter's syntax.
+  function quoteWindowsArgument(text) {
+    return '"' + text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1') + '"';
   }
-  function capabilityBlocked(s) {
-    s = s || state();
-    return hasRestrictedOption(parsedInlineConfig(s));
+
+  function exportsForForm() {
+    const exe = winPath(byId('nativePath').value, '原生 EXE 路径', true);
+    const dataDir = winPath(byId('dataDir').value, '数据目录', false);
+    const panelEnabled = byId('panelEnabled').checked;
+    const panelCollapsed = byId('panelCollapsed').checked;
+    const panelTop = numberField('panelTop', '顶部距离', 0, 10000);
+    const panelRight = numberField('panelRight', '右侧距离', 0, 10000);
+    const panelWidth = numberField('panelWidth', '宽度', 320, 800);
+    const panelTheme = byId('panelTheme').value;
+    if (!themes.has(panelTheme)) throw new Error('请选择支持的面板主题。');
+
+    const cli = [
+      quoteWindowsArgument(exe), '--data-dir', quoteWindowsArgument(dataDir),
+      panelEnabled ? '--panel' : '--no-panel', panelCollapsed ? '--panel-collapsed' : '--panel-expanded',
+      '--panel-top', panelTop, '--panel-right', panelRight, '--panel-width', panelWidth, '--panel-theme', panelTheme
+    ].join(' ');
+    const json = JSON.stringify({ dataDir, settings: {
+      [setting + 'enabled']: panelEnabled, [setting + 'collapsed']: panelCollapsed,
+      [setting + 'top']: panelTop, [setting + 'right']: panelRight,
+      [setting + 'width']: panelWidth, [setting + 'theme']: panelTheme
+    } }, null, 2);
+    return { cli, json };
   }
-  function hasDiskWriteOption(value) {
-    function visit(item) { if (!item || typeof item !== 'object') return false; return Object.keys(item).some(function (key) { if ((key === 'log' || key === 'logFileEnabled' || key === 'diagnose' || key === 'report' || key === 'reportPath') && item[key]) return true; if (key === 'common.settings.windows-log-enabled' && item[key] === true) return true; return visit(item[key]); }); }
-    return visit(value);
+
+  function status(text, bad) {
+    const el = byId('status');
+    el.textContent = text;
+    el.classList.toggle('bad', bad);
   }
   function render() {
-    updateHostMode();
-    var s = state(), result = validate(s), command = commandFor(s), status = el('status');
-    if (command.cmdWarning) result.warnings.push(command.cmdWarning);
-    if (String(s.optionsJson || '').trim().charAt(0) === '@') result.warnings.push('@JSON 文件无法在离线生成器中读取，JSON 区域仅能显示基础配置；请使用生成的命令加载外部文件。');
-    status.className = 'status' + (result.errors.length ? ' bad' : result.warnings.length ? ' warn' : '');
-    status.innerHTML = result.errors.length ? '<strong>无法生成：</strong><ul>' + result.errors.map(function (item) { return '<li>' + escapeHtml(item) + '</li>'; }).join('') + '</ul>' : result.warnings.length ? '<strong>可以生成，但请确认：</strong><ul>' + result.warnings.map(function (item) { return '<li>' + escapeHtml(item) + '</li>'; }).join('') + '</ul>' : '配置有效，可以生成普通宿主参数。';
-    var jsonConfig = configFor(s);
-    el('powershell').value = result.errors.length ? '' : command.powershell; el('cmd').value = result.errors.length ? '' : command.cmd; el('json').value = result.errors.length || !jsonConfig ? '' : JSON.stringify(jsonConfig, null, 2);
-    el('summary').textContent = ['扫描：' + s.scanMode + ' / ' + s.ui + (s.noScanCache ? ' / 禁用扫描缓存' : ''), '客户端：' + (s.clientPath || (s.clientIndex ? '第 ' + s.clientIndex + ' 个' : s.selection === 'first' ? '首个推荐' : '交互选择')), '执行：' + (String(s.executionMode || 'normal') === 'memory' ? '内存执行（宿主侧零落盘，客户端正常可见）' : String(s.executionMode || 'normal') === 'delete-suspend' ? '删除挂起（客户端启动后清理程序痕迹）' : '普通可审计运行'), '注入：' + s.injectStrategy + ' / 重试 ' + s.injectRetries + ' / Browser ' + s.expectedBrowser, '注入超时：端点 ' + s.debugTimeout + 'ms / target ' + s.targetPollInterval + 'ms / bundle ' + s.bundleTimeout + 'ms', '面板：' + (s.panel ? (s.panelExpanded ? '展开' : '折叠') : '隐藏') + (s.panelTheme ? ' / 主题 ' + s.panelTheme : ''), '答题：' + s.answerMode + ' / 快捷键 ' + s.answerKey + ' / 每次 ' + s.answerThreads + ' 题', '日志：' + (s.log ? '开启' : '关闭') + ' / 诊断：' + (s.diagnose ? '开启' : '关闭'), '宿主文件写入限制：' + (s.noDiskWrite ? '开启（CXExam 浏览器存储不受影响）' : '关闭'), '运行数据：' + (s.retainData ? '退出后保留' : '退出时清理本次运行数据'), '外部配置：' + (s.deleteConfig ? '退出时删除（需 --config）' : '保留'), '启动清理：' + (s.wipeOnStart ? '开启 / ' + s.wipePolicy + ' / 启动重试 ' + s.wipeRetries + ' / 运行期间隔 ' + s.wipeInterval + 's' : '关闭'), '自毁：' + (s.selfDestructKey || s.selfDestructOnFullscreenExit ? (s.selfDestructKey ? '键 ' + s.selfDestructKey : '退出全屏') + ' / 延迟 ' + s.selfDestructDelay + 'ms' + (s.noSelfDestructConfirm ? ' / 跳过确认' : ' / 需确认') : '未启用')].join('\n');
-    var risks = ['绝对静默预设仅关闭一般控制台输出、日志和面板；客户端选择失败、参数错误、系统权限提示等不承诺无提示。', '内存执行与删除挂起会强制宿主零落盘；启动清理只删除登记自有文件与所选 CXExam 同目录 debug.log，自毁会删除发布包程序痕迹，请确认路径与用途。', '--no-retain-data 只删除本次运行创建的宿主数据；--delete-config 只删除 --config 指定的外部配置，必须同时给出 --config。', '含内联 JSON、百分号、感叹号、双引号或换行的参数不生成 cmd 文本，避免 cmd.exe 展开或错拆参数。']; el('risks').innerHTML = risks.map(function (item) { return '<li>' + escapeHtml(item) + '</li>'; }).join('');
-    el('summary').textContent = '宿主：' + (s.hostType === 'native' ? '原生单文件 EXE' : 'Node 兼容入口（已冻结）') + '\n工作目录：' + (workingDirectory(s) || '请填写有效路径') + '\n' + el('summary').textContent;
-    if (s.hostType === 'native') el('risks').insertAdjacentHTML('beforeend', '<li>原生 EXE 不依赖 Node.js；诊断包含页面布局、页面 PNG、窗口 DPI、BMP/PNG 和宿主摘要。它与 Node 诊断格式不同；真实 CEF75 与旧 Windows 环境仍需验收。</li>');
-  }
-  function escapeHtml(text) { return String(text).replace(/[&<>"']/g, function (char) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]; }); }
-  var defaults = { elevateOnStart: false, scanMode: 'fallback-all', selection: 'interactive', ui: 'auto', clientPath: '', clientIndex: '', listClients: false, rescan: false, noScanCache: false, configPath: '', dataDir: 'windows\\data', optionsJson: '', report: '', noDiskWrite: false, retainData: true, deleteConfig: false, launcherPath: defaultLauncherPath(), executionMode: 'normal', stopClient: false, expectedBrowser: 'Chrome/', injectStrategy: 'hybrid', injectRetries: '2', debugTimeout: '30000', targetPollInterval: '1000', bundleTimeout: '120000', injectBlankFrames: true, captureConsole: true, panel: true, panelExpanded: false, panelTop: '16', panelRight: '16', panelWidth: '460', panelTheme: '', log: true, quiet: false, diagnose: false, diagnosticsDir: 'windows\\data\\diagnostics', answerMode: 'auto', answerKey: 'F8', answerThreads: '4', answerCountdown: '5', answerRetry: '', showAnswerDialog: true, noAutoSubmit: false, wipeOnStart: false, wipePolicy: 'retry', wipeRetries: '5', wipeDelay: '200', wipeInterval: '30', wipeRuntimeRetry: true, selfDestructKey: '', selfDestructDelay: '0', selfDestructOnFullscreenExit: false, noSelfDestructConfirm: false };
-  var selectedPreset = '';
-  defaults.nativePath = '';
-  defaults.injectMode = 'auto';
-  defaults.dataDir = '.data';
-  defaults.diagnosticsDir = '.data\\chaoxing\\diagnostics';
-  var lastHostType = 'native';
-  var lastDataDir = defaults.dataDir;
-  function updateHostMode() {
-    var next = value('hostType');
-    var previousDiagnosticsDir = defaultDiagnosticsDir({ hostType: lastHostType, dataDir: lastDataDir });
-    if (next !== lastHostType) {
-      if (value('dataDir') === defaultDataDir({ hostType: lastHostType })) setValue('dataDir', defaultDataDir({ hostType: next }));
-      if (next === 'native') setValue('hideConsole', false);
-      lastHostType = next;
+    try {
+      const out = exportsForForm();
+      byId('cli').value = out.cli;
+      byId('json').value = out.json;
+      for (const button of buttons) button.disabled = false;
+      status('参数有效，已生成文本。', false);
+    } catch (error) {
+      byId('cli').value = '';
+      byId('json').value = '';
+      for (const button of buttons) button.disabled = true;
+      status(error.message, true);
     }
-    if (value('diagnosticsDir') === previousDiagnosticsDir) setValue('diagnosticsDir', defaultDiagnosticsDir({ hostType: next, dataDir: value('dataDir') }));
-    lastDataDir = value('dataDir');
-    el('nodeLauncherField').hidden = next === 'native';
-    el('nativeLauncherField').hidden = next !== 'native';
-    el('hideConsoleField').hidden = next === 'native';
-    el('nativeCapabilityHint').hidden = next !== 'native';
   }
-  function applyDefaults() {
-    Object.keys(defaults).forEach(function (id) { if (id !== 'launcherPath' && id !== 'nativePath') setValue(id, defaults[id]); });
-    var current = state();
-    setValue('dataDir', defaultDataDir(current));
-    setValue('diagnosticsDir', defaultDiagnosticsDir(current));
+  for (const id of fields) {
+    byId(id).addEventListener('input', render);
+    byId(id).addEventListener('change', render);
   }
-  var presets = {
-    silent: { scanMode: 'fallback-all', selection: 'first', ui: 'cli', panel: false, noDiskWrite: true, log: false, diagnose: false, quiet: true, hideConsole: true, executionMode: 'normal', answerMode: 'manual', answerKey: 'Ctrl+Alt+Shift+S', answerThreads: '1', showAnswerDialog: false },
-    friendly: { scanMode: 'fallback-all', selection: 'interactive', ui: 'auto', panel: true, panelExpanded: true, log: true, diagnose: true, answerMode: 'auto', answerThreads: '4', answerCountdown: '5', showAnswerDialog: true },
-    lazy: { scanMode: 'fallback-all', selection: 'first', ui: 'auto', panel: true, panelExpanded: true, log: true, diagnose: false, executionMode: 'normal', answerMode: 'auto', answerThreads: '4', answerCountdown: '5', showAnswerDialog: true },
-    manual: { scanMode: 'fallback-all', selection: 'interactive', ui: 'auto', panel: true, panelExpanded: false, answerMode: 'manual', answerKey: 'Ctrl+Shift+A', answerThreads: '2', showAnswerDialog: false, noAutoSubmit: true },
-    startupClean: { scanMode: 'fallback-all', selection: 'first', ui: 'cli', panel: false, log: false, quiet: true, wipeOnStart: true, wipePolicy: 'retry', wipeRetries: '5', wipeDelay: '200', wipeRuntimeRetry: true, wipeInterval: '30' },
-    scan: { scanMode: 'common', selection: 'none', listClients: true, ui: 'cli', panel: false, log: false, quiet: true },
-    path: { clientPath: 'D:\\Exam\\CXExam.exe', selection: 'interactive', scanMode: 'common', panel: true, log: true },
-    all: { scanMode: 'all', selection: 'first', ui: 'cli', panel: false, log: false }
-  };
-  var CONFIG_FIELD_MAP = {
-    clientPath: 'clientPath', clientIndex: 'clientIndex', scanMode: 'scanMode', ui: 'ui',
-    rescan: 'rescan', noScanCache: 'noScanCache', dataDir: 'dataDir', expectedBrowser: 'expectedBrowser',
-    injectStrategy: 'injectStrategy', injectMode: 'injectMode', injectRetries: 'injectRetries', injectBlankFrames: 'injectBlankFrames',
-    captureConsole: 'captureConsole', debugEndpointTimeoutMs: 'debugTimeout', targetPollIntervalMs: 'targetPollInterval',
-    bundleTimeoutMs: 'bundleTimeout', noDiskWrite: 'noDiskWrite', retainData: 'retainData',
-    deleteConfig: 'deleteConfig', quiet: 'quiet', logFileEnabled: 'log', log: 'log', diagnose: 'diagnose',
-    reportPath: 'report', report: 'report', panelEnabled: 'panel', panel: 'panel', panelCollapsed: 'panelExpanded',
-    panelTop: 'panelTop', panelRight: 'panelRight', panelWidth: 'panelWidth', panelTheme: 'panelTheme',
-    answerMode: 'answerMode', answerKey: 'answerKey', answerThreads: 'answerThreads',
-    answerCountdown: 'answerCountdown', answerRetry: 'answerRetry', showAnswerDialog: 'showAnswerDialog',
-    autoSubmit: 'noAutoSubmit', stopClientOnExit: 'stopClient', dpiAware: 'dpiAware',
-    elevateOnStart: 'elevateOnStart', executionMode: 'executionMode'
-  };
-  var CONFIG_SETTINGS_MAP = {
-    'common.settings.windows-panel-enabled': 'panel',
-    'common.settings.windows-panel-collapsed': 'panelExpanded',
-    'common.settings.windows-panel-top': 'panelTop',
-    'common.settings.windows-panel-right': 'panelRight',
-    'common.settings.windows-panel-width': 'panelWidth',
-    'common.settings.windows-panel-theme': 'panelTheme',
-    'common.settings.windows-answer-mode': 'answerMode',
-    'common.settings.windows-answer-key': 'answerKey',
-    'common.settings.windows-answer-threads': 'answerThreads',
-    'common.settings.windows-answer-countdown': 'answerCountdown',
-    'common.settings.windows-answer-retry': 'answerRetry',
-    'common.settings.windows-show-answer-dialog': 'showAnswerDialog',
-    'common.settings.windows-auto-submit': 'noAutoSubmit',
-    'common.settings.windows-log-enabled': 'log',
-    'common.settings.windows-no-disk-write': 'noDiskWrite'
-  };
-  function configValueToForm(field, value) {
-    if (field === 'injectMode' && value !== 'cdp-port') return undefined;
-    if (field === 'panelExpanded' || field === 'autoSubmit' || field === 'showAnswerDialog' || field === 'log' || field === 'noDiskWrite') {
-      if (typeof value !== 'boolean') return undefined;
-      if (field === 'panelExpanded' || field === 'autoSubmit') return !value;
-      return value;
-    }
-    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value);
-    return undefined;
-  }
-  function applyLoadedConfig(parsed) {
-    var applied = [], ignored = [];
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('配置文件顶层必须是 JSON 对象');
-    Object.keys(CONFIG_FIELD_MAP).forEach(function (key) {
-      if (!Object.prototype.hasOwnProperty.call(parsed, key)) return;
-      var field = CONFIG_FIELD_MAP[key];
-      var value = configValueToForm(field, parsed[key]);
-      if (value === undefined) { ignored.push(key); return; }
-      setValue(field, value);
-      applied.push(key);
-    });
-    if (parsed.listClients === true) { setValue('listClients', true); applied.push('listClients'); }
-    if (parsed.clientFirst === true) { setValue('selection', 'first'); applied.push('clientFirst'); }
-    else if (parsed.selectClient === true) { setValue('selection', 'interactive'); applied.push('selectClient'); }
-    var settings = parsed.settings;
-    if (settings && typeof settings === 'object' && !Array.isArray(settings)) {
-      Object.keys(CONFIG_SETTINGS_MAP).forEach(function (key) {
-        if (!Object.prototype.hasOwnProperty.call(settings, key)) return;
-        var field = CONFIG_SETTINGS_MAP[key];
-        var value = configValueToForm(field, settings[key]);
-        if (value === undefined) { ignored.push(key); return; }
-        setValue(field, value);
-        applied.push(key);
-      });
-      Object.keys(settings).forEach(function (key) {
-        if (!Object.prototype.hasOwnProperty.call(CONFIG_SETTINGS_MAP, key) && key.indexOf('common.settings.') === 0) ignored.push(key);
-      });
-    }
-    return { applied: applied, ignored: ignored };
-  }
-  function loadConfigFromFile(file) {
-    return new Promise(function (resolve, reject) {
-      var reader = new FileReader();
-      reader.onerror = function () { reject(new Error('读取配置文件失败')); };
-      reader.onload = function () {
-        try { resolve(applyLoadedConfig(JSON.parse(String(reader.result || '')))); }
-        catch (error) { reject(error); }
-      };
-      reader.readAsText(file, 'utf-8');
+  for (const button of document.querySelectorAll('[data-copy]')) {
+    button.addEventListener('click', async () => {
+      const output = byId(button.dataset.copy);
+      const text = output.value;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        if (output.value === text) status('文本已复制。', false);
+      } catch {
+        if (output.value !== text) return;
+        output.focus();
+        output.select();
+        status('已选中文本，可按 Ctrl+C 复制。', false);
+      }
     });
   }
-  function handleConfigFile() {
-    var input = el('configFile');
-    var file = input.files && input.files[0];
-    if (!file) return;
-    loadConfigFromFile(file).then(function (result) {
-      render();
-      el('loadStatus').textContent = '已加载配置：应用 ' + result.applied.length + ' 项' + (result.ignored.length ? '，忽略 ' + result.ignored.length + ' 项未支持字段' : '') + '。';
-    }).catch(function (error) {
-      el('loadStatus').textContent = '加载失败：' + error.message;
-      input.value = '';
-    });
-  }
-  el('configFile').addEventListener('change', handleConfigFile);
-  el('loadConfig').addEventListener('click', function () { el('configFile').click(); });
-  function applyNativeFile(file) {
-    var path = file && (file.path || file.mozFullPath);
-    if (path) {
-      setValue('nativePath', path);
-      el('nativePickHint').textContent = '已选择：' + path;
-      render();
-      return true;
-    }
-    el('nativePickHint').textContent = '已选择 ' + (file && file.name ? file.name : '文件') + '，但浏览器未提供完整路径；请把完整路径粘贴到上方输入框。';
-    el('nativePath').focus();
-    return false;
-  }
-  el('pickNativeExe').addEventListener('click', function () { el('nativeExeFile').click(); });
-  el('nativeExeFile').addEventListener('change', function () { applyNativeFile(this.files && this.files[0]); this.value = ''; });
-  window.__CX_PARAMETER_GENERATOR__ = { state: state, validate: validate, commandFor: commandFor, configFor: configFor, presets: presets, capabilityBlocked: capabilityBlocked, applyLoadedConfig: applyLoadedConfig, applyNativeFile: applyNativeFile };
-
-  Object.keys(presets).forEach(function (name) { document.querySelector('[data-preset="' + name + '"]').addEventListener('click', function () { selectedPreset = name; applyDefaults(); Object.keys(presets[name]).forEach(function (id) { setValue(id, presets[name][id]); }); if (name === 'silent') setValue('hideConsole', state().hostType !== 'native'); render(); }); });
-  ids.forEach(function (id) { el(id).addEventListener('input', function () { selectedPreset = ''; render(); }); el(id).addEventListener('change', function () { selectedPreset = ''; render(); }); });
-  document.querySelectorAll('[data-copy]').forEach(function (button) { button.addEventListener('click', function () { var target = el(button.getAttribute('data-copy')); if (!target.value) return; if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(target.value); else { target.select(); document.execCommand('copy'); } button.textContent = '已复制'; setTimeout(function () { button.textContent = button.getAttribute('data-copy') === 'json' ? '复制 JSON' : button.getAttribute('data-copy') === 'cmd' ? '复制 cmd' : '复制 PowerShell'; }, 900); }); });
-  document.querySelector('[data-download="json"]').addEventListener('click', function () { var data = el('json').value; if (!data) return; var url = URL.createObjectURL(new Blob([data], { type: 'application/json;charset=utf-8' })); var link = document.createElement('a'); link.href = url; link.download = 'chaoxing-plus.options.json'; link.click(); setTimeout(function () { URL.revokeObjectURL(url); }, 500); });
-  el('reset').addEventListener('click', function () { selectedPreset = ''; applyDefaults(); setValue('launcherPath', defaults.launcherPath); render(); });
-  Object.keys(defaults).forEach(function (id) { setValue(id, defaults[id]); });
-  try {
-    var nativeQuery = new URLSearchParams(window.location.search).get('nativePath') || new URLSearchParams(window.location.search).get('exe');
-    if (nativeQuery) setValue('nativePath', nativeQuery);
-  } catch (error) { /* file:// query parsing is best effort */ }
+  byId('downloadJson').addEventListener('click', () => {
+    const text = byId('json').value;
+    if (!text) return;
+    const link = document.createElement('a');
+    const href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    link.href = href;
+    link.download = 'chaoxing-plus.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
+  });
   render();
-}());
+})();
 </script>
 </body>
 </html>
-

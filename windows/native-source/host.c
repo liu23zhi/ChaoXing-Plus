@@ -3541,10 +3541,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             }
         }
     }
-    LPWSTR *argv; int argc, argument; BOOL ok, elevated = FALSE; WSADATA data; (void)instance; (void)previous; (void)commandLine; (void)show;
+    LPWSTR *argv; int argc, argument; BOOL ok, elevated = FALSE, ordinaryExportCli; WSADATA data; (void)instance; (void)previous; (void)commandLine; (void)show;
     h_zero(h_main_error, sizeof(h_main_error)); h_zero(h_exe_path, sizeof(h_exe_path)); GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
     cx_options_init(&h_base_options); cx_options_init(&h_cli_options); cx_options_init(&h_config_options); cx_options_init(&h_json_options);
     argv = CommandLineToArgvW(GetCommandLineW(), &argc); if (!argv) return 2;
+    ordinaryExportCli = cx_options_is_ordinary_export_cli(argc - 1, argv + 1);
     /* UI-only switches are stripped before the ordinary options parser. URL
        input is one argv value, never a shell expression to execute. */
     h_exam_test = FALSE; h_script_test_input[0] = 0; h_script_bootstrap_present = FALSE;
@@ -3572,7 +3573,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     if (!ok) { if (!h_cli_options.quiet) h_print(h_main_error); LocalFree(argv); return 2; }
     /* A double-click must allow choosing a client even when defaults name one. */
     h_default_gui = TRUE;
-    for (argument = 1; argument < argc; ++argument) {
+    for (argument = 1; !ordinaryExportCli && argument < argc; ++argument) {
         /* Console/debug presentation flags must not turn the homepage into a
            direct client-selection launch. Other arguments still opt into the
            explicit client workflow. */

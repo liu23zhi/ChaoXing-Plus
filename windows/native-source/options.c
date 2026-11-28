@@ -317,6 +317,21 @@ static BOOL cx_take_value(const WCHAR *inlineValue, int argc, WCHAR **argv, int 
     return cx_next_arg(argc, argv, i, raw, error, errorCap);
 }
 
+BOOL cx_options_is_ordinary_export_cli(int argc, WCHAR **argv) {
+    int i, value;
+    if (!argv || argc != 12) return FALSE;
+    for (i = 0; i < argc; ++i) if (!argv[i] || !argv[i][0]) return FALSE;
+    return cx_streq(argv[0], L"--data-dir") && argv[1][0] != L'-'
+        && lstrlenW(argv[1]) < CX_OPTIONS_PATH_CAP
+        && (cx_streq(argv[2], L"--panel") || cx_streq(argv[2], L"--no-panel"))
+        && (cx_streq(argv[3], L"--panel-collapsed") || cx_streq(argv[3], L"--panel-expanded"))
+        && cx_streq(argv[4], L"--panel-top") && cx_int_arg(argv[5], 0, 10000, &value, NULL, 0)
+        && cx_streq(argv[6], L"--panel-right") && cx_int_arg(argv[7], 0, 10000, &value, NULL, 0)
+        && cx_streq(argv[8], L"--panel-width") && cx_int_arg(argv[9], 320, 800, &value, NULL, 0)
+        && cx_streq(argv[10], L"--panel-theme")
+        && (cx_streq(argv[11], L"pink") || cx_streq(argv[11], L"blue") || cx_streq(argv[11], L"green"));
+}
+
 BOOL cx_options_parse_cli(CX_OPTIONS *o, int argc, WCHAR **argv,
                           WCHAR *error, DWORD errorCap) {
     int i; const WCHAR *raw;
@@ -1236,6 +1251,33 @@ static void cx_setting_bool(CX_JSON_OUT *o, BOOL *first, const char *name, BOOL 
 static void cx_setting_int(CX_JSON_OUT *o, BOOL *first, const char *name, int value) { cx_field_sep(o, first, name); cx_put_uint(o, value); }
 static void cx_setting_str(CX_JSON_OUT *o, BOOL *first, const char *name, const WCHAR *value) { cx_field_sep(o, first, name); cx_put_wstr(o, value); }
 
+static void cx_panel_fields(CX_JSON_OUT *out, BOOL *first, const CX_OPTIONS *o, BOOL explicitOnly) {
+    if (!explicitOnly || o->panelEnabledSet) cx_setting_bool(out, first, "common.settings.windows-panel-enabled", o->panelEnabled);
+    if (!explicitOnly || o->panelCollapsedSet) cx_setting_bool(out, first, "common.settings.windows-panel-collapsed", o->panelCollapsed);
+    if (!explicitOnly || o->panelTopSet) cx_setting_int(out, first, "common.settings.windows-panel-top", o->panelTop);
+    if (!explicitOnly || o->panelRightSet) cx_setting_int(out, first, "common.settings.windows-panel-right", o->panelRight);
+    if (!explicitOnly || o->panelWidthSet) cx_setting_int(out, first, "common.settings.windows-panel-width", o->panelWidth);
+    if (!explicitOnly || o->panelThemeSet) cx_setting_str(out, first, "common.settings.windows-panel-theme", o->panelTheme);
+}
+
+BOOL cx_options_merge_ordinary_panel_settings(const CX_OPTIONS *o,
+    const char *base, DWORD baseLength, const char *session, DWORD sessionLength,
+    char *out, DWORD capacity, DWORD *length, WCHAR *error, DWORD errorCap) {
+    char patch[2048];
+    CX_JSON_OUT result;
+    DWORD merged;
+    BOOL first = TRUE;
+    if (!o || !out || capacity < 2) return FALSE;
+    result.out = patch; result.cap = ARRAYSIZE(patch); result.n = 0; result.ok = TRUE;
+    cx_putc(&result, '{');
+    cx_panel_fields(&result, &first, o, TRUE);
+    cx_putc(&result, '}');
+    if (!result.ok || !cx_config_merge_settings(base, baseLength, patch, result.n, out, capacity, &merged, error, errorCap))
+        return FALSE;
+    // A user edit for this browser session has the final word on appearance.
+    return cx_config_merge_settings(out, merged, session, sessionLength, out, capacity, length, error, errorCap);
+}
+
 BOOL cx_options_effective_settings_json_utf8(const CX_OPTIONS *o, char *out,
                                              DWORD capacity, DWORD *length) {
     CX_JSON_OUT result; BOOL first = TRUE;
@@ -1247,12 +1289,7 @@ BOOL cx_options_effective_settings_json_utf8(const CX_OPTIONS *o, char *out,
         first = FALSE;
     }
     cx_setting_bool(&result, &first, "common.settings.extension-enabled", o->extensionEnabled);
-    cx_setting_bool(&result, &first, "common.settings.windows-panel-enabled", o->panelEnabled);
-    cx_setting_bool(&result, &first, "common.settings.windows-panel-collapsed", o->panelCollapsed);
-    cx_setting_int(&result, &first, "common.settings.windows-panel-top", o->panelTop);
-    cx_setting_int(&result, &first, "common.settings.windows-panel-right", o->panelRight);
-    cx_setting_int(&result, &first, "common.settings.windows-panel-width", o->panelWidth);
-    cx_setting_str(&result, &first, "common.settings.windows-panel-theme", o->panelTheme);
+    cx_panel_fields(&result, &first, o, FALSE);
     cx_setting_str(&result, &first, "common.settings.windows-answer-mode", o->answerModeAuto ? L"auto" : L"manual");
     cx_setting_str(&result, &first, "common.settings.windows-answer-key", o->answerKey);
     cx_setting_int(&result, &first, "common.settings.windows-answer-threads", o->answerThreads);
