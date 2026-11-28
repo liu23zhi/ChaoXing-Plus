@@ -26,7 +26,10 @@
     button:not([disabled]) { cursor: pointer; }
     button[disabled] { opacity: .55; }
     #status { color: #245d34; margin-top: 14px; }
-    #status.bad { color: #922832; }
+    #status.bad, #presetStatus.bad { color: #922832; }
+    .preset { border-bottom: 1px solid #d9dfed; margin-bottom: 16px; padding-bottom: 14px; }
+    .preset h3 { margin: 0; font-size: 1rem; }
+    .preset pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .84rem; }
     @media (max-width: 720px) { body { padding: 14px; } .layout { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -40,6 +43,23 @@
   <main class="layout">
     <section class="card" aria-labelledby="settings">
       <h2 id="settings">普通会话设置</h2>
+      <section class="preset" aria-labelledby="presetHeading">
+        <h3 id="presetHeading">导入 TiKuHelper 预置（可选）</h3>
+        <label class="field">选择预置 JSON 文件
+          <input id="presetFile" type="file" accept=".json,application/json">
+        </label>
+        <p class="muted">先离线预览，再手动载入数据目录和面板设置。本机 EXE 路径仍由你填写，附加说明不进入任何输出。</p>
+        <p id="presetStatus" role="status" aria-live="polite"></p>
+        <div id="presetPreview" hidden>
+          <h3>预置配置（只读）</h3>
+          <pre id="presetConfig"></pre>
+          <div id="notePreview" hidden>
+            <h3>附加说明（仅文本）</h3>
+            <pre id="presetNote"></pre>
+          </div>
+        </div>
+        <button type="button" id="applyPreset" disabled>载入到本页设置</button>
+      </section>
       <label class="field">原生 EXE 绝对路径
         <input id="nativePath" type="text" autocomplete="off" maxlength="1023" placeholder="C:\Tools\chaoxing_plus.exe">
       </label>
@@ -163,6 +183,106 @@
       status(error.message, true);
     }
   }
+  const presetSchema = 'ordinary-native-options/v1';
+  const presetPanelFields = ['enabled', 'collapsed', 'top', 'right', 'width', 'theme'];
+  const presetNumeric = { top: [0, 10000], right: [0, 10000], width: [320, 800] };
+  const presetNumericKeys = new Set(Object.keys(presetNumeric).map(key => setting + key));
+  const exactKeys = (object, keys) => object && typeof object === 'object' && !Array.isArray(object)
+    && Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key));
+
+  // JSON.parse validates the syntax. Inspect its tokens separately to reject
+  // duplicate names and alternate encodings of the provider's integer values.
+  function verifyPresetTokens(text) {
+    const tokens = text.match(/"(?:[^"\\]|\\[\s\S])*"|[{}\[\]:,]|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/gu) || [];
+    const levels = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token === '{') levels.push(new Set());
+      else if (token === '[') levels.push(null);
+      else if (token === '}' || token === ']') levels.pop();
+      else if (token[0] === '"' && tokens[i + 1] === ':') {
+        const key = JSON.parse(token);
+        const keys = levels.at(-1);
+        if (keys.has(key)) throw new Error('预置包含重复字段。');
+        keys.add(key);
+        if (presetNumericKeys.has(key) && !/^-?(?:0|[1-9]\d*)$/u.test(tokens[i + 2])) {
+          throw new Error('面板位置和宽度必须为整数。');
+        }
+      }
+    }
+  }
+
+  function readPreset(text) {
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error('请使用有效的预置 JSON 文件。'); }
+    if (!exactKeys(data, ['schema', 'config', 'note']) || data.schema !== presetSchema
+      || !exactKeys(data.config, ['dataDir', 'settings'])
+      || !exactKeys(data.config.settings, presetPanelFields.map(key => setting + key))) {
+      throw new Error('预置版本或字段不符合普通原生配置。');
+    }
+    verifyPresetTokens(text);
+    if (typeof data.note !== 'string' || data.note.length > 2048 || /[\u0000\uD800-\uDFFF]/u.test(data.note)) {
+      throw new Error('预置的独立说明无效。');
+    }
+    if (typeof data.config.dataDir !== 'string') throw new Error('预置数据目录必须是字符串。');
+    winPath(data.config.dataDir, '预置数据目录', false);
+    const panel = data.config.settings;
+    if (typeof panel[setting + 'enabled'] !== 'boolean' || typeof panel[setting + 'collapsed'] !== 'boolean'
+      || !themes.has(panel[setting + 'theme'])) throw new Error('预置面板开关或主题无效。');
+    for (const [name, [min, max]] of Object.entries(presetNumeric)) {
+      const n = panel[setting + name];
+      if (!Number.isSafeInteger(n) || n < min || n > max) throw new Error('预置面板位置或宽度无效。');
+    }
+    return data;
+  }
+
+  const applyPreset = byId('applyPreset');
+  let pendingPreset = null;
+  let importRevision = 0;
+  function showPreset(data, message, bad = false) {
+    pendingPreset = data;
+    byId('presetPreview').hidden = !data;
+    byId('notePreview').hidden = !data?.note;
+    byId('presetConfig').textContent = data ? JSON.stringify(data.config, null, 2) : '';
+    byId('presetNote').textContent = data?.note || '';
+    byId('presetStatus').textContent = message;
+    byId('presetStatus').classList.toggle('bad', bad);
+    applyPreset.disabled = !data;
+  }
+  byId('presetFile').addEventListener('change', async event => {
+    const input = event.currentTarget;
+    const file = input.files[0];
+    const revision = ++importRevision;
+    input.value = '';
+    showPreset(null, file ? '正在读取预置…' : '');
+    if (!file) return;
+    try {
+      if (file.size > (32 << 10)) throw new Error('预置文件不能超过 32 KiB。');
+      let contents;
+      try {
+        contents = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+      } catch {
+        throw new Error('无法读取 UTF-8 预置文件。');
+      }
+      const preset = readPreset(contents);
+      if (revision === importRevision) showPreset(preset, '已读取，只读预览，不会改变下方设置。');
+    } catch (error) {
+      if (revision === importRevision) showPreset(null, '未载入：' + error.message, true);
+    }
+  });
+  applyPreset.addEventListener('click', () => {
+    if (!pendingPreset) return;
+    const { dataDir, settings } = pendingPreset.config;
+    byId('dataDir').value = dataDir;
+    for (const name of presetPanelFields) {
+      const field = byId('panel' + name[0].toUpperCase() + name.slice(1));
+      const value = settings[setting + name];
+      if (typeof value === 'boolean') field.checked = value;
+      else field.value = value;
+    }
+    showPreset(pendingPreset, '已载入本页设置；没有执行或写入宿主配置。');
+    render();
+  });
   for (const id of fields) {
     byId(id).addEventListener('input', render);
     byId(id).addEventListener('change', render);

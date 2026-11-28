@@ -28,6 +28,17 @@ static BOOL expected(const CX_OPTIONS *o) {
         && o->panelThemeSet && lstrcmpW(o->panelTheme, L"blue") == 0;
 }
 
+// Fixed non-secret values from the synthetic provider HTTP response.
+static BOOL preset_expected(const CX_OPTIONS *o) {
+    return o->dataDirSet && lstrcmpW(o->dataDir, L"C:\\资料\\设备 O'Connor\\") == 0
+        && o->panelEnabledSet && !o->panelEnabled
+        && o->panelCollapsedSet && o->panelCollapsed
+        && o->panelTopSet && o->panelTop == 0
+        && o->panelRightSet && o->panelRight == 10000
+        && o->panelWidthSet && o->panelWidth == 800
+        && o->panelThemeSet && lstrcmpW(o->panelTheme, L"blue") == 0;
+}
+
 static BOOL panel_handoff(const CX_OPTIONS *o) {
     char merged[2048], wrapped[2100];
     WCHAR msg[128];
@@ -55,12 +66,14 @@ int wmain(int argc, WCHAR **argv) {
     WCHAR **args;
     int count, len;
     BOOL ok;
+    BOOL preset = argc == 4 && lstrcmpW(argv[3], L"--ordinary-preset") == 0;
+    BOOL (*matches)(const CX_OPTIONS *) = preset ? preset_expected : expected;
     static const char incompatibleConfig[] =
         "{\"settings\":{\"common.settings.tiku-adapter.script-activation-token\":\"fixture-rejected\"}}";
     static const char badJson[] = "{\"settings\":{\"common.settings.windows-panel-width\":801}}";
     static WCHAR *badArgs[] = { L"--panel-width", L"801" };
     static WCHAR *unknownArgs[] = { L"--owned-fixture-unknown" };
-    if (argc != 3 || !read_fixture(argv[1], cliBytes, (int)sizeof(cliBytes))) return 2;
+    if ((argc != 3 && !preset) || !read_fixture(argv[1], cliBytes, (int)sizeof(cliBytes))) return 2;
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cliBytes, -1, command, ARRAYSIZE(command))) return 3;
     args = CommandLineToArgvW(command, &count);
     if (!args) return 4;
@@ -83,11 +96,11 @@ int wmain(int argc, WCHAR **argv) {
     cx_options_init(&cli);
     ok = cx_options_parse_cli(&cli, count - 1, args + 1, error, ARRAYSIZE(error));
     LocalFree(args);
-    if (!ok || !cx_options_finalize(&cli, error, ARRAYSIZE(error)) || !expected(&cli)) return 6;
+    if (!ok || !cx_options_finalize(&cli, error, ARRAYSIZE(error)) || !matches(&cli)) return 6;
     cx_options_init(&json);
     len = read_fixture(argv[2], jsonBytes, (int)sizeof(jsonBytes));
     if (!len || !cx_options_apply_json_utf8(&json, jsonBytes, len, error, ARRAYSIZE(error))
-        || !cx_options_finalize(&json, error, ARRAYSIZE(error)) || !expected(&json)) return 7;
+        || !cx_options_finalize(&json, error, ARRAYSIZE(error)) || !matches(&json)) return 7;
     cx_options_init(&invalid);
     if (cx_options_parse_cli(&invalid, ARRAYSIZE(badArgs), badArgs, error, ARRAYSIZE(error))) return 8;
     cx_options_init(&invalid);
@@ -103,7 +116,12 @@ int wmain(int argc, WCHAR **argv) {
     lstrcpyW(filename, L"chaoxing_plus.exe");
     cx_options_init(&defaults);
     if (!cx_options_load_default(&defaults, defaultExe, error, ARRAYSIZE(error))
-        || !cx_options_finalize(&defaults, error, ARRAYSIZE(error)) || !expected(&defaults)) return 15;
+        || !cx_options_finalize(&defaults, error, ARRAYSIZE(error)) || !matches(&defaults)) return 15;
+    if (preset) {
+        if (!cx_options_ordinary_export_config_ok(&cli) || !cx_options_ordinary_export_config_ok(&defaults)) return 16;
+        puts("WIN32_ORDINARY_PRESET_OK provider-derived CLI/JSON agree in all seven fields; only the parser executed.");
+        return 0;
+    }
     if (!panel_handoff(&cli) || !panel_handoff(&json) || !panel_handoff(&defaults)) return 12;
     if (!cx_options_ordinary_export_config_ok(&cli) || !cx_options_ordinary_export_config_ok(&defaults)) return 16;
     cx_options_init(&invalid);
