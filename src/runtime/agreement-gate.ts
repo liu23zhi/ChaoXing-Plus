@@ -5,7 +5,7 @@ export const AGREEMENT_REQUIRED_MESSAGE = '请先阅读并同意当前用户协�
 
 type ExtensionRuntime = {
   id?: string;
-  sendMessage?: (message: Record<string, unknown>) => Promise<{ allowed?: boolean } | undefined>;
+  sendMessage?: (message: Record<string, unknown>) => Promise<{ allowed?: boolean; deviceId?: string; clientInstance?: string } | undefined>;
 };
 export function usesBrowserAgreementGate(): boolean {
   return typeof __CXPLUS_BROWSER_AGREEMENT_GATE__ !== 'undefined' && __CXPLUS_BROWSER_AGREEMENT_GATE__;

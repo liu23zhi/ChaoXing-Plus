@@ -8,12 +8,12 @@ import {
   TikuAdapterRequestError
 } from './tiku-adapter-error.js';
 import {
-  DEVICE_ID_HEADER,
+  DEVICE_ID_HEADER, DEVICE_INSTANCE_HEADER, DEVICE_ADMISSION_REQUIRED_MESSAGE,
   isDeviceIdConflict,
   recoverDeviceIdAfterConflict,
-  tikuAdapterDeviceHeaders
+  matchesOrdinaryDeviceProvider, tikuAdapterAdmittedDeviceHeaders, usesOrdinaryDeviceAdmission
 } from '../../runtime/device-identity.js';
-import { hasTikuAgreement, usesBrowserAgreementGate } from '../../runtime/agreement-gate.js';
+import { hasTikuAgreement } from '../../runtime/agreement-gate.js';
 
 export async function request<T extends 'json' | 'text'>(
   url: string,
@@ -53,12 +53,15 @@ export async function request<T extends 'json' | 'text'>(
   // Keep this declaration above the balance guard; the bundle check matches that guard followed by the loop.
   let conflictReplay: { deviceId: string; error: TikuAdapterRequestError } | undefined;
 
-  const isTikuAdapterRequest = isTikuAdapterRequestUrl(url);
+  const ordinary = usesOrdinaryDeviceAdmission();
+  const candidateIdentity = isTikuAdapterRequestUrl(url) ? resolveTikuAdapterRequestIdentity(url, headers) : undefined;
+  const tikuIdentity = candidateIdentity && (!ordinary || matchesOrdinaryDeviceProvider(candidateIdentity.baseurl))
+    ? candidateIdentity : undefined;
+  const isTikuAdapterRequest = Boolean(tikuIdentity);
   const callerIdentity = Object.keys(headers).some(name => {
     const header = name.toLowerCase();
     return header === 'x-script-identity' || header === 'x-device-id';
   });
-  const tikuIdentity = isTikuAdapterRequest ? resolveTikuAdapterRequestIdentity(url, headers) : undefined;
   if (tikuIdentity && isTikuAdapterBalanceBlocked(tikuIdentity.baseurl, tikuIdentity.key)) {
     throw new TikuAdapterRequestError('INSUFFICIENT_BALANCE');
   }
@@ -80,14 +83,30 @@ export async function request<T extends 'json' | 'text'>(
       controller.abort();
     }, attemptTimeoutMs);
 
-    // 每轮重新合一次 header：冲突后 device_id 变了，重试必须带**新的**那个。
-    // 只对适配器请求注入 —— 把设备标识带给任意第三方站点是没必要的泄漏。
-    const attemptHeaders = isTikuAdapterRequest
-      ? { ...tikuAdapterDeviceHeaders(), ...headers }
-      : headers;
-
     try {
-      if (conflictReplay && attemptHeaders[DEVICE_ID_HEADER] !== conflictReplay.deviceId) throw conflictReplay.error;
+      // Never start a protected ordinary request with an unconfirmed ID.
+      const scopedHeaders = isTikuAdapterRequest
+        ? await tikuAdapterAdmittedDeviceHeaders(tikuIdentity ?? { baseurl: '', key: '' },
+          { mayDispatch: () => !controller.signal.aborted && Date.now() < deadlineAt })
+        : {};
+      if (isTikuAdapterRequest && ordinary && Object.entries(headers).some(([name, value]) => {
+        switch (name.toLowerCase()) {
+          case 'x-script-identity': return true;
+          case 'x-device-id': return value !== scopedHeaders[DEVICE_ID_HEADER];
+          case 'x-device-instance': return value !== scopedHeaders[DEVICE_INSTANCE_HEADER];
+          default: return false;
+        }
+      })) {
+        throw new Error(DEVICE_ADMISSION_REQUIRED_MESSAGE);
+      }
+      const attemptHeaders = isTikuAdapterRequest ? { ...scopedHeaders, ...headers } : headers;
+      if (controller.signal.aborted) throw controller.signal.reason;
+      if (conflictReplay) {
+        if (attemptHeaders[DEVICE_ID_HEADER] !== conflictReplay.deviceId
+          || (ordinary && (!tikuIdentity || !(await hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key,
+            () => !controller.signal.aborted && Date.now() < deadlineAt))))) throw conflictReplay.error;
+        if (controller.signal.aborted) throw controller.signal.reason;
+      }
       const response = await fetch(url, {
         method: upperMethod,
         headers: Object.keys(attemptHeaders).length ? attemptHeaders : undefined,
@@ -111,11 +130,9 @@ export async function request<T extends 'json' | 'text'>(
             if (!conflictReplay && !callerIdentity) {
               const signal = opts?.signal;
               const deviceId = await beforeConflictDeadline(deadlineAt, signal,
-                () => recoverDeviceIdAfterConflict(attemptHeaders[DEVICE_ID_HEADER]));
-              const allowed = deviceId && (!usesBrowserAgreementGate() || (tikuIdentity
-                && await beforeConflictDeadline(deadlineAt, signal, () => hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key,
-                  () => !signal?.aborted && Date.now() < deadlineAt))));
-              if (allowed && deviceId && Date.now() < deadlineAt) {
+                () => recoverDeviceIdAfterConflict(attemptHeaders[DEVICE_ID_HEADER], tikuIdentity,
+                  () => !signal?.aborted && Date.now() < deadlineAt));
+              if (deviceId && Date.now() < deadlineAt) {
                 conflictReplay = { deviceId, error };
                 attempt--;
                 continue;

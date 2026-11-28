@@ -1,3 +1,4 @@
+import { resolveTikuAdapterRequestIdentity } from '../core/utils/tiku-adapter-error.js';
 /**
  * 状态页的 HTTP 取数适配层。
  *
@@ -19,7 +20,7 @@ import {
   type ServiceStatusFetcher,
   type ServiceStatusSnapshot
 } from './status-panel.js';
-import { tikuAdapterDeviceHeaders } from '../runtime/device-identity.js';
+import { tikuAdapterAdmittedDeviceHeaders } from '../runtime/device-identity.js';
 
 /**
  * 请求通道签名：给一个绝对 URL，返回已解析的 JSON。
@@ -318,7 +319,8 @@ export const fetchServiceStatusRequester: ServiceStatusRequester = async (url, i
   const requestInit = {
     ...init,
     headers: {
-      ...tikuAdapterDeviceHeaders(),
+      ...await tikuAdapterAdmittedDeviceHeaders(resolveTikuAdapterRequestIdentity(url,
+        (init?.headers as Record<string, string> | undefined) ?? {}), { readOnly: true }),
       ...(init?.headers as Record<string, string> | undefined)
     }
   };

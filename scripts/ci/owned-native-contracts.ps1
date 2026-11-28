@@ -86,6 +86,7 @@ try {
             Invoke-Checked 'real ordinary Chrome and Edge result-only native channel' $node @(
                 'scripts/ci/ordinary-native-browser.mjs', (Join-Path $scratch.FullName 'ordinary-browser.exe')
             )
+            Invoke-Checked 'real Chrome first device admission and storage' $node @('--test', 'scripts/device-identity-persistence.browser.test.mjs')
         } finally {
             [Environment]::CurrentDirectory = $oldCwd
             Pop-Location

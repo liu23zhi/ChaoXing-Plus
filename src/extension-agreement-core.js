@@ -7,6 +7,8 @@ const KEY = 'common.settings.tiku-adapter.key';
 const APPROVED_SOURCE = 'agreement.approved-provider.v1';
 const LOCAL_DEVICE = 'common.settings.device-id';
 const BOOTSTRAP_DEVICE = 'agreement.local-device.v1'; // Agreement-owned; never exported through the shared settings bridge.
+const CONFIRMED_ADMISSION = 'agreement.device-admission.v1';
+const PENDING_ADMISSION = 'agreement.pending-device-admission.v1';
 const REPLACED_DEVICE = 'agreement.last-device-replacement.v1'; // Atomic with the ordinary device recovery write.
 const HOST_MODE_KEYS = ['common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
 export const AGREEMENT_CONFIG_KEYS = [BASE, KEY, LOCAL_DEVICE, ...HOST_MODE_KEYS, 'common.settings.extension-enabled'];
@@ -18,6 +20,9 @@ const MAX_DOCUMENT_JSON = 2 * 1024 * 1024; // Escaped JSON can exceed the decode
 const versionOK = value => typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,47}$/.test(value);
 const hashOK = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const uuidOK = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+const businessDeviceOK = value => typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value);
+const samePending = (a, b) => Boolean(a && b && a.base === b.base && a.keyHash === b.keyHash
+  && a.previous === b.previous && a.device === b.device && a.rotated === b.rotated && a.stopped === b.stopped);
 const dateOK = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 export const digest = async value => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(value))),
   b => b.toString(16).padStart(2, '0')).join('');
@@ -78,6 +83,7 @@ export function createAgreementController({
   let firstObservedDevice = '';
   let offlineDocument;
   const diagnosticInstance = crypto.randomUUID();
+  const admissionInstance = crypto.randomUUID(); // A copied persistent profile must not copy its running instance.
   let enrollmentWait = 0; // The server also rate-limits registration across all configured deployments.
 
   function changed(changes) {
@@ -108,7 +114,7 @@ export function createAgreementController({
     return view;
   }
   async function configuration() {
-    const config = await read([...AGREEMENT_CONFIG_KEYS, BOOTSTRAP_DEVICE, REPLACED_DEVICE]);
+    const config = await read([...AGREEMENT_CONFIG_KEYS, BOOTSTRAP_DEVICE, REPLACED_DEVICE, PENDING_ADMISSION, CONFIRMED_ADMISSION, APPROVED_SOURCE]);
     const rawBase = typeof config[BASE] === 'string' ? config[BASE] : '';
     const key = text(config[KEY]);
     const base = normalizeAgreementBase(text(rawBase) || defaultBase);
@@ -126,9 +132,17 @@ export function createAgreementController({
       && (!uuidOK(replacement) || replacement !== sharedDevice);
     // Before the first business ID, the private seed is the subject. After binding it
     // to that first ID, a real replacement uses its own scope; disappearance grants nothing.
-    const scopeDevice = unresolvedReplacement ? '' : profile ? (sharedDevice === firstDevice ? profile.id : sharedDevice)
-      : stored === undefined ? sharedDevice : '';
+    const saved = config[PENDING_ADMISSION];
+    const pending = mode === 'extension' && key && saved?.base === base && saved.previous === sharedDevice
+      && businessDeviceOK(saved.device) && typeof saved.rotated === 'boolean' && typeof saved.stopped === 'boolean'
+      && saved.keyHash === await digest(key) ? saved : null;
+    // If an already named subject really conflicted, the candidate has its own
+    // agreement before it can register. The published ID remains unchanged.
+    const replacementSubject = pending?.rotated && pending.previous && !pending.stopped && pending.device !== pending.previous;
+    const scopeDevice = replacementSubject ? pending.device : unresolvedReplacement ? '' :
+      profile ? (sharedDevice === firstDevice ? profile.id : sharedDevice) : stored === undefined ? sharedDevice : '';
     return { base, rawBase, key, mode, sharedDevice, profile, firstDevice, scopeDevice,
+      pending, confirmed: config[CONFIRMED_ADMISSION], approved: config[APPROVED_SOURCE],
       device: sharedDevice || scopeDevice, missingProfile: stored === undefined };
   }
   async function context() {
@@ -174,6 +188,86 @@ export function createAgreementController({
       throw Object.assign(new Error(code), { status: response.status, wait: Math.min(Math.max(0, wait) || 0, 300000) });
     }
     return readAgreementJSON(response, max);
+  }
+  async function admissionSourceMatches(cfg, data) {
+    return cfg.mode === 'extension' && Boolean(cfg.base) && /^[!-~]{1,1024}$/.test(cfg.key)
+      && !cfg.key.startsWith('sr_') && normalizeAgreementBase(data.base) === cfg.base
+      && data.keyHash === (cfg.keyHash ?? await digest(cfg.key));
+  }
+  function recordedDevice(cfg, keyHash) {
+    const value = cfg.confirmed;
+    return !cfg.pending && cfg.approved?.base === cfg.base && cfg.approved.rawBase === cfg.rawBase
+      && cfg.approved.key === cfg.key && value?.base === cfg.base && value.keyHash === keyHash
+      && businessDeviceOK(value.deviceId) && value.deviceId === cfg.sharedDevice
+      ? { deviceId: value.deviceId, clientInstance: admissionInstance } : null;
+  }
+  async function admitDevice(data) {
+    let cfg = data.readOnly === true ? await configuration() : await context();
+    if (!(await admissionSourceMatches(cfg, data))) return null;
+    const recorded = recordedDevice(cfg, data.keyHash);
+    if (data.readOnly === true || recorded && (!data.rejectedId || data.rejectedId !== recorded.deviceId)) return recorded;
+    if (!cfg.scope || offline() || cfg.pending?.stopped ||
+      (data.rejectedId && !recorded && !cfg.pending) || (cfg.sharedDevice && !businessDeviceOK(cfg.sharedDevice))) return null;
+    let stage = cfg.pending;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      // The live agreement path establishes the approved source and current
+      // subject. A browser message or persisted presentation cannot grant it.
+      if ((await refresh(cfg)).phase !== 'accepted' || offline()) return null;
+      await ensureCurrent(cfg);
+      if (!stage) {
+        stage = { base: cfg.base, keyHash: data.keyHash, previous: cfg.sharedDevice,
+          device: cfg.sharedDevice || crypto.randomUUID(), rotated: false, stopped: false };
+        await write({ [PENDING_ADMISSION]: stage });
+      }
+      const current = async () => {
+        await ensureCurrent(cfg);
+        if (!samePending((await configuration()).pending, stage)) throw new Error('configuration');
+      };
+      await current();
+      const reply = await request(cfg.base + '/api/user/device-admission', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId: stage.device, clientInstance: admissionInstance }),
+        signal: AbortSignal.timeout(8000), redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
+      });
+      if (reply.status !== 200 && reply.status !== 409) {
+        void reply.body?.cancel().catch(() => {});
+        return null;
+      }
+      const receipt = await readAgreementJSON(reply, 4096);
+      await current();
+      if (reply.status === 409) {
+        if (receipt?.code !== 'DEVICE_ID_CONFLICT') return null;
+        if (stage.rotated) {
+          await write({ [PENDING_ADMISSION]: { ...stage, stopped: true } });
+          return null;
+        }
+        const next = crypto.randomUUID();
+        if (next === stage.device) return null;
+        stage = { ...stage, device: next, rotated: true };
+        // Persist the consumed budget before any replacement request, including across a worker restart.
+        await write({ [PENDING_ADMISSION]: stage });
+        cfg = await context();
+        if (stage.previous) {
+          await refresh(cfg); // Publish only the new subject's reading state, not an ID.
+          return null;
+        }
+        continue;
+      }
+      if (!receipt || Object.keys(receipt).length !== 2 || receipt.admitted !== true || receipt.deviceId !== stage.device) return null;
+      const update = {
+        [LOCAL_DEVICE]: stage.device,
+        [CONFIRMED_ADMISSION]: { base: cfg.base, keyHash: data.keyHash, deviceId: stage.device },
+        [PENDING_ADMISSION]: null
+      };
+      if (stage.rotated && stage.previous) update[REPLACED_DEVICE] = stage.device;
+      if (!stage.previous && cfg.profile?.firstDevice === null) {
+        update[BOOTSTRAP_DEVICE] = { id: cfg.profile.id, firstDevice: stage.device };
+      }
+      await write(update);
+      const stored = await configuration();
+      return (await admissionSourceMatches(stored, data)) ? recordedDevice(stored, data.keyHash) : null;
+    }
+    return null;
   }
   const names = cfg => ({
     credentialsKey: 'agreement.device.' + cfg.scope,
@@ -410,6 +504,7 @@ export function createAgreementController({
   }
   async function dispatch(operation, data, reader) {
     if (operation === 'abandon') { readers.delete(reader); return null; }
+    if (operation === 'admit-device') return admitDevice(data);
     if (operation === 'install') {
       readers.clear();
       await write({ [AGREEMENT_INSTALL_KEY]: 'incomplete', [AGREEMENT_VIEW_KEY]: null });
@@ -504,7 +599,7 @@ export function createAgreementController({
     },
     run(operation, data = {}, reader = '') {
       const task = queue.then(() => dispatch(operation, data, reader)).catch(() =>
-        operation === 'authorize' ? { allowed: false }
+        operation === 'authorize' ? { allowed: false } : operation === 'admit-device' ? null
           : { phase: 'configuration', canSign: false, document: null, pendingVersion: null });
       queue = task;
       return task;

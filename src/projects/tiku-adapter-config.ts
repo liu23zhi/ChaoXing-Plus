@@ -17,7 +17,7 @@ import {
   TIKU_ADAPTER_QUOTA_FAILURE_MESSAGE,
   TIKU_ADAPTER_UPSTREAM_FAILURE_MESSAGE
 } from '../core/utils/tiku-adapter-error.js';
-import { DEVICE_ID_HEADER, isDeviceIdConflict, recoverDeviceIdAfterConflict, tikuAdapterDeviceHeaders } from '../runtime/device-identity.js';
+import { DEVICE_ID_HEADER, isDeviceIdConflict, recoverDeviceIdAfterConflict, tikuAdapterAdmittedDeviceHeaders } from '../runtime/device-identity.js';
 
 export const TIKU_ADAPTER_BASEURL_KEY = 'common.settings.tiku-adapter.baseurl';
 export const TIKU_ADAPTER_KEY_KEY = 'common.settings.tiku-adapter.key';
@@ -168,7 +168,7 @@ export async function testTikuAdapterConfig(
     const response = await fetch(createTikuAdapterSearchHealthUrl(baseurl), {
       method: 'GET',
       headers: {
-        ...tikuAdapterDeviceHeaders(),
+        ...await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { readOnly: true }),
         Authorization: createTikuAdapterAuthorizationHeader(key),
         ...(String(config.scriptIdentity ?? '').trim()
           ? { 'X-Script-Identity': String(config.scriptIdentity).trim() }
@@ -266,7 +266,6 @@ export async function requestTikuAdapterAnswerEvidence(
   const scriptIdentity = String(config.scriptIdentity ?? '').trim();
   const problem = getTikuAdapterConfigProblem({ baseurl, key });
   if (problem) throw new Error(problem);
-  if (!(await hasTikuAgreement(baseurl, key))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
 
   const body = normalizeTikuAdapterAnswerEvidencePayload(payload);
   const idempotencyKey = String(options.idempotencyKey ?? createStableEvidenceIdempotencyKey(body));
@@ -274,11 +273,15 @@ export async function requestTikuAdapterAnswerEvidence(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const mayDispatch = () => !controller.signal.aborted;
+    const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { mayDispatch });
+    if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
+    if (controller.signal.aborted) throw controller.signal.reason;
     const response = await fetch(createTikuAdapterEvidenceUrl(baseurl), {
       method: 'POST',
       headers: {
         // 141 §7 入口 3：上传答题证据。设备头放在最前，业务头覆盖它。
-        ...tikuAdapterDeviceHeaders(),
+        ...deviceHeaders,
         Authorization: createTikuAdapterAuthorizationHeader(key),
         ...(scriptIdentity ? { 'X-Script-Identity': scriptIdentity } : {}),
         'Content-Type': 'application/json',
@@ -855,16 +858,20 @@ async function requestTikuAdapterJSON<T>(
     if (!scriptIdentity && !existingTaskDelivery && !sameOperationRetry && isTikuAdapterBalanceBlocked(identity.baseurl, identity.key)) {
       throw createTikuAdapterRequestError({ code: 'INSUFFICIENT_BALANCE' });
     }
-    // Check at the point of each possible write, AFTER health, polling and retry waits.
-    if (usesBrowserAgreementGate() && (options.method === 'POST' || deviceConflictRetried) && !(await hasTikuAgreement(identity.baseurl, key))) {
-      throw new Error(AGREEMENT_REQUIRED_MESSAGE);
-    }
     const remainingMs = options.deadlineAt === undefined ? Infinity : options.deadlineAt - Date.now();
     if (remainingMs <= 0) throw new Error('tikuAdapter request timed out');
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), Math.min(options.timeoutMs, remainingMs));
     try {
-      const deviceHeaders = tikuAdapterDeviceHeaders();
+      const mayDispatch = () => !controller.signal.aborted;
+      const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders(identity, { mayDispatch });
+      // The device reservation is not an agreement grant. Check immediately
+      // before each possible write, after probes, receipt waits and retries.
+      if (usesBrowserAgreementGate() && (options.method === 'POST' || deviceConflictRetried)
+        && !(await hasTikuAgreement(identity.baseurl, key, mayDispatch))) {
+        throw new Error(AGREEMENT_REQUIRED_MESSAGE);
+      }
+      if (controller.signal.aborted) throw controller.signal.reason;
       const response = await fetch(url, {
         method: options.method,
         headers: {
@@ -906,7 +913,8 @@ async function requestTikuAdapterJSON<T>(
         //
         // 命中的端点确实挂了 DeviceLimit：/api/search/tasks（router.go:186/209）。
         if (!deviceConflictRetried && !scriptIdentity && isDeviceIdConflict(response.status, responseBody)
-          && await recoverDeviceIdAfterConflict(deviceHeaders[DEVICE_ID_HEADER])) {
+          && await recoverDeviceIdAfterConflict(deviceHeaders[DEVICE_ID_HEADER], identity,
+            () => options.deadlineAt === undefined || Date.now() < options.deadlineAt)) {
           deviceConflictRetried = true;
           // Use the next existing attempt when possible. Only an explicit, confirmed
           // conflict at the limit gets one final attempt, never a new transport budget.

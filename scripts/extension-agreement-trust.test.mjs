@@ -117,10 +117,15 @@ test('authority is rechecked after real health and task probes, immediately befo
       if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name];
     }
   });
-  let allowed = true;
+  let allowed = true, revokeAt = 'probe';
   const calls = [];
   Object.defineProperty(globalThis, 'chrome', { configurable: true, value: {
-    runtime: { id: 'owned-fixture-extension', sendMessage: async () => ({ allowed }) }
+    runtime: { id: 'owned-fixture-extension', async sendMessage(message) {
+      if (message.operation !== 'admit-device') return { allowed };
+      if (revokeAt === 'receipt' && calls.length === 2) allowed = false;
+      return { deviceId: '41111111-2222-4333-8444-555555555555',
+        clientInstance: '51111111-2222-4333-8444-555555555555' };
+    } }
   } });
   Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } });
@@ -132,7 +137,7 @@ test('authority is rechecked after real health and task probes, immediately befo
       success: true, status: 'succeeded', taskId: 'owned-probe', statusUrl: '/api/search/status?taskId=owned-probe'
     });
     if (endpoint === '/api/search/status') {
-      allowed = false; // The test service updates its authorization while a harmless probe finishes.
+      if (revokeAt === 'probe') allowed = false; // The harmless probe can downgrade the next write.
       return Response.json({ success: true, status: 'succeeded', taskId: 'owned-probe', result: { answer: {} } });
     }
     return Response.json({ success: true, status: 'succeeded', result: {} });
@@ -142,6 +147,14 @@ test('authority is rechecked after real health and task probes, immediately befo
     retryAttempts: 1, healthProbeDelayMs: 0
   }), /阅读并同意/);
   assert.deepEqual(calls, [['/api/search/health', 'GET'], ['/api/search/status', 'GET']]);
+  calls.length = 0;
+  allowed = true;
+  revokeAt = 'receipt';
+  await assert.rejects(requestTikuAdapterSearchTask({ baseurl: defaultBase, key }, { question: 'owned test' }, {
+    retryAttempts: 1, healthProbeDelayMs: 0
+  }), /阅读并同意/);
+  assert.deepEqual(calls, [['/api/search/health', 'GET'], ['/api/search/status', 'GET']],
+    'obtaining an identity asynchronously must not extend an older agreement result');
 });
 
 test('the approved provider can be explicitly diagnosed or cleared without a lookup or a leaked token in the response', async () => {
