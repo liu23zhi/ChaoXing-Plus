@@ -56,7 +56,7 @@ async function result(page) {
 test('only native EXE output exists and query parameters cannot generate anything', async () => {
   await inGenerator(async page => {
     const state = await page.evaluate(fields => ({
-      fields: [...document.querySelectorAll('input, select')].map(el => el.id),
+      fields: [...document.querySelectorAll('input:not([type=file]), select')].map(el => el.id),
       outputs: [...document.querySelectorAll('textarea[readonly]')].map(el => el.id),
       nativePath: document.getElementById('nativePath').value,
       noFormSubmission: document.querySelectorAll('form').length === 0
@@ -199,4 +199,137 @@ test('关闭 Windows 面板时页面渲染诊断不采样面板 DOM', async () =
     assert.equal(sample.panelCount, 0);
     assert.equal(sample.topPanel, null);
   } finally { await page.close(); }
+});
+
+const providerFixture = new URL('./fixtures/ordinary-native-preset-v1.json', import.meta.url);
+const readProvider = () => readFile(providerFixture, 'utf8');
+const presetStatus = page => page.$eval('#presetStatus', el => el.textContent);
+const selectPreset = async (page, path, status) => {
+  const input = await page.$('#presetFile');
+  assert.ok(input, 'the offline generator needs a user-selected preset file input');
+  await input.uploadFile(path);
+  await page.waitForFunction(status => document.getElementById('presetStatus').textContent.startsWith(status), {}, status);
+};
+
+test('provider preset: preview and note are read-only; explicit use exports only the native config', async () => {
+  const source = await readProvider();
+  const preset = JSON.parse(source);
+  const own = join(safeRoot, 'provider');
+  await mkdir(own, { recursive: true });
+  const file = join(own, 'ordinary-native-preset.json');
+  await writeFile(file, source, 'utf8');
+  await inGenerator(async page => {
+    const attempted = [];
+    page.on('request', req => { if (!req.url().startsWith('file:')) attempted.push(req.url()); });
+    await selectPreset(page, file, '已读取');
+    assert.equal(await page.$eval('#nativePath', el => el.value), '');
+    assert.equal(await page.$eval('#dataDir', el => el.value), '.data');
+    assert.equal((await result(page)).json, '', 'selecting a file is only a preview');
+    assert.deepEqual(JSON.parse(await page.$eval('#presetConfig', el => el.textContent)), preset.config);
+    assert.equal(await page.$eval('#presetNote', el => el.textContent), preset.note);
+    assert.equal(await page.$('#presetNote em'), null, 'provider note is text, not markup');
+    await page.evaluate(() => {
+      const tally = window.presetSideEffects = [];
+      window.open = () => { tally.push('open'); };
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => { tally.push('clipboard'); } } });
+      HTMLAnchorElement.prototype.click = () => { tally.push('download'); };
+    });
+    await set(page, { nativePath: exe });
+    assert.equal(JSON.parse((await result(page)).json).dataDir, '.data');
+    await page.click('#applyPreset');
+    const output = await result(page);
+    assert.equal(await page.$eval('#nativePath', el => el.value), exe, 'the provider never supplies or replaces the local executable');
+    assert.deepEqual(JSON.parse(output.json), preset.config);
+    assert.match(output.cli, /--no-panel --panel-collapsed --panel-top 0 --panel-right 10000 --panel-width 800 --panel-theme blue$/);
+    assert.doesNotMatch(output.cli + output.json, /普通原生预置|ordinary-native-options|说明是纯文本|<em>|"note"/u);
+    assert.deepEqual(await page.evaluate(() => window.presetSideEffects), []);
+    assert.deepEqual(attempted, []);
+    const cliFile = join(own, 'ordinary-cli.txt');
+    const jsonFile = join(own, 'chaoxing-plus.json');
+    await writeFile(cliFile, output.cli, 'utf8');
+    await writeFile(jsonFile, output.json, 'utf8');
+    if (process.platform === 'win32') {
+      assert.ok(process.env.CX_NATIVE_PARAMETER_PARSER_EXE, 'Windows acceptance requires the owned x86 parser');
+      const r = spawnSync(process.env.CX_NATIVE_PARAMETER_PARSER_EXE, [cliFile, jsonFile, '--ordinary-preset'],
+        { encoding: 'utf8', timeout: 15000, windowsHide: true });
+      assert.ifError(r.error);
+      assert.equal(r.status, 0, r.stderr + r.stdout);
+      assert.match(r.stdout, /WIN32_ORDINARY_PRESET_OK/);
+      console.log(r.stdout.trim());
+    }
+    await page.reload();
+    assert.equal(await page.$eval('#presetConfig', el => el.textContent), '');
+    assert.equal(await page.$eval('#applyPreset', el => el.disabled), true);
+    assert.equal(await page.$eval('#dataDir', el => el.value), '.data');
+  });
+});
+
+test('provider preset: invalid files clear only preview and cannot alter the form or native output', async () => {
+  const source = await readProvider();
+  const preset = JSON.parse(source);
+  const file = join(safeRoot, 'invalid-provider.json');
+  const good = join(safeRoot, 'valid-provider.json');
+  await writeFile(good, source, 'utf8');
+  await inGenerator(async page => {
+    await set(page, { nativePath: exe, dataDir: dir, panelWidth: '573' });
+    const original = await result(page);
+    await selectPreset(page, good, '已读取');
+    const invalids = [
+      source.replace('"note":', '"note":"duplicate","n\\u006fte":'),
+      source.replace('"config":', '"argv":[],"config":'),
+      source.replace('"ordinary-native-options/v1"', '"ordinary-native-options/v2"'),
+      source.replace('800', '800.0'),
+      source.replace('800', '8e2'),
+      source.replace('800', '801'),
+      source.replace('false', 'null'),
+      source.replace('false', '"false"'),
+      JSON.stringify({ schema: preset.schema, config: preset.config }),
+      JSON.stringify({ ...preset, note: '📎'.repeat(1025) }),
+      JSON.stringify({ ...preset, note: '\0' }),
+      JSON.stringify({ ...preset, note: '\uD800' }),
+      JSON.stringify({ ...preset, config: { ...preset.config, dataDir: '\\\\server\\pipe\\name' } }),
+      JSON.stringify({ ...preset, config: { ...preset.config, dataDir: '\\\\server\\share\\a\u2028b' } }),
+      JSON.stringify({ ...preset, config: { ...preset.config, dataDir: 'C:relative' } }),
+      JSON.stringify({ ...preset, config: { ...preset.config, settings: { ...preset.config.settings, surprise: true } } }),
+      source + '{}',
+      ' '.repeat(32 << 10) + source,
+      Buffer.from([0xff, 0xfe, 0xff]),
+    ];
+    for (const sample of invalids) {
+      await writeFile(file, sample);
+      await selectPreset(page, file, '未载入');
+      assert.equal(await page.$eval('#presetConfig', el => el.textContent), '');
+      assert.equal(await page.$eval('#presetNote', el => el.textContent), '');
+      assert.equal(await page.$eval('#applyPreset', el => el.disabled), true);
+      assert.deepEqual(await result(page), original, String(sample).slice(0, 90));
+    }
+    await selectPreset(page, good, '已读取');
+    assert.equal(await page.$eval('#applyPreset', el => el.disabled), false);
+  });
+});
+
+test('provider preset: an earlier file finishing late cannot replace the latest read-only preview', async () => {
+  const source = await readProvider();
+  const recent = { ...JSON.parse(source), note: '后选择的说明' };
+  const newest = join(safeRoot, 'provider-latest.json');
+  await writeFile(newest, JSON.stringify(recent), 'utf8');
+  await inGenerator(async page => {
+    assert.equal(await page.$eval('#applyPreset', el => el.disabled), true);
+    await page.evaluate(source => {
+      const input = document.getElementById('presetFile');
+      const file = { size: source.length, arrayBuffer: () => new Promise(resolve => {
+        window.releasePreviousPreset = () => resolve(new TextEncoder().encode(source).buffer);
+      }) };
+      Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      delete input.files;
+    }, source);
+    await selectPreset(page, newest, '已读取');
+    await page.evaluate(async () => {
+      window.releasePreviousPreset();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.equal(await page.$eval('#presetNote', el => el.textContent), recent.note);
+    assert.match(await presetStatus(page), /^已读取/u);
+  });
 });
