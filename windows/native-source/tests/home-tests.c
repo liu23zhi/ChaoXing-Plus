@@ -1382,6 +1382,58 @@ static void CALLBACK ordinary_update_tick(HWND timerWindow, UINT message, UINT_P
     SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EXIT, BN_CLICKED), 0);
 }
 
+static void ordinary_list_view_tests(HWND window) {
+    static const WCHAR longVersion[] = L"1.23456789012345678901234567890123456789012345678901234567890123";
+    HOME_STATE *state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    HWND list = GetDlgItem(window, HOME_SESSION_LIST);
+    int i, horizontal, top, selected; char log[112]; WCHAR row[512];
+    if (!state || !list) { check(FALSE, "ordinary session-list fixture has a real list"); return; }
+    /* Synthetic rows; polling, PID lookup and cleanup remain the existing test doubles. */
+    for (i = 0; i < HOME_MAX_SESSIONS - 1; ++i) {
+        state->sessions[i].session = (CX_BROWSER_SESSION *)(UINT_PTR)(i + 1);
+        home_copy(state->sessions[i].browser, 16, L"edge");
+        home_copy(state->sessions[i].version, 64, longVersion);
+    }
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    SendMessageW(list, LB_SETCURSEL, 5, 0);
+    SendMessageW(list, LB_SETTOPINDEX, 3, 0);
+    SendMessageW(list, WM_HSCROLL, SB_RIGHT, 0);
+    horizontal = GetScrollPos(list, SB_HORZ);
+    top = (int)SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    wsprintfA(log, "LIST before idle refresh: x=%d top=%d selected=%d\n", horizontal, top, selected); output(log);
+    check(horizontal > 0 && top == 3 && selected == 5, "list fixture actually reached both nonzero offsets and selected row 5");
+    for (i = 1; i <= 2; ++i) {
+        int x, first, selection;
+        SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+        x = GetScrollPos(list, SB_HORZ);
+        first = (int)SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+        selection = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+        wsprintfA(log, "LIST after idle refresh %d: x=%d top=%d selected=%d\n", i, x, first, selection); output(log);
+        check(x == horizontal && first == top && selection == selected,
+            "unchanged ordinary refresh preserves horizontal position, top row and selection");
+    }
+    /* With identical labels and count, the represented slot ID still has to change. */
+    state->sessions[7] = state->sessions[1];
+    state->sessions[1].session = NULL;
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 7 &&
+        SendMessageW(list, LB_GETITEMDATA, 1, 0) == 2 && SendMessageW(list, LB_GETITEMDATA, 6, 0) == 7 &&
+        SendMessageW(list, LB_GETITEMDATA, selected, 0) == 5,
+        "changed slot IDs rebuild equal-looking rows and restore selection by slot");
+    home_copy(state->sessions[5].version, 64, L"9.7.5");
+    row[0] = 0;
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (SendMessageW(list, LB_GETTEXT, selected, (LPARAM)row) >= 5)
+        check(!lstrcmpW(row + lstrlenW(row) - 5, L"9.7.5"), "changed version redraws the existing selected row");
+    else check(FALSE, "changed version redraws the existing selected row");
+    ZeroMemory(state->sessions, sizeof(state->sessions));
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 0, "clearing synthetic rows restores a genuinely empty ordinary list");
+}
+
 static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
     static const int ids[] = { HOME_SESSION_LIST, HOME_STATUS, HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
         HOME_SETTINGS, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_NATIVE_DIAGNOSTICS };
@@ -1402,6 +1454,7 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     ordinary_geometry("home-client", 0, client);
     check(client.right == width && client.bottom == height, "home actual client is 320x300 logical pixels");
     ordinary_check_controls("home-control", window, ids, ARRAYSIZE(ids));
+    ordinary_list_view_tests(window);
     check(!GetDlgItem(window, HOME_SCRIPT_URL) && !GetDlgItem(window, HOME_SCRIPT_CHECK)
         && !IsWindowEnabled(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS)),
         "ordinary menu retains its exam entry without exposing script input or enabling no-disk diagnostics");
