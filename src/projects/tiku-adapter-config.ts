@@ -54,6 +54,7 @@ export type TikuAdapterAIFallbackResult = {
   result?: {
     question?: string;
     answer?: string;
+    answers?: string[];
   };
   error?: {
     code?: TikuAdapterAIFallbackErrorCode;
@@ -574,7 +575,7 @@ export async function requestTikuAdapterAIFallback(config: TikuAdapterConfig, pa
             {
               question,
               answer,
-              extra_data: { ai: true }
+              extra_data: { ai: true, ...(response.result?.answers ? { answerParts: [...response.result.answers] } : {}) }
             }
           ]
         : [],
@@ -594,22 +595,46 @@ export function claimTikuAdapterBalanceNotice(config: TikuAdapterConfig) {
   return claimBalanceNotice(identity.baseurl, identity.key);
 }
 
-function sanitizeAIFallbackResponse(response: TikuAdapterAIFallbackResult): TikuAdapterAIFallbackResult {
-  const error = response?.error;
-  if (!error && response?.success) {
-    return {
-      success: true,
-      ...(response.status ? { status: response.status } : {}),
-      ...(response.taskId ? { taskId: response.taskId } : {}),
-      ...(response.statusUrl ? { statusUrl: response.statusUrl } : {}),
-      ...(response.result ? { result: { question: response.result.question, answer: response.result.answer } } : {}),
-      ...(Array.isArray(response.warnings) ? { warnings: response.warnings.map(String) } : {})
-    };
+function sanitizeAIFallbackResponse(value: unknown): TikuAdapterAIFallbackResult {
+  const response = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as TikuAdapterAIFallbackResult : undefined;
+  const meta = {
+    ...(typeof response?.status === 'string' ? { status: response.status } : {}),
+    ...(typeof response?.taskId === 'string' ? { taskId: response.taskId } : {}),
+    ...(typeof response?.statusUrl === 'string' ? { statusUrl: response.statusUrl } : {}),
+    ...(Array.isArray(response?.warnings) ? { warnings: response.warnings.map(String) } : {})
+  };
+  let failure = response?.error?.code;
+  if (!response?.error && response?.success === true) {
+    const source: unknown = response.result;
+    if (source == null) failure = 'NO_ANSWER';
+    else if (typeof source !== 'object' || Array.isArray(source)) failure = 'UPSTREAM_ERROR';
+    else {
+      const fields = source as Record<string, unknown>;
+      const question = typeof fields.question === 'string' ? fields.question : undefined;
+      if (Object.prototype.hasOwnProperty.call(fields, 'answers')) {
+        const parts = fields.answers;
+        if (!Array.isArray(parts) || parts.some(part => typeof part !== 'string' || part.trim() === '')) {
+          failure = 'UPSTREAM_ERROR';
+        } else if (parts.length === 0) {
+          failure = 'NO_ANSWER'; // Explicit empty vector never falls back to a legacy string.
+        } else {
+          const answer = parts.join('#');
+          if (Object.prototype.hasOwnProperty.call(fields, 'answer') && fields.answer !== answer) failure = 'UPSTREAM_ERROR';
+          else return { success: true, ...meta, result: { question, answer, answers: [...parts] } };
+        }
+      } else {
+        const legacy = fields.answer;
+        if (typeof legacy === 'string' && legacy.trim() !== '' || typeof legacy === 'number' && Number.isFinite(legacy)) {
+          return { success: true, ...meta, result: { question, answer: String(legacy) } };
+        }
+        failure = legacy == null || typeof legacy === 'string' ? 'NO_ANSWER' : 'UPSTREAM_ERROR';
+      }
+    }
   }
 
-  const code = error?.code === 'INSUFFICIENT_BALANCE' || error?.code === 'ACCESS_TOKEN_QUOTA_EXCEEDED' || error?.code === 'AI_UNAVAILABLE' || error?.code === 'NO_ANSWER' || error?.code === 'INVALID_INPUT' || error?.code === 'UNSAFE_TO_ANSWER'
-    ? error.code
-    : 'UPSTREAM_ERROR';
+  const code = failure === 'INSUFFICIENT_BALANCE' || failure === 'ACCESS_TOKEN_QUOTA_EXCEEDED' || failure === 'AI_UNAVAILABLE' || failure === 'NO_ANSWER' || failure === 'INVALID_INPUT' || failure === 'UNSAFE_TO_ANSWER'
+    ? failure : 'UPSTREAM_ERROR';
   const message = code === 'INSUFFICIENT_BALANCE'
     ? TIKU_ADAPTER_BALANCE_FAILURE_MESSAGE
     : code === 'ACCESS_TOKEN_QUOTA_EXCEEDED'
@@ -626,10 +651,7 @@ function sanitizeAIFallbackResponse(response: TikuAdapterAIFallbackResult): Tiku
 
   return {
     success: false,
-    ...(response.status ? { status: response.status } : {}),
-    ...(response.taskId ? { taskId: response.taskId } : {}),
-    ...(response.statusUrl ? { statusUrl: response.statusUrl } : {}),
-    ...(Array.isArray(response.warnings) ? { warnings: response.warnings.map(String) } : {}),
+    ...meta,
     error: { code, message }
   };
 }
@@ -811,7 +833,8 @@ function isAIFallbackPendingResponse(response: TikuAdapterAIFallbackResult | und
     return false;
   }
   const status = String(response.status ?? '').trim().toLowerCase();
-  return Boolean(response.taskId || response.statusUrl) && ['pending', 'running', 'processing', 'queued', 'created'].includes(status);
+  return response.error?.code !== 'NO_ANSWER' && Boolean(response.taskId || response.statusUrl)
+    && ['pending', 'running', 'processing', 'queued', 'created'].includes(status);
 }
 
 function shouldPollAIFallbackTask(response: TikuAdapterAIFallbackResult | undefined) {
@@ -997,6 +1020,8 @@ export function resolveTikuAdapterQuestionType(type: string | undefined): number
       return 2;
     case 'reader':
       return 4;
+    case '15': // Only an explicit reading-comprehension type; legacy reader keeps its code.
+      return 15;
     case 'unknown':
     default:
       return -1;

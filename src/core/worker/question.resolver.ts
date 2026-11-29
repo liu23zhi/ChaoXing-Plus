@@ -116,6 +116,17 @@ function guardedRatings(answers: string[], options: string[]): Rating[] {
   return options.map(option => answerSimilar(groups.get(contrastKey(option)) ?? [], [option])[0]);
 }
 
+// The v1 provider already sends exact answer values. Its legacy display
+// string cannot express whether a '#' belongs to one value or separates slots.
+function canonicalAnswerParts(row: { extra_data?: unknown }): string[] | undefined {
+  const meta = row.extra_data;
+  if (!meta || typeof meta !== 'object') return undefined;
+  const { ai, answerParts } = meta as { ai?: unknown; answerParts?: unknown };
+  if (ai !== true || !Object.prototype.hasOwnProperty.call(meta, 'answerParts')) return undefined;
+  return Array.isArray(answerParts) && answerParts.every(part => typeof part === 'string' && part.trim() !== '')
+    ? answerParts : []; // Invalid authoritative data never falls back to display text.
+}
+
 const defaultSlotSeparators = ['===', '#', '---', '###', '|', ';', '；'];
 
 function readOrderedSlots(raw: string, separators = defaultSlotSeparators): string[] | undefined {
@@ -147,8 +158,10 @@ export function createDefaultQuestionResolver<E>(
 
   return {
     async single(infos, options, handler) {
-      const rawAnswers = infos.flatMap(info => info.results.map(row => row.answer));
-      const allAnswer = rawAnswers.flatMap(answer => splitAnswer(answer, ctx.answerSeparators));
+      const rows = infos.flatMap(info => info.results);
+      const rawAnswers = rows.filter(row => canonicalAnswerParts(row) === undefined).map(row => row.answer);
+      const looseAnswers = rawAnswers.flatMap(answer => splitAnswer(answer, ctx.answerSeparators));
+      const allAnswer = [...rows.flatMap(row => canonicalAnswerParts(row) ?? []), ...looseAnswers];
       const optionStrings = options.map(o => removeRedundant(o.innerText));
       let ratings: Rating[] = [];
       const unmatched = (reason: UnresolvedReason = 'NO_MATCH') => ({
@@ -179,7 +192,7 @@ export function createDefaultQuestionResolver<E>(
         return { finish: true, option };
       }
       if (ctx.answerMatchMode === 'similar') {
-        ratings = guardedRatings(allAnswer, optionStrings);
+        ratings = guardedRatings(looseAnswers, optionStrings);
         const ranked = ratings.map((rating, index) => ({ rating, index }))
           .sort((a, b) => b.rating.rating - a.rating.rating || a.index - b.index);
         const [best, second] = ranked;
@@ -211,7 +224,7 @@ export function createDefaultQuestionResolver<E>(
       let hasResolvedPlainLabelAnswer = false;
       const hasExplicitLabels = options.some((option) => Boolean(readOptionDisplayLabel(option)));
       const hasUnlabelledExactTextAnswer = !hasExplicitLabels && results.some((result) =>
-        options.some((option) => answerExactMatch(
+        canonicalAnswerParts(result) === undefined && options.some((option) => answerExactMatch(
           [nowrap(result.answer, '').trim()],
           [removeRedundant(option.innerText)]
         ).length === 1)
@@ -220,6 +233,7 @@ export function createDefaultQuestionResolver<E>(
       if (!hasUnlabelledExactTextAnswer) infos.forEach((info) => {
         const sourceCandidates = new Map<string, HTMLElement[]>();
         for (const result of info.results) {
+          if (canonicalAnswerParts(result) !== undefined) continue;
           const plainAnswer = resolvePlainAnswer(nowrap(result.answer, '').trim());
           if (!plainAnswer) continue;
 
@@ -271,7 +285,8 @@ export function createDefaultQuestionResolver<E>(
 
       for (let i = 0; i < results.length; i++) {
         const result = results[i];
-        const answers = readOrderedSlots(result.answer, ctx.answerSeparators);
+        const canonical = canonicalAnswerParts(result);
+        const answers = canonical ?? readOrderedSlots(result.answer, ctx.answerSeparators);
         if (!answers || answers.some(answer => !answer.trim())) {
           invalidGroup = true;
           continue;
@@ -287,7 +302,7 @@ export function createDefaultQuestionResolver<E>(
             const best = ranked[0];
             const second = ranked[1];
             const uniqueExact = best?.rating === 1 && second?.rating !== 1;
-            if (!best || (!uniqueExact && (best.rating < 0.7 || (second && best.rating - second.rating < 0.1)))) {
+            if (!best || (!uniqueExact && (canonical !== undefined || best.rating < 0.7 || (second && best.rating - second.rating < 0.1)))) {
               if (best?.rating >= 0.7) ambiguous = true;
               complete = false;
               break;
@@ -369,7 +384,7 @@ export function createDefaultQuestionResolver<E>(
         return correct.has(key) ? true : incorrect.has(key) ? false : undefined;
       };
       const answers = new Map<boolean, string>();
-      for (const text of infos.flatMap(info => info.results.map(row => row.answer))) {
+      for (const text of infos.flatMap(info => info.results.flatMap(row => canonicalAnswerParts(row) ?? [row.answer]))) {
         const side = polarity(text);
         if (side !== undefined && !answers.has(side)) answers.set(side, text);
       }
@@ -389,8 +404,10 @@ export function createDefaultQuestionResolver<E>(
       for (const source of infos) {
         const answers = source.results.map(row => row.answer);
         if (!answers.some(answer => answer.trim())) continue;
-        const slots = answers.length === 1 ? readOrderedSlots(answers[0], ctx.answerSeparators) : answers;
-        if (!slots || slots.length !== options.length || slots.some(slot => !slot.trim())) {
+        const slots = answers.length === 1
+          ? canonicalAnswerParts(source.results[0]) ?? readOrderedSlots(answers[0], ctx.answerSeparators)
+          : answers;
+        if (!slots || slots.length === 0 || slots.length !== options.length || slots.some(slot => !slot.trim())) {
           invalidGroup = true;
           continue;
         }

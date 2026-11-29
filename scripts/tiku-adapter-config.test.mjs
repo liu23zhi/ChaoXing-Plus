@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
@@ -13,12 +14,13 @@ const helperModulePath = resolve(outDir, 'projects', 'tiku-adapter-config.js');
 const helperSourcePath = resolveTestPath('src', 'projects', 'tiku-adapter-config.ts');
 const tscCliPath = resolveTestPath('scripts', 'test-helpers', 'tsc-compat.mjs');
 
-async function compileHelperModule() {
+async function compileHelperModule(extraSources = []) {
   await mkdir(outDir, { recursive: true });
   await writeFile(resolve(outDir, 'package.json'), '{"type":"commonjs"}\n');
   await execFileAsync(process.execPath, [
     tscCliPath,
     helperSourcePath,
+    ...extraSources,
     '--outDir',
     outDir,
     '--module',
@@ -31,8 +33,8 @@ async function compileHelperModule() {
   ]);
 }
 
-async function loadHelperModule() {
-  await compileHelperModule();
+async function loadHelperModule(extraSources = []) {
+  await compileHelperModule(extraSources);
   const require = createRequire(import.meta.url);
   delete require.cache[helperModulePath];
   return require(helperModulePath);
@@ -811,4 +813,142 @@ test('cx logs adapter warnings only through the admin debug log path', async () 
     appendBlock,
     /logTikuAdapterWarnings|withTikuAdapterAdminWarnings|collectTikuAdapterWarnings/
   );
+});
+
+const t26SHA = '96725cbf2184d50931d0bd470f1d6af70b056b2bc47cb74378b05665cb963860';
+const t26RequestTypes = new Map([[0, 'single'], [1, 'multiple'], [2, 'completion'], [3, 'judgement'], [4, 'reader'], [15, '15']]);
+const t26Hash = value => createHash('sha256').update(value).digest('hex');
+const t26Base = 'https://owned-t26.fixture.invalid';
+const t26Key = 'owned-synthetic-access';
+
+async function ownedT26Transport(t, mod, request, replies, { poll = false, authorized = true } = {}) {
+  const calls = [];
+  const scopes = [];
+  for (const [key, value] of Object.entries({
+    __CXPLUS_BROWSER_AGREEMENT_GATE__: true,
+    window: new EventTarget(),
+    navigator: { onLine: true },
+    chrome: { runtime: { id: 'owned-synthetic-fixture', sendMessage: async msg => {
+      const matches = msg.kind === 'chaoxing-plus:agreement' && ['authorize', 'admit-device'].includes(msg.operation)
+        && msg.base === t26Base && msg.keyHash === t26Hash(t26Key);
+      scopes.push(matches);
+      if (msg.operation === 'admit-device') {
+        return matches && authorized ? { deviceId: 'owned-test-device', clientInstance: '841ed01d-bc46-4c4f-8a83-eed5daa64b63' } : undefined;
+      }
+      return { allowed: matches && authorized };
+    } } },
+    fetch: async (url, init) => {
+      const endpoint = new URL(String(url));
+      const headers = new Headers(init.headers);
+      const index = calls.length;
+      calls.push({ path: endpoint.pathname, method: init.method, data: init.body ? JSON.parse(init.body) : null });
+      assert.equal(endpoint.origin, t26Base);
+      assert.equal(headers.get('Authorization'), 'Bearer ' + t26Key);
+      assert.equal(headers.has('X-Script-Identity'), false);
+      assert.deepEqual([init.method, endpoint.pathname], index === 0
+        ? ['POST', poll ? '/api/ai-fallback/tasks' : '/api/ai-fallback']
+        : ['GET', '/api/ai-fallback/status']);
+      assert.ok(index < replies.length, 'unexpected extra request');
+      return new Response(replies[index], { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+  })) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => descriptor ? Object.defineProperty(globalThis, key, descriptor) : delete globalThis[key]);
+  }
+  const run = mod.requestTikuAdapterAIFallback({ baseurl: t26Base, key: t26Key }, {
+    title: request.question,
+    type: t26RequestTypes.get(request.type),
+    options: request.options.join('\n'),
+    ...(request.deepThinking ? { deepThinking: true } : {}),
+    ...(request.questionEvidence ? { questionEvidence: request.questionEvidence } : {})
+  }, { preferAsyncTask: poll, requestTimeoutMs: 1200, statusTimeoutMs: 2000, pollIntervalMs: 5, retryAttempts: 1 });
+  if (!authorized) {
+    await assert.rejects(run);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(scopes, [true]);
+    return;
+  }
+  const [info] = await run;
+  assert.ok(scopes.length && scopes.every(Boolean));
+  assert.equal(calls.length, replies.length, 'one POST and at most the supplied status responses');
+  return { info, calls };
+}
+
+test('T26 replay: consumes real serialized provider envelopes for the same 22 owned exercises', async t => {
+  const mod = await loadHelperModule([resolveTestPath('src', 'core', 'worker', 'question.resolver.ts')]);
+  const { createDefaultQuestionResolver } = createRequire(import.meta.url)(resolve(outDir, 'core/worker/question.resolver.js'));
+  const bytes = await readFile(new URL('./fixtures/t26-owned-answer-v1.json', import.meta.url));
+  assert.equal(t26Hash(bytes), t26SHA);
+  const corpus = JSON.parse(bytes);
+  const wirePath = process.env.T26_OWNED_WIRE_PATH || new URL('./fixtures/t26-owned-answer-wire-v1.json', import.meta.url);
+  const captured = JSON.parse(await readFile(wirePath, 'utf8'));
+  assert.equal(captured.version, corpus.version);
+  assert.equal(captured.corpusSHA256, t26SHA);
+  assert.deepEqual(captured.cases.map(x => x.id), corpus.cases.map(x => x.id));
+  for (const [i, { id, request, expect }] of corpus.cases.entries()) await t.test(id, async t => {
+    const { bodyUtf8, bodySHA256 } = captured.cases[i];
+    assert.equal(t26Hash(bodyUtf8), bodySHA256, 'exact Go response bytes, not a recreated envelope');
+    const { info, calls } = await ownedT26Transport(t, mod, request, [bodyUtf8]);
+    const { courseName, extra, ...publicRequest } = request;
+    assert.deepEqual(calls[0].data, publicRequest);
+    if (expect.errorCode) {
+      assert.deepEqual(info.results, []);
+      assert.equal(info.response.success, false);
+      assert.equal(info.response.error.code, expect.errorCode);
+      assert.equal(Object.hasOwn(info.response, 'result'), false);
+    } else {
+      assert.equal(info.response.success, true);
+      assert.deepEqual(info.response.result.answers, expect.answers);
+      assert.deepEqual(info.results, [{
+        question: request.question, answer: expect.legacyAnswer, extra_data: { ai: true, answerParts: expect.answers }
+      }]);
+      if (request.type === 2) {
+        const slots = expect.answers.map(() => ({ innerText: '', textContent: '' }));
+        const recorded = [];
+        const resolved = await createDefaultQuestionResolver({
+          type: 'completion', answerMatchMode: 'exact', answerSeparators: ['#']
+        }).completion([info], slots, (_type, value, slot) => recorded.push([slots.indexOf(slot), value]));
+        assert.equal(resolved.finish, true, 'use the actual ordered consumer result, not a re-split display string');
+        assert.deepEqual(recorded, expect.answers.map((value, index) => [index, value]));
+      }
+    }
+  });
+  await t.test('captured NO_ANSWER is terminal during one status retrieval', async t => {
+    const i = corpus.cases.findIndex(row => row.id === 'explicit-empty');
+    const { bodyUtf8, bodySHA256 } = captured.cases[i];
+    assert.equal(t26Hash(bodyUtf8), bodySHA256);
+    const pending = JSON.stringify({ success: true, status: 'pending', taskId: 'owned-fixture-task' });
+    const { info, calls } = await ownedT26Transport(t, mod, corpus.cases[i].request, [pending, bodyUtf8], { poll: true });
+    assert.equal(info.response.success, false);
+    assert.equal(info.response.error.code, 'NO_ANSWER');
+    assert.deepEqual(info.results, []);
+    assert.equal(calls.length, 2);
+  });
+  await t.test('denied agreement does not invoke transport', t => ownedT26Transport(t, mod, corpus.cases[0].request, [], { authorized: false }));
+});
+
+test('T26 envelope: invalid HTTP JSON is not a successful or usable result', async t => {
+  const mod = await loadHelperModule();
+  const req = { question: '自有模拟字段', type: 2, options: [] };
+  for (const { name, wire, code, answer } of [
+    { name: 'HTTP JSON null', wire: null, code: 'UPSTREAM_ERROR' },
+    { name: 'HTTP JSON array', wire: [], code: 'UPSTREAM_ERROR' },
+    { name: 'empty legacy result', wire: { success: true, result: {} }, code: 'NO_ANSWER' },
+    { name: 'empty authoritative vector', wire: { success: true, result: { answer: 'junk', answers: [] } }, code: 'NO_ANSWER' },
+    { name: 'null in vector', wire: { success: true, result: { answer: 'junk', answers: ['甲', null] } }, code: 'UPSTREAM_ERROR' },
+    { name: 'legacy numeric zero', wire: { success: true, result: { answer: 0 } }, answer: '0' },
+    { name: 'conflicting result fields', wire: { success: true, result: { answer: '乙', answers: ['甲'] } }, code: 'UPSTREAM_ERROR' }
+  ]) await t.test(name, async t => {
+    const { info } = await ownedT26Transport(t, mod, req, [JSON.stringify(wire)]);
+    if (code) {
+      assert.equal(info.response.success, false);
+      assert.equal(info.response.error.code, code);
+      assert.equal(Object.hasOwn(info.response, 'result'), false);
+      assert.deepEqual(info.results, []);
+    } else {
+      assert.equal(info.response.success, true);
+      assert.deepEqual(info.results.map(row => row.answer), [answer]);
+    }
+  });
 });
