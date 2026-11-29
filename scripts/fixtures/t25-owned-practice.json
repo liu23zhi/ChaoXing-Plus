@@ -1,0 +1,23 @@
+{
+  "scope": "Authored local mock controls; no live course, exam, client activation, browser page, network, or submission",
+  "cases": [
+    {"id":"single-full-text","type":"single","mode":"exact","options":[["C","雾蓝块"],["A","青纸盒"]],"sources":[["青纸盒"]],"indices":[1],"reason":null},
+    {"id":"single-reordered-label","type":"single","mode":"exact","options":[["G","纸鹤"],["A","积木"]],"sources":[["A"]],"indices":[1],"reason":null},
+    {"id":"single-signed-near-match","type":"single","mode":"similar","options":["温标偏移量为+120个单位","与练习无关"],"sources":[["温标偏移量为-120个单位"]],"indices":[],"reason":"NO_MATCH"},
+    {"id":"single-negated-near-match","type":"single","mode":"similar","options":["样本经过第二次核对","与练习无关"],"sources":[["样本未经过第二次核对"]],"indices":[],"reason":"NO_MATCH"},
+    {"id":"single-duplicate-text","type":"single","mode":"exact","options":[["A","同色样块"],["B","同色样块"]],"sources":[["同色样块"]],"indices":[],"reason":"AMBIGUOUS_MATCH"},
+    {"id":"single-conflicting-labels","type":"single","mode":"exact","options":[["C","蓝纸"],["A","红纸"]],"sources":[["A"],["C"]],"indices":[],"reason":"AMBIGUOUS_MATCH"},
+    {"id":"single-missing-label","type":"single","mode":"exact","options":["甲盒","乙盒"],"sources":[["B"]],"indices":[],"reason":"NO_MATCH"},
+    {"id":"multiple-complete","type":"multiple","mode":"exact","options":[["D","网格"],["A","铜环"],["C","石珠"]],"sources":[["铜环#石珠"]],"indices":[1,2],"reason":null},
+    {"id":"multiple-no-partial-repeat","type":"multiple","mode":"similar","options":["云青编码","砂红编码"],"sources":[["云青编码#云青编码"]],"indices":[],"reason":"INVALID_ANSWER_GROUP"},
+    {"id":"multiple-conflicting-text","type":"multiple","mode":"exact","options":["红页","蓝页","绿页"],"sources":[["红页#绿页"],["蓝页#绿页"]],"indices":[],"reason":"AMBIGUOUS_MATCH"},
+    {"id":"multiple-unmatched","type":"multiple","mode":"exact","options":["实心线","空心线"],"sources":[["实心线#不存在"]],"indices":[],"reason":"NO_MATCH"},
+    {"id":"judgement-synonym","type":"judgement","mode":"exact","options":["T","F"],"sources":[["×"]],"indices":[1],"reason":null},
+    {"id":"judgement-conflicting","type":"judgement","mode":"exact","options":["正确","错误"],"sources":[["是"],["否"]],"indices":[],"reason":"AMBIGUOUS_MATCH"},
+    {"id":"judgement-duplicate-option","type":"judgement","mode":"exact","options":["正确","✓","错误"],"sources":[["是"]],"indices":[],"reason":"AMBIGUOUS_MATCH"},
+    {"id":"fill-repetition","type":"completion","mode":"exact","options":["",""],"sources":[["[\"纸\",\"纸\"]"]],"indices":[0,1],"values":["纸","纸"],"reason":null},
+    {"id":"fill-blank-not-shifted","type":"completion","mode":"exact","options":["",""],"sources":[["[\"清\",\"\",\"纸\"]"]],"indices":[],"reason":"INVALID_ANSWER_GROUP"},
+    {"id":"fill-null-not-text","type":"completion","mode":"exact","options":["",""],"sources":[["[null,\"纸\"]"]],"indices":[],"reason":"INVALID_ANSWER_GROUP"},
+    {"id":"fill-code-text","type":"completion","mode":"exact","options":[""],"sources":[["if (x < 3) { return \"x\"; }"]],"indices":[0],"values":["if (x < 3) { return \"x\"; }"],"reason":null}
+  ]
+}

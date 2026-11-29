@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
@@ -28,7 +28,11 @@ async function findCompiledFile(root, fileName) {
   return undefined;
 }
 
-async function compileResolverHelper() {
+let resolverBuild;
+function compileResolverHelper() {
+  return resolverBuild ??= emitResolverHelper();
+}
+async function emitResolverHelper() {
   await mkdir(outDir, { recursive: true });
   await writeFile(resolve(outDir, 'package.json'), '{"type":"commonjs"}\n');
   await execFileAsync(process.execPath, [
@@ -471,4 +475,81 @@ test('multiple choice abstains when the leading set lacks a strict majority', as
 
   assert.equal(result.finish, false);
   assert.deepEqual(selected, []);
+});
+
+test('T25 authored practice: resolver result fields and zero application on unresolved input', async t => {
+  const mod = await loadResolverModule();
+  const { cases } = JSON.parse(await readFile(new URL('./fixtures/t25-owned-practice.json', import.meta.url), 'utf8'));
+  for (const fixture of cases) await t.test(fixture.id, async () => {
+    // Only plain local mock controls and a recording callback. No page, I/O or submit.
+    const options = fixture.options.map(o => Array.isArray(o) ? createLabeledOption(...o) : createOption(o));
+    const resolver = mod.createDefaultQuestionResolver({
+      type: fixture.type, answerSeparators: ['#'], answerMatchMode: fixture.mode
+    })[fixture.type];
+    const selected = [];
+    const result = await resolver(fixture.sources.map((group, i) => ({
+      name: 'authored-source-' + i,
+      results: group.map(answer => ({ answer }))
+    })), options, (_type, value, option) => selected.push({ index: options.indexOf(option), value }));
+    assert.deepEqual({ indices: selected.map(s => s.index), finish: result.finish, reason: result.reason ?? null },
+      { indices: fixture.indices, finish: fixture.indices.length > 0, reason: fixture.reason });
+    if (fixture.values) assert.deepEqual(selected.map(s => s.value), fixture.values);
+  });
+});
+
+test('T25/T26 review: no callback for conflicts or incomplete authoritative data', async t => {
+  const mod = await loadResolverModule();
+  const choice = [createLabeledOption('A', '雾蓝块'), createLabeledOption('B', '青纸盒')];
+  const labelledMultiple = [
+    createLabeledOption('A', '薄木片'), createLabeledOption('B', '青纸盒'), createLabeledOption('C', '方石块')
+  ];
+  const legacy = answer => ({ answer, extra_data: {} });
+  const vector = (...answerParts) => ({ answer: answerParts.join('#'), extra_data: { ai: true, answerParts } });
+  for (const fixture of [
+    { id: 'text-vs-label', type: 'single', options: choice, rows: [legacy('雾蓝块'), legacy('B')], reason: 'AMBIGUOUS_MATCH' },
+    { id: 'single-incomplete-vector', type: 'single', options: choice, rows: [vector('雾蓝块', '不匹配')], reason: 'INVALID_ANSWER_GROUP' },
+    { id: 'judge-incomplete-vector', type: 'judgement', options: ['正确', '错误'].map(createOption),
+      rows: [vector('正确', '不匹配')], reason: 'INVALID_ANSWER_GROUP' },
+    { id: 'legacy-null-not-text', type: 'single', options: ['null', '青纸盒'].map(createOption),
+      rows: [legacy('[null]')], reason: 'INVALID_ANSWER_GROUP' },
+    { id: 'label-set-vs-text-set', type: 'multiple', options: labelledMultiple,
+      rows: [legacy('AC'), vector('青纸盒', '方石块')], reason: 'AMBIGUOUS_MATCH' },
+  ]) await t.test(fixture.id, async () => {
+    for (const mode of ['exact', 'similar']) {
+      const resolver = mod.createDefaultQuestionResolver({ answerMatchMode: mode, answerSeparators: ['#'] })[fixture.type];
+      const selected = [];
+      const resolved = await resolver(fixture.rows.map(row => ({ results: [row] })), fixture.options,
+        (...args) => selected.push(args));
+      assert.deepEqual({ finish: resolved.finish, reason: resolved.reason, calls: selected.length },
+        { finish: false, reason: fixture.reason, calls: 0 }, mode);
+    }
+  });
+});
+
+test('compiled judgement resolver recognizes both sides of each documented polarity pair', async () => {
+  const mod = await loadResolverModule();
+  const recognized = [
+    ['T', 'F'], ['t', 'f'], ['Y', 'N'], ['y', 'n'], ['√', '×'], ['✓', '✗'],
+    ['1', '0'], ['True', 'False'], ['Yes', 'No'], ['true', 'false'], ['yes', 'no'],
+    ['对', '不对'], ['正确', '不正确'], ['T.', '(F)'], ['是', '否'], ['是的', '不是的'],
+    ['正确的', '错误'], ['✓', 'X'], ['√', 'x']
+  ];
+  const exercise = async (answer, optionValues, expectedIndex) => {
+    const options = optionValues.map(createOption);
+    const selected = [];
+    const result = await mod.createDefaultQuestionResolver({ answerMatchMode: 'exact' }).judgement(
+      [{ results: [{ answer }] }], options,
+      (_type, _value, option) => selected.push(options.indexOf(option))
+    );
+    const sample = answer + ' / ' + optionValues.join(', ');
+    assert.equal(result.finish, expectedIndex !== undefined, sample);
+    assert.deepEqual(selected, expectedIndex === undefined ? [] : [expectedIndex], sample);
+  };
+  for (const [yes, no] of recognized) {
+    await exercise(yes, ['错误', '正确'], 1);
+    await exercise(no, ['错误', '正确'], 0);
+    await exercise('正确', [no, yes], 1);
+    await exercise('错误', [no, yes], 0);
+  }
+  for (const rejected of ['-1', '+1', '-0', 'UNKNOWN']) await exercise(rejected, ['正确', '错误'], undefined);
 });

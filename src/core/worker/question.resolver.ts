@@ -1,6 +1,6 @@
 import { QuestionResolver, QuestionTypes, WorkContext } from './interface';
-import { resolvePlainAnswer, splitAnswer } from './utils';
-import { answerSimilar, removeRedundant, clearString, answerExactMatch, Rating } from '../utils/string';
+import { resolvePlainAnswer } from './utils';
+import { answerSimilar, removeRedundant, answerExactMatch, Rating } from '../utils/string';
 import { runtimeLog } from '../../runtime/logger.js';
 
 function nowrap(value: string, replacement = ''): string {
@@ -93,6 +93,60 @@ export function resolveOptionByDisplayLabel(options: HTMLElement[], answer: stri
   return undefined;
 }
 
+type UnresolvedReason = 'NO_MATCH' | 'AMBIGUOUS_MATCH' | 'INVALID_ANSWER_GROUP';
+
+function unresolved(reason: UnresolvedReason = 'NO_MATCH') {
+  return { finish: false as const, reason };
+}
+
+/** Similar text must not differ in a negation, sign or numeric condition. */
+function contrastKey(value: string): string {
+  const text = removeRedundant(value).normalize('NFKC').replace(/−/gu, '-').toLowerCase();
+  return (text.match(/\b(?:no|not|never|without|false)\b|不|未|无|非|否|没|禁|[+\-]?\d+(?:\.\d+)?|[+\-±]/gu) || []).join('\0');
+}
+
+function guardedRatings(answers: string[], options: string[]): Rating[] {
+  const groups = new Map<string, string[]>();
+  for (const answer of answers) {
+    const key = contrastKey(answer);
+    const list = groups.get(key) ?? [];
+    list.push(answer);
+    groups.set(key, list);
+  }
+  return options.map(option => answerSimilar(groups.get(contrastKey(option)) ?? [], [option])[0]);
+}
+
+// The v1 provider already sends exact answer values. Its legacy display
+// string cannot express whether a '#' belongs to one value or separates slots.
+function canonicalAnswerParts(row: { extra_data?: unknown }): string[] | undefined {
+  const meta = row.extra_data;
+  if (!meta || typeof meta !== 'object') return undefined;
+  const { ai, answerParts } = meta as { ai?: unknown; answerParts?: unknown };
+  if (ai !== true || !Object.prototype.hasOwnProperty.call(meta, 'answerParts')) return undefined;
+  return Array.isArray(answerParts) && answerParts.every(part => typeof part === 'string' && part.trim() !== '')
+    ? answerParts : []; // Invalid authoritative data never falls back to display text.
+}
+
+const defaultSlotSeparators = ['===', '#', '---', '###', '|', ';', '；'];
+
+function readOrderedSlots(raw: string, separators = defaultSlotSeparators): string[] | undefined {
+  const text = raw.trim();
+  if (!text) return [];
+  if (text.startsWith('[')) {
+    try {
+      const value: unknown = JSON.parse(text);
+      if (!Array.isArray(value) || value.some(slot => typeof slot !== 'string' && !Number.isFinite(slot))) return undefined;
+      return value.map(String);
+    } catch {
+      return undefined;
+    }
+  }
+  for (const separator of separators.length === 0 ? defaultSlotSeparators : separators) {
+    if (separator.trim() && raw.includes(separator)) return raw.split(separator);
+  }
+  return [raw];
+}
+
 /** 默认答案题目处理器 */
 export function createDefaultQuestionResolver<E>(
   ctx: WorkContext<E>
@@ -104,58 +158,59 @@ export function createDefaultQuestionResolver<E>(
 
   return {
     async single(infos, options, handler) {
-      const allAnswer = infos
-        .map((res) => res.results.map((res) => splitAnswer(res.answer, ctx.answerSeparators)).flat())
-        .flat();
-      const optionStrings = options.map((o) => removeRedundant(o.innerText));
+      const rawAnswers: string[] = [];
+      const looseAnswers: string[] = [];
+      const authoritative: string[] = [];
+      for (const row of infos.flatMap(info => info.results)) {
+        const parts = canonicalAnswerParts(row);
+        if (parts !== undefined) {
+          if (parts.length !== 1) return unresolved('INVALID_ANSWER_GROUP');
+          authoritative.push(parts[0]);
+        } else {
+          const slots = readOrderedSlots(row.answer, ctx.answerSeparators);
+          if (!slots || slots.some(value => !value.trim())) return unresolved('INVALID_ANSWER_GROUP');
+          rawAnswers.push(row.answer);
+          looseAnswers.push(...slots);
+        }
+      }
+      const allAnswer = [...authoritative, ...looseAnswers];
+      const optionStrings = options.map(o => removeRedundant(o.innerText));
       let ratings: Rating[] = [];
+      const unmatched = (reason: UnresolvedReason = 'NO_MATCH') => ({
+        ...unresolved(reason), allAnswer, ratings: ratings.map(r => r.rating), options: optionStrings
+      });
+      const exact = ctx.answerMatchMode === 'similar' || ctx.answerMatchMode === 'exact'
+        ? options.filter(option => answerExactMatch(allAnswer, [option.innerText]).length === 1) : [];
+      const candidates = new Set(exact);
+      let duplicateLabel = false;
+      for (const row of rawAnswers) {
+        const label = nowrap(row, '').trim();
+        if (!/^[A-Z]$/u.test(label)) continue;
+        // A literal option text takes precedence over interpreting that
+        // same answer as a label, not over a different source's evidence.
+        if (options.some(candidate => answerExactMatch([label], [candidate.innerText]).length > 0)) continue;
+        const option = resolveOptionByDisplayLabel(options, label);
+        if (option) candidates.add(option);
+        else if (options.filter(candidate => readOptionDisplayLabel(candidate) === label).length > 1) duplicateLabel = true;
+      }
+      if (candidates.size > 1 || duplicateLabel) return unmatched('AMBIGUOUS_MATCH');
+      const option = candidates.values().next().value;
+      if (option) {
+        await apply('single', option.innerText, option, handler);
+        return exact.includes(option) ? { finish: true } : { finish: true, option };
+      }
       if (ctx.answerMatchMode === 'similar') {
-        const exact = answerExactMatch(allAnswer, optionStrings);
-        if (exact.length === 1) {
-          const index = optionStrings.indexOf(exact[0]);
-          await apply('single', options[index].innerText, options[index], handler);
-          return { finish: true };
-        }
-        ratings = answerSimilar(allAnswer, optionStrings);
-        const ranked = ratings
-          .map((rating, index) => ({ rating, index }))
+        ratings = guardedRatings(looseAnswers, optionStrings);
+        const ranked = ratings.map((rating, index) => ({ rating, index }))
           .sort((a, b) => b.rating.rating - a.rating.rating || a.index - b.index);
-        const best = ranked[0];
-        const second = ranked[1];
-        const margin = best ? best.rating.rating - (second?.rating.rating ?? 0) : 0;
-        if (best && best.rating.rating >= 0.7 && (!second || margin >= 0.1)) {
+        const [best, second] = ranked;
+        if (best && best.rating.rating >= 0.7) {
+          if (second && best.rating.rating - second.rating.rating < 0.1) return unmatched('AMBIGUOUS_MATCH');
           await apply('single', best.rating.target, options[best.index], handler);
-          return {
-            finish: true,
-            ratings: ratings.map((r) => r.rating)
-          };
-        }
-      } else if (ctx.answerMatchMode === 'exact') {
-        const result = answerExactMatch(allAnswer, optionStrings);
-        const index = optionStrings.findIndex((option) => result.includes(option));
-        if (result.length === 1) {
-          await apply('single', options[index].innerText, options[index], handler);
-          return {
-            finish: true
-          };
+          return { finish: true, ratings: ratings.map(r => r.rating) };
         }
       }
-
-      for (const info of infos) {
-        for (const res of info.results) {
-          const ans = nowrap(res.answer, '').trim();
-          if (ans.length === 1 && /[A-Z]/.test(ans)) {
-            const option = resolveOptionByDisplayLabel(options, ans);
-            if (option === undefined) {
-              continue;
-            }
-            await apply('single', option.innerText, option, handler);
-            return { finish: true, option };
-          }
-        }
-      }
-
-      return { finish: false, allAnswer, ratings: ratings.map((r) => r.rating), options: optionStrings };
+      return unmatched();
     },
     async multiple(infos, options, handler) {
       const targetAnswers: string[][] = [];
@@ -172,12 +227,13 @@ export function createDefaultQuestionResolver<E>(
       const similar_list: SimilarResult[] = [];
       const exact_list: HTMLElement[][] = [];
       const results = infos.map((info) => info.results).flat();
+      const recognizedLabelRows = new Set<(typeof results)[number]>();
       const plainLabelCandidates = new Map<string, { options: HTMLElement[]; votes: number }>();
       const optionIndexes = new Map(options.map((option, index) => [option, index]));
       let hasResolvedPlainLabelAnswer = false;
       const hasExplicitLabels = options.some((option) => Boolean(readOptionDisplayLabel(option)));
       const hasUnlabelledExactTextAnswer = !hasExplicitLabels && results.some((result) =>
-        options.some((option) => answerExactMatch(
+        canonicalAnswerParts(result) === undefined && options.some((option) => answerExactMatch(
           [nowrap(result.answer, '').trim()],
           [removeRedundant(option.innerText)]
         ).length === 1)
@@ -186,6 +242,7 @@ export function createDefaultQuestionResolver<E>(
       if (!hasUnlabelledExactTextAnswer) infos.forEach((info) => {
         const sourceCandidates = new Map<string, HTMLElement[]>();
         for (const result of info.results) {
+          if (canonicalAnswerParts(result) !== undefined) continue;
           const plainAnswer = resolvePlainAnswer(nowrap(result.answer, '').trim());
           if (!plainAnswer) continue;
 
@@ -195,6 +252,7 @@ export function createDefaultQuestionResolver<E>(
           if (selected.size !== resolved.length) continue;
 
           hasResolvedPlainLabelAnswer = true;
+          recognizedLabelRows.add(result);
           const selectedOptions = options.filter((option) => selected.has(option));
           const key = selectedOptions.map((option) => optionIndexes.get(option)).join(',');
           sourceCandidates.set(key, selectedOptions);
@@ -221,96 +279,50 @@ export function createDefaultQuestionResolver<E>(
         plainLabelResolution = plainLabelConflict ? undefined : ranked[0].options;
       }
 
-      if (hasResolvedPlainLabelAnswer) {
-        if (plainLabelCandidates.size === 0 || plainLabelConflict || !plainLabelResolution) return { finish: false };
-        for (const option of plainLabelResolution) {
-          await apply('multiple', option.innerText, option, handler);
-        }
-        return { finish: true, plainOptions: plainLabelResolution };
-      }
-
-      function limitSimilarResultToAnswerCount(result: SimilarResult, answerCount: number): SimilarResult {
-        if (answerCount <= 0 || result.options.length <= answerCount) {
-          return result;
-        }
-
-        const ranked = result.options
-          .map((option, index) => ({
-            option,
-            answer: result.answers[index],
-            rating: result.ratings[index],
-            index
-          }))
-          .sort((a, b) => b.rating - a.rating || a.index - b.index);
-
-        const selectedIndexes = new Set<number>();
-        const selectedAnswerKeys = new Set<string>();
-        for (const item of ranked) {
-          const answerKey = clearString(removeRedundant(item.answer));
-          if (answerKey && selectedAnswerKeys.has(answerKey)) {
-            continue;
-          }
-          selectedIndexes.add(item.index);
-          if (answerKey) {
-            selectedAnswerKeys.add(answerKey);
-          }
-          if (selectedIndexes.size === answerCount) {
-            break;
-          }
-        }
-
-        for (const item of ranked) {
-          if (selectedIndexes.size === answerCount) {
-            break;
-          }
-          selectedIndexes.add(item.index);
-        }
-
-        const selected = [...selectedIndexes]
-          .sort((a, b) => a - b)
-          .map((index) => ({
-            option: result.options[index],
-            answer: result.answers[index],
-            rating: result.ratings[index]
-          }));
-
-        return {
-          options: selected.map((item) => item.option),
-          answers: selected.map((item) => item.answer),
-          ratings: selected.map((item) => item.rating),
-          similarSum: selected.reduce((sum, item) => sum + item.rating, 0),
-          similarCount: selected.length
-        };
-      }
+      let invalidGroup = false;
+      let ambiguous = false;
+      const optionTexts = options.map(option => option.innerText);
+      const conflicting = (sets: HTMLElement[][]) => new Set(sets.filter(set => set.length > 0)
+        .map(set => set.map(option => optionIndexes.get(option)!).sort((a, b) => a - b).join(','))).size > 1;
 
       for (let i = 0; i < results.length; i++) {
         const result = results[i];
-        const answers = splitAnswer(result.answer.trim(), ctx.answerSeparators);
+        if (recognizedLabelRows.has(result)) continue;
+        const canonical = canonicalAnswerParts(result);
+        const answers = canonical ?? readOrderedSlots(result.answer, ctx.answerSeparators);
+        if (!answers || (canonical && canonical.length === 0) || answers.some(answer => !answer.trim())) {
+          invalidGroup = true;
+          continue;
+        }
 
         if (ctx.answerMatchMode === 'similar') {
           const ratingResult: SimilarResult = { options: [], answers: [], ratings: [], similarSum: 0, similarCount: 0 };
           let complete = answers.length > 0;
           for (const answer of answers) {
-            const ranked = answerSimilar([answer], options.map((option) => option.innerText))
+            const ranked = guardedRatings([answer], optionTexts)
               .map((rating, index) => ({ ...rating, index }))
               .sort((a, b) => b.rating - a.rating || a.index - b.index);
             const best = ranked[0];
             const second = ranked[1];
             const uniqueExact = best?.rating === 1 && second?.rating !== 1;
-            if (!best || (!uniqueExact && (best.rating < 0.7 || (second && best.rating - second.rating < 0.1)))) {
+            if (!best || (!uniqueExact && (canonical !== undefined || best.rating < 0.7 || (second && best.rating - second.rating < 0.1)))) {
+              if (best?.rating >= 0.7) ambiguous = true;
               complete = false;
               break;
             }
             const option = options[best.index];
-            if (!ratingResult.options.includes(option)) {
-              ratingResult.options.push(option);
-              ratingResult.answers.push(answer);
-              ratingResult.ratings.push(best.rating);
-              ratingResult.similarSum += best.rating;
-              ratingResult.similarCount++;
+            if (ratingResult.options.includes(option)) {
+              invalidGroup = true;
+              complete = false;
+              break;
             }
+            ratingResult.options.push(option);
+            ratingResult.answers.push(answer);
+            ratingResult.ratings.push(best.rating);
+            ratingResult.similarSum += best.rating;
+            ratingResult.similarCount++;
           }
-          similar_list[i] = complete ? limitSimilarResultToAnswerCount(ratingResult, answers.length)
+          similar_list[i] = complete ? ratingResult
             : { options: [], answers: [], ratings: [], similarSum: 0, similarCount: 0 };
         } else if (ctx.answerMatchMode === 'exact') {
           const matched: HTMLElement[] = [];
@@ -318,14 +330,27 @@ export function createDefaultQuestionResolver<E>(
           for (const answer of answers) {
             const candidates = options.filter((option) =>
               answerExactMatch([answer], [removeRedundant(option.innerText)]).length === 1);
-            if (candidates.length !== 1) {
+            if (candidates.length !== 1 || matched.includes(candidates[0])) {
+              ambiguous ||= candidates.length > 1;
+              invalidGroup ||= candidates.length === 1;
               complete = false;
               break;
             }
-            if (!matched.includes(candidates[0])) matched.push(candidates[0]);
+            matched.push(candidates[0]);
           }
           exact_list[i] = complete ? matched : [];
         }
+      }
+
+      if (hasResolvedPlainLabelAnswer) {
+        const textSets = ctx.answerMatchMode === 'similar' ? similar_list.map(candidate => candidate.options) : exact_list;
+        if (plainLabelConflict || !plainLabelResolution || conflicting([plainLabelResolution, ...textSets.filter(Boolean)])) {
+          return unresolved('AMBIGUOUS_MATCH');
+        }
+        for (const option of plainLabelResolution) {
+          await apply('multiple', option.innerText, option, handler);
+        }
+        return { finish: true, plainOptions: plainLabelResolution };
       }
 
       if (ctx.answerMatchMode === 'similar') {
@@ -335,6 +360,7 @@ export function createDefaultQuestionResolver<E>(
             return compareSimilarResults(a, b);
           });
 
+        if (conflicting(sorted_similar_list.map(candidate => candidate.options))) return unresolved('AMBIGUOUS_MATCH');
         if (sorted_similar_list[0]) {
           for (let i = 0; i < sorted_similar_list[0].options.length; i++) {
             await apply('multiple', sorted_similar_list[0].answers[i], sorted_similar_list[0].options[i], handler);
@@ -343,6 +369,7 @@ export function createDefaultQuestionResolver<E>(
           return { finish: true, sorted_similar_list, targetOptions, targetAnswers };
         }
       } else if (ctx.answerMatchMode === 'exact') {
+        if (conflicting(exact_list)) return unresolved('AMBIGUOUS_MATCH');
         const sorted_exact_list = exact_list.sort((a, b) => b.length - a.length);
         if (sorted_exact_list[0]?.length) {
           for (let i = 0; i < sorted_exact_list[0].length; i++) {
@@ -358,106 +385,56 @@ export function createDefaultQuestionResolver<E>(
         }
       }
 
-      return { finish: false };
+      return unresolved(ambiguous ? 'AMBIGUOUS_MATCH' : invalidGroup ? 'INVALID_ANSWER_GROUP' : 'NO_MATCH');
     },
     async judgement(infos, options, handler) {
-      // 极性词表必须覆盖学习通实际出现的所有写法，否则「答案是 √、选项写 T」这类
-      // 组合会一个都配不上，最终判成未解析。与 src/utils/work.ts 的 JUDGEMENT_PAIRS
-      // 保持同一集合，两处任一新增都要同步（cx-secret-font 之外没有别的地方读它）。
-      // 注意 matches 用 clearString 比对，会剔除 ASCII 标点，所以 `T.`/`(T)` 等价于 `T`。
-      const correctWords = [
-        '是', '对', '正确', '确定', '√', '✓', '对的', '是的', '正确的',
-        'true', 'True', 'T', 't', 'yes', 'Yes', 'Y', 'y', '1'
-      ];
-      const incorrectWords = [
-        '非',
-        '否',
-        '错',
-        '错误',
-        '×',
-        '✗',
-        'X',
-        'x',
-        '错的',
-        '不对',
-        '不正确的',
-        '不正确',
-        '不是',
-        '不是的',
-        'false',
-        'False',
-        'F',
-        'f',
-        'no',
-        'No',
-        'N',
-        'n',
-        '0'
-      ];
-
-      for (const answers of infos.map((info) => info.results.map((res) => res.answer))) {
-        const answerShowCorrect = answers.find((answer) => matches(answer, correctWords));
-        const answerShowIncorrect = answers.find((answer) => matches(answer, incorrectWords));
-
-        if (answerShowCorrect || answerShowIncorrect) {
-          let option: HTMLElement | undefined;
-          for (const el of options) {
-            const textShowCorrect = matches(el.innerText, correctWords);
-            const textShowIncorrect = matches(el.innerText, incorrectWords);
-
-            if (answerShowCorrect && textShowCorrect) {
-              option = el;
-              await apply('judgement', answerShowCorrect, el, handler);
-              break;
-            }
-            if (answerShowIncorrect && textShowIncorrect) {
-              option = el;
-              await apply('judgement', answerShowIncorrect, el, handler);
-              break;
-            }
-          }
-
-          if (option) return { finish: true, option };
-        }
-
-        function matches(target: string, options: string[]) {
-          // clearString 只保留 CJK 与字母数字，会把 √ × ✓ ✗ 这类符号一并剔除；
-          // 必须把它们放进 exclude，否则「答案是 √」会因为被剔成空串而永不匹配。
-          // 四个符号都要列：只列 √ × 时，✓/✗ 写法的页面依然配不上。
-          return options.some(
-            (option) =>
-              clearString(removeRedundant(option), '√', '×', '✓', '✗') ===
-              clearString(removeRedundant(target), '√', '×', '✓', '✗')
-          );
-        }
+      const correct = new Set(['是', '对', '正确', '确定', '√', '✓', '对的', '是的', '正确的',
+        'true', 't', 'yes', 'y', '1']);
+      const incorrect = new Set(['非', '否', '错', '错误', '×', '✗', 'x', '错的', '不对',
+        '不正确的', '不正确', '不是', '不是的', 'false', 'f', 'no', 'n', '0']);
+      const polarity = (text: string): boolean | undefined => {
+        const key = removeRedundant(text).toLowerCase()
+          .replace(/^[\s([（【]+|[\s.。!！)）\]】]+$/gu, '');
+        return correct.has(key) ? true : incorrect.has(key) ? false : undefined;
+      };
+      const answers = new Map<boolean, string>();
+      for (const row of infos.flatMap(info => info.results)) {
+        const parts = canonicalAnswerParts(row);
+        if (parts !== undefined && parts.length !== 1) return unresolved('INVALID_ANSWER_GROUP');
+        const text = parts?.[0] ?? row.answer;
+        const side = polarity(text);
+        if (side !== undefined && !answers.has(side)) answers.set(side, text);
       }
-
-      return { finish: false };
+      if (answers.size > 1) return unresolved('AMBIGUOUS_MATCH');
+      if (!answers.size) return unresolved();
+      const [side, answer] = answers.entries().next().value!;
+      const candidates = options.filter(option => polarity(option.innerText) === side);
+      if (candidates.length > 1) return unresolved('AMBIGUOUS_MATCH');
+      if (candidates.length === 0) return unresolved();
+      const [option] = candidates;
+      await apply('judgement', answer, option, handler);
+      return { finish: true, option };
     },
     async completion(infos, options, handler) {
-      for (const answers of infos.map((info) => info.results.map((res) => res.answer))) {
-        let ans = answers.filter((ans) => ans);
-        if (ans.length === 1) {
-          ans = splitAnswer(ans[0], ctx.answerSeparators);
+      const complete = new Map<string, string[]>();
+      let invalidGroup = false;
+      for (const source of infos) {
+        const answers = source.results.map(row => row.answer);
+        if (!answers.some(answer => answer.trim())) continue;
+        const slots = answers.length === 1
+          ? canonicalAnswerParts(source.results[0]) ?? readOrderedSlots(answers[0], ctx.answerSeparators)
+          : answers;
+        if (!slots || slots.length === 0 || slots.length !== options.length || slots.some(slot => !slot.trim())) {
+          invalidGroup = true;
+          continue;
         }
-
-        if (ans.length !== 0 && (ans.length === options.length || options.length === 1)) {
-          if (ans.length === options.length) {
-            for (let index = 0; index < options.length; index++) {
-              const element = options[index];
-              await apply('completion', ans[index], element, handler);
-            }
-            return { finish: true };
-          } else if (options.length === 1) {
-            await apply('completion', ans.join(' '), options[0], handler);
-            return { finish: true };
-          }
-
-          return { finish: false };
-        }
+        complete.set(JSON.stringify(slots), slots);
       }
-
-      return { finish: false };
+      if (complete.size > 1) return unresolved('AMBIGUOUS_MATCH');
+      const slots = complete.values().next().value;
+      if (!slots) return unresolved(invalidGroup ? 'INVALID_ANSWER_GROUP' : 'NO_MATCH');
+      for (let i = 0; i < slots.length; i++) await apply('completion', slots[i], options[i], handler);
+      return { finish: true };
     }
   };
 }
