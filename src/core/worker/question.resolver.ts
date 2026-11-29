@@ -1,5 +1,5 @@
 import { QuestionResolver, QuestionTypes, WorkContext } from './interface';
-import { resolvePlainAnswer, splitAnswer } from './utils';
+import { resolvePlainAnswer } from './utils';
 import { answerSimilar, removeRedundant, answerExactMatch, Rating } from '../utils/string';
 import { runtimeLog } from '../../runtime/logger.js';
 
@@ -158,10 +158,22 @@ export function createDefaultQuestionResolver<E>(
 
   return {
     async single(infos, options, handler) {
-      const rows = infos.flatMap(info => info.results);
-      const rawAnswers = rows.filter(row => canonicalAnswerParts(row) === undefined).map(row => row.answer);
-      const looseAnswers = rawAnswers.flatMap(answer => splitAnswer(answer, ctx.answerSeparators));
-      const allAnswer = [...rows.flatMap(row => canonicalAnswerParts(row) ?? []), ...looseAnswers];
+      const rawAnswers: string[] = [];
+      const looseAnswers: string[] = [];
+      const authoritative: string[] = [];
+      for (const row of infos.flatMap(info => info.results)) {
+        const parts = canonicalAnswerParts(row);
+        if (parts !== undefined) {
+          if (parts.length !== 1) return unresolved('INVALID_ANSWER_GROUP');
+          authoritative.push(parts[0]);
+        } else {
+          const slots = readOrderedSlots(row.answer, ctx.answerSeparators);
+          if (!slots || slots.some(value => !value.trim())) return unresolved('INVALID_ANSWER_GROUP');
+          rawAnswers.push(row.answer);
+          looseAnswers.push(...slots);
+        }
+      }
+      const allAnswer = [...authoritative, ...looseAnswers];
       const optionStrings = options.map(o => removeRedundant(o.innerText));
       let ratings: Rating[] = [];
       const unmatched = (reason: UnresolvedReason = 'NO_MATCH') => ({
@@ -169,27 +181,23 @@ export function createDefaultQuestionResolver<E>(
       });
       const exact = ctx.answerMatchMode === 'similar' || ctx.answerMatchMode === 'exact'
         ? options.filter(option => answerExactMatch(allAnswer, [option.innerText]).length === 1) : [];
-      if (exact.length > 1) return unmatched('AMBIGUOUS_MATCH');
-      if (exact.length === 1) {
-        const [option] = exact;
-        await apply('single', option.innerText, option, handler);
-        return { finish: true };
-      }
-
-      const labelled = new Set<HTMLElement>();
+      const candidates = new Set(exact);
       let duplicateLabel = false;
       for (const row of rawAnswers) {
         const label = nowrap(row, '').trim();
         if (!/^[A-Z]$/u.test(label)) continue;
+        // A literal option text takes precedence over interpreting that
+        // same answer as a label, not over a different source's evidence.
+        if (options.some(candidate => answerExactMatch([label], [candidate.innerText]).length > 0)) continue;
         const option = resolveOptionByDisplayLabel(options, label);
-        if (option) labelled.add(option);
+        if (option) candidates.add(option);
         else if (options.filter(candidate => readOptionDisplayLabel(candidate) === label).length > 1) duplicateLabel = true;
       }
-      if (labelled.size > 1 || duplicateLabel) return unmatched('AMBIGUOUS_MATCH');
-      const option = labelled.values().next().value;
+      if (candidates.size > 1 || duplicateLabel) return unmatched('AMBIGUOUS_MATCH');
+      const option = candidates.values().next().value;
       if (option) {
         await apply('single', option.innerText, option, handler);
-        return { finish: true, option };
+        return exact.includes(option) ? { finish: true } : { finish: true, option };
       }
       if (ctx.answerMatchMode === 'similar') {
         ratings = guardedRatings(looseAnswers, optionStrings);
@@ -219,6 +227,7 @@ export function createDefaultQuestionResolver<E>(
       const similar_list: SimilarResult[] = [];
       const exact_list: HTMLElement[][] = [];
       const results = infos.map((info) => info.results).flat();
+      const recognizedLabelRows = new Set<(typeof results)[number]>();
       const plainLabelCandidates = new Map<string, { options: HTMLElement[]; votes: number }>();
       const optionIndexes = new Map(options.map((option, index) => [option, index]));
       let hasResolvedPlainLabelAnswer = false;
@@ -243,6 +252,7 @@ export function createDefaultQuestionResolver<E>(
           if (selected.size !== resolved.length) continue;
 
           hasResolvedPlainLabelAnswer = true;
+          recognizedLabelRows.add(result);
           const selectedOptions = options.filter((option) => selected.has(option));
           const key = selectedOptions.map((option) => optionIndexes.get(option)).join(',');
           sourceCandidates.set(key, selectedOptions);
@@ -269,14 +279,6 @@ export function createDefaultQuestionResolver<E>(
         plainLabelResolution = plainLabelConflict ? undefined : ranked[0].options;
       }
 
-      if (hasResolvedPlainLabelAnswer) {
-        if (plainLabelCandidates.size === 0 || plainLabelConflict || !plainLabelResolution) return unresolved('AMBIGUOUS_MATCH');
-        for (const option of plainLabelResolution) {
-          await apply('multiple', option.innerText, option, handler);
-        }
-        return { finish: true, plainOptions: plainLabelResolution };
-      }
-
       let invalidGroup = false;
       let ambiguous = false;
       const optionTexts = options.map(option => option.innerText);
@@ -285,9 +287,10 @@ export function createDefaultQuestionResolver<E>(
 
       for (let i = 0; i < results.length; i++) {
         const result = results[i];
+        if (recognizedLabelRows.has(result)) continue;
         const canonical = canonicalAnswerParts(result);
         const answers = canonical ?? readOrderedSlots(result.answer, ctx.answerSeparators);
-        if (!answers || answers.some(answer => !answer.trim())) {
+        if (!answers || (canonical && canonical.length === 0) || answers.some(answer => !answer.trim())) {
           invalidGroup = true;
           continue;
         }
@@ -339,6 +342,17 @@ export function createDefaultQuestionResolver<E>(
         }
       }
 
+      if (hasResolvedPlainLabelAnswer) {
+        const textSets = ctx.answerMatchMode === 'similar' ? similar_list.map(candidate => candidate.options) : exact_list;
+        if (plainLabelConflict || !plainLabelResolution || conflicting([plainLabelResolution, ...textSets.filter(Boolean)])) {
+          return unresolved('AMBIGUOUS_MATCH');
+        }
+        for (const option of plainLabelResolution) {
+          await apply('multiple', option.innerText, option, handler);
+        }
+        return { finish: true, plainOptions: plainLabelResolution };
+      }
+
       if (ctx.answerMatchMode === 'similar') {
         const sorted_similar_list = similar_list
           .filter((i) => i.similarCount !== 0)
@@ -384,7 +398,10 @@ export function createDefaultQuestionResolver<E>(
         return correct.has(key) ? true : incorrect.has(key) ? false : undefined;
       };
       const answers = new Map<boolean, string>();
-      for (const text of infos.flatMap(info => info.results.flatMap(row => canonicalAnswerParts(row) ?? [row.answer]))) {
+      for (const row of infos.flatMap(info => info.results)) {
+        const parts = canonicalAnswerParts(row);
+        if (parts !== undefined && parts.length !== 1) return unresolved('INVALID_ANSWER_GROUP');
+        const text = parts?.[0] ?? row.answer;
         const side = polarity(text);
         if (side !== undefined && !answers.has(side)) answers.set(side, text);
       }

@@ -492,3 +492,32 @@ test('T25 authored practice: resolver result fields and zero application on unre
     if (fixture.values) assert.deepEqual(selected.map(s => s.value), fixture.values);
   });
 });
+
+test('T25/T26 review: no callback for conflicts or incomplete authoritative data', async t => {
+  const mod = await loadResolverModule();
+  const choice = [createLabeledOption('A', '雾蓝块'), createLabeledOption('B', '青纸盒')];
+  const labelledMultiple = [
+    createLabeledOption('A', '薄木片'), createLabeledOption('B', '青纸盒'), createLabeledOption('C', '方石块')
+  ];
+  const legacy = answer => ({ answer, extra_data: {} });
+  const vector = (...answerParts) => ({ answer: answerParts.join('#'), extra_data: { ai: true, answerParts } });
+  for (const fixture of [
+    { id: 'text-vs-label', type: 'single', options: choice, rows: [legacy('雾蓝块'), legacy('B')], reason: 'AMBIGUOUS_MATCH' },
+    { id: 'single-incomplete-vector', type: 'single', options: choice, rows: [vector('雾蓝块', '不匹配')], reason: 'INVALID_ANSWER_GROUP' },
+    { id: 'judge-incomplete-vector', type: 'judgement', options: ['正确', '错误'].map(createOption),
+      rows: [vector('正确', '不匹配')], reason: 'INVALID_ANSWER_GROUP' },
+    { id: 'legacy-null-not-text', type: 'single', options: ['null', '青纸盒'].map(createOption),
+      rows: [legacy('[null]')], reason: 'INVALID_ANSWER_GROUP' },
+    { id: 'label-set-vs-text-set', type: 'multiple', options: labelledMultiple,
+      rows: [legacy('AC'), vector('青纸盒', '方石块')], reason: 'AMBIGUOUS_MATCH' },
+  ]) await t.test(fixture.id, async () => {
+    for (const mode of ['exact', 'similar']) {
+      const resolver = mod.createDefaultQuestionResolver({ answerMatchMode: mode, answerSeparators: ['#'] })[fixture.type];
+      const selected = [];
+      const resolved = await resolver(fixture.rows.map(row => ({ results: [row] })), fixture.options,
+        (...args) => selected.push(args));
+      assert.deepEqual({ finish: resolved.finish, reason: resolved.reason, calls: selected.length },
+        { finish: false, reason: fixture.reason, calls: 0 }, mode);
+    }
+  });
+});
