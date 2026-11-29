@@ -98,7 +98,9 @@ function bindPreference(id, key, description, inspect) {
       const changed = refreshQueued;
       writing = refreshQueued = false;
       input.disabled = changed;
-      show('error', '保存失败，保留上次设置。请重试。', true);
+      show('error', changed
+        ? '保存失败。设置已在其他窗口更改，请重新读取。'
+        : '保存失败，保留上次设置。请重试。', true);
       return;
     }
     saved = desired;

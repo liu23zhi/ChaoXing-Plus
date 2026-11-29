@@ -185,6 +185,22 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   assert.equal(await page.evaluate(() => ownedT15.inspectorCalls), beforeLocalRetry.inspectorCalls,
     'known persisted opt-out is a purely local display state');
 
+  await page.evaluate(() => { ownedT15.holdSave = true; ownedT15.failSave = true; });
+  await page.click('#extension-enabled');
+  await waitPhase(page,'extension-enabled-state','saving');
+  await page.evaluate(() => {
+    const key = 'common.settings.extension-enabled';
+    ownedT15.values[key] = false;
+    for (const listener of ownedT15.observers) listener({ [key]: { newValue: false } }, 'local');
+    ownedT15.pendingSave.shift()();
+  });
+  await waitPhase(page,'extension-enabled-state','error');
+  assert.match((await status(page,'extension-enabled-state')).text,/其他窗口更改.*重新读取/u);
+  assert.equal((await detail(page,'extension-enabled')).disabled,true);
+  await page.click('#extension-enabled-retry');
+  await waitPhase(page,'extension-enabled-state','ready');
+  assert.deepEqual(await detail(page,'extension-enabled'),{checked:false,disabled:false});
+
   const narrow = await measurePopup(page, '320 CSS px');
   assert.equal(narrow.width,320);
   await page.evaluate(() => { document.documentElement.style.zoom = '2'; });
