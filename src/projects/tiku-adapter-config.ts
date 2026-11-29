@@ -769,15 +769,20 @@ async function pollTikuAdapterAIFallbackStatus(
       maxConsecutiveFailures: 3,
       isTerminalFailure: (response) =>
         typeof response.error === 'object' && response.error?.code === 'NO_ANSWER',
-      getStatus: (url, _taskId, remainingMs) => requestTikuAdapterJSON<TikuAdapterAIFallbackResult>(url, key, {
-        method: 'GET',
-        timeoutMs: Math.min(options.requestTimeoutMs, 10000, remainingMs),
-        retryAttempts: 1,
-        retryDelayMs: 0,
-        balanceScopeBaseurl: baseurl,
-        deferBalanceBlockUntilPollingCompletes: true,
-        scriptIdentity
-      })
+      getStatus: async (url, _taskId, remainingMs) => {
+        const wire = await requestTikuAdapterJSON<TikuAdapterAIFallbackResult>(url, key, {
+          method: 'GET',
+          timeoutMs: Math.min(options.requestTimeoutMs, 10000, remainingMs),
+          retryAttempts: 1,
+          retryDelayMs: 0,
+          balanceScopeBaseurl: baseurl,
+          deferBalanceBlockUntilPollingCompletes: true,
+          scriptIdentity
+        });
+        // A definite no-answer is terminal even if an older producer
+        // still attaches its last progress status.
+        return wire?.error?.code === 'NO_ANSWER' ? { ...wire, status: 'failed', success: false } : wire;
+      }
     });
     return {
       success: terminal.success === true,

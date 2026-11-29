@@ -925,6 +925,18 @@ test('T26 replay: consumes real serialized provider envelopes for the same 22 ow
     assert.deepEqual(info.results, []);
     assert.equal(calls.length, 2);
   });
+  await t.test('NO_ANSWER wins over obsolete running metadata', async t => {
+    const i = corpus.cases.findIndex(row => row.id === 'explicit-empty');
+    const capturedFailure = JSON.parse(captured.cases[i].bodyUtf8);
+    const pending = JSON.stringify({ success: true, status: 'pending', taskId: 'owned-fixture-task' });
+    const conflictingStatus = JSON.stringify({ ...capturedFailure, status: 'running' });
+    const { info, calls } = await ownedT26Transport(t, mod, corpus.cases[i].request, [pending, conflictingStatus], { poll: true });
+    assert.equal(info.response.success, false);
+    assert.equal(info.response.status, 'failed');
+    assert.equal(info.response.error.code, 'NO_ANSWER');
+    assert.deepEqual(info.results, []);
+    assert.equal(calls.length, 2);
+  });
   await t.test('denied agreement does not invoke transport', t => ownedT26Transport(t, mod, corpus.cases[0].request, [], { authorized: false }));
 });
 
