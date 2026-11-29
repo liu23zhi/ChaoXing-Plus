@@ -108,7 +108,7 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
       },
       tabs: { create: (...args) => owned.tabs.push(args) }
     });
-  }, preferences);
+  }, { ...preferences, [diagnosticsKey]: true });
   await page.goto('http://127.0.0.1:' + server.address().port + '/popup.html', { waitUntil:'load' });
   assert.deepEqual(await detail(page, 'extension-enabled'), { checked: false, disabled: true },
     'before local storage returns, do not show or allow an unconfirmed enable');
@@ -127,7 +127,7 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   }
   assert.equal((await status(page,'extension-enabled-state')).text,'已关闭');
   assert.match((await status(page,'diagnostics-state')).text,/请先确认当前用户协议/u);
-  assert.deepEqual(await detail(page, 'diagnostics-enabled'), { checked:false, disabled:false });
+  assert.deepEqual(await detail(page, 'diagnostics-enabled'), { checked:true, disabled:false });
   assert.deepEqual(await page.evaluate(() => ownedT15.writes), []);
 
   await page.evaluate(() => { ownedT15.holdSave = true; ownedT15.failSave = true; });
@@ -149,17 +149,22 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
     for (const listener of ownedT15.observers) listener({ 'agreement.view.v1': {} }, 'local');
   });
   await waitPhase(page,'diagnostics-state','unavailable');
-  assert.match((await status(page,'diagnostics-state')).text,/暂时无法确认.*请重试/u);
-  await page.evaluate(() => { ownedT15.blocked = false; ownedT15.diagnosticsState = 'policy-disabled'; });
-  await page.click('#diagnostics-retry');
+  assert.equal(await page.$eval('#diagnostics-retry', el => el.hidden), true,
+    'diagnostics inspection can wake transport; disallow a new retry button on a remote-result error');
+  assert.match((await status(page,'diagnostics-state')).text,/暂时无法确认.*重新打开/u);
+  await page.evaluate(() => {
+    ownedT15.blocked = false; ownedT15.diagnosticsState = 'policy-disabled';
+    for (const listener of ownedT15.observers) listener({ 'agreement.view.v1': {} }, 'local');
+  });
   await waitPhase(page,'diagnostics-state','policy-disabled');
   assert.match((await status(page,'diagnostics-state')).text, /管理员已关闭/u);
 
-  // A failed refresh is neither a closed preference nor a successful read.
-  const writesBeforeReadFailure = await page.evaluate(() => ownedT15.writes.length);
+  // Only the local preference reads get an explicit retry. The control never
+  // sends a new worker message, which could resume an authorized outbox.
+  const beforeLocalRetry = await page.evaluate(() => ({ writes:ownedT15.writes.length, inspectorCalls:ownedT15.inspectorCalls }));
   await page.evaluate(() => {
     ownedT15.failRead = true;
-    for (const listener of ownedT15.observers) listener({ 'common.settings.extension-enabled': {} }, 'local');
+    for (const listener of ownedT15.observers) listener({ 'common.settings.extension-enabled': {}, 'agreement.view.v1': {} }, 'local');
   });
   await waitPhase(page,'extension-enabled-state','unavailable');
   await waitPhase(page,'diagnostics-state','unavailable');
@@ -171,9 +176,14 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   await page.click('#extension-enabled-retry');
   await waitPhase(page,'extension-enabled-state','ready');
   assert.equal((await status(page,'extension-enabled-state')).text,'已启用', 'missing legacy key defaults to on only after verified read');
-  assert.equal(await page.evaluate(() => ownedT15.writes.length), writesBeforeReadFailure, 'no migration or optimistic save during a read');
   await page.click('#diagnostics-retry');
-  await waitPhase(page,'diagnostics-state','policy-disabled');
+  await waitPhase(page,'diagnostics-state','local-ready');
+  assert.deepEqual(await page.evaluate(() => ({ writes:ownedT15.writes.length, inspectorCalls:ownedT15.inspectorCalls })),
+    beforeLocalRetry, 'retries neither inspect a worker nor mutate preferences');
+  await page.click('#diagnostics-enabled');
+  await waitPhase(page,'diagnostics-state','opted-out');
+  assert.equal(await page.evaluate(() => ownedT15.inspectorCalls), beforeLocalRetry.inspectorCalls,
+    'known persisted opt-out is a purely local display state');
 
   const narrow = await measurePopup(page, '320 CSS px');
   assert.equal(narrow.width,320);

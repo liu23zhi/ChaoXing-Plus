@@ -14,7 +14,7 @@ const diagnosticsStatus = {
   'waiting-agreement': '请先确认当前用户协议，再启用诊断回传。',
   'host-unavailable': '当前宿主未提供可信诊断授权',
   unconfigured: '尚未配置题库服务或扩展已关闭',
-  unavailable: '暂时无法确认服务状态，请重试。'
+  unavailable: '暂时无法确认服务状态。可重新打开扩展面板检查。'
 };
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
@@ -37,11 +37,19 @@ function bindPreference(id, key, description, inspect) {
     document.body.dataset.extensionEnabled = enabled ? 'true' : 'false';
     show('ready', enabled ? '已启用' : '已关闭');
   }
-  async function renderSaved(current) {
+  async function renderSaved(current, allowInspect = true) {
     input.checked = saved;
     input.disabled = false;
     if (!inspect) {
       renderExtensionEnabled(saved);
+      return;
+    }
+    if (!saved) {
+      show('opted-out', diagnosticsStatus['opted-out']);
+      return;
+    }
+    if (!allowInspect) {
+      show('local-ready', '已读取诊断设置。重新打开面板可检查服务状态。');
       return;
     }
     show('checking', diagnosticsStatus.checking);
@@ -52,9 +60,9 @@ function bindPreference(id, key, description, inspect) {
     } catch {
       // A service failure is not evidence that the saved preference is off.
     }
-    if (current === revision) show(phase, diagnosticsStatus[phase], phase === 'unavailable');
+    if (current === revision) show(phase, diagnosticsStatus[phase]);
   }
-  async function refresh() {
+  async function refresh(allowInspect = true) {
     if (writing) {
       refreshQueued = true;
       return;
@@ -67,7 +75,7 @@ function bindPreference(id, key, description, inspect) {
       if (current !== revision) return;
       if (!stored || typeof stored !== 'object') throw new Error('missing stored preferences');
       saved = stored?.[key] !== false;
-      await renderSaved(current);
+      await renderSaved(current, allowInspect);
     } catch {
       if (current !== revision) return;
       // Retain the last display value, but require a fresh read before editing.
@@ -99,7 +107,9 @@ function bindPreference(id, key, description, inspect) {
     if (changed) void refresh();
     else await renderSaved(current);
   });
-  retry.addEventListener('click', () => void refresh());
+  // A diagnostics inspect can wake its existing transport. A new retry
+  // only rereads local settings; it must not dispatch a worker message.
+  retry.addEventListener('click', () => void refresh(false));
   void refresh();
   return refresh;
 }
@@ -124,7 +134,7 @@ if (ordinaryNative) {
 chrome.storage.onChanged?.addListener((changes, area) => {
   if (area !== 'local') return;
   if (has(changes, extensionEnabledKey)) void refreshExtension();
-  if (refreshDiagnostics && [extensionEnabledKey, DIAGNOSTICS_OPT_OUT, 'agreement.view.v1',
+  if (refreshDiagnostics && [DIAGNOSTICS_OPT_OUT, 'agreement.view.v1',
     'common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', 'common.settings.device-id']
     .some(key => has(changes, key))) void refreshDiagnostics();
 });
