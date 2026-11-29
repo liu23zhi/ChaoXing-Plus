@@ -521,3 +521,31 @@ test('T25/T26 review: no callback for conflicts or incomplete authoritative data
     }
   });
 });
+
+test('compiled judgement resolver recognizes both sides of each documented polarity pair', async () => {
+  const mod = await loadResolverModule();
+  const recognized = [
+    ['T', 'F'], ['t', 'f'], ['Y', 'N'], ['y', 'n'], ['√', '×'], ['✓', '✗'],
+    ['1', '0'], ['True', 'False'], ['Yes', 'No'], ['true', 'false'], ['yes', 'no'],
+    ['对', '不对'], ['正确', '不正确'], ['T.', '(F)'], ['是', '否'], ['是的', '不是的'],
+    ['正确的', '错误'], ['✓', 'X'], ['√', 'x']
+  ];
+  const exercise = async (answer, optionValues, expectedIndex) => {
+    const options = optionValues.map(createOption);
+    const selected = [];
+    const result = await mod.createDefaultQuestionResolver({ answerMatchMode: 'exact' }).judgement(
+      [{ results: [{ answer }] }], options,
+      (_type, _value, option) => selected.push(options.indexOf(option))
+    );
+    const sample = answer + ' / ' + optionValues.join(', ');
+    assert.equal(result.finish, expectedIndex !== undefined, sample);
+    assert.deepEqual(selected, expectedIndex === undefined ? [] : [expectedIndex], sample);
+  };
+  for (const [yes, no] of recognized) {
+    await exercise(yes, ['错误', '正确'], 1);
+    await exercise(no, ['错误', '正确'], 0);
+    await exercise('正确', [no, yes], 1);
+    await exercise('错误', [no, yes], 0);
+  }
+  for (const rejected of ['-1', '+1', '-0', 'UNKNOWN']) await exercise(rejected, ['正确', '错误'], undefined);
+});
