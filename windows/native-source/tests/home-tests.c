@@ -146,6 +146,16 @@ static BOOL test_extension_verify(const BYTE *data, DWORD size, const WCHAR *id,
     return TRUE;
 }
 
+static int fixture_work_width, fixture_work_height;
+static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
+    if (!GetMonitorInfoW(monitor, info)) return FALSE;
+    if (fixture_work_width > 0 && info->rcWork.right - info->rcWork.left > fixture_work_width)
+        info->rcWork.right = info->rcWork.left + fixture_work_width;
+    if (fixture_work_height > 0 && info->rcWork.bottom - info->rcWork.top > fixture_work_height)
+        info->rcWork.bottom = info->rcWork.top + fixture_work_height;
+    return TRUE;
+}
+#define GetMonitorInfoW test_get_monitor_info
 #define ShowWindow test_show_window
 #define CreateWindowExW test_create_window
 #define cx_adapter_extension_fetch test_extension_fetch
@@ -170,6 +180,7 @@ static BOOL test_extension_verify(const BYTE *data, DWORD size, const WCHAR *id,
 #define cx_device_quota_fetch test_device_quota_fetch
 #define cx_device_sessions_report test_device_sessions_report
 #include "../home.c"
+#undef GetMonitorInfoW
 #undef ShowWindow
 #undef CreateWindowExW
 #undef cx_adapter_request
@@ -942,7 +953,7 @@ static BOOL test_exam(CX_OPTIONS *received, WCHAR *error, DWORD errorCap) {    c
     received->sharedSettingsJson[0] = 0; return TRUE;
 }
 static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD time) {
-    HWND home = owned_window(HOME_CLASS); HWND edge; RECT rect; HICON icon; DWORD i;
+    HWND home = owned_window(HOME_CLASS); HWND edge; LOGFONTW font; HICON icon; DWORD i;
     const int ids[] = { HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE };
     BOOL controls = TRUE; HOME_STATE *state; WCHAR dpiText[16]; DWORD expectedDpi = 0, digit;
     (void)window; (void)message; (void)time;
@@ -956,13 +967,14 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     icon = LoadIconW(home_instance, MAKEINTRESOURCEW(CX_RESOURCE_APP_ICON));
     check(icon && (HICON)SendMessageW(home, WM_GETICON, ICON_SMALL, 0) == icon
         && (HICON)GetClassLongPtrW(home, GCLP_HICON) == icon, "home window and class use the embedded application icon");
-    edge = GetDlgItem(home, HOME_EDGE); GetWindowRect(edge, &rect);
+    edge = GetDlgItem(home, HOME_EDGE);
     if (GetEnvironmentVariableW(L"CXPLUS_NATIVE_UI_DPI", dpiText, 16)) {
         for (digit = 0; dpiText[digit] >= L'0' && dpiText[digit] <= L'9'; ++digit)
             expectedDpi = expectedDpi * 10 + (DWORD)(dpiText[digit] - L'0');
     }
     check(!expectedDpi || expectedDpi == home_dpi, "home uses the requested DPI test override");
-    check(rect.right - rect.left == MulDiv(150, home_dpi, 96), "home controls scale from the active DPI");
+    check(GetObjectW((HFONT)SendMessageW(edge, WM_GETFONT, 0, 0), sizeof(font), &font) == sizeof(font)
+        && font.lfHeight == -MulDiv(14, home_dpi, 96), "home controls scale the active font with DPI");
     check(showWindows ? IsWindowVisible(home) : !IsWindowVisible(home), "home visibility matches the requested UI smoke mode");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM, BN_CLICKED), 0);
     check(!examCalled && state->examPage && GetDlgItem(home, HOME_SCRIPT_URL)
@@ -1197,5 +1209,333 @@ void HomeTestMain(void) {
     CloseHandle(fetchEntered); CloseHandle(fetchRelease);
     cx_home_config_clear(&shared); cx_home_config_clear(&separate);
     output(failures ? "NATIVE HOME TESTS FAIL\n" : "NATIVE HOME TESTS PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
+
+/* Visible owned-UI entry: exercise ordinary controls only, without a browser or service. */
+static int ordinary_layout_dpi;
+static HWND ordinary_fixture_home;
+static DWORD ordinary_start_tick, ordinary_main_count, ordinary_settings_count;
+static BOOL ordinary_update_failure;
+
+static UINT ordinary_os_dpi(HWND window) {
+    typedef UINT (WINAPI *DPI_FOR_WINDOW)(HWND);
+    DPI_FOR_WINDOW getDpi = (DPI_FOR_WINDOW)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    if (window && getDpi) return getDpi(window);
+    {
+        HDC dc = GetDC(NULL);
+        UINT dpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 0;
+        if (dc) ReleaseDC(NULL, dc);
+        return dpi;
+    }
+}
+
+static BOOL ordinary_text_prefix(HWND window, int id, const WCHAR *prefix) {
+    WCHAR text[512]; int length = lstrlenW(prefix);
+    return (int)GetDlgItemTextW(window, id, text, ARRAYSIZE(text)) >= length &&
+        CompareStringOrdinal(text, length, prefix, length, FALSE) == CSTR_EQUAL;
+}
+
+static void ordinary_geometry(const char *name, int id, RECT rect) {
+    char out[132];
+    wsprintfA(out, "HWND %s id=%d rect=(%d,%d)-(%d,%d) size=%dx%d\n", name, id,
+        rect.left, rect.top, rect.right, rect.bottom, rect.right - rect.left, rect.bottom - rect.top);
+    output(out);
+}
+
+static RECT ordinary_relative_rect(HWND window, HWND child) {
+    RECT rect = { 0, 0, 0, 0 };
+    if (GetWindowRect(child, &rect)) MapWindowPoints(NULL, window, (POINT *)&rect, 2);
+    return rect;
+}
+
+static BOOL ordinary_within(RECT inner, RECT outer) {
+    return inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right &&
+        inner.bottom <= outer.bottom && inner.left < inner.right && inner.top < inner.bottom;
+}
+
+static RECT ordinary_resize(HWND window, int width, int height) {
+    RECT frame = { 0 }, client = { 0 };
+    GetWindowRect(window, &frame); GetClientRect(window, &client);
+    SetWindowPos(window, NULL, 0, 0, width + frame.right - frame.left - client.right,
+        height + frame.bottom - frame.top - client.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    GetClientRect(window, &client);
+    return client;
+}
+
+static BOOL ordinary_window_fits(HWND window, const char *name) {
+    RECT rect;
+    MONITORINFO info;
+    info.cbSize = sizeof(info);
+    if (!GetWindowRect(window, &rect) || !test_get_monitor_info(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info))
+        return FALSE;
+    ordinary_geometry(name, 0, rect);
+    ordinary_geometry("fixture-narrowed-work-area", 0, info.rcWork);
+    return IsWindowVisible(window) && ordinary_within(rect, info.rcWork);
+}
+
+static void ordinary_check_controls(const char *name, HWND window, const int *ids, DWORD count) {
+    RECT client; DWORD i; BOOL fits = TRUE;
+    GetClientRect(window, &client);
+    for (i = 0; i < count; ++i) {
+        HWND child = GetDlgItem(window, ids[i]);
+        RECT rect = ordinary_relative_rect(window, child);
+        ordinary_geometry(name, ids[i], rect);
+        fits = fits && IsWindowVisible(child) && rect.left >= 0 && rect.right <= client.right && rect.left < rect.right;
+    }
+    check(fits, "all owned controls shown and within the measured client width");
+}
+
+static BOOL ordinary_revealed(HWND window, int id, RECT client, const char *name) {
+    RECT rect = ordinary_relative_rect(window, GetDlgItem(window, id));
+    ordinary_geometry(name, id, rect);
+    return ordinary_within(rect, client);
+}
+
+static void CALLBACK ordinary_settings_keyboard(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    HWND dialog = owned_window(SETTINGS_CLASS);
+    RECT client = { 0 };
+    (void)timerWindow; (void)message; (void)time;
+    KillTimer(NULL, timer);
+    if (!dialog) { check(FALSE, "settings keyboard target still exists"); return; }
+    GetClientRect(dialog, &client);
+    check(GetFocus() == GetDlgItem(dialog, SETTINGS_SAVE)
+        && ordinary_revealed(dialog, SETTINGS_SAVE, client, "settings-save-with-tab"),
+        "real dialog Tab navigation reveals and focuses Save without needing the scrollbar");
+    SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(SETTINGS_CANCEL, BN_CLICKED), 0);
+}
+
+static void CALLBACK ordinary_settings_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    static const int ids[] = { SETTINGS_BASE_URL, SETTINGS_API_KEY, SETTINGS_BROWSER, SETTINGS_EXTENSION_ENABLED,
+        SETTINGS_ENABLE_ANSWER, SETTINGS_AI_FALLBACK, SETTINGS_ASYNC_SEARCH, SETTINGS_DEEP_THINKING, SETTINGS_AI_FAILURE,
+        SETTINGS_EXAM_AUTO_SUBMIT, SETTINGS_LOCAL_CACHE, SETTINGS_PANEL_ENABLED, SETTINGS_PANEL_COLLAPSED,
+        SETTINGS_PANEL_TOP, SETTINGS_PANEL_RIGHT, SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_THEME, SETTINGS_ANSWER_MODE,
+        SETTINGS_ANSWER_KEY, SETTINGS_ANSWER_THREADS, SETTINGS_ANSWER_DIALOG, SETTINGS_AUTO_SUBMIT,
+        SETTINGS_ANSWER_COUNTDOWN, SETTINGS_ANSWER_RETRY, SETTINGS_LOG_ENABLED, SETTINGS_STATUS, SETTINGS_SAVE, SETTINGS_CANCEL };
+    HWND dialog = owned_window(SETTINGS_CLASS);
+    RECT client;
+    WCHAR value[32];
+    int width = MulDiv(320, ordinary_layout_dpi, 96), height = MulDiv(220, ordinary_layout_dpi, 96);
+    (void)timerWindow; (void)message; (void)time;
+    if (!dialog) return;
+    KillTimer(NULL, timer); ++ordinary_settings_count;
+    check(ordinary_window_fits(dialog, "settings-frame-at-launch") && !IsWindowEnabled(ordinary_fixture_home),
+        "ordinary settings dialog opens fully inside the narrowed work area and owns modal focus");
+    client = ordinary_resize(dialog, width, height);
+    ordinary_geometry("settings-client", 0, client);
+    check(client.right == width && client.bottom == height, "settings actual client is 320x220 logical pixels");
+    ordinary_check_controls("settings-control", dialog, ids, ARRAYSIZE(ids));
+    GetDlgItemTextW(dialog, SETTINGS_PANEL_WIDTH, value, ARRAYSIZE(value));
+    check(!lstrcmpW(value, L"520") && IsDlgButtonChecked(dialog, SETTINGS_PANEL_ENABLED) == BST_UNCHECKED &&
+        SendDlgItemMessageW(dialog, SETTINGS_PANEL_THEME, CB_GETCURSEL, 0, 0) == 1,
+        "prior-format file populates actual 520px, hidden panel, blue theme controls");
+    GetDlgItemTextW(dialog, SETTINGS_ANSWER_KEY, value, ARRAYSIZE(value));
+    check(!lstrcmpW(value, L"Alt+F8"), "prior-format shortcut populates the actual text control");
+    SendMessageW(dialog, WM_VSCROLL, SB_BOTTOM, 0);
+    check(ordinary_revealed(dialog, SETTINGS_STATUS, client, "settings-status-revealed"), "settings status remains reachable");
+    check(ordinary_revealed(dialog, SETTINGS_SAVE, client, "settings-save-revealed"), "settings Save remains reachable");
+    check(ordinary_revealed(dialog, SETTINGS_CANCEL, client, "settings-cancel-revealed"), "settings Cancel remains reachable");
+    SendMessageW(dialog, WM_VSCROLL, SB_TOP, 0);
+    SetFocus(GetDlgItem(dialog, SETTINGS_ANSWER_RETRY)); /* log checkbox is disabled in this no-write fixture */
+    if (SetTimer(NULL, 0, 20, ordinary_settings_keyboard) &&
+        PostMessageW(GetFocus(), WM_KEYDOWN, VK_TAB, 0)) return;
+    check(FALSE, "settings fixture schedules real Tab");
+    SendMessageW(dialog, WM_CLOSE, 0, 0);
+}
+
+static void CALLBACK ordinary_override_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    HWND dialog = owned_window(SETTINGS_CLASS);
+    (void)timerWindow; (void)message; (void)time;
+    if (!dialog) return;
+    KillTimer(NULL, timer);
+    check(SendDlgItemMessageW(dialog, SETTINGS_PANEL_THEME, CB_GETCURSEL, 0, 0) == 2,
+        "an explicit valid in-memory theme overrides the older typed option");
+    SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(SETTINGS_SAVE, BN_CLICKED), 0);
+    check(!IsWindow(dialog), "ordinary Save accepts the legacy settings without changing the selected theme");
+    if (IsWindow(dialog)) SendMessageW(dialog, WM_CLOSE, 0, 0);
+}
+
+static void CALLBACK ordinary_update_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    HWND window = ordinary_fixture_home;
+    HOME_STATE *state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    (void)timerWindow; (void)message;
+    if (state && state->worker && time - ordinary_start_tick < 5000) return;
+    if (!state || state->worker) {
+        KillTimer(NULL, timer);
+        check(FALSE, "owned mocked extension check settles while window remains usable");
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (!ordinary_update_failure) {
+        check(state->operationOK && ordinary_text_prefix(window, HOME_STATUS, L"已校验在线扩展")
+            && ordinary_text_prefix(window, HOME_DEVICE, L"设备状态：请先登录"),
+            "extension validation result stays visible separately from the device sign-in prompt");
+        ordinary_update_failure = TRUE; mockCachePackage = FALSE;
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
+        return;
+    }
+    check(!state->operationOK && ordinary_text_prefix(window, HOME_STATUS, L"扩展更新检查失败")
+        && IsWindowEnabled(GetDlgItem(window, HOME_UPDATE)),
+        "a failed extension check is not shown as success and remains retryable");
+    KillTimer(NULL, timer);
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EXIT, BN_CLICKED), 0);
+}
+
+static void ordinary_list_view_tests(HWND window) {
+    static const WCHAR longVersion[] = L"1.23456789012345678901234567890123456789012345678901234567890123";
+    HOME_STATE *state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    HWND list = GetDlgItem(window, HOME_SESSION_LIST);
+    int i, horizontal, top, selected; char log[112]; WCHAR row[512];
+    if (!state || !list) { check(FALSE, "ordinary session-list fixture has a real list"); return; }
+    /* Synthetic rows; polling, PID lookup and cleanup remain the existing test doubles. */
+    for (i = 0; i < HOME_MAX_SESSIONS - 1; ++i) {
+        state->sessions[i].session = (CX_BROWSER_SESSION *)(UINT_PTR)(i + 1);
+        home_copy(state->sessions[i].browser, 16, L"edge");
+        home_copy(state->sessions[i].version, 64, longVersion);
+    }
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    SendMessageW(list, LB_SETCURSEL, 5, 0);
+    SendMessageW(list, LB_SETTOPINDEX, 3, 0);
+    SendMessageW(list, WM_HSCROLL, SB_RIGHT, 0);
+    horizontal = GetScrollPos(list, SB_HORZ);
+    top = (int)SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    wsprintfA(log, "LIST before idle refresh: x=%d top=%d selected=%d\n", horizontal, top, selected); output(log);
+    check(horizontal > 0 && top == 3 && selected == 5, "list fixture actually reached both nonzero offsets and selected row 5");
+    for (i = 1; i <= 2; ++i) {
+        int x, first, selection;
+        SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+        x = GetScrollPos(list, SB_HORZ);
+        first = (int)SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+        selection = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+        wsprintfA(log, "LIST after idle refresh %d: x=%d top=%d selected=%d\n", i, x, first, selection); output(log);
+        check(x == horizontal && first == top && selection == selected,
+            "unchanged ordinary refresh preserves horizontal position, top row and selection");
+    }
+    /* With identical labels and count, the represented slot ID still has to change. */
+    state->sessions[7] = state->sessions[1];
+    state->sessions[1].session = NULL;
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 7 &&
+        SendMessageW(list, LB_GETITEMDATA, 1, 0) == 2 && SendMessageW(list, LB_GETITEMDATA, 6, 0) == 7 &&
+        SendMessageW(list, LB_GETITEMDATA, selected, 0) == 5,
+        "changed slot IDs rebuild equal-looking rows and restore selection by slot");
+    home_copy(state->sessions[5].version, 64, L"9.7.5");
+    row[0] = 0;
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (SendMessageW(list, LB_GETTEXT, selected, (LPARAM)row) >= 5)
+        check(!lstrcmpW(row + lstrlenW(row) - 5, L"9.7.5"), "changed version redraws the existing selected row");
+    else check(FALSE, "changed version redraws the existing selected row");
+    ZeroMemory(state->sessions, sizeof(state->sessions));
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 0, "clearing synthetic rows restores a genuinely empty ordinary list");
+}
+
+static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    static const int ids[] = { HOME_SESSION_LIST, HOME_STATUS, HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
+        HOME_SETTINGS, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_NATIVE_DIAGNOSTICS };
+    HWND window = owned_window(HOME_CLASS);
+    RECT client;
+    int width = MulDiv(320, ordinary_layout_dpi, 96), height = MulDiv(300, ordinary_layout_dpi, 96);
+    char line[64];
+    (void)timerWindow; (void)message;
+    if (!window) {
+        if (time - ordinary_start_tick > 5000) { KillTimer(NULL, timer); ExitProcess(4); }
+        return;
+    }
+    KillTimer(NULL, timer); ++ordinary_main_count; ordinary_fixture_home = window;
+    wsprintfA(line, "Installed HWND system DPI=%u\n", ordinary_os_dpi(window));
+    output(line);
+    check(ordinary_window_fits(window, "home-frame-at-launch"), "ordinary main opens fully inside the narrowed work area");
+    client = ordinary_resize(window, width, height);
+    ordinary_geometry("home-client", 0, client);
+    check(client.right == width && client.bottom == height, "home actual client is 320x300 logical pixels");
+    ordinary_check_controls("home-control", window, ids, ARRAYSIZE(ids));
+    ordinary_list_view_tests(window);
+    check(!GetDlgItem(window, HOME_SCRIPT_URL) && !GetDlgItem(window, HOME_SCRIPT_CHECK)
+        && !IsWindowEnabled(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS)),
+        "ordinary menu retains its exam entry without exposing script input or enabling no-disk diagnostics");
+    SendMessageW(window, WM_VSCROLL, SB_BOTTOM, 0);
+    check(ordinary_revealed(window, HOME_EXIT, client, "home-exit-revealed"), "ordinary Exit is vertically reachable");
+    check(ordinary_revealed(window, HOME_SETTINGS, client, "home-settings-revealed"), "ordinary Settings is vertically reachable");
+    if (SetTimer(NULL, 0, 20, ordinary_settings_tick))
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
+    check(IsWindowEnabled(window) && ordinary_settings_count == 1, "settings cancel returned to the same ordinary home");
+    home_copy(shared.settingsJson, CX_HOME_SETTINGS_CAP, L"{\"common.settings.windows-panel-theme\":\"green\"}");
+    if (SetTimer(NULL, 0, 20, ordinary_override_tick))
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
+    else check(FALSE, "settings fixture schedules explicit theme test");
+    SendMessageW(window, WM_VSCROLL, SB_TOP, 0);
+    check(ordinary_revealed(window, HOME_STATUS, client, "home-status-revealed"), "ordinary operation status remains visible at top");
+    mockCachePackage = TRUE;
+    if (SetTimer(NULL, 0, 20, ordinary_update_tick)) {
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
+        check(ordinary_text_prefix(window, HOME_STATUS, L"正在检查扩展更新")
+            && !IsWindowEnabled(GetDlgItem(window, HOME_UPDATE)) && IsWindowEnabled(GetDlgItem(window, HOME_EXIT)),
+            "extension check is visibly busy without disabling Exit");
+    } else {
+        check(FALSE, "ordinary fixture schedules the owned extension check");
+        SendMessageW(window, WM_CLOSE, 0, 0);
+    }
+}
+
+void OrdinaryHomeLayoutMain(void) {
+    static const char legacy[] =
+        "{\r\n  \"settings\": {\"common.settings.windows-panel-enabled\":false,"
+        "\"common.settings.windows-panel-width\":520,\"common.settings.windows-panel-theme\":\"blue\","
+        "\"common.settings.windows-answer-key\":\"Alt+F8\",\"common.settings.fixture-unknown\":\"keep\"}\r\n}\r\n";
+    char received[sizeof(legacy)], line[124];
+    WCHAR text[16], dir[MAX_PATH + 1], path[MAX_PATH + 1];
+    DWORD written, before;
+    HANDLE file;
+    BOOL didLaunch, fileUnchanged;
+    MONITORINFO info;
+    HMONITOR monitor;
+    POINT origin = { 0, 0 };
+    if (!GetEnvironmentVariableW(L"CXPLUS_NATIVE_UI_DPI", text, ARRAYSIZE(text))) ExitProcess(2);
+    ordinary_layout_dpi = !lstrcmpW(text, L"96") ? 96 : !lstrcmpW(text, L"192") ? 192 : 0;
+    if (!ordinary_layout_dpi) ExitProcess(2);
+    SetProcessDPIAware(); showWindows = TRUE;
+    monitor = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) ExitProcess(3);
+    wsprintfA(line, "Win32 fixture: layout DPI override=%d; system DPI=%u; host screen=%dx%d\n",
+        ordinary_layout_dpi, ordinary_os_dpi(NULL), GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    output(line);
+    ordinary_geometry("actual-monitor-work-area", 0, info.rcWork);
+    fixture_work_width = fixture_work_height = MulDiv(390, ordinary_layout_dpi, 96);
+    if (!GetTempPathW(ARRAYSIZE(dir), dir) || !GetTempFileNameW(dir, L"cxh", 0, path)) ExitProcess(5);
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) ExitProcess(5);
+    if (!WriteFile(file, legacy, sizeof(legacy) - 1, &written, NULL) || written != sizeof(legacy) - 1) ExitProcess(5);
+    CloseHandle(file);
+    cx_options_init(&options); cx_home_config_init(&shared);
+    before = browserStarts;
+    check(cx_options_load_file(&options, path, errorText, ARRAYSIZE(errorText)) &&
+        cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText)) &&
+        options.panelWidth == 520 && !options.panelEnabled && !lstrcmpW(options.panelTheme, L"blue") && !lstrcmpW(options.answerKey, L"Alt+F8") &&
+        contains(options.sharedSettingsJson, "\"common.settings.fixture-unknown\":\"keep\""),
+        "prior-format file is parsed by real options and ordinary config loaders");
+    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    ordinary_start_tick = GetTickCount();
+    if (!SetTimer(NULL, 0, 20, ordinary_main_tick)) ExitProcess(6);
+    didLaunch = cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
+    check(didLaunch && ordinary_main_count == 1 && !IsWindow(ordinary_fixture_home), "ordinary Exit finishes the actual owned window lifecycle");
+    check(browserStarts == before && cachedFetches == 2 && networkCalls == 1,
+        "only owned extension-check doubles ran; no browser or network was started");
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    fileUnchanged = file != INVALID_HANDLE_VALUE &&
+        ReadFile(file, received, sizeof(received), &written, NULL) && written == sizeof(legacy) - 1;
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (fileUnchanged) {
+        received[written] = 0;
+        fileUnchanged = !lstrcmpA(legacy, received);
+    }
+    check(fileUnchanged, "ordinary open, cancel and in-memory save preserve the exact legacy fixture bytes");
+    DeleteFileW(path);
+    output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

@@ -63,6 +63,19 @@ try {
     ) @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary native diagnostic cold replay' (Join-Path $scratch.FullName 'ordinary-receipts.exe') @()
 
+    Build-OwnedFixture 'ordinary-home-layout' @(
+        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
+        'device-quota.c', 'adapter-account.c', 'script-lease.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib',
+        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl')
+    $previousHomeDpi = $env:CXPLUS_NATIVE_UI_DPI
+    try {
+        foreach ($dpi in @(96, 192)) {
+            $env:CXPLUS_NATIVE_UI_DPI = "$dpi"
+            Invoke-Checked "ordinary HWND reflow and legacy settings ($dpi layout DPI)" (Join-Path $scratch.FullName 'ordinary-home-layout.exe') @()
+        }
+    } finally { $env:CXPLUS_NATIVE_UI_DPI = $previousHomeDpi }
+
     if ($env:GITHUB_ACTIONS -ceq 'true') {
         if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
             throw 'Real ordinary browser contracts require the disposable hosted Windows runner.'
