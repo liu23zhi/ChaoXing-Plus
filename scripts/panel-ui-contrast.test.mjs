@@ -224,7 +224,8 @@ test('popup tokens meet WCAG AA on the card surface', async () => {
   }
   // 触控目标：面板/弹窗里的按钮不能低于 32px。
   assert.match(html, /min-height:\s*44px;/u, 'popup 主按钮必须保留 44px 触控高度');
-  assert.match(html, /\.switch-row\s*\{[^}]*min-height:\s*32px;/u, 'popup 开关行必须 ≥ 32px');
+  const switchHeight = html.match(/\.switch-row\s*\{[^}]*min-height:\s*(\d+)px;/u)?.[1];
+  assert.ok(Number(switchHeight) >= 44, 'popup 开关行触控高度必须 ≥ 44px');
 });
 
 export const __testing = { contrastRatio, parseColor };
