@@ -28,7 +28,11 @@ async function findCompiledFile(root, fileName) {
   return undefined;
 }
 
-async function compileResolverHelper() {
+let resolverBuild;
+function compileResolverHelper() {
+  return resolverBuild ??= emitResolverHelper();
+}
+async function emitResolverHelper() {
   await mkdir(outDir, { recursive: true });
   await writeFile(resolve(outDir, 'package.json'), '{"type":"commonjs"}\n');
   await execFileAsync(process.execPath, [

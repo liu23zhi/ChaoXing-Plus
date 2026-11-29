@@ -14,7 +14,14 @@ const helperModulePath = resolve(outDir, 'projects', 'tiku-adapter-config.js');
 const helperSourcePath = resolveTestPath('src', 'projects', 'tiku-adapter-config.ts');
 const tscCliPath = resolveTestPath('scripts', 'test-helpers', 'tsc-compat.mjs');
 
-async function compileHelperModule(extraSources = []) {
+// Cache the emitted bytes, not the loaded module or any runtime state.
+const helperBuilds = new Map();
+function compileHelperModule(extraSources = []) {
+  const key = JSON.stringify(extraSources);
+  if (!helperBuilds.has(key)) helperBuilds.set(key, emitHelperModule(extraSources));
+  return helperBuilds.get(key);
+}
+async function emitHelperModule(extraSources) {
   await mkdir(outDir, { recursive: true });
   await writeFile(resolve(outDir, 'package.json'), '{"type":"commonjs"}\n');
   await execFileAsync(process.execPath, [
