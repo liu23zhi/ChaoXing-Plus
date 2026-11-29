@@ -1310,30 +1310,65 @@ static void home_device_end_injection(HOME_STATE *state) {
     SecureZeroMemory(state->injectDeviceId, sizeof(state->injectDeviceId));
 }
 
+static void home_session_label(const HOME_SESSION_SLOT *slot, WCHAR *line, DWORD cap) {
+    WCHAR pid[24];
+    line[0] = 0;
+    home_append(line, cap, lstrcmpiW(slot->browser, L"edge") == 0 ? L"Edge" : L"Chrome");
+    home_append(line, cap, L" 临时会话  PID ");
+    wsprintfW(pid, L"%lu", (unsigned long)cx_browser_pid(slot->session));
+    home_append(line, cap, pid);
+    home_append(line, cap, L"  扩展版本 ");
+    home_append(line, cap, slot->version);
+}
+
+static BOOL home_list_rows_match(const HOME_STATE *state, LRESULT count) {
+    WCHAR label[512], shown[512]; DWORD i; LRESULT row = 0;
+    for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
+        int length;
+        if (!state->sessions[i].session) continue;
+        if (row >= count || SendMessageW(state->list, LB_GETITEMDATA, row, 0) != (LRESULT)i) return FALSE;
+        home_session_label(&state->sessions[i], label, ARRAYSIZE(label));
+        length = lstrlenW(label);
+        if (SendMessageW(state->list, LB_GETTEXTLEN, row, 0) != length ||
+            SendMessageW(state->list, LB_GETTEXT, row, (LPARAM)shown) != length ||
+            CompareStringOrdinal(label, length, shown, length, FALSE) != CSTR_EQUAL) return FALSE;
+        ++row;
+    }
+    return row == count;
+}
+
+static void home_update_session_heading(HOME_STATE *state, LRESULT count) {
+    const WCHAR *heading = !count && !home_open_sessions(state) ? L"暂无普通会话" : L"普通会话";
+    HWND control = GetDlgItem(state->window, HOME_SESSION_HEADING);
+    WCHAR current[32];
+    if (control && GetWindowTextW(control, current, ARRAYSIZE(current)) && lstrcmpW(heading, current))
+        SetWindowTextW(control, heading);
+}
+
 static void home_refresh_list(HOME_STATE *state) {
     DWORD i; WCHAR line[512]; LRESULT selected, oldSlot = LB_ERR, count;
-    BOOL restored = FALSE; HDC dc = NULL; HGDIOBJ old = NULL; int extent = 0;
+    BOOL ordinary, restored = FALSE; HDC dc = NULL; HGDIOBJ old = NULL; int extent = 0;
     if (!state || !state->list) return;
-    if (state->ordinaryLayout && !state->examPage && (dc = GetDC(state->list))) {
-        HFONT font = (HFONT)SendMessageW(state->list, WM_GETFONT, 0, 0);
-        if (font) old = SelectObject(dc, font);
+    ordinary = state->ordinaryLayout && !state->examPage;
+    if (ordinary) {
+        count = SendMessageW(state->list, LB_GETCOUNT, 0, 0);
+        /* The 500ms idle poll must not reset Win32's horizontal origin or top row. */
+        if (home_list_rows_match(state, count)) {
+            home_update_session_heading(state, count);
+            return;
+        }
+        dc = GetDC(state->list);
+        if (dc) {
+            HFONT font = (HFONT)SendMessageW(state->list, WM_GETFONT, 0, 0);
+            if (font) old = SelectObject(dc, font);
+        }
     }
     selected = SendMessageW(state->list, LB_GETCURSEL, 0, 0);
     if (selected != LB_ERR) oldSlot = SendMessageW(state->list, LB_GETITEMDATA, selected, 0);
     SendMessageW(state->list, LB_RESETCONTENT, 0, 0);
     for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
-        CX_BROWSER_SESSION *session = state->sessions[i].session;
-        if (session) {
-            line[0] = 0;
-            home_append(line, 512, lstrcmpiW(state->sessions[i].browser, L"edge") == 0 ? L"Edge" : L"Chrome");
-            home_append(line, 512, L" 临时会话  PID ");
-            {
-                WCHAR pid[24];
-                wsprintfW(pid, L"%lu", (unsigned long)cx_browser_pid(session));
-                home_append(line, 512, pid);
-            }
-            home_append(line, 512, L"  扩展版本 ");
-            home_append(line, 512, state->sessions[i].version);
+        if (state->sessions[i].session) {
+            home_session_label(&state->sessions[i], line, ARRAYSIZE(line));
             if (dc) {
                 SIZE size;
                 if (GetTextExtentPoint32W(dc, line, lstrlenW(line), &size)) extent = max(extent, size.cx + home_px(8));
@@ -1354,13 +1389,7 @@ static void home_refresh_list(HOME_STATE *state) {
         ReleaseDC(state->list, dc);
         SendMessageW(state->list, LB_SETHORIZONTALEXTENT, extent, 0);
     }
-    if (state->ordinaryLayout && !state->examPage) {
-        const WCHAR *heading = !count && !home_open_sessions(state) ? L"暂无普通会话" : L"普通会话";
-        HWND control = GetDlgItem(state->window, HOME_SESSION_HEADING);
-        WCHAR current[32];
-        if (control && GetWindowTextW(control, current, ARRAYSIZE(current)) && lstrcmpW(heading, current))
-            SetWindowTextW(control, heading);
-    }
+    if (ordinary) home_update_session_heading(state, count);
 }
 
 static void home_poll_sessions(HOME_STATE *state) {
