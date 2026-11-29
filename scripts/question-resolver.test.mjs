@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
@@ -471,4 +471,24 @@ test('multiple choice abstains when the leading set lacks a strict majority', as
 
   assert.equal(result.finish, false);
   assert.deepEqual(selected, []);
+});
+
+test('T25 authored practice: resolver result fields and zero application on unresolved input', async t => {
+  const mod = await loadResolverModule();
+  const { cases } = JSON.parse(await readFile(new URL('./fixtures/t25-owned-practice.json', import.meta.url), 'utf8'));
+  for (const fixture of cases) await t.test(fixture.id, async () => {
+    // Only plain local mock controls and a recording callback. No page, I/O or submit.
+    const options = fixture.options.map(o => Array.isArray(o) ? createLabeledOption(...o) : createOption(o));
+    const resolver = mod.createDefaultQuestionResolver({
+      type: fixture.type, answerSeparators: ['#'], answerMatchMode: fixture.mode
+    })[fixture.type];
+    const selected = [];
+    const result = await resolver(fixture.sources.map((group, i) => ({
+      name: 'authored-source-' + i,
+      results: group.map(answer => ({ answer }))
+    })), options, (_type, value, option) => selected.push({ index: options.indexOf(option), value }));
+    assert.deepEqual({ indices: selected.map(s => s.index), finish: result.finish, reason: result.reason ?? null },
+      { indices: fixture.indices, finish: fixture.indices.length > 0, reason: fixture.reason });
+    if (fixture.values) assert.deepEqual(selected.map(s => s.value), fixture.values);
+  });
 });
