@@ -1,87 +1,130 @@
 import { DIAGNOSTICS_OPT_OUT } from './extension-agreement-core.js';
 
 const homepage = 'https://www.chaoxing.com/';
-// 总开关：内容脚本（extension-entry.js）在注入主脚本前读取同一个键。
+// Content scripts already consume this key. Only a stored false is off.
 const extensionEnabledKey = 'common.settings.extension-enabled';
+const diagnosticsStatus = {
+  checking: '正在检查协议及服务策略…',
+  enabled: '已启用，暂无待回传日志',
+  received: '已接收日志',
+  pending: '日志待回传',
+  unconfirmed: '尚未确认接收，将重试',
+  'opted-out': '已关闭诊断回传',
+  'policy-disabled': '管理员已关闭或当前协议尚未授权回传',
+  'waiting-agreement': '请先确认当前用户协议，再启用诊断回传。',
+  'host-unavailable': '当前宿主未提供可信诊断授权',
+  unconfigured: '尚未配置题库服务或扩展已关闭',
+  unavailable: '暂时无法确认服务状态，请重试。'
+};
+const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
-const openButton = document.getElementById('open-chaoxing');
-const enabledToggle = document.getElementById('extension-enabled');
-const enabledState = document.getElementById('extension-enabled-state');
-
-function renderExtensionEnabled(enabled) {
-  if (enabledToggle) {
-    enabledToggle.checked = enabled;
-  }
-  if (enabledState) {
-    enabledState.textContent = enabled ? '已启用' : '已禁用';
-  }
-  document.body.dataset.extensionEnabled = enabled ? 'true' : 'false';
-}
-
-function readExtensionEnabled() {
-  if (!chrome?.storage?.local?.get) {
-    renderExtensionEnabled(true);
-    return;
-  }
-
-  chrome.storage.local.get(extensionEnabledKey, (result) => {
-    renderExtensionEnabled(result?.[extensionEnabledKey] !== false);
-  });
-}
-
-if (openButton) {
-  openButton.addEventListener('click', () => {
-    chrome.tabs.create({ url: homepage });
-  });
-}
-
-if (enabledToggle) {
-  enabledToggle.addEventListener('change', () => {
-    const enabled = Boolean(enabledToggle.checked);
-    renderExtensionEnabled(enabled);
-    chrome.storage.local.set({ [extensionEnabledKey]: enabled });
-  });
-}
-
-readExtensionEnabled();
-
-const diagnosticState = document.getElementById('diagnostics-state');
-const diagnosticsToggle = document.getElementById('diagnostics-enabled');
-const ordinaryNative = chrome.runtime.getManifest?.()?.version_name === '普通 Windows 原生通道 v1';
-if (diagnosticState && diagnosticsToggle && ordinaryNative) {
-  diagnosticsToggle.hidden = true;
-  const hint = document.getElementById('diagnostics-hint');
-  if (hint) hint.hidden = true;
-  diagnosticState.textContent = '普通 Windows 诊断回传请在宿主窗口管理；浏览器不发送诊断。';
-} else if (diagnosticState && diagnosticsToggle) {
+function bindPreference(id, key, description, inspect) {
+  const input = document.getElementById(id);
+  const statePrefix = inspect ? 'diagnostics' : id;
+  const status = document.getElementById(statePrefix + '-state');
+  const retry = document.getElementById(statePrefix + '-retry');
+  let saved;
+  let writing = false;
+  let refreshQueued = false;
   let revision = 0;
-  const statusText = {
-    checking: '正在确认协议及服务策略…', enabled: '已启用，尚无待传日志', received: '已接收日志',
-    pending: '日志待回传', unconfirmed: '尚未确认接收，将重试', 'opted-out': '已关闭诊断回传',
-    'policy-disabled': '管理员已关闭或当前协议尚未授权回传',
-    'waiting-agreement': '等待当前协议确认', 'host-unavailable': '当前宿主未提供可信诊断授权',
-    unconfigured: '尚未配置题库服务或扩展已禁用', unavailable: '暂时无法确认服务状态'
-  };
-  async function refreshDiagnosticState() {
-    const current = ++revision;
-    try {
-      const saved = await chrome.storage.local.get(DIAGNOSTICS_OPT_OUT);
-      if (current !== revision) return;
-      diagnosticsToggle.checked = saved[DIAGNOSTICS_OPT_OUT] !== false;
-      diagnosticsToggle.disabled = false;
-      const result = await chrome.runtime.sendMessage({kind:'chaoxing-plus:extension-diagnostics', op:'inspect'});
-      if (current === revision) diagnosticState.textContent = statusText[result?.state] ?? statusText.unavailable;
-    } catch { if (current === revision) diagnosticState.textContent = statusText.unavailable; }
+  function show(phase, text, canRetry = false) {
+    status.dataset.phase = phase;
+    status.textContent = text;
+    retry.hidden = !canRetry;
   }
-  diagnosticsToggle.addEventListener('change', async () => {
-    try { await chrome.storage.local.set({[DIAGNOSTICS_OPT_OUT]: diagnosticsToggle.checked}); }
-    finally { void refreshDiagnosticState(); }
-  });
-  chrome.storage.onChanged?.addListener((changes, area) => {
-    if (area === 'local' && [DIAGNOSTICS_OPT_OUT, 'agreement.view.v1', 'common.settings.tiku-adapter.baseurl',
-      'common.settings.tiku-adapter.key', 'common.settings.device-id'].some(k => Object.hasOwn(changes,k))) {
-      void refreshDiagnosticState();
+  function renderExtensionEnabled(enabled) {
+    input.checked = enabled;
+    document.body.dataset.extensionEnabled = enabled ? 'true' : 'false';
+    show('ready', enabled ? '已启用' : '已关闭');
+  }
+  async function renderSaved(current) {
+    input.checked = saved;
+    input.disabled = false;
+    if (!inspect) {
+      renderExtensionEnabled(saved);
+      return;
     }
+    show('checking', diagnosticsStatus.checking);
+    let phase = 'unavailable';
+    try {
+      const result = await inspect();
+      if (typeof result?.state === 'string' && has(diagnosticsStatus, result.state)) phase = result.state;
+    } catch {
+      // A service failure is not evidence that the saved preference is off.
+    }
+    if (current === revision) show(phase, diagnosticsStatus[phase], phase === 'unavailable');
+  }
+  async function refresh() {
+    if (writing) {
+      refreshQueued = true;
+      return;
+    }
+    const current = ++revision;
+    input.disabled = true;
+    show('loading', '正在加载' + description + '设置…');
+    try {
+      const stored = await chrome.storage.local.get(key);
+      if (current !== revision) return;
+      if (!stored || typeof stored !== 'object') throw new Error('missing stored preferences');
+      saved = stored?.[key] !== false;
+      await renderSaved(current);
+    } catch {
+      if (current !== revision) return;
+      // Retain the last display value, but require a fresh read before editing.
+      input.checked = saved === true;
+      show('unavailable', '暂时无法加载' + description + '设置，请重试。', true);
+    }
+  }
+  input.addEventListener('change', async () => {
+    if (input.disabled || writing || typeof saved !== 'boolean') return;
+    const desired = input.checked;
+    const current = ++revision;
+    input.checked = saved;
+    input.disabled = true;
+    writing = true;
+    refreshQueued = false;
+    show('saving', '正在保存…');
+    try {
+      await chrome.storage.local.set({ [key]: desired });
+    } catch {
+      const changed = refreshQueued;
+      writing = refreshQueued = false;
+      input.disabled = changed;
+      show('error', '保存失败，保留上次设置。请重试。', true);
+      return;
+    }
+    saved = desired;
+    const changed = refreshQueued;
+    writing = refreshQueued = false;
+    if (changed) void refresh();
+    else await renderSaved(current);
   });
-  void refreshDiagnosticState();
+  retry.addEventListener('click', () => void refresh());
+  void refresh();
+  return refresh;
 }
+
+document.getElementById('open-chaoxing')?.addEventListener('click', () => {
+  chrome.tabs.create({ url: homepage });
+});
+
+const refreshExtension = bindPreference('extension-enabled', extensionEnabledKey, '扩展');
+const ordinaryNative = chrome.runtime.getManifest?.()?.version_name === '普通 Windows 原生通道 v1';
+let refreshDiagnostics;
+if (ordinaryNative) {
+  document.getElementById('diagnostics-control').hidden = true;
+  document.getElementById('diagnostics-hint').hidden = true;
+  const status = document.getElementById('diagnostics-state');
+  status.dataset.phase = 'host-managed';
+  status.textContent = '普通 Windows 诊断回传请在宿主窗口管理；浏览器不发送诊断。';
+} else {
+  refreshDiagnostics = bindPreference('diagnostics-enabled', DIAGNOSTICS_OPT_OUT, '诊断',
+    () => chrome.runtime.sendMessage({ kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect' }));
+}
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area !== 'local') return;
+  if (has(changes, extensionEnabledKey)) void refreshExtension();
+  if (refreshDiagnostics && [extensionEnabledKey, DIAGNOSTICS_OPT_OUT, 'agreement.view.v1',
+    'common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', 'common.settings.device-id']
+    .some(key => has(changes, key))) void refreshDiagnostics();
+});

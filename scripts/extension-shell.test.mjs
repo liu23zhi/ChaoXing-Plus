@@ -19,7 +19,8 @@ before(async () => {
   // processes when the whole test suite is running with limited concurrency.
   browser = await puppeteer.launch({
     headless: true,
-    executablePath: process.env.CX_BROWSER_EXECUTABLE
+    executablePath: process.env.CX_BROWSER_EXECUTABLE,
+    args: process.platform === 'linux' && process.getuid?.() === 0 ? ['--no-sandbox', '--disable-setuid-sandbox'] : []
   });
 });
 
@@ -29,7 +30,7 @@ after(async () => {
 
 const expectedDescription = '给超星网站使用的自动学习与自动搜题扩展。';
 const expectedHomepage = 'https://www.chaoxing.com/';
-const expectedPopupDescription = '为 chaoxing.com 打造的自动学习与自动搜题扩展：视频自动播放、章节测验、作业与考试自动答题。';
+const expectedPopupDescription = '在支持的页面使用学习工具；在这里管理扩展和诊断设置。';
 const expectedExtensionEnabledKey = 'common.settings.extension-enabled';
 
 test('build script declares extension icons, popup, and updated description', async () => {
@@ -57,7 +58,7 @@ test('popup page introduces the extension for Chaoxing users', async () => {
   const source = await readFile(popupHtmlPath, 'utf8');
 
   assert.equal(source.includes('<title>超星学习助手</title>'), true);
-  assert.equal(source.includes('<div class="title">超星学习助手</div>'), true);
+  assert.equal(source.includes('<h1 class="title">超星学习助手</h1>'), true);
   assert.equal(source.includes(expectedPopupDescription), true);
   assert.equal(source.includes('打开超星官网'), true);
   // 优化前的文案不允许回归
@@ -68,10 +69,13 @@ test('popup page introduces the extension for Chaoxing users', async () => {
 test('popup page ships an enable and disable switch for the whole extension', async () => {
   const source = await readFile(popupHtmlPath, 'utf8');
 
-  assert.equal(source.includes('<input id="extension-enabled" type="checkbox" role="switch" checked />'), true);
-  assert.equal(source.includes('<span class="switch-label">启用扩展</span>'), true);
-  assert.equal(source.includes('<span class="switch-state" id="extension-enabled-state">已启用</span>'), true);
-  assert.equal(source.includes('关闭后超星页面不再运行自动学习与答题；切换后已打开的页面会自动刷新。'), true);
+  const control = source.match(/<input id="extension-enabled"[^>]+>/u)?.[0];
+  assert.ok(control);
+  assert.match(control, /type="checkbox".*role="switch".*\bdisabled\b/u);
+  assert.doesNotMatch(control, /\bchecked\b/u);
+  assert.match(source, /id="extension-title">启用扩展</u);
+  assert.match(source, /id="extension-enabled-state" role="status"[^>]+>正在加载扩展设置…/u);
+  assert.match(source, /关闭后，扩展不再在受支持页面运行。更改后已打开的相关页面会刷新。/u);
 });
 
 test('popup uses a responsive safe-area-aware layout on narrow screens', async () => {
@@ -144,7 +148,7 @@ test('popup renders desktop width and mobile natural-height constraints in Chrom
   }
 });
 
-test('popup keeps enough width for controls in the extension minimum viewport', { timeout: 20000 }, async () => {
+test('popup keeps usable controls inside the extra-narrow popup viewport', { timeout: 20000 }, async () => {
   const source = await readFile(popupHtmlPath, 'utf8');
   const page = await browser.newPage();
 
@@ -158,18 +162,18 @@ test('popup keeps enough width for controls in the extension minimum viewport', 
       const copy = document.querySelector('.switch-copy').getBoundingClientRect();
       const label = document.querySelector('.switch-label').getBoundingClientRect();
       const state = document.querySelector('.switch-state').getBoundingClientRect();
+      const track = document.querySelector('.switch').getBoundingClientRect();
       return {
-        bodyWidth: body.width,
-        copyWidth: copy.width,
-        labelHeight: label.height,
-        stateHeight: state.height
+        bodyWidth: body.width, clientWidth: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+        copyWidth: copy.width, switchWidth: track.width, switchRight: track.right,
+        labelHeight: label.height, stateHeight: state.height
       };
     });
 
-    assert.ok(layout.bodyWidth >= 320);
-    assert.ok(layout.copyWidth >= 56);
-    assert.ok(layout.labelHeight <= 20);
-    assert.ok(layout.stateHeight <= 20);
+    assert.equal(layout.bodyWidth, layout.clientWidth);
+    assert.ok(layout.scrollWidth <= layout.clientWidth, 'no horizontal clipping even at 150 CSS px');
+    assert.ok(layout.copyWidth > 0 && layout.labelHeight > 0 && layout.stateHeight > 0);
+    assert.ok(layout.switchWidth >= 44 && layout.switchRight <= layout.clientWidth);
   } finally {
     await page.close();
   }
@@ -184,10 +188,9 @@ test('popup switch persists the shared extension-enabled key that gates the cont
 
   assert.equal(popupKey, expectedExtensionEnabledKey);
   assert.equal(entryKey, popupKey);
-  assert.equal(popupSource.includes('chrome.storage.local.get(extensionEnabledKey, (result) => {'), true);
-  assert.equal(popupSource.includes('renderExtensionEnabled(result?.[extensionEnabledKey] !== false);'), true);
-  assert.equal(popupSource.includes('chrome.storage.local.set({ [extensionEnabledKey]: enabled });'), true);
-  assert.equal(popupSource.includes("enabledState.textContent = enabled ? '已启用' : '已禁用';"), true);
+  assert.match(popupSource, /bindPreference\('extension-enabled', extensionEnabledKey,/u);
+  // Actual packaged runtime read, save, default, retry and old-storage checks
+  // live in extension-popup-ui.browser.test.mjs (required hosted Chromium).
 });
 
 test('popup script opens the Chaoxing homepage', async () => {
