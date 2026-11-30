@@ -457,9 +457,12 @@ void __stdcall PackageLauncherMain(void) {
     state->directories = (PKG_DIRECTORY *)pkg_alloc(sizeof(PKG_DIRECTORY) * PKG_MAX_DIRECTORIES);
     if (!state->directories || !loaded || !pkg_parse(state, (const BYTE *)LockResource(loaded), SizeofResource(module, resource))) {
         pkg_error("Portable package: embedded file archive is invalid.\r\n");
-    } else if (!pkg_create_root(state) || !pkg_extract(state)) {
+    } else if (!pkg_create_root(state)) {
         exitCode = ERROR_WRITE_FAULT;
-        pkg_error("Portable package: could not create the private temporary files.\r\n");
+        pkg_error("Portable package: could not create the private temporary directory.\r\n");
+    } else if (!pkg_extract(state)) {
+        exitCode = ERROR_WRITE_FAULT;
+        pkg_error("Portable package: could not extract the embedded files.\r\n");
     } else if (!pkg_child(state, &exitCode)) {
         exitCode = ERROR_PROCESS_ABORTED;
         pkg_error("Portable package: could not run the extracted application.\r\n");

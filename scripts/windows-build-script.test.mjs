@@ -115,6 +115,55 @@ test('build-windows.cmd / build-windows-node.cmd 是不依赖 Git Bash 的 CMD �
   }
 });
 
+test('非交互调用构建入口不得停在提示上（否则成功编译会被判成失败）', async () => {
+  const nativeSource = path.join(root, 'windows', 'native-source');
+  const ps = await readFile(path.join(nativeSource, 'build-windows.ps1'), 'utf8');
+  const cmd = await readFile(path.join(nativeSource, 'build-windows.cmd'), 'utf8');
+  const bash = await readFile(path.join(nativeSource, 'build-windows.sh'), 'utf8');
+
+  // 实测缺陷：build-windows.cmd 用 -NonInteractive 调 ps1，而 ps1 末尾调用 pause。
+  // PowerShell 在该宿主下抛 Read-Host 异常并以 1 退出，于是「编译成功」被包装脚本
+  // 当成失败，3/4 与 4/4 两步永远不执行。提示因此必须自己判断能否交互。
+  assert.doesNotMatch(ps, /(^|\n)\s*pause\b/u, 'ps1 不得裸调用 pause');
+  assert.match(ps, /\[Console\]::IsInputRedirected/u, 'ps1 的提示必须检查 stdin 是否被重定向');
+  assert.match(ps, /\[Environment\]::UserInteractive/u, 'ps1 的提示必须检查宿主是否可交互');
+  assert.match(ps, /CX_CI_SKIP_BUILD_PAUSE/u, 'ps1 的提示必须接受显式跳过开关');
+
+  // 两个包装入口都必须显式声明子进程非交互，不能依赖使用者手动设环境变量。
+  assert.match(cmd, /set "CX_CI_SKIP_BUILD_PAUSE=1"/u, 'cmd 调 ps1 前必须置 CX_CI_SKIP_BUILD_PAUSE=1');
+  assert.match(bash, /CX_CI_SKIP_BUILD_PAUSE=1 powershell\.exe/u, 'sh 调 ps1 时必须带 CX_CI_SKIP_BUILD_PAUSE=1');
+
+  // cmd 自己的收尾 pause 也必须受同一开关控制：管道/CI 调用不得挂住。
+  assert.match(cmd, /if not "%CX_CI_SKIP_BUILD_PAUSE%"=="1" pause/u, 'cmd 收尾 pause 必须受开关保护');
+  assert.doesNotMatch(cmd, /(^|\n)pause(\r?\n|$)/u, 'cmd 不得存在无保护的 pause');
+});
+
+test('发布自检直接调用入口而不是 Start-Process -Wait（后者实测挂死）', async () => {
+  const nativeSource = path.join(root, 'windows', 'native-source');
+  const cmd = await readFile(path.join(nativeSource, 'build-windows.cmd'), 'utf8');
+  const bash = await readFile(path.join(nativeSource, 'build-windows.sh'), 'utf8');
+
+  // 实测缺陷：对 GUI 子系统 EXE 用 `Start-Process -Wait` 会连启动器留下的进程树一起等，
+  // 10 分钟都不返回。两个入口都必须直接调用，让退出码直接可判。
+  // 只检查可执行行：注释里说明「为什么不用 Start-Process」不该被判违规。
+  const executableLines = (text, commentPrefixes) => text.split(/\r?\n/u)
+    .filter((line) => !commentPrefixes.some((prefix) => line.trimStart().startsWith(prefix)))
+    .join('\n');
+  assert.doesNotMatch(executableLines(cmd, ['rem']), /Start-Process/u, 'build-windows.cmd 不得用 Start-Process 跑自检');
+  assert.doesNotMatch(executableLines(bash, ['#']), /Start-Process/u, 'build-windows.sh 不得用 Start-Process 跑自检');
+
+  for (const token of ['"%SINGLE_EXE%" --self-check', '"%MULTI_CLI%" --self-check', '"%PACKED_EXE%" --self-check']) {
+    assert.equal(cmd.includes(token), true, `build-windows.cmd 必须直接调用：${token}`);
+  }
+  for (const token of ['"${SINGLE_EXE}" --self-check', '"${MULTI_CLI}" --self-check', '"${PACKED_EXE}" --self-check']) {
+    assert.equal(bash.includes(token), true, `build-windows.sh 必须直接调用：${token}`);
+  }
+
+  // 自检失败必须让构建失败：cmd 用 errorlevel，sh 用 $?。
+  assert.match(cmd, /if errorlevel 1 exit \/b 1/u);
+  assert.match(bash, /if \[ \$\? -ne 0 \]; then/u, 'sh 必须显式判定自检退出码');
+});
+
 test('迁移后的两个 CMD 构建入口从项目外执行 --help 只显示帮助', { skip: process.platform !== 'win32' }, () => {
   for (const [directory, name] of [
     ['native-source', 'build-windows.cmd'],

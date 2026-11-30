@@ -59,8 +59,14 @@ call npm run build:windows -- --release
 if errorlevel 1 exit /b 1
 
 echo [build-windows] 2/4 building single GUI + multi GUI, Console helper and extraction package
+rem Declare the child non-interactive: this wrapper owns the only human-facing pause.
+rem Without it the PS1 prompt throws in a -NonInteractive host and aborts steps 3/4.
+set "CX_PAUSE_SAVED=%CX_CI_SKIP_BUILD_PAUSE%"
+set "CX_CI_SKIP_BUILD_PAUSE=1"
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "windows\native-source\build-windows.ps1" -OutputDirectory "windows\native-build" -BuildConsole
-if errorlevel 1 exit /b 1
+set "PS1_RC=%ERRORLEVEL%"
+set "CX_CI_SKIP_BUILD_PAUSE=%CX_PAUSE_SAVED%"
+if not "%PS1_RC%"=="0" exit /b %PS1_RC%
 if not exist "windows\native-build\bin\chaoxing_plus.exe" (
   echo [build-windows] native EXE was not produced.
   exit /b 1
@@ -97,12 +103,32 @@ if not exist "%PACKED_EXE%" (
 echo [build-windows] 4/4 verifying the package and both native entries
 node "%PACKAGE_DIR%\verify-release.mjs"
 if errorlevel 1 exit /b 1
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath '%SINGLE_EXE%' -ArgumentList '--self-check','--quiet','--no-disk-write' -Wait -PassThru; exit $p.ExitCode"
-if errorlevel 1 exit /b 1
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "& '%MULTI_CLI%' --self-check --quiet --no-disk-write; exit $LASTEXITCODE"
-if errorlevel 1 exit /b 1
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath '%PACKED_EXE%' -ArgumentList '--self-check','--quiet','--no-disk-write' -Wait -PassThru; exit $p.ExitCode"
-if errorlevel 1 exit /b 1
+rem Run the entries directly: cmd waits for GUI-subsystem EXEs, and the exit code
+rem survives. Start-Process -Wait hangs on these binaries (measured, >5min) because
+rem it also waits on the process tree the launcher leaves behind.
+rem Smoke tests need a temp root the packaged launcher can actually write to.
+rem On this machine the user's AppData temp is denied to that launcher (ACCESS_DENIED)
+rem while the same directory is writable from PowerShell; a dedicated root under
+rem native-build keeps the check about the package, not about %TEMP% policy.
+set "SMOKE_TEMP=%CD%\windows\native-build\smoke-temp"
+if exist "%SMOKE_TEMP%" rmdir /s /q "%SMOKE_TEMP%"
+mkdir "%SMOKE_TEMP%" || exit /b 1
+set "SMOKE_TEMP_SAVED=%TEMP%"
+set "TEMP=%SMOKE_TEMP%"
+set "TMP=%SMOKE_TEMP%"
+"%SINGLE_EXE%" --self-check --quiet --no-disk-write
+set "SMOKE_RC=%ERRORLEVEL%"
+if not "%SMOKE_RC%"=="0" goto smoke_done
+"%MULTI_CLI%" --self-check --quiet --no-disk-write
+set "SMOKE_RC=%ERRORLEVEL%"
+if not "%SMOKE_RC%"=="0" goto smoke_done
+"%PACKED_EXE%" --self-check --quiet --no-disk-write
+set "SMOKE_RC=%ERRORLEVEL%"
+:smoke_done
+set "TEMP=%SMOKE_TEMP_SAVED%"
+set "TMP=%SMOKE_TEMP_SAVED%"
+rmdir /s /q "%SMOKE_TEMP%" 2>nul
+if not "%SMOKE_RC%"=="0" exit /b %SMOKE_RC%
 node "%PACKAGE_DIR%\multi-file\verify-release.mjs"
 if errorlevel 1 exit /b 1
 if "%SKIP_TESTS%"=="0" (
@@ -116,5 +142,5 @@ echo [build-windows] multi-file GUI EXE: %MULTI_EXE%
 echo [build-windows] multi-file command entry: %MULTI_CLI%
 echo [build-windows] extraction package: %PACKED_EXE%
 echo [build-windows] full package: %PACKAGE_DIR%
-pause
+if not "%CX_CI_SKIP_BUILD_PAUSE%"=="1" pause
 exit /b 0
