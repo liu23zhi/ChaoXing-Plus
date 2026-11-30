@@ -58,6 +58,13 @@ try {
     Build-OwnedFixture 'ordinary-result-only' @('tests/ordinary-channel-tests.c') @('shell32.lib', 'advapi32.lib')
     Invoke-Checked 'ordinary result-only Win32 runtime' (Join-Path $scratch.FullName 'ordinary-result-only.exe') @()
 
+    Build-OwnedFixture 'ordinary-agreement-backoff' @(
+        'tests/owned-native-host-agreement-tests.c', 'memory.c', 'json.c', 'options.c',
+        'config-store.c', 'device-quota.c', 'adapter-account.c', 'script-lease.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedAgreementBackoffMain', 'kernel32.lib', 'shell32.lib',
+        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+    Invoke-Checked 'ordinary agreement read and disk backoff' (Join-Path $scratch.FullName 'ordinary-agreement-backoff.exe') @()
+
     Build-OwnedFixture 'ordinary-receipts' @('tests/ordinary-receipts-tests.c', 'memory.c', 'json.c') @(
         '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryReceiptsTestMain', 'kernel32.lib', 'advapi32.lib', 'shell32.lib'
     ) @('/GS-', '/Gs9999999', '/Zl')
