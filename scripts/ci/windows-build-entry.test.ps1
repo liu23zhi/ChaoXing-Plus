@@ -22,36 +22,48 @@ function Assert-Result([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
-function Assert-Pause([string]$Mode, [bool]$Stub, [int]$Expected) {
+function Assert-Pause([string]$Mode, [ValidateSet('host', 'interactive', 'redirected', 'service')][string]$ConsoleCase, [bool]$ExpectPrompt) {
     $tokens = $errors = $null
     $nativeScript = Join-Path $repoRoot 'windows/native-source/build-windows.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($nativeScript, [ref]$tokens, [ref]$errors)
     Assert-Result (-not $errors) 'The checked-in host build script must parse.'
+    $tail = @($ast.EndBlock.Statements | Select-Object -Last 2)
+    Assert-Result (($tail[0] -is [Management.Automation.Language.AssignmentStatementAst]) -and
+        ($tail[0].Left.VariablePath.UserPath -ceq 'canPrompt') -and
+        ($tail[1] -is [Management.Automation.Language.IfStatementAst])) 'The build script must end with the prompt guard and its branch.'
+    $guard = $tail[0].Extent.Text
     $body = '$ErrorActionPreference = ''Stop''' + [char]10
-    if ($Stub) { $body += 'function pause { Write-Output "PAUSE-DEFAULT" }' + [char]10 }
-    $body += $ast.EndBlock.Statements[-1].Extent.Text + [char]10 + 'Write-Output "AFTER-PAUSE"'
+    if ($ConsoleCase -ne 'host') {
+        # Exercise the checked-in guard and branch with deterministic console properties.
+        Assert-Result ($guard.Contains('[Environment]::UserInteractive') -and
+            $guard.Contains('[Console]::IsInputRedirected')) 'The prompt guard must check both console properties.'
+        $interactive = if ($ConsoleCase -eq 'service') { '$false' } else { '$true' }
+        $redirected = if ($ConsoleCase -eq 'redirected') { '$true' } else { '$false' }
+        $guard = $guard.Replace('[Environment]::UserInteractive', $interactive).Replace('[Console]::IsInputRedirected', $redirected)
+        # Read-Host output is assigned to $null in the real branch; use console output as the observation.
+        $body += 'function Read-Host { param([string]$Prompt); [Console]::WriteLine("PAUSE-DEFAULT:" + $Prompt) }' + [char]10
+    }
+    $body += $guard + [char]10 + $tail[1].Extent.Text + [char]10 + 'Write-Output "AFTER-PAUSE"'
     $path = Join-Path $root 'verify-pause.ps1'
     Write-Fixture $path $body
     $env:CX_CI_SKIP_BUILD_PAUSE = $Mode
     $out = & $legacyPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path 2>&1 | Out-String
     $exit = $LASTEXITCODE
-    Write-Host "PowerShell 5.1 pause: mode='$Mode', stub=$Stub, exit=$exit"
-    Assert-Result ($exit -eq $Expected) "Pause branch returned $exit instead of $Expected. $out"
-    Assert-Result ($out.Contains('AFTER-PAUSE') -eq ($Expected -eq 0)) "Wrong completion marker. $out"
-    if ($Stub) {
-        Assert-Result ($out.Contains('PAUSE-DEFAULT') -eq ($Mode -ne '1')) "The default prompt changed. $out"
-    } elseif ($Expected) {
-        Assert-Result ($out -match 'Read-Host') "Expected the actual NonInteractive pause failure. $out"
-    }
+    Write-Host "PowerShell 5.1 pause: mode='$Mode', console=$ConsoleCase, prompt=$($out.Contains('PAUSE-DEFAULT:')), exit=$exit"
+    Assert-Result ($exit -eq 0 -and $out.Contains('AFTER-PAUSE')) "The build prompt must not turn a completed build into a failure. $out"
+    Assert-Result ($out.Contains('PAUSE-DEFAULT:') -eq $ExpectPrompt) "Unexpected prompt for console=$ConsoleCase and mode='$Mode'. $out"
 }
 
 $failures = @()
 try {
     try {
-        Assert-Pause '1' $false 0
-        Assert-Pause '' $false 1
-        Assert-Pause '' $true 0
-        Assert-Pause '0' $true 0
+        Assert-Pause '1' 'host' $false
+        Assert-Pause '' 'host' $false
+        Assert-Pause '' 'interactive' $true
+        Assert-Pause '0' 'interactive' $true
+        Assert-Pause '1' 'interactive' $false
+        Assert-Pause '' 'redirected' $false
+        Assert-Pause '' 'service' $false
     } catch {
         $failures += "pause: $_"
     }

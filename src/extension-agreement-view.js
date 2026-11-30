@@ -109,12 +109,16 @@ const mountCxAgreement = ({ internal, send }) => {
 
   function render(next) {
     if (destroyed) return;
+    // An upgraded profile can still emit a view carrying the old bundled placeholder.
+    if (next?.document?.offlineOnly === true) next = {
+      ...next, document: null, phase: 'unavailable', acceptedVersion: null, canSign: false
+    };
     const previousIdentity = identity;
     const nextDoc = next?.document;
     identity = nextDoc ? [next?.scope, nextDoc.version, nextDoc.hash].join(':') : '';
     if (identity !== previousIdentity || !next?.canSign) clearReading(false);
     if (identity !== previousIdentity) {
-      summary.textContent = nextDoc ? (nextDoc.offlineOnly ? '' : '版本 ' + nextDoc.version + ' · ') + nextDoc.summary : '';
+      summary.textContent = nextDoc ? '版本 ' + nextDoc.version + ' · ' + nextDoc.summary : '';
       body.textContent = nextDoc?.body ?? '';
       body.scrollTop = 0;
       collapsed = false;
@@ -133,15 +137,17 @@ const mountCxAgreement = ({ internal, send }) => {
       sourceBase.value = next.serviceBase;
       sourceBase.dataset.configured = next.serviceBase;
     }
-    status.textContent = !navigator.onLine ? '当前离线，可只读；无法签署或使用受限功能。' : ({
+    const onlineRequired = '首次必须联网获取并签署当前协议，确认前无法使用受限功能。';
+    const offlineStatus = nextDoc ? '当前离线，已缓存的协议仅供阅读；无法签署或使用受限功能。' : onlineRequired;
+    status.textContent = !navigator.onLine ? offlineStatus : ({
       accepted: '服务端已确认同意当前版本。',
       pending: next?.acceptedVersion ? '协议已更新，请重新阅读并签署后再使用题库。' : '请完整阅读并同意后再使用题库。',
       'not-published': '服务端尚未发布协议。请稍后重试；暂不能签署或使用受限功能。',
       'version-changed': '服务端版本已变更。保留原正文只读，请重新获取。',
       'submit-failed': '未能确认签署。请重新获取，并在确认后主动重试。',
       contract: '正文或摘要未通过校验。保留原正文只读，请稍后重试。',
-      unavailable: '暂时无法确认服务端状态。保留原正文只读，请稍后重试。',
-      offline: '当前离线，可只读；无法签署或使用受限功能。',
+      unavailable: nextDoc ? '暂时无法确认服务端状态。保留原正文只读，请稍后重试。' : onlineRequired,
+      offline: offlineStatus,
       configuration: '无法验证当前题库配置或设备。请核对配置并重试。',
       'source-unconfirmed': '自定义题库地址尚未确认。请在扩展内部设置页核对并确认地址；尚未发送令牌。',
       disabled: '扩展已停用。',

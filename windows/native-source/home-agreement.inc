@@ -381,7 +381,7 @@ static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, H
     HA_STATUS status = {0};
     HANDLE guard = NULL;
     BOOL ok = FALSE, locked = FALSE, exists = FALSE, denied = FALSE, readyBody = FALSE;
-    const WCHAR *error = L"无法在线核对当前用户协议，普通浏览器会话未启动。内置说明仅供阅读，不代表已同意。";
+    const WCHAR *error = L"无法在线核对当前用户协议，普通浏览器会话未启动。首次请联网获取当前协议并签署。";
     DWORD i, length;
     const CX_HOME_CONFIG *config = &home->pendingConfig;
     if (ha_cancelled(home)) goto done;

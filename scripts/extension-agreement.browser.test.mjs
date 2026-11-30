@@ -48,7 +48,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
 
   const fixtureSpki = sha256Spki(certPath);
   let version = 'v1', signed = '', reads = 0, enrollments = 0, consents = 0;
-  let searches = 0, broken = false, unavailable = false, healthHits = 0, holdLookup = false, agreementStatusHits = 0;
+  let searches = 0, broken = false, unavailable = true, healthHits = 0, holdLookup = false, agreementStatusHits = 0;
   const statusHits = [];
   const course = '<!doctype html><title>Owned course</title><input id="curCourseId" value="course">' +
     '<input id="curClazzId" value="class"><input id="curChapterId" value="chapter">' +
@@ -90,6 +90,18 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
       return authorized ? reply({ success: true, status: 'succeeded', taskId: 'owned-diagnostic',
         statusUrl: '/api/search/status?taskId=owned-diagnostic',
         deviceAccess: { allowed: true, reason: 'already-registered', limit: 2, used: 3 } }) : reply({}, 401);
+    }
+    if (path === '/api/user/device-admission' && req.method === 'POST') {
+      // The current T07 client must receive a matching admission receipt before search.
+      // The owned fixture cannot admit without the current synthetic agreement and token.
+      if (!authorized || signed !== version) return reply({}, 403);
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const candidate = JSON.parse(raw);
+      assert.deepEqual(Object.keys(candidate), ['deviceId', 'clientInstance']);
+      assert.equal(candidate.deviceId, 'owned-ordinary-late-id');
+      assert.match(candidate.clientInstance, /^[a-f0-9-]{36}$/i);
+      return reply({ admitted: true, deviceId: candidate.deviceId });
     }
     if (path === '/api/search' && req.method === 'POST') {
       searches++;
@@ -137,6 +149,24 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
   t.after(() => browser.close());
   const internalTarget = await browser.waitForTarget(target => target.type() === 'page' && target.url().endsWith('/extension-agreement.html'));
   const page = await internalTarget.page();
+  const agreementViewKey = 'agreement.view.v1';
+  await page.waitForFunction(async key => (await chrome.storage.local.get(key))[key]?.phase === 'unavailable',
+    { timeout: 12000 }, agreementViewKey);
+  const firstOffline = await page.evaluate(async key => {
+    const current = (await chrome.storage.local.get(key))[key];
+    const card = document.getElementById('cx-plus-agreement').shadowRoot;
+    return { document: current.document, pendingVersion: current.pendingVersion, canSign: current.canSign,
+      hasBodyText: Boolean(card.querySelector('.body').textContent), acceptHidden: card.querySelector('.accept').hidden };
+  }, agreementViewKey);
+  assert.deepEqual(firstOffline, { document: null, pendingVersion: null, canSign: false,
+    hasBodyText: false, acceptHidden: true }, 'first launch without a live provider has no readable or signable agreement');
+  assert.deepEqual({ reads, enrollments, consents, searches }, { reads: 0, enrollments: 0, consents: 0, searches: 0 });
+  unavailable = false;
+  await page.waitForFunction(async () => Object.entries(await chrome.storage.local.get(null))
+    .every(([key, state]) => !key.startsWith('agreement.retry.') || Date.now() >= state.until),
+    { timeout: 12000, polling: 75 });
+  await page.bringToFront();
+  await click(page, 'retry');
   await waitUi(page, '完整阅读并同意').catch(async error => {
     console.error('install fixture', { reads, enrollments, consents }, await page.evaluate(async () => ({
       text: document.getElementById('cx-plus-agreement')?.shadowRoot?.querySelector('.status')?.textContent,

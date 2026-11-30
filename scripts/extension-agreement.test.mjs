@@ -11,7 +11,7 @@ const proof = hash(key);
 function hash(value) { return createHash('sha256').update(value).digest('hex'); }
 function fixture() {
   let published = 'v1', acknowledged = '', bodyMode = '', disconnected = false, time = 1000;
-  let publishDuringRead, stageFailure = false, statusMode = '';
+  let publishDuringRead, stageFailure = false, statusMode = '', browserOffline = false;
   const reads = [], writes = [];
   const memory = {
     'common.settings.tiku-adapter.baseurl': base,
@@ -65,16 +65,44 @@ function fixture() {
     remove: async names => { for (const name of [].concat(names)) delete memory[name]; },
     request: service,
     defaultBase: base,
-    now: () => time
+    now: () => time, offline: () => browserOffline
   });
   const run = (op, data = {}, reader = 'tab1') => controller.run(op, data, reader);
   const advance = by => { time += by; };
   return { run, reads, writes, memory, advance, publish: version => { published = version; },
-    offline: () => { disconnected = true; }, online: () => { disconnected = false; },
+    offline: () => { disconnected = true; }, online: () => { disconnected = false; browserOffline = false; },
+    setBrowserOffline: () => { browserOffline = true; },
     failStage: enabled => { stageFailure = enabled; }, omitHash: () => { statusMode = 'no-hash'; },
     corruptBody: mode => { bodyMode = mode; }, duringCurrent: fn => { publishDuringRead = fn; } };
 }
 const grip = state => ({ version: state.document.version, hash: state.document.hash });
+
+test('first start has no bundled body and cannot consent until online fetch and a server receipt', async () => {
+  const f = fixture();
+  f.setBrowserOffline();
+  await f.run('install');
+  const offlineView = await f.run('refresh');
+  assert.equal(offlineView.phase, 'offline');
+  assert.equal(offlineView.document, null);
+  assert.equal(offlineView.canSign, false);
+  assert.equal(offlineView.acceptedVersion, null);
+  assert.equal((await f.run('accept', { version: 'offline-unpublished', hash: 'x' })).acceptedVersion, null);
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+  assert.equal(f.reads.length, 0);
+
+  f.online();
+  const onlineView = await f.run('refresh', { online: true });
+  assert.equal(onlineView.phase, 'pending');
+  assert.equal(onlineView.document.version, 'v1');
+  assert.equal(onlineView.document.hash, hash(onlineView.document.body));
+  assert.ok(f.reads.some(call => call.endpoint === 'current'));
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+  await f.run('prepare', grip(onlineView));
+  f.advance(5000);
+  assert.equal((await f.run('accept', grip(onlineView))).acceptedVersion, 'v1');
+  assert.equal(f.reads.filter(call => call.endpoint === 'consents').length, 1);
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, true);
+});
 
 test('new install remains incomplete until current content staged and a deliberate 5-second action receives a receipt', async () => {
   const f = fixture();
@@ -161,7 +189,7 @@ test('old contract, wrong configuration, stale read and oversized decoded bodies
   const f = fixture();
   f.omitHash();
   const old = await f.run('refresh');
-  assert.equal(old.document.offlineOnly, true);
+  assert.equal(old.document, null);
   assert.equal(old.canSign, false);
   assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
   const g = fixture();
@@ -245,6 +273,6 @@ test('changing the source cannot forward the device proof or a key already tied 
   f.memory['common.settings.tiku-adapter.baseurl'] = 'https://another.fixture.test/sub';
   const state = await f.run('refresh');
   assert.equal(state.phase, 'configuration');
-  assert.equal(state.document.offlineOnly, true);
+  assert.equal(state.document, null);
   assert.equal(f.reads.length, originalContacts);
 });

@@ -20,15 +20,32 @@ test('ordinary packaged browser gate stops the real task, synchronous, AI and ev
       await loadCompiledTypeScriptModule('src/projects/tiku-adapter-config.ts');
     const config = { baseurl: 'https://tiku.fixture.test', key: 'fixture-key', asyncSearch: false };
     const wrapper = createTikuAdapterAnswererWrapper(config);
-    let allowed = false;
+    const gateOps = [];
+    let allowed = false, revokeDuringAdmission = false;
     Object.defineProperty(globalThis, 'chrome', { configurable: true, value: {
-      runtime: { id: 'owned-fixture', sendMessage: async () => ({ allowed }) }
+      runtime: { id: 'owned-fixture', sendMessage: async ({ operation }) => {
+        gateOps.push(operation);
+        if (operation === 'admit-device') {
+          if (revokeDuringAdmission) allowed = false;
+          return { deviceId: 'fixture-device', clientInstance: 'a37f6e93-7a24-41b5-a50a-441726fbf602' };
+        }
+        assert.equal(operation, 'authorize');
+        return { allowed };
+      } }
     } });
     await assert.rejects(requestTikuAdapterSearchTask(config, {}), /阅读并同意/);
     await assert.rejects(wrapper.executeRequest({ data: {}, timeoutMs: 500 }), /阅读并同意/);
     await assert.rejects(requestTikuAdapterAIFallback(config, { title: 'fixture' }), /阅读并同意/);
     await assert.rejects(requestTikuAdapterAnswerEvidence(config, { title: 'fixture', evidence: {} }), /阅读并同意/);
     assert.equal(requests.length, 0);
+    assert.ok(!gateOps.includes('admit-device'), 'denied calls must not initiate device admission');
+    allowed = true;
+    revokeDuringAdmission = true;
+    const before = gateOps.length;
+    await assert.rejects(requestTikuAdapterAnswerEvidence(config, { title: 'fixture', evidence: {} }), /阅读并同意/);
+    assert.deepEqual(gateOps.slice(before), ['authorize', 'admit-device', 'authorize']);
+    assert.equal(requests.length, 0, 'a change while admission is pending cannot send evidence');
+    revokeDuringAdmission = false;
     allowed = true;
     await wrapper.executeRequest({ data: {}, timeoutMs: 500 });
     assert.deepEqual(requests, [{ url: config.baseurl + '/api/search', method: 'POST' }]);

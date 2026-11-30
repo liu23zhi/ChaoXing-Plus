@@ -27,15 +27,6 @@ const dateOK = value => typeof value === 'string' && Number.isFinite(Date.parse(
 export const digest = async value => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(value))),
   b => b.toString(16).padStart(2, '0')).join('');
 
-// Not a published agreement. Remove this explicit placeholder when T06 supplies its approved text.
-const OFFLINE = Object.freeze({
-  version: 'offline-unpublished',
-  hash: '92d7f5b8a39706ef508e0f25a28924dec76b10b331b451b48dc76ebdfb5d1461',
-  summary: '离线阅读说明（不是已发布协议）',
-  body: '暂时无法获取服务端已发布的用户协议。请在网络恢复后重新获取、完整阅读并主动签署；此内置说明不代表任何已发布版本，也不能签署。',
-  offlineOnly: true
-});
-
 export function normalizeAgreementBase(raw) {
   try {
     const url = new URL(text(raw));
@@ -81,7 +72,6 @@ export function createAgreementController({
   let configRevision = 0;
   let loadedCache;
   let firstObservedDevice = '';
-  let offlineDocument;
   const diagnosticInstance = crypto.randomUUID();
   const admissionInstance = crypto.randomUUID(); // A copied persistent profile must not copy its running instance.
   let enrollmentWait = 0; // The server also rate-limits registration across all configured deployments.
@@ -99,10 +89,6 @@ export function createAgreementController({
     readers.clear();
     lastViewContext = undefined;
     lastView = undefined;
-  }
-  async function fallback() {
-    offlineDocument ??= await digest(OFFLINE.body) === OFFLINE.hash ? OFFLINE : null;
-    return offlineDocument;
   }
   async function publish(view) {
     if (!lastView || view.document !== lastView.document || view.phase !== lastView.phase || view.scope !== lastView.scope
@@ -416,7 +402,8 @@ export function createAgreementController({
       phase, pendingVersion,
       installState: install,
       acceptedVersion: data?.acceptedVersion ?? null,
-      document: data?.document ?? await fallback(),
+      // A first install must fetch a verified provider document; the bundle has no agreement.
+      document: data?.document ?? null,
       canSign: phase === 'pending' && pendingVersion !== null,
       // View state is never an authorization grant; callers require a live proof.
       scope: cfg?.scope ?? null,
