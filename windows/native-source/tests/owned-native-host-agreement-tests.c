@@ -238,3 +238,49 @@ void HomeOwnedAgreementMatrixMain(void) {
     SecureZeroMemory(&shared, sizeof(shared));
     ExitProcess(failures ? 1 : 0);
 }
+
+/* First-use policy: actual native agreement gate, owned synthetic provider,
+ * captured reader, and RAM cache only. Never launches a real browser. */
+void HomeOwnedAgreementOnlineFirstMain(void) {
+    static const WCHAR candidate[] = L"11111111-2222-4333-8444-555555555550";
+    HA_NATIVE_OWNER owner = {0};
+    HOME_STATE *state;
+    int priorViews;
+    cx_options_init(&options);
+    cx_home_config_init(&shared);
+    options.noDiskWrite = TRUE;
+    home_instance = GetModuleHandleW(NULL);
+    home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!home_register_class()) ExitProcess(3);
+    state = make_home();
+    state->ordinaryLayout = TRUE;
+    home_copy(state->pendingConfig.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://127.0.0.1:1/");
+    home_copy(state->pendingConfig.apiKey, CX_HOME_API_KEY_CAP, L"owned-a");
+
+    offline = TRUE;
+    check(!home_agreement_admit_for(state, candidate, &owner)
+        && !state->agreementMemory && !prompts && !readonlyViews && !submits && !owner.version[0],
+        "cold offline rejects without showing any agreement or creating consent");
+    check(!lstrcmpW(state->error, L"无法在线核对当前用户协议，普通浏览器会话未启动。首次请联网获取当前协议并签署。"),
+        "cold offline instructs the user to fetch and sign the current agreement online");
+
+    offline = FALSE;
+    check(!home_agreement_admit_for(state, candidate, &owner)
+        && enrolls == 1 && reads == 1 && prompts == 1 && !submits && !owner.version[0],
+        "even after fetching current agreement online, no explicit approval means no consent or admission");
+    approve = TRUE;
+    check(home_agreement_admit_for(state, candidate, &owner)
+        && prompts == 2 && submits == 1 && receipts == 1 && !lstrcmpA(owner.version, "v1"),
+        "first admission needs explicit approval, exact online receipt and current status");
+
+    offline = TRUE;
+    SecureZeroMemory(&owner, sizeof(owner));
+    priorViews = readonlyViews;
+    check(!home_agreement_admit_for(state, candidate, &owner)
+        && readonlyViews == priorViews + 1 && submits == 1 && receipts == 1 && !owner.version[0],
+        "previously verified fetched text is read-only and cannot replace live authorization");
+    ha_free_record(state->agreementMemory);
+    state->agreementMemory = NULL;
+    free_home(state);
+    ExitProcess(failures ? 1 : 0);
+}
