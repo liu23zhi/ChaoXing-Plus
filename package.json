@@ -32,6 +32,6 @@
   "dependencies": {
     "@fredli74/typr": "^0.3.10",
     "md5": "^2.3.0",
-    "sweetalert2": "^11.26.25"
+    "sweetalert2": "^11.26.26"
   }
 }
