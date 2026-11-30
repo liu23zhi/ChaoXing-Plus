@@ -79,7 +79,9 @@ echo "[build-windows] 1/5 构建 Chrome75 注入资源（release）"
 npm run build:windows -- --release
 
 echo "[build-windows] 2/5 构建单文件 GUI、多文件 GUI、Console 辅助入口与临时释放包"
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+# PS1 的交互提示在这种 -NonInteractive 调用下会抛 Read-Host 错误并以 1 退出，
+# 让一次成功编译看起来失败、还挡掉后面的 3/5～5/5。显式声明非交互。
+CX_CI_SKIP_BUILD_PAUSE=1 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
   -File "windows/native-source/build-windows.ps1" -OutputDirectory "windows/native-build" -BuildConsole
 
 if [ ! -f "windows/native-build/bin/chaoxing_plus.exe" ]; then
@@ -114,14 +116,36 @@ fi
 echo "[build-windows] 4/5 校验发布包完整性及独立 EXE/包内入口"
 node "${PACKAGE_DIR}/verify-release.mjs"
 
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
-  -Command "\$p = Start-Process -FilePath '${SINGLE_EXE}' -ArgumentList '--self-check','--quiet','--no-disk-write' -Wait -PassThru; exit \$p.ExitCode"
+# 直接调用而不是 Start-Process -Wait：后者会连启动器留下的进程树一起等，
+# 实测会挂死（>5 分钟）。bash 本身就会等待子进程，退出码直接可判。
+# 自检使用显式可写的临时根：打包器的私有临时目录建在 %TEMP% 下，
+# 而部分机器的 AppData\Local\Temp 对该进程返回 ACCESS_DENIED（实测），
+# 那样失败的是环境策略而非产物。这里给它一个确定的目录。
+SMOKE_TEMP="windows/native-build/smoke-temp"
+rm -rf "${SMOKE_TEMP}"
+mkdir -p "${SMOKE_TEMP}"
 
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
-  -Command "& '${MULTI_CLI}' --self-check --quiet --no-disk-write; exit \$LASTEXITCODE"
+TEMP="${SMOKE_TEMP}" TMP="${SMOKE_TEMP}" "${SINGLE_EXE}" --self-check --quiet --no-disk-write
+if [ $? -ne 0 ]; then
+  echo "[build-windows] 独立 EXE 自检失败。" >&2
+  rm -rf "${SMOKE_TEMP}"
+  exit 1
+fi
 
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
-  -Command "\$p = Start-Process -FilePath '${PACKED_EXE}' -ArgumentList '--self-check','--quiet','--no-disk-write' -Wait -PassThru; exit \$p.ExitCode"
+TEMP="${SMOKE_TEMP}" TMP="${SMOKE_TEMP}" "${MULTI_CLI}" --self-check --quiet --no-disk-write
+if [ $? -ne 0 ]; then
+  echo "[build-windows] Console 辅助入口自检失败。" >&2
+  rm -rf "${SMOKE_TEMP}"
+  exit 1
+fi
+
+TEMP="${SMOKE_TEMP}" TMP="${SMOKE_TEMP}" "${PACKED_EXE}" --self-check --quiet --no-disk-write
+if [ $? -ne 0 ]; then
+  echo "[build-windows] 解压包入口自检失败。" >&2
+  rm -rf "${SMOKE_TEMP}"
+  exit 1
+fi
+rm -rf "${SMOKE_TEMP}"
 
 node "${PACKAGE_DIR}/multi-file/verify-release.mjs"
 

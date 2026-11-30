@@ -275,6 +275,8 @@ export async function requestTikuAdapterAnswerEvidence(
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const mayDispatch = () => !controller.signal.aborted;
+    // Check consent before asking the worker to admit a device, and again before any write.
+    if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
     const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { mayDispatch });
     if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
     if (controller.signal.aborted) throw controller.signal.reason;
