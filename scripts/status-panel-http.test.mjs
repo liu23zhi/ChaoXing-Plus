@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import ts from '@typescript/typescript6';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCompiledTypeScriptModule } from './test-helpers/load-compiled-typescript.mjs';
@@ -552,7 +555,7 @@ test('搜题24小时色带为单行288格，当前5分钟立即显色，无请�
     assert.match(section.textContentAll, /最近 24 小时/);
     assert.doesNotMatch(section.textContentAll, /999/);
     band.onkeydown({ key: 'Home', preventDefault() {} });
-    assert.match(section.querySelector('[data-cx-status-bucket-detail]').textContent, /没有搜题请求/);
+    assert.match(section.querySelector('[data-cx-status-bucket-detail]').textContent, /暂无采样/); // no point, not an observed zero.
     band.onkeydown({ key: 'End', preventDefault() {} });
     assert.match(section.querySelector('[data-cx-status-bucket-detail]').textContent, /20.*10 次/);
     const missing = panel.createStatusPanelSection({ theme: THEME, snapshot: panel.normalizeServiceStatusSnapshot(summaryResponse()), now });
@@ -567,7 +570,7 @@ test('搜题24小时色带为单行288格，当前5分钟立即显色，无请�
     assert.equal(emptyCells.length, 288);
     assert.equal([...emptyCells].every(cell => cell.style.background === '#d1d5db'), true,
       '没有搜题请求时所有格子必须是灰色');
-    assert.match(empty.textContentAll, /尚未采集/);
+    assert.match(empty.textContentAll, /暂无采样/);
   });
 });
 
@@ -898,4 +901,223 @@ test('判据：baseurl 与 getBaseurl 都不给时返回 null（静默，不抛�
   const snapshot = await fetcher({ now: Date.now() });
   assert.equal(snapshot, null, '没有地址时必须返回 null，交给「还没设置题库地址」的静默分支');
   assert.equal(called, false, '没地址就不该发请求');
+});
+
+test('an existing status fetcher uses one current approved source-key pair, and cancels on takeover or revocation', async () => {
+  const { http } = await loadModules();
+  const a = 'https://first.fixture.invalid', b = 'https://second.fixture.invalid';
+  let current = { baseurl: a, accessKey: 'fixture-a' };
+  const hits = [];
+  let release;
+  let pause;
+  const fetchStatus = http.createServiceStatusHttpFetcher({
+    getConfig: () => current,
+    includeSearchHistory: true,
+    requester: async (url, init) => {
+      hits.push([new URL(url).origin, init.headers.Authorization]);
+      if (pause) await new Promise(resolve => { release = resolve; current = { baseurl: b, accessKey: 'fixture-b' }; });
+      return summaryResponse();
+    }
+  });
+  await fetchStatus();
+  assert.deepEqual(hits, [[a, 'Bearer fixture-a'], [a, 'Bearer fixture-a']]);
+  hits.length = 0;
+  pause = true;
+  const original = fetchStatus();
+  pause = false;
+  release();
+  assert.equal(await original, null, 'old data may not publish after a source switch');
+  assert.deepEqual(hits, [[a, 'Bearer fixture-a']], 'the follow-up request is canceled before dispatch');
+  hits.length = 0;
+  await fetchStatus();
+  assert.deepEqual(hits, [[b, 'Bearer fixture-b'], [b, 'Bearer fixture-b']]);
+  hits.length = 0;
+  current = { baseurl: b, accessKey: '' };
+  assert.equal((await fetchStatus()).kind, 'no-token');
+  assert.deepEqual(hits, []);
+});
+
+
+test('the actual status mount keeps parallel reads and default redirects in the frozen host', async () => {
+  const { http } = await loadModules();
+  const text = await readFile(resolve(scriptsDir, '..', 'src/projects/common.ts'), 'utf8');
+  const ast = ts.createSourceFile('common.ts', text, ts.ScriptTarget.Latest, true);
+  const mount = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'mountServiceStatusHttpFetcher');
+  const code = ts.transpileModule(mount.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  for (const ordinary of [false, true]) {
+    let release;
+    let fetcher;
+    const held = new Promise(resolve => { release = resolve; });
+    const starts = [];
+    const context = {
+      usesBrowserAgreementGate: () => ordinary,
+      DEFAULT_TIKU_BASE_URL: 'https://mounted.fixture.invalid',
+      getStoredTikuAdapterConfig: () => ({ baseurl: 'https://mounted.fixture.invalid', key: 'local-only' }),
+      resolveTikuAdapterBaseUrl: raw => raw,
+      runtimeStore: { getProviderConfigRevision: () => 1 },
+      setServiceStatusFetcher: fn => { fetcher = fn; },
+      createServiceStatusHttpFetcher: http.createServiceStatusHttpFetcher,
+      fetchServiceStatusRequester: async (_url, init) => {
+        starts.push(init.redirect ?? 'default');
+        if (starts.length === 1) await held;
+        return summaryResponse();
+      }
+    };
+    vm.runInNewContext(code + '; mountServiceStatusHttpFetcher();', context);
+    const running = fetcher();
+    const beforeRelease = starts.slice();
+    release();
+    await running;
+    if (ordinary) {
+      assert.deepEqual(beforeRelease, ['error']);
+      assert.deepEqual(starts, ['error', 'error']);
+    } else {
+      assert.deepEqual(beforeRelease, ['default', 'default']);
+      assert.deepEqual(starts, ['default', 'default']);
+    }
+  }
+});
+
+test('search series has its own trusted clock and never borrows the summary clock or older generation', async () => {
+  const { http, panel } = await loadModules();
+  const at = '2026-11-27T05:04:30.123Z';
+  const minute = Math.floor(Date.parse(at) / 60000);
+  const restart = '2026-11-26T11:04:30+08:00';
+  const summary = { ...summaryResponse(), restartedAt: restart, asOf: '2026-11-27T05:04:00Z' };
+  const series = { asOf: at, restartedAt: restart, latestSampleAt: '2026-11-27T05:03:30.123Z',
+    searchPoints: [{ minute: minute - 2, totalRequests: 0, successRequests: 0, avgLatencyMs: 0 },
+      { minute: minute - 1, totalRequests: 2, successRequests: 1, avgLatencyMs: 0 }] };
+  let replies = { summary, series };
+  const fetcher = http.createServiceStatusHttpFetcher({
+    baseurl: 'http://127.0.0.1', accessKey: 'owned-fixture', includeSearchHistory: true,
+    requester: async url => url.endsWith('/series') ? replies.series : replies.summary
+  });
+  let snapshot = await fetcher({ now: Date.parse('2031-06-01T00:00:00Z') });
+  assert.equal(snapshot.searchHistoryTiming.asOfMs, Date.parse(at));
+  assert.equal(snapshot.searchHistoryTiming.latestMs, Date.parse(series.latestSampleAt));
+  assert.equal(snapshot.searchHistory[1].avgLatencyMs, 0);
+  await withMinimalDom(async () => {
+    const section = panel.createStatusPanelSection({ theme: THEME, snapshot, now: Date.parse('2031-06-01T00:00:00Z') });
+    const band = section.querySelector('[data-cx-status-band]');
+    const layer = section.querySelector('[data-cx-status-zoom]');
+    assert.equal(band.getAttribute('aria-expanded'), 'false');
+    band.onclick();
+    assert.equal(band.getAttribute('aria-expanded'), 'true');
+    assert.equal(layer.hidden, false);
+    assert.match(layer.textContentAll, /13:02.*已采样无请求/);
+    assert.match(layer.textContentAll, /13:03.*0 毫秒/);
+    assert.match(layer.textContentAll, /13:04.*暂无采样/);
+    assert.doesNotMatch(layer.textContentAll, /2031/);
+  });
+
+  const newer = '2026-11-27T05:04:31.123Z';
+  replies = { summary, series: { ...series, restartedAt: newer, asOf: newer, latestSampleAt: null,
+    endpoints: { search: { samples: 0, totalRequests: 0, successRequests: 0, avgLatencyMs: 0 } }, searchPoints: [] } };
+  snapshot = await fetcher({ now: Date.now() });
+  assert.equal(snapshot.restartedAtMs, Date.parse(newer));
+  assert.equal(snapshot.search.totalRequests, 0);
+  assert.deepEqual(snapshot.searchHistory, []);
+  replies = { summary: { ...summary, restartedAt: newer }, series };
+  snapshot = await fetcher({ now: Date.now() });
+  assert.equal(snapshot.searchHistory, null);
+  assert.equal(snapshot.searchHistoryTiming, undefined);
+});
+
+test('dedicated search decoder rejects malformed minutes, bogus zero and ambiguous duplicate coverage', async () => {
+  const { panel } = await loadModules();
+  const valid = { minute: 29929263, totalRequests: 1, successRequests: 0, avgLatencyMs: 17 };
+  for (const searchPoints of [
+    [valid, valid],
+    [{ ...valid, totalRequests: null, successRequests: null }],
+    [{ ...valid, successRequests: 2 }],
+    [{ ...valid, avgLatencyMs: -1 }],
+    [{ startMs: 1795752000000, requests: 1, succeeded: 1 }]
+  ]) {
+    const snap = panel.normalizeServiceStatusSnapshot({ searchPoints, points: [valid] });
+    assert.equal(snap.searchHistory, null);
+  }
+});
+
+test('recent summary cannot mistake last-day coverage for recent idle or nested admin search', async () => {
+  const { panel } = await loadModules();
+  const asOf = '2026-11-27T05:04:30Z';
+  const minute = Math.floor(Date.parse(asOf) / 60000);
+  const rows = offsets => offsets.map(offset => ({ minute: minute + offset, totalRequests: 0, successRequests: 0, avgLatencyMs: 0 }));
+  const wire = { ...summaryResponse({ searchTotalRequests: 0, searchSuccessRequests: 0 }), asOf };
+  await withMinimalDom(async () => {
+    const draw = value => panel.createStatusPanelSection({ theme: THEME, now: Date.parse('2031-01-01T00:00:00Z'),
+      snapshot: panel.normalizeServiceStatusSnapshot(value) }).querySelector('[data-cx-status-search]').textContentAll;
+    assert.match(draw({ ...wire, searchPoints: rows([-8]) }), /最近窗口暂无搜题采样/);
+    assert.match(draw({ ...wire, searchPoints: rows([-1]) }), /覆盖不足/);
+    assert.match(draw({ ...wire, searchPoints: rows([-4, -3, -2, -1, 0]) }), /最近采样窗口内没有搜题请求/);
+    assert.match(draw({ ...wire, searchPoints: rows([0]) }), /13:04:30（北京时间）/);
+    assert.match(draw({ ...wire, asOf: 'untrusted clock', searchPoints: rows([-1]) }), /覆盖未知/);
+    const adminOnly = { summary: { endpoints: wire.endpoints }, points: rows([0]), processPoints: [{ memory: 999 }] };
+    assert.match(draw(adminOnly), /暂未提供搜题接口统计/);
+    assert.doesNotMatch(draw(adminOnly), /999|全部成功/);
+  });
+});
+
+test('same-generation sequential rewind uses only the verified later series, not future summary or legacy fields', async () => {
+  const { http } = await loadModules();
+  const summaryAt = '2026-11-25T15:20:30Z';
+  const seriesAt = '2026-11-25T15:20:20Z';
+  const advance = '2026-11-25T15:20:40Z';
+  const generation = '2026-11-25T15:19:00Z';
+  const commonSummary = { ...summaryResponse({ searchTotalRequests: 2, searchSuccessRequests: 1, searchAvgLatencyMs: 11 }),
+    restartedAt: generation, asOf: summaryAt };
+  const search = { samples: 1, totalRequests: 1, successRequests: 1, avgLatencyMs: 3 };
+  const series = {
+    restartedAt: '2026-11-25T23:19:00+08:00', asOf: seriesAt,
+    endpoints: { search, other: { ...search, totalRequests: 99 } },
+    searchPoints: [{ minute: Math.floor(Date.parse(generation) / 60_000), totalRequests: 1, successRequests: 1, avgLatencyMs: 3 }]
+  };
+  let replies = { summary: commonSummary, series };
+  const calls = [];
+  const requester = async url => {
+    const key = url.endsWith('/series') ? 'series' : 'summary';
+    calls.push(key);
+    return replies[key];
+  };
+  const fetcher = http.createServiceStatusHttpFetcher({
+    includeSearchHistory: true, requester,
+    getConfig: () => ({ revision: 1, baseurl: 'http://127.0.0.1', accessKey: 'owned-fixture' })
+  });
+  const fetch = () => fetcher({ now: Date.parse('2031-06-01T00:00:00Z') });
+  const snapshot = await fetch();
+  assert.deepEqual(calls, ['summary', 'series']);
+  assert.deepEqual(snapshot.search, { status: 'healthy', successRate: 1,
+    totalRequests: 1, successRequests: 1, avgLatencyMs: 3, samples: 1 });
+  assert.equal(snapshot.searchSummaryAsOfMs, Date.parse(seriesAt));
+  assert.equal(snapshot.searchHistoryTiming.asOfMs, Date.parse(seriesAt));
+  assert.equal(snapshot.searchHistory.length, 1);
+
+  for (const suspect of [
+    undefined, { ...search, successRequests: 2 }, { ...search, avgLatencyMs: null },
+    { ...search, samples: 0 }, { ...search, totalRequests: '1' }, { ...search, totalRequests: NaN }
+  ]) {
+    replies = { summary: commonSummary, series: {
+      ...series, endpoints: { ...series.endpoints, search: suspect },
+      summary: { endpoints: { search: { ...search, totalRequests: 999 } } }
+    } };
+    const uncertain = await fetch();
+    assert.equal(uncertain.search, null);
+    assert.equal(uncertain.searchSummaryAsOfMs, Date.parse(seriesAt));
+    assert.equal(uncertain.searchHistory.length, 1, 'history coverage remains independently valid');
+  }
+
+  replies = { summary: commonSummary, series: { ...series, asOf: advance } };
+  const forward = await fetch();
+  assert.equal(forward.search.totalRequests, 2);
+  assert.equal(forward.searchSummaryAsOfMs, Date.parse(summaryAt));
+  assert.equal(forward.searchHistoryTiming.asOfMs, Date.parse(advance));
+
+  replies = { summary: { ...commonSummary, restartedAt: '1' }, series: { ...series, restartedAt: '1' } };
+  assert.equal((await fetch()).search.totalRequests, 2, 'unverified epoch cannot establish a same-generation rewind');
+
+  replies = { summary: commonSummary, series };
+  const parallel = http.createServiceStatusHttpFetcher({
+    baseurl: 'http://127.0.0.1', accessKey: 'owned-fixture', includeSearchHistory: true, requester
+  });
+  assert.equal((await parallel({ now: Date.now() })).search.totalRequests, 2, 'older parallel hosts do not claim read ordering');
 });

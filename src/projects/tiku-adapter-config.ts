@@ -1,5 +1,6 @@
 /// <reference path="../types.d.ts" />
 import md5 from 'md5';
+import { AGREEMENT_REQUIRED_MESSAGE, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { type SearchInformation, type QuestionEvidence } from '../core/index.js';
 import type { AnswererWrapper } from '../core/answer-wrapper/interface.js';
 import { pollTikuAdapterSearchTask, pollTikuAdapterTask, type TikuAdapterTaskEnvelope } from '../core/answer-wrapper/task-poller.js';
@@ -16,7 +17,7 @@ import {
   TIKU_ADAPTER_QUOTA_FAILURE_MESSAGE,
   TIKU_ADAPTER_UPSTREAM_FAILURE_MESSAGE
 } from '../core/utils/tiku-adapter-error.js';
-import { isDeviceIdConflict, regenerateDeviceId, tikuAdapterDeviceHeaders } from '../runtime/device-identity.js';
+import { DEVICE_ID_HEADER, isDeviceIdConflict, recoverDeviceIdAfterConflict, tikuAdapterAdmittedDeviceHeaders } from '../runtime/device-identity.js';
 
 export const TIKU_ADAPTER_BASEURL_KEY = 'common.settings.tiku-adapter.baseurl';
 export const TIKU_ADAPTER_KEY_KEY = 'common.settings.tiku-adapter.key';
@@ -53,6 +54,7 @@ export type TikuAdapterAIFallbackResult = {
   result?: {
     question?: string;
     answer?: string;
+    answers?: string[];
   };
   error?: {
     code?: TikuAdapterAIFallbackErrorCode;
@@ -167,7 +169,7 @@ export async function testTikuAdapterConfig(
     const response = await fetch(createTikuAdapterSearchHealthUrl(baseurl), {
       method: 'GET',
       headers: {
-        ...tikuAdapterDeviceHeaders(),
+        ...await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { readOnly: true }),
         Authorization: createTikuAdapterAuthorizationHeader(key),
         ...(String(config.scriptIdentity ?? '').trim()
           ? { 'X-Script-Identity': String(config.scriptIdentity).trim() }
@@ -272,11 +274,17 @@ export async function requestTikuAdapterAnswerEvidence(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const mayDispatch = () => !controller.signal.aborted;
+    // Check consent before asking the worker to admit a device, and again before any write.
+    if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
+    const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { mayDispatch });
+    if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
+    if (controller.signal.aborted) throw controller.signal.reason;
     const response = await fetch(createTikuAdapterEvidenceUrl(baseurl), {
       method: 'POST',
       headers: {
         // 141 §7 入口 3：上传答题证据。设备头放在最前，业务头覆盖它。
-        ...tikuAdapterDeviceHeaders(),
+        ...deviceHeaders,
         Authorization: createTikuAdapterAuthorizationHeader(key),
         ...(scriptIdentity ? { 'X-Script-Identity': scriptIdentity } : {}),
         'Content-Type': 'application/json',
@@ -342,6 +350,7 @@ export async function requestTikuAdapterSearchTask(
   const scriptIdentity = String(config.scriptIdentity ?? '').trim();
   const problem = getTikuAdapterConfigProblem({ baseurl, key });
   if (problem) throw new Error(problem);
+  if (!(await hasTikuAgreement(baseurl, key))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
 
   const phaseStartedAt = Date.now();
   const phaseDeadlineAt = phaseStartedAt + normalizePositiveInteger(options.statusTimeoutMs, TIKU_ADAPTER_SEARCH_TASK_TIMEOUT_MS);
@@ -476,12 +485,13 @@ async function probeTikuAdapterSearchHealth(
   throw lastError instanceof Error ? lastError : new Error('async search health check failed');
 }
 
-function requestTikuAdapterLegacySearch(
+async function requestTikuAdapterLegacySearch(
   baseurl: string,
   key: string,
   payload: Record<string, unknown>,
   options: { requestTimeoutMs: number; retryAttempts: number; retryDelayMs: number; deadlineAt?: number; idempotencyKey?: string; scriptIdentity?: string }
 ) {
+  if (!(await hasTikuAgreement(baseurl, key))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
   return requestTikuAdapterJSON<Record<string, unknown>>(createTikuAdapterSearchUrl(baseurl), key, {
     method: 'POST', data: payload, timeoutMs: options.requestTimeoutMs,
     deadlineAt: options.deadlineAt, retryAttempts: options.retryAttempts,
@@ -528,6 +538,7 @@ export async function requestTikuAdapterAIFallback(config: TikuAdapterConfig, pa
   if (problem) {
     throw new Error(problem);
   }
+  if (!(await hasTikuAgreement(baseurl, key))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
 
   if (!scriptIdentity && isTikuAdapterBalanceBlocked(baseurl, key)) {
     throw createTikuAdapterRequestError({ code: 'INSUFFICIENT_BALANCE' });
@@ -566,7 +577,7 @@ export async function requestTikuAdapterAIFallback(config: TikuAdapterConfig, pa
             {
               question,
               answer,
-              extra_data: { ai: true }
+              extra_data: { ai: true, ...(response.result?.answers ? { answerParts: [...response.result.answers] } : {}) }
             }
           ]
         : [],
@@ -586,22 +597,46 @@ export function claimTikuAdapterBalanceNotice(config: TikuAdapterConfig) {
   return claimBalanceNotice(identity.baseurl, identity.key);
 }
 
-function sanitizeAIFallbackResponse(response: TikuAdapterAIFallbackResult): TikuAdapterAIFallbackResult {
-  const error = response?.error;
-  if (!error && response?.success) {
-    return {
-      success: true,
-      ...(response.status ? { status: response.status } : {}),
-      ...(response.taskId ? { taskId: response.taskId } : {}),
-      ...(response.statusUrl ? { statusUrl: response.statusUrl } : {}),
-      ...(response.result ? { result: { question: response.result.question, answer: response.result.answer } } : {}),
-      ...(Array.isArray(response.warnings) ? { warnings: response.warnings.map(String) } : {})
-    };
+function sanitizeAIFallbackResponse(value: unknown): TikuAdapterAIFallbackResult {
+  const response = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as TikuAdapterAIFallbackResult : undefined;
+  const meta = {
+    ...(typeof response?.status === 'string' ? { status: response.status } : {}),
+    ...(typeof response?.taskId === 'string' ? { taskId: response.taskId } : {}),
+    ...(typeof response?.statusUrl === 'string' ? { statusUrl: response.statusUrl } : {}),
+    ...(Array.isArray(response?.warnings) ? { warnings: response.warnings.map(String) } : {})
+  };
+  let failure = response?.error?.code;
+  if (!response?.error && response?.success === true) {
+    const source: unknown = response.result;
+    if (source == null) failure = 'NO_ANSWER';
+    else if (typeof source !== 'object' || Array.isArray(source)) failure = 'UPSTREAM_ERROR';
+    else {
+      const fields = source as Record<string, unknown>;
+      const question = typeof fields.question === 'string' ? fields.question : undefined;
+      if (Object.prototype.hasOwnProperty.call(fields, 'answers')) {
+        const parts = fields.answers;
+        if (!Array.isArray(parts) || parts.some(part => typeof part !== 'string' || part.trim() === '')) {
+          failure = 'UPSTREAM_ERROR';
+        } else if (parts.length === 0) {
+          failure = 'NO_ANSWER'; // Explicit empty vector never falls back to a legacy string.
+        } else {
+          const answer = parts.join('#');
+          if (Object.prototype.hasOwnProperty.call(fields, 'answer') && fields.answer !== answer) failure = 'UPSTREAM_ERROR';
+          else return { success: true, ...meta, result: { question, answer, answers: [...parts] } };
+        }
+      } else {
+        const legacy = fields.answer;
+        if (typeof legacy === 'string' && legacy.trim() !== '' || typeof legacy === 'number' && Number.isFinite(legacy)) {
+          return { success: true, ...meta, result: { question, answer: String(legacy) } };
+        }
+        failure = legacy == null || typeof legacy === 'string' ? 'NO_ANSWER' : 'UPSTREAM_ERROR';
+      }
+    }
   }
 
-  const code = error?.code === 'INSUFFICIENT_BALANCE' || error?.code === 'ACCESS_TOKEN_QUOTA_EXCEEDED' || error?.code === 'AI_UNAVAILABLE' || error?.code === 'NO_ANSWER' || error?.code === 'INVALID_INPUT' || error?.code === 'UNSAFE_TO_ANSWER'
-    ? error.code
-    : 'UPSTREAM_ERROR';
+  const code = failure === 'INSUFFICIENT_BALANCE' || failure === 'ACCESS_TOKEN_QUOTA_EXCEEDED' || failure === 'AI_UNAVAILABLE' || failure === 'NO_ANSWER' || failure === 'INVALID_INPUT' || failure === 'UNSAFE_TO_ANSWER'
+    ? failure : 'UPSTREAM_ERROR';
   const message = code === 'INSUFFICIENT_BALANCE'
     ? TIKU_ADAPTER_BALANCE_FAILURE_MESSAGE
     : code === 'ACCESS_TOKEN_QUOTA_EXCEEDED'
@@ -618,10 +653,7 @@ function sanitizeAIFallbackResponse(response: TikuAdapterAIFallbackResult): Tiku
 
   return {
     success: false,
-    ...(response.status ? { status: response.status } : {}),
-    ...(response.taskId ? { taskId: response.taskId } : {}),
-    ...(response.statusUrl ? { statusUrl: response.statusUrl } : {}),
-    ...(Array.isArray(response.warnings) ? { warnings: response.warnings.map(String) } : {}),
+    ...meta,
     error: { code, message }
   };
 }
@@ -739,15 +771,20 @@ async function pollTikuAdapterAIFallbackStatus(
       maxConsecutiveFailures: 3,
       isTerminalFailure: (response) =>
         typeof response.error === 'object' && response.error?.code === 'NO_ANSWER',
-      getStatus: (url, _taskId, remainingMs) => requestTikuAdapterJSON<TikuAdapterAIFallbackResult>(url, key, {
-        method: 'GET',
-        timeoutMs: Math.min(options.requestTimeoutMs, 10000, remainingMs),
-        retryAttempts: 1,
-        retryDelayMs: 0,
-        balanceScopeBaseurl: baseurl,
-        deferBalanceBlockUntilPollingCompletes: true,
-        scriptIdentity
-      })
+      getStatus: async (url, _taskId, remainingMs) => {
+        const wire = await requestTikuAdapterJSON<TikuAdapterAIFallbackResult>(url, key, {
+          method: 'GET',
+          timeoutMs: Math.min(options.requestTimeoutMs, 10000, remainingMs),
+          retryAttempts: 1,
+          retryDelayMs: 0,
+          balanceScopeBaseurl: baseurl,
+          deferBalanceBlockUntilPollingCompletes: true,
+          scriptIdentity
+        });
+        // A definite no-answer is terminal even if an older producer
+        // still attaches its last progress status.
+        return wire?.error?.code === 'NO_ANSWER' ? { ...wire, status: 'failed', success: false } : wire;
+      }
     });
     return {
       success: terminal.success === true,
@@ -803,7 +840,8 @@ function isAIFallbackPendingResponse(response: TikuAdapterAIFallbackResult | und
     return false;
   }
   const status = String(response.status ?? '').trim().toLowerCase();
-  return Boolean(response.taskId || response.statusUrl) && ['pending', 'running', 'processing', 'queued', 'created'].includes(status);
+  return response.error?.code !== 'NO_ANSWER' && Boolean(response.taskId || response.statusUrl)
+    && ['pending', 'running', 'processing', 'queued', 'created'].includes(status);
 }
 
 function shouldPollAIFallbackTask(response: TikuAdapterAIFallbackResult | undefined) {
@@ -832,6 +870,7 @@ async function requestTikuAdapterJSON<T>(
   });
   const scriptIdentity = String(options.scriptIdentity ?? '').trim();
   const identity = { ...requestIdentity, baseurl: options.balanceScopeBaseurl ?? requestIdentity.baseurl };
+  if (usesBrowserAgreementGate() && requestIdentity.baseurl !== identity.baseurl) throw new Error('题库响应地址与已确认配置不一致。');
   // Polling an existing task only delivers its original result; it creates no new fee.
   const existingTaskDelivery = options.method === 'GET' && options.deferBalanceBlockUntilPollingCompletes === true;
   if (!scriptIdentity && !existingTaskDelivery && isTikuAdapterBalanceBlocked(identity.baseurl, identity.key)) {
@@ -839,7 +878,7 @@ async function requestTikuAdapterJSON<T>(
   }
 
   let lastError: unknown;
-  const maxAttempts = Math.max(1, options.retryAttempts);
+  let maxAttempts = Math.max(1, options.retryAttempts);
   const requestBody = options.method === 'POST' ? JSON.stringify(options.data ?? {}) : undefined;
   // 141 §4.2 / S7：设备冲突只重试一次。放在循环外，跨 attempt 保持。
   let deviceConflictRetried = false;
@@ -854,12 +893,21 @@ async function requestTikuAdapterJSON<T>(
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), Math.min(options.timeoutMs, remainingMs));
     try {
+      const mayDispatch = () => !controller.signal.aborted;
+      const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders(identity, { mayDispatch });
+      // The device reservation is not an agreement grant. Check immediately
+      // before each possible write, after probes, receipt waits and retries.
+      if (usesBrowserAgreementGate() && (options.method === 'POST' || deviceConflictRetried)
+        && !(await hasTikuAgreement(identity.baseurl, key, mayDispatch))) {
+        throw new Error(AGREEMENT_REQUIRED_MESSAGE);
+      }
+      if (controller.signal.aborted) throw controller.signal.reason;
       const response = await fetch(url, {
         method: options.method,
         headers: {
           // 141 §7 入口 4：配置探测 / 搜索任务 / 轮询共用的 JSON 通道。
           // 设备头放最前，Authorization 等业务头随后覆盖同名键。
-          ...tikuAdapterDeviceHeaders(),
+          ...deviceHeaders,
           Authorization: createTikuAdapterAuthorizationHeader(key),
           ...(scriptIdentity ? { 'X-Script-Identity': scriptIdentity } : {}),
           ...options.extraHeaders,
@@ -894,19 +942,13 @@ async function requestTikuAdapterJSON<T>(
         // （＝默认路径）遇到冲突直接失败，只有自定义题库能自动恢复。
         //
         // 命中的端点确实挂了 DeviceLimit：/api/search/tasks（router.go:186/209）。
-        if (!deviceConflictRetried && isDeviceIdConflict(response.status, responseBody)) {
+        if (!deviceConflictRetried && !scriptIdentity && isDeviceIdConflict(response.status, responseBody)
+          && await recoverDeviceIdAfterConflict(deviceHeaders[DEVICE_ID_HEADER], identity,
+            () => options.deadlineAt === undefined || Date.now() < options.deadlineAt)) {
           deviceConflictRetried = true;
-          regenerateDeviceId();
-          // ⚠️ 这里**不能**用 `attempt--; continue;`（2026-11-15 实测踩到）。
-          //
-          // request.ts 里那样写是安全的：它的 maxAttempts 对 POST 恒为 1，
-          // attempt-- 后 continue 恰好再跑一次就结束。
-          // 但本函数的 maxAttempts = TIKU_ADAPTER_AI_FALLBACK_RETRY_ATTEMPTS = 3，
-          // attempt-- 会让这一轮完全不消耗预算 —— 实测「连续 409」用例里循环次数
-          // 超出 maxAttempts（8 次），把重试预算整个架空。
-          //
-          // 正确做法：普通 `continue`，让这次冲突重试**占用**一个 attempt。
-          // 「冲突换 ID 后重试一次」本来就该计入预算；免费的重试会被后续预算逻辑放大。
+          // Use the next existing attempt when possible. Only an explicit, confirmed
+          // conflict at the limit gets one final attempt, never a new transport budget.
+          if (attempt === maxAttempts) maxAttempts++;
           continue;
         }
         if (response.status === 404) {
@@ -985,6 +1027,8 @@ export function resolveTikuAdapterQuestionType(type: string | undefined): number
       return 2;
     case 'reader':
       return 4;
+    case '15': // Only an explicit reading-comprehension type; legacy reader keeps its code.
+      return 15;
     case 'unknown':
     default:
       return -1;
@@ -1053,6 +1097,65 @@ export function getTikuAdapterConfigProblem(config: TikuAdapterConfig): TikuAdap
   return undefined;
 }
 
+const staticTikuFields = {
+  question: (env: Record<string, any>) => { const title = env.title == null ? '' : env.title; return String(title).trim(); },
+  options: (env: Record<string, any>) => { const raw = String(env.options == null ? '' : env.options).split(/\n+/).map((item) => item.trim()).filter(Boolean); const isNoise = (item: string) => /function\s*[$\w]*\s*\(|=>|\$\(|\.parent\(|\.find\(|\.removeClass\(|\.addClass\(|\.css\(|UEDITOR_CONFIG|\.edui-|addListener\(|contentChange|;$/.test(item) || /^(var|let|const|if|else|window\.|document\.|editor\d*\.|\$\.|\/\/|\/\*|\} else|\.\w+\()/.test(item) || !/[\p{L}\p{N}]/u.test(item); const kept: string[] = []; for (const item of raw) { if (!isNoise(item) && !kept.includes(item)) kept.push(item); } return kept.length > 0 ? kept : raw; },
+  type: (env: Record<string, any>) => {
+          const value = String(env.type == null ? 'unknown' : env.type);
+          return value === 'single'
+            ? 0
+            : value === 'multiple'
+              ? 1
+              : value === 'judgement'
+                ? 3
+                : value === 'completion' || value === 'fill' || value === 'line'
+                  ? 2
+                  : value === 'reader' ? 4 : -1;
+        },
+  skipCache: (env: Record<string, any>) => typeof env.skipCache === 'boolean' ? env.skipCache : undefined,
+  deepThinking: (env: Record<string, any>) => env.deepThinking === true ? true : undefined,
+  questionEvidence: (env: Record<string, any>) => { const value = env.questionEvidence; if (!value || typeof value !== 'object') return undefined; const normalize = (items: unknown) => Array.isArray(items) ? items.map((item, index) => ({ url: String(item && item.url || ''), alt: String(item && item.alt || ''), index: Number.isInteger(item && item.index) ? item.index : index })).filter((item: { url: string; alt: string }) => item.url || item.alt) : []; return { stemImages: normalize(value.stemImages), optionImages: normalize(value.optionImages) }; },
+};
+
+const staticTikuResponse = (res: any) => {
+      const data = res == null ? {} : res;
+      const answer = data.answer == null ? {} : data.answer;
+      const question = typeof data.question === 'string' ? data.question : '';
+      const isChoiceType = data.type === 0 || data.type === 1;
+      const answerKeyText = typeof answer.answerKeyText === 'string' ? answer.answerKeyText.trim() : '';
+      if (isChoiceType && answerKeyText) {
+        return [question, answerKeyText, { source: 'tikuAdapter' }];
+      }
+
+      const answerIndex = Array.isArray(answer.answerIndex)
+        ? answer.answerIndex.filter((item: number) => Number.isInteger(item) && item >= 0)
+        : [];
+      if (isChoiceType && answerIndex.length > 0) {
+        return [question, answerIndex.map((index: number) => String.fromCharCode(index + 65)).join(''), { source: 'tikuAdapter' }];
+      }
+
+      const answerText = typeof answer.answerText === 'string' ? answer.answerText.trim() : '';
+      if (answerText) {
+        return [question, answerText, { source: 'tikuAdapter' }];
+      }
+
+      const bestAnswer = Array.isArray(answer.bestAnswer)
+        ? answer.bestAnswer.map((item: unknown) => String(item).trim()).filter(Boolean)
+        : [];
+      if (bestAnswer.length > 0) {
+        return [question, bestAnswer.join('#'), { source: 'tikuAdapter' }];
+      }
+
+      const firstAllAnswer = Array.isArray(answer.allAnswer)
+        ? answer.allAnswer.find((item: unknown) => Array.isArray(item) && item.map((value) => String(value).trim()).filter(Boolean).length > 0)
+        : undefined;
+      if (firstAllAnswer) {
+        return [question, firstAllAnswer.join('#'), { source: 'tikuAdapter' }];
+      }
+
+      return undefined;
+    };
+
 export function createTikuAdapterAnswererWrapper(config: TikuAdapterConfig): AnswererWrapper {
   const baseurl = resolveTikuAdapterBaseUrl(config.baseurl);
   const key = String(config.key ?? '').trim();
@@ -1088,6 +1191,14 @@ export function createTikuAdapterAnswererWrapper(config: TikuAdapterConfig): Ans
       maxAttempts: TIKU_ADAPTER_AI_FALLBACK_RETRY_ATTEMPTS,
       delayMs: TIKU_ADAPTER_AI_FALLBACK_RETRY_DELAY_MS
     },
+    ...(usesBrowserAgreementGate() ? {
+      prepareRequestData: (env: Record<string, any>) => ({
+        qid: '', question: staticTikuFields.question(env), options: staticTikuFields.options(env),
+        type: staticTikuFields.type(env), courseName: '', extra: '', skipCache: staticTikuFields.skipCache(env),
+        deepThinking: staticTikuFields.deepThinking(env), questionEvidence: staticTikuFields.questionEvidence(env)
+      }),
+      parseResponse: staticTikuResponse
+    } : {}),
     data: {
       qid: '',
       question: {

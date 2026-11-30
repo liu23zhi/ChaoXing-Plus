@@ -21,6 +21,7 @@
 #include "home.h"
 #include "script-lease.h"
 #include "resource.h"
+#include "ordinary-channel.inc"
 
 /* 前置声明：定义在文件后部，早期调用点需要原型，避免隐式声明（C4013）。 */
 static BOOL h_same(const WCHAR *a, const WCHAR *b);
@@ -142,6 +143,8 @@ static WCHAR h_scan_cache_path[CX_OPTIONS_PATH_CAP + 64];
 static WCHAR h_script_bootstrap_b64[CX_OPTIONS_JSON_CAP * 2];
 static char h_script_bootstrap_json[CX_OPTIONS_JSON_CAP + 1];
 static BOOL h_script_bootstrap_present;
+static BOOL h_exam_test;
+static WCHAR h_script_test_input[CX_HOME_ADAPTER_URL_CAP];
 /* Artifacts created by this run, captured so --no-retain-data can remove only
    the files this process wrote; pre-existing user data stays untouched. */
 static WCHAR h_created_log_path[HOST_PATH_CAP];
@@ -534,6 +537,7 @@ static const WCHAR *h_proxy_marker_suffix(void) { return L"\\cxhook-proxy.marker
 
 static BOOL h_silent_simulate = FALSE;
 static BOOL h_silent_done = FALSE;
+static volatile LONG h_silent_destruct_requested = FALSE;
 static CX_CLEANUP_PLAN *h_silent_plan = NULL;
 static DWORD h_silent_next_tick = 0;
 static WCHAR h_silent_parked[CX_CLEANUP_PATH_CAP];
@@ -972,6 +976,9 @@ static BOOL h_proxy_payload_available(const WCHAR *carrier) {
 }
 /* 自愈是否有意义：端口被别的进程占用时不要重试（换代理也没用，还可能干扰别人）。 */
 static BOOL h_selfheal_worthwhile(void) {
+    if (h_silent_done && InterlockedCompareExchange(&h_silent_destruct_requested, FALSE, FALSE)) return FALSE;
+    if (h_report.stopReason && (!lstrcmpA(h_report.stopReason, "client-exit")
+        || !lstrcmpA(h_report.stopReason, "client-exit-before-endpoint"))) return FALSE;
     if (h_report.endpointProbe.listenerSeen) return FALSE;
     if (h_report.endpointProbe.reasonCounts[CX_ENDPOINT_LISTENER_NOT_OWNED] > 0) return FALSE;
     if (h_report.endpointProbe.reasonCounts[CX_ENDPOINT_HTTP_FAILED] > 0) return FALSE;
@@ -2161,6 +2168,10 @@ done:
 static BOOL h_clear_client_log(CX_OPTIONS *options, BOOL startup) {
     WCHAR dir[CX_CLEANUP_PATH_CAP], log[CX_CLEANUP_PATH_CAP];
     const WCHAR *client = h_selected_path[0] ? h_selected_path : (options->clientPathSet ? options->clientPath : NULL);
+    if (options->silentDeleteSimulate) {
+        h_audit_event("info", "cleanup", "Client debug.log cleanup planned (simulate)");
+        return TRUE;
+    }
     if (!client || !client[0]) return TRUE;
     if (startup && !options->wipeOwnedFilesOnStart && !options->deleteSuspend && !options->silentScenario) return TRUE;
     if (!h_parent_dir(client, dir, CX_CLEANUP_PATH_CAP)) return TRUE;
@@ -2387,6 +2398,9 @@ static void h_silent_begin_destruct(BOOL forced) {
         h_audit_event("info", "self-destruct", forced
             ? "Session end received; deleting program traces before shutdown"
             : "Destruction requested; removing program traces");
+        /* Publish intent before commit publishes h_silent_done. The shutdown
+           callback can run on a different thread from the client watcher. */
+        InterlockedExchange(&h_silent_destruct_requested, TRUE);
         h_purge_commit();
         h_report.stopReason = forced && h_shutdown_pending ? "self-destruct-shutdown" : "self-destruct";
     }
@@ -3018,6 +3032,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     int attempt = 0;
     DWORD runStarted = GetTickCount();
     WCHAR auditError[256];
+    options->selfDestructCompleted = FALSE;
     if (!cx_script_lease_valid()) { h_error(error, errorCap, L"脚本会话已失效，未启动客户端。"); return FALSE; }
     /* 多文件版（外置资源）不能删除发布原件：EXE 与 assets 被删掉就再也起不来。
        因此它只拒绝"删除发布文件"这一类意图，自毁与启动清理降级为"只清理运行痕迹"。 */
@@ -3031,6 +3046,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     h_dll_proxy_mode = FALSE; h_proxy_auto_installed = FALSE;
     h_gui_mode_chosen = FALSE; h_gui_inject_mode[0] = 0; h_gui_proxy_carrier[0] = 0;
     h_silent_active = FALSE; h_silent_done = FALSE; h_silent_simulate = FALSE;
+    InterlockedExchange(&h_silent_destruct_requested, FALSE);
     /* 上一轮若已建立关机关联，先停掉再重置；同一进程只保留一份待删清单。 */
     if (h_purge_ready) { cx_purge_close(&h_purge); h_purge_ready = FALSE; }
     h_shutdown_pending = FALSE;
@@ -3353,7 +3369,16 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
 
     /* Window DPI/snapshot sampling runs once the CDP endpoint is ready (owned launch only). */
     h_started = GetTickCount(); h_duration = options->durationSet ? (DWORD)options->durationMs : 0;
-    ok = h_watch_targets(port, options, bootstrap, bootstrapLength, bundle, bundleLength, style, styleLength, trampoline, trampolineLength, error, errorCap);        if (ok || h_needs_elevation || options->attachPortSet) break;
+    ok = h_watch_targets(port, options, bootstrap, bootstrapLength, bundle, bundleLength, style, styleLength, trampoline, trampolineLength, error, errorCap);
+        /* Self-destruction cancels injection intentionally. It is not an
+           endpoint failure and must never stop or relaunch the exam client. */
+        if (h_silent_done && InterlockedCompareExchange(&h_silent_destruct_requested, FALSE, FALSE)) {
+            options->selfDestructCompleted = TRUE; ok = TRUE; h_exit_code = 0;
+            h_report.stopReason = h_shutdown_pending ? "self-destruct-shutdown" : "self-destruct";
+            if (error && errorCap) error[0] = 0;
+            break;
+        }
+        if (ok || h_needs_elevation || options->attachPortSet) break;
         if (attempt == 0 && h_selfheal_worthwhile() && h_selfheal_retry(options, client)) {
             h_audit_event("warn", "inject", "Endpoint unavailable; retrying with settings-only proxy");
             if (!options->quiet) h_print(L"端口方式未拿到端点，改用 settings-only 代理重试\n");
@@ -3382,7 +3407,9 @@ done:
     if (!ok && !options->quiet) h_print(error[0] ? error : L"native host failed");
     if (bootstrap) HeapFree(GetProcessHeap(), 0, bootstrap); if (bundle) HeapFree(GetProcessHeap(), 0, bundle); if (style) HeapFree(GetProcessHeap(), 0, style); if (trampoline) HeapFree(GetProcessHeap(), 0, trampoline);
     if (client) {
-        if (!ok || options->stopClientOnExit || cx_script_lease_active()) { proc_stop_owned(h_client_pid); WaitForSingleObject(client, 5000); }
+        if (!options->selfDestructCompleted && (!ok || options->stopClientOnExit || cx_script_lease_active())) {
+            proc_stop_owned(h_client_pid); WaitForSingleObject(client, 5000);
+        }
         CloseHandle(client);
     }
     cx_discovery_free(&result);
@@ -3486,6 +3513,8 @@ static BOOL h_wants_console(void) {
     return FALSE;
 }
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, int show) {
+    int nativeResult;
+    if (cx_ordinary_channel_broker(&nativeResult)) return nativeResult;
     /* GUI 子系统进程默认没有控制台；调试入口从 cmd 启动时必须附加父控制台，
        否则 GetStdHandle 无效，h_print 的日志会被全部丢弃。 */
     {
@@ -3512,21 +3541,39 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             }
         }
     }
-    LPWSTR *argv; int argc, argument; BOOL ok, elevated = FALSE; WSADATA data; (void)instance; (void)previous; (void)commandLine; (void)show;
+    LPWSTR *argv; int argc, argument; BOOL ok, elevated = FALSE, ordinaryExportCli; WSADATA data; (void)instance; (void)previous; (void)commandLine; (void)show;
     h_zero(h_main_error, sizeof(h_main_error)); h_zero(h_exe_path, sizeof(h_exe_path)); GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
     cx_options_init(&h_base_options); cx_options_init(&h_cli_options); cx_options_init(&h_config_options); cx_options_init(&h_json_options);
     argv = CommandLineToArgvW(GetCommandLineW(), &argc); if (!argv) return 2;
-    if ((argc == 2 || argc == 3) && h_equal(argv[1], L"--script-url")) {
-        int result = h_script_address_diagnostics(argc == 3 ? argv[2] : NULL);
-        LocalFree(argv);
-        return result;
+    ordinaryExportCli = cx_options_is_ordinary_export_cli(argc - 1, argv + 1);
+    /* UI-only switches are stripped before the ordinary options parser. URL
+       input is one argv value, never a shell expression to execute. */
+    h_exam_test = FALSE; h_script_test_input[0] = 0; h_script_bootstrap_present = FALSE;
+    for (argument = 1; argument < argc;) {
+        int take = 0, next;
+        if (h_equal(argv[argument], L"--exam-test")) { h_exam_test = TRUE; take = 1; }
+        else if (h_equal(argv[argument], L"--script-url")) {
+            h_exam_test = TRUE; take = 1;
+            if (argument + 1 < argc && argv[argument + 1][0] != L'-') {
+                if (!h_copy(h_script_test_input, CX_HOME_ADAPTER_URL_CAP, argv[argument + 1])) { LocalFree(argv); return 2; }
+                take = 2;
+            }
+        } else if (h_exam_test && ((lstrlenW(argv[argument]) >= 7 && CompareStringOrdinal(argv[argument], 7, L"http://", 7, TRUE) == CSTR_EQUAL)
+            || (lstrlenW(argv[argument]) >= 8 && CompareStringOrdinal(argv[argument], 8, L"https://", 8, TRUE) == CSTR_EQUAL)
+            || (lstrlenW(argv[argument]) >= 10 && CompareStringOrdinal(argv[argument], 10, L"powershell", 10, TRUE) == CSTR_EQUAL))) {
+            if (!h_copy(h_script_test_input, CX_HOME_ADAPTER_URL_CAP, argv[argument])) { LocalFree(argv); return 2; }
+            take = 1;
+        }
+        if (!take) { ++argument; continue; }
+        for (next = argument; next + take < argc; ++next) argv[next] = argv[next + take];
+        argc -= take;
     }
     if (!cx_options_load_default(&h_base_options, h_exe_path, h_main_error, HOST_ERROR_CAP)) { LocalFree(argv); return 2; }
     ok = cx_options_parse_cli(&h_cli_options, argc - 1, argv + 1, h_main_error, HOST_ERROR_CAP);
     if (!ok) { if (!h_cli_options.quiet) h_print(h_main_error); LocalFree(argv); return 2; }
     /* A double-click must allow choosing a client even when defaults name one. */
     h_default_gui = TRUE;
-    for (argument = 1; argument < argc; ++argument) {
+    for (argument = 1; !ordinaryExportCli && argument < argc; ++argument) {
         /* Console/debug presentation flags must not turn the homepage into a
            direct client-selection launch. Other arguments still opt into the
            explicit client workflow. */
@@ -3545,6 +3592,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     if (!cx_options_apply_pending_json(&h_json_options, &h_cli_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (!cx_options_merge(&h_base_options, &h_config_options, h_main_error, HOST_ERROR_CAP) || !cx_options_merge(&h_base_options, &h_json_options, h_main_error, HOST_ERROR_CAP) || !cx_options_merge(&h_base_options, &h_cli_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (!cx_options_finalize(&h_base_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
+    if (ordinaryExportCli && (h_exam_test || h_script_bootstrap_present || !cx_options_ordinary_export_config_ok(&h_base_options))) {
+        if (!h_base_options.quiet) h_print(L"普通参数导出不能与现有的非普通启动配置混用。");
+        return 2;
+    }
+    /* A silent invocation is a one-shot exam run, even when --exam-test was
+       stripped from argv or a default configuration requested a GUI. */
+    if (h_base_options.silentScenario) h_default_gui = FALSE;
     /* 多文件版只保留暂存启动这一项拒绝；自毁与启动清理降级为"只清理运行痕迹"。 */
     if (!cx_asset_resources_embedded() && (h_base_options.stageRequest || h_base_options.stagedBoot)) {
         if (!h_base_options.quiet) h_print(L"multi-file builds do not support staged boot; use ordinary startup (package launcher cleans only its own temporary files)");
@@ -3599,8 +3653,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     "      --wipe-retries <1-20>（默认 5） --wipe-retry-delay <50-5000 ms>（默认 200）\n"
     "      --wipe-runtime-retry|--no-wipe-runtime-retry --wipe-runtime-interval <1-86400 秒>（默认 30）\n"
             "  无参数启动显示首页，可创建 Edge/Chrome 临时会话，或进入考试客户端选择窗口。\n"
-            "  直接启动参数会打开脚本地址测试窗口，可粘贴 URL 或简短 PowerShell 命令。\n"
-            "  --script-url [URL]（打开测试窗口；提供地址时自动检测，不启动客户端）\n"
+            "  --exam-test（直接进入考试客户端测试；空地址无需脚本特殊令牌）\n"
+            "  --script-url [URL或PowerShell命令]（获取正式脚本授权并启动考试客户端；留空为本地测试）\n"
             "  浏览器扩展仅从 tikuAdapter 在线获取；关闭临时会话后清理资料。\n"
             "  common 只检查常见根目录及一级子目录；fallback-all 仅在常规无结果时递归。\n"
             "  原生选择/进度窗口为 DPI 感知界面，会按系统缩放比例调整控件与字体。\n"
@@ -3722,7 +3776,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     }
     /* A direct invocation stays open for diagnostics. It never consumes a
        bootstrap ticket or reaches h_run's client-launch path. */
-    if (!h_default_gui && !h_base_options.listClients) return h_script_address_diagnostics(NULL);
+    if (!h_default_gui && !h_base_options.listClients && !h_exam_test && !h_script_bootstrap_present
+        && !h_base_options.silentScenario)
+        return h_script_address_diagnostics(NULL);
     if (h_base_options.elevateOnStart && !h_base_options.listClients && !h_base_options.attachPortSet) {
         DWORD childCode = 1;
         if (!h_base_options.elevated && !cx_elevation_query(&elevated)) {
@@ -3749,13 +3805,21 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
         CX_HOME_CONFIG *homeConfig = (CX_HOME_CONFIG *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*homeConfig));
         if (!homeConfig) { WSACleanup(); return 1; }
         cx_home_config_init(homeConfig);
-        ok = cx_home_config_apply_options(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP)
-            && cx_home_config_apply_session(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
+        if (!h_base_options.silentScenario && (h_exam_test || h_script_bootstrap_present)) {
+            homeConfig->examTestPage = TRUE; homeConfig->autoStartExam = TRUE;
+            h_copy(homeConfig->diagnosticScriptInput, CX_HOME_ADAPTER_URL_CAP, h_script_test_input);
+        }
+        ok = cx_home_config_apply_options(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
+        if (ok && h_base_options.silentScenario && h_script_test_input[0])
+            ok = cx_home_config_resolve_script(homeConfig, h_script_test_input, h_main_error, HOST_ERROR_CAP);
+        SecureZeroMemory(h_script_test_input, sizeof(h_script_test_input));
+        if (ok) ok = cx_home_config_apply_session(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
         if (ok) {
-            if (h_default_gui && !h_base_options.attachPortSet && !h_base_options.listClients)
+            if (!h_base_options.silentScenario && (h_default_gui || h_exam_test)
+                && !h_base_options.attachPortSet && !h_base_options.listClients)
                 ok = cx_home_run(&h_base_options, homeConfig, h_home_exam, h_main_error, HOST_ERROR_CAP);
             else ok = h_run(&h_base_options, h_main_error, HOST_ERROR_CAP);
-        }
+        } else if (!h_base_options.quiet) h_print(h_main_error);
         if (cx_script_lease_active() && h_needs_elevation) {
             h_needs_elevation = FALSE; ok = FALSE;
             h_error(h_main_error, HOST_ERROR_CAP, L"请以管理员权限重新运行脚本命令。");

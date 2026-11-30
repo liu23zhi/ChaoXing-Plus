@@ -1,0 +1,112 @@
+import { AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, createAgreementController } from './extension-agreement-core.js';
+import { isNativeContent, readNativeAuthorization } from './ordinary-native-authority.js';
+
+function isOrdinaryDeviceContent(sender) {
+  if (isNativeContent(sender)) return true;
+  // Chrome reports the inherited origin independently of the document URL.
+  // Only a non-opaque child within the existing origin scope may use this route.
+  return sender.frameId > 0 && (sender.url === 'about:blank' || sender.url === 'about:srcdoc')
+    && typeof sender.origin === 'string' && isNativeContent({ ...sender, url: sender.origin + '/' });
+}
+
+export function registerAgreement(chrome, defaultBase, { ordinaryNative = false, timeoutMs } = {}) {
+  const writes = chrome.storage.local;
+  const controller = createAgreementController({
+    read: keys => writes.get(keys), write: data => writes.set(data), remove: keys => writes.remove(keys), defaultBase
+  });
+  const internalPage = chrome.runtime.getURL('extension-agreement.html');
+  const id = sender => [sender.tab?.id ?? -1, sender.frameId ?? 0, sender.documentId ?? sender.url].join(':');
+  let refreshInProgress;
+  function refresh(online) {
+    // A restored link requests a new observation, not an older in-flight ordinary refresh.
+    if (online) return controller.run('refresh', { online: true });
+    refreshInProgress ??= controller.run('refresh', { online }).finally(() => { refreshInProgress = undefined; });
+    return refreshInProgress;
+  }
+  const authorizations = new Map();
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.kind !== AGREEMENT_KIND || sender.id !== chrome.runtime.id) return false;
+    const op = message.operation;
+    const internal = sender.url === internalPage;
+    const topContent = !internal && Number.isInteger(sender.tab?.id) && sender.frameId === 0
+      && /^https?:\/\/(?:[^/]+\.)?chaoxing\.com(?::\d+)?(?:\/|$)/i.test(sender.url ?? '');
+    let result;
+    if (ordinaryNative) {
+      // On a native build never fall back to an extension-side consent, identity or log sender.
+      if (op === 'authorize' && !internal) {
+        result = isNativeContent(sender) && Object.keys(message).length === 2
+          ? readNativeAuthorization(chrome, timeoutMs) : Promise.resolve({ allowed: false });
+      } else if (op === 'refresh' && (internal || (topContent && isNativeContent(sender)))) {
+        result = readNativeAuthorization(chrome, timeoutMs).then(({ allowed }) => ({
+          phase: allowed ? 'accepted' : 'host-pending', canSign: false, document: null, pendingVersion: null
+        }));
+      } else if (op === 'abandon') {
+        result = Promise.resolve(null);
+      }
+    } else if (op === 'admit-device') {
+      if (!(internal || isOrdinaryDeviceContent(sender)) || typeof message.base !== 'string' || message.base.length > 2048
+        || typeof message.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(message.keyHash)
+        || (message.readOnly !== undefined && typeof message.readOnly !== 'boolean')
+        || (message.rejectedId !== undefined && (message.readOnly || typeof message.rejectedId !== 'string'
+          || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(message.rejectedId)))
+        || Object.keys(message).some(key => !['kind', 'operation', 'base', 'keyHash', 'readOnly', 'rejectedId'].includes(key))) return false;
+      const check = JSON.stringify([op, message.base, message.keyHash, message.readOnly === true, message.rejectedId]);
+      result = authorizations.get(check);
+      if (!result) {
+        result = controller.run(op, message).finally(() => authorizations.delete(check));
+        authorizations.set(check, result);
+      }
+    } else if (op === 'authorize' && !internal && Number.isInteger(sender.tab?.id)
+      && typeof message.base === 'string' && message.base.length <= 2048
+      && typeof message.keyHash === 'string' && /^[a-f0-9]{64}$/.test(message.keyHash)) {
+      const check = message.base + '\n' + message.keyHash;
+      result = authorizations.get(check);
+      if (!result) {
+        result = controller.run(op, message).finally(() => authorizations.delete(check));
+        authorizations.set(check, result);
+      }
+    } else if (op === 'open-settings' && topContent) {
+      result = chrome.tabs.create({ url: internalPage }).then(() => ({ opened: true }));
+    } else if (internal || topContent) {
+      const reader = id(sender);
+      if (internal && (op === 'diagnose' || op === 'clear-source-key')) {
+        result = controller.run(op);
+      } else if (internal && op === 'configure-source') {
+        if (typeof message.base !== 'string' || message.base.length > 2048 || typeof message.key !== 'string' || message.key.length > 1024) return false;
+        result = controller.run(op, { base: message.base, key: message.key });
+      } else if (op === 'refresh') {
+        result = refresh(message.online === true);
+      } else if (op === 'prepare' || op === 'accept') {
+        if (typeof message.version !== 'string' || message.version.length > 48
+          || typeof message.hash !== 'string' || !/^[a-f0-9]{64}$/.test(message.hash)) return false;
+        result = controller.run(op, message, reader);
+      } else if (op === 'abandon') {
+        result = controller.run(op, {}, reader);
+      }
+    }
+    if (!result) return false;
+    void result.then(sendResponse, () => sendResponse(null));
+    return true;
+  });
+
+  if (ordinaryNative) return async () => null;
+  chrome.tabs.onRemoved.addListener(tab => controller.abandonTab(tab));
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !AGREEMENT_CONFIG_KEYS.some(key => key in changes)) return;
+    controller.changed(changes);
+    // Queue behind (not share) any in-flight refresh that used the previous configuration.
+    void controller.run('refresh');
+  });
+  chrome.runtime.onInstalled.addListener(({ reason }) => {
+    if (reason !== 'install' && reason !== 'update') return;
+    void (async () => {
+      const settings = await writes.get(AGREEMENT_CONFIG_KEYS);
+      if (settings['common.settings.device-instance'] || settings['common.settings.tiku-adapter.script-identity']) return;
+      await controller.run('install');
+      if (settings['common.settings.extension-enabled'] === false) return;
+      // Incomplete remains set if Chrome refuses the tab or it is dismissed.
+      await chrome.tabs.create({ url: internalPage }).catch(() => {});
+    })().catch(() => {});
+  });
+  return controller.diagnosticAuthority;
+}

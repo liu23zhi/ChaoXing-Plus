@@ -1,0 +1,84 @@
+(() => {
+  const KIND = 'chaoxing-plus:agreement';
+  const VIEW = 'agreement.view.v1';
+  const DEVICE = 'common.settings.device-id';
+  const configKeys = ['common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', DEVICE,
+    'common.settings.device-instance', 'common.settings.tiku-adapter.script-identity', 'common.settings.extension-enabled'];
+  const internal = location.href === chrome.runtime.getURL('extension-agreement.html');
+  const top = window === window.top;
+  let active = false;
+  let view, current, poll, refreshSerial = 0;
+  // Isolated, presentation-only signal. The guide waits behind this page's reader;
+  // this is not authorization and never exposes a credential or agreement document.
+  const presentation = new EventTarget();
+  presentation.isAccepted = () => active && current?.phase === 'accepted' && navigator.onLine;
+  if (top && !internal) globalThis.__CXPLUS_AGREEMENT_PRESENTATION__ = presentation;
+
+  const send = (operation, data) => {
+    try {
+      return chrome.runtime.sendMessage({ kind: KIND, operation, ...data }).catch(() => null);
+    } catch { return Promise.resolve(null); }
+  };
+  function render(next) {
+    current = next;
+    view?.render(next);
+    presentation.dispatchEvent(new Event('change'));
+  }
+  async function refresh(online = false) {
+    const serial = ++refreshSerial;
+    const result = await send('refresh', { online });
+    if (active && serial === refreshSerial) render(result);
+  }
+  function changed(changes, area) {
+    if (!active || area !== 'local') return;
+    if (configKeys.some(key => key in changes)) {
+      refreshSerial++;
+      render(null);
+      // The first late business ID can keep exactly the same signed view. Chrome does not
+      // notify for an equal value, so request the authoritative response after clearing.
+      if (DEVICE in changes) void refresh();
+    } else if (changes[VIEW]) {
+      refreshSerial++;
+      render(changes[VIEW].newValue);
+    }
+  }
+  function onOnline(event) { if (event.isTrusted) void refresh(true); }
+  function onOffline(event) {
+    if (!event.isTrusted) return;
+    refreshSerial++;
+    render(current ? { ...current, phase: 'offline', canSign: false } : null);
+    void send('abandon');
+  }
+  function onVisible() { if (document.visibilityState === 'visible') void refresh(); }
+
+  function mount() {
+    if (active) return;
+    active = true;
+    current = undefined;
+    if (!top && !internal) return;
+    view = mountCxAgreement({ internal, send });
+    chrome.storage.onChanged.addListener(changed);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    document.addEventListener('visibilitychange', onVisible);
+    poll = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 60000);
+    void refresh();
+  }
+  function unmount() {
+    if (!active) return;
+    active = false;
+    refreshSerial++;
+    if (!view) return;
+    clearInterval(poll);
+    chrome.storage.onChanged.removeListener(changed);
+    window.removeEventListener('online', onOnline);
+    window.removeEventListener('offline', onOffline);
+    document.removeEventListener('visibilitychange', onVisible);
+    view.destroy();
+    view = undefined;
+  }
+  window.addEventListener('pagehide', unmount);
+  window.addEventListener('pageshow', mount);
+  if (document.body || (!top && !internal)) mount();
+  else document.addEventListener('DOMContentLoaded', mount, { once: true });
+})();

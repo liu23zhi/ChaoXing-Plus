@@ -6,6 +6,7 @@
 #include "../adapter-account.h"
 #include "../account-window.h"
 #include "../device-quota.h"
+#include "../ordinary-channel.h"
 
 #define SETTINGS_PANEL_ENABLED 1510
 #define SETTINGS_PANEL_COLLAPSED 1511
@@ -40,9 +41,20 @@ static BOOL blockFetch, showWindows;
 static BOOL edgeInstalled = TRUE, chromeInstalled = TRUE, mockCachePackage, rejectFirstVerify;
 static BOOL lastCacheNoDiskWrite, lastCachePathMatched;
 static DWORD cachedFetches, forcedFetches, verifyCalls;
+static DWORD resolveCalls, resolveExamCalls;
+static DWORD windowCreateCalls;
+static int resolveMode;
+static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
+    CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap);
 
 static BOOL test_show_window(HWND window, int command) {
     return ShowWindow(window, showWindows ? command : SW_HIDE);
+}
+static HWND WINAPI test_create_window(DWORD exStyle, LPCWSTR className, LPCWSTR name, DWORD style,
+    int x, int y, int width, int height, HWND parent, HMENU menu, HINSTANCE instance, LPVOID parameter) {
+    ++windowCreateCalls;
+    return CreateWindowExW(exStyle, className, name, style, x, y, width, height, parent, menu, instance, parameter);
 }
 static BOOL test_extension_fetch(const WCHAR *base, const WCHAR *source, BYTE **data,
     DWORD *size, WCHAR *version, DWORD versionCap, WCHAR *error, DWORD errorCap) {
@@ -96,10 +108,27 @@ static DWORD test_browser_pid(const CX_BROWSER_SESSION *session) { (void)session
 static const WCHAR *test_browser_id(const CX_BROWSER_SESSION *session) {
     (void)session; return L"lcmeenlnjihhjcjoakekikoaldigonac";
 }
+static const WCHAR *test_browser_version(const CX_BROWSER_SESSION *session) { (void)session; return L"2.0.0"; }
+static BOOL test_channel_open(const WCHAR *instance, const WCHAR *id, const WCHAR *kind,
+    CX_ORDINARY_RESULT verify, void *context, CX_ORDINARY_CHANNEL **out) {
+    (void)instance; (void)id; (void)kind; (void)verify; (void)context; *out = NULL; return TRUE;
+}
+static BOOL test_channel_attach(CX_ORDINARY_CHANNEL *channel, HANDLE job) { (void)channel; (void)job; return FALSE; }
+static void test_channel_close(CX_ORDINARY_CHANNEL *channel) { (void)channel; }
+static const WCHAR *test_channel_name(const CX_ORDINARY_CHANNEL *channel) { (void)channel; return L"owned-test-no-registry"; }
 static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config) { (void)parent; (void)config; return FALSE; }
+static BOOL captureExamDiagnostics;
+static DWORD capturedExamDiagnostics;
+static WCHAR diagnosticDevices[2][CX_DEVICE_ID_CAP], diagnosticLaunches[2][CX_DEVICE_ID_CAP];
 static BOOL test_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant, const WCHAR *device, const WCHAR *launch) {
     /* This first-party UI fixture must never send diagnostics to a live service. */
-    (void)grant; (void)device; (void)launch; return FALSE;
+    (void)grant;
+    if (captureExamDiagnostics && capturedExamDiagnostics < ARRAYSIZE(diagnosticDevices)) {
+        lstrcpynW(diagnosticDevices[capturedExamDiagnostics], device, CX_DEVICE_ID_CAP);
+        lstrcpynW(diagnosticLaunches[capturedExamDiagnostics], launch, CX_DEVICE_ID_CAP);
+        ++capturedExamDiagnostics;
+    }
+    return FALSE;
 }
 
 /* 设备槽位的替身先声明、后定义（定义放在 #include "../home.c" 之后，
@@ -117,7 +146,18 @@ static BOOL test_extension_verify(const BYTE *data, DWORD size, const WCHAR *id,
     return TRUE;
 }
 
+static int fixture_work_width, fixture_work_height;
+static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
+    if (!GetMonitorInfoW(monitor, info)) return FALSE;
+    if (fixture_work_width > 0 && info->rcWork.right - info->rcWork.left > fixture_work_width)
+        info->rcWork.right = info->rcWork.left + fixture_work_width;
+    if (fixture_work_height > 0 && info->rcWork.bottom - info->rcWork.top > fixture_work_height)
+        info->rcWork.bottom = info->rcWork.top + fixture_work_height;
+    return TRUE;
+}
+#define GetMonitorInfoW test_get_monitor_info
 #define ShowWindow test_show_window
+#define CreateWindowExW test_create_window
 #define cx_adapter_extension_fetch test_extension_fetch
 #define cx_adapter_extension_fetch_cached test_extension_fetch_cached
 #define cx_browser_start test_browser_start
@@ -126,14 +166,44 @@ static BOOL test_extension_verify(const BYTE *data, DWORD size, const WCHAR *id,
 #define cx_browser_poll test_browser_poll
 #define cx_browser_pid test_browser_pid
 #define cx_browser_extension_id test_browser_id
+#define cx_browser_extension_version test_browser_version
+#define cx_ordinary_channel_open test_channel_open
+#define cx_ordinary_channel_attach_job test_channel_attach
+#define cx_ordinary_channel_close test_channel_close
+#define cx_ordinary_channel_name test_channel_name
 #define cx_account_window test_account_window
 #define cx_adapter_report_owned_exam_ready test_owned_exam_ready
+#define cx_adapter_request test_script_request
 #define cx_browser_extension_verify test_extension_verify
+#define cx_browser_extension_verify_ordinary test_extension_verify
 /* 设备槽位：网络一律不真的发出去，只记录「该发的都发了」。 */
 #define cx_device_quota_fetch test_device_quota_fetch
 #define cx_device_sessions_report test_device_sessions_report
 #include "../home.c"
+#undef GetMonitorInfoW
 #undef ShowWindow
+#undef CreateWindowExW
+#undef cx_adapter_request
+
+static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
+    CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap) {
+    JT tokens[32]; WCHAR identity[128]; char ascii[128], body[2048]; int count, value;
+    if (lstrcmpW(path, L"/api/script-launch/resolve"))
+        return cx_adapter_request(base, method, path, authorization, json, timeout, limit, reply, error, cap);
+    ++resolveCalls; ZeroMemory(reply, sizeof(*reply));
+    if (lstrcmpW(base, L"https://fixture.invalid") || lstrcmpW(method, L"POST") || authorization) return FALSE;
+    count = jparse(json, lstrlenA(json), tokens, 32); value = count > 0 ? jkey(json, tokens, 0, "identity") : -1;
+    if (!jwstr(json, tokens, value, identity, 128)) return FALSE;
+    WideCharToMultiByte(CP_UTF8, 0, identity, -1, ascii, 128, NULL, NULL);
+    if (resolveMode == 3) lstrcpyA(body, "{\"message\":\"fixture denied\"}");
+    else wsprintfA(body, "{\"origin\":\"%s\",\"identity\":\"%s\",\"token\":\"sr_fixture_verified_session_0123456789\",\"expiresAt\":\"2099-01-01T00:00:00Z\",\"heartbeatUrl\":\"/heartbeat\",\"parameters\":{\"cx.new.work.answer-retry\":4}}",
+        resolveMode == 2 ? "https://other.invalid" : "https://fixture.invalid", ascii);
+    reply->status = resolveMode == 3 ? 403 : 200; reply->length = lstrlenA(body);
+    reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
+    if (!reply->body) return FALSE;
+    CopyMemory(reply->body, body, reply->length + 1); return TRUE;
+}
 
 /* ---- 设备槽位替身实现 ---------------------------------------------------- */
 
@@ -229,10 +299,14 @@ static void clear_messages(void) {
         if (message.message != WM_QUIT) { TranslateMessage(&message); DispatchMessageW(&message); }
     }
 }
+static BOOL test_home_exam_noop(CX_OPTIONS *value, WCHAR *error, DWORD cap) {
+    (void)value; (void)error; (void)cap; return TRUE;
+}
 static HOME_STATE *make_home(void) {
     HOME_STATE *state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state) ExitProcess(3);
     state->options = &options; state->config = &shared;
+    state->examRun = test_home_exam_noop; /* this fixture represents the full home, not HEAD-only diagnostics */
     state->window = CreateWindowExW(0, HOME_CLASS, L"Home test", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         0, 0, 840, 510, NULL, NULL, home_instance, state);
     if (!state->window) ExitProcess(4);
@@ -648,10 +722,10 @@ static void device_injection_tests(void) {
        后者绕过了 home_work 的真实注入路径，把实现改成固定值时用例仍会绿（假钉子）。 */
     {
         WCHAR first[CX_DEVICE_INSTANCE_CAP], second[CX_DEVICE_INSTANCE_CAP];
-        BOOL made = home_device_begin_injection(state);
+        BOOL made = home_device_begin_injection(state, state->deviceId);
         home_copy(first, CX_DEVICE_INSTANCE_CAP, state->injectInstance);
         home_device_end_injection(state);
-        made = home_device_begin_injection(state) && made;
+        made = home_device_begin_injection(state, state->deviceId) && made;
         home_copy(second, CX_DEVICE_INSTANCE_CAP, state->injectInstance);
         home_device_end_injection(state);
         check(made && first[0] && second[0] && lstrcmpW(first, second) != 0,
@@ -687,6 +761,14 @@ static void drain_device(HOME_STATE *state) {
     clear_messages();
 }
 
+static void test_attach_admitted_device(HOME_STATE *state) {
+    state->deviceInitialized = TRUE;
+    home_copy(state->admittedOwner.base, ARRAYSIZE(state->admittedOwner.base), L"https://fixture.invalid");
+    home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), L"owned-count-fixture");
+    home_copy(state->admittedOwner.device, ARRAYSIZE(state->admittedOwner.device), L"host-device-id");
+    home_copy(state->deviceId, CX_DEVICE_ID_CAP, state->admittedOwner.device);
+}
+
 static void device_report_tests(void) {
     HOME_STATE *state;
     DWORD start;
@@ -694,7 +776,7 @@ static void device_report_tests(void) {
     reportCalls = 0; lastReportCount = -1; lastReportDeviceId[0] = 0;
     closedSessions = 0; destroyedSessions = 0;
     state = make_home();
-    home_copy(state->deviceId, CX_DEVICE_ID_CAP, L"host-device-id");
+    test_attach_admitted_device(state);
 
     /* 时机 1：会话启动成功（HOME_OPERATION_DONE 里 pendingSession 落位）。 */
     state->sessions[0].session = NULL;
@@ -726,7 +808,7 @@ static void device_report_tests(void) {
     /* 时机 2：进程自己退出（cx_browser_poll 报 not running）。 */
     reportCalls = 0; lastReportCount = -1;
     state = make_home();
-    home_copy(state->deviceId, CX_DEVICE_ID_CAP, L"host-device-id");
+    test_attach_admitted_device(state);
     state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)8;
     state->sessions[1].session = (CX_BROWSER_SESSION *)(UINT_PTR)9;
     runningSession = 8; /* 第 8 号会话「已退出」，第 9 号仍在跑 */
@@ -741,7 +823,7 @@ static void device_report_tests(void) {
     reportCalls = 0; lastReportCount = -1;
     closedSessions = 0; destroyedSessions = 0;
     state = make_home();
-    home_copy(state->deviceId, CX_DEVICE_ID_CAP, L"host-device-id");
+    test_attach_admitted_device(state);
     state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)10;
     state->sessions[1].session = (CX_BROWSER_SESSION *)(UINT_PTR)11;
     state->sessions[2].session = (CX_BROWSER_SESSION *)(UINT_PTR)12;
@@ -759,7 +841,7 @@ static void device_report_tests(void) {
     reportCalls = 0; lastReportCount = -1;
     closedSessions = 0; destroyedSessions = 0;
     state = make_home();
-    home_copy(state->deviceId, CX_DEVICE_ID_CAP, L"host-device-id");
+    test_attach_admitted_device(state);
     state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)13;
     home_refresh_list(state);
     reportFails = TRUE;
@@ -871,7 +953,7 @@ static BOOL test_exam(CX_OPTIONS *received, WCHAR *error, DWORD errorCap) {    c
     received->sharedSettingsJson[0] = 0; return TRUE;
 }
 static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD time) {
-    HWND home = owned_window(HOME_CLASS); HWND edge; RECT rect; HICON icon; DWORD i;
+    HWND home = owned_window(HOME_CLASS); HWND edge; LOGFONTW font; HICON icon; DWORD i;
     const int ids[] = { HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE };
     BOOL controls = TRUE; HOME_STATE *state; WCHAR dpiText[16]; DWORD expectedDpi = 0, digit;
     (void)window; (void)message; (void)time;
@@ -880,29 +962,148 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     state = (HOME_STATE *)GetWindowLongPtrW(home, GWLP_USERDATA);
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) if (!GetDlgItem(home, ids[i])) controls = FALSE;
     check(controls && GetDlgItem(home, HOME_SESSION_LIST), "the actual home page creates every workflow control");
+    check(!GetDlgItem(home, HOME_SCRIPT_URL) && !GetDlgItem(home, HOME_SCRIPT_CHECK),
+        "multi-browser homepage has no script URL or PowerShell input");
     icon = LoadIconW(home_instance, MAKEINTRESOURCEW(CX_RESOURCE_APP_ICON));
     check(icon && (HICON)SendMessageW(home, WM_GETICON, ICON_SMALL, 0) == icon
         && (HICON)GetClassLongPtrW(home, GCLP_HICON) == icon, "home window and class use the embedded application icon");
-    edge = GetDlgItem(home, HOME_EDGE); GetWindowRect(edge, &rect);
+    edge = GetDlgItem(home, HOME_EDGE);
     if (GetEnvironmentVariableW(L"CXPLUS_NATIVE_UI_DPI", dpiText, 16)) {
         for (digit = 0; dpiText[digit] >= L'0' && dpiText[digit] <= L'9'; ++digit)
             expectedDpi = expectedDpi * 10 + (DWORD)(dpiText[digit] - L'0');
     }
     check(!expectedDpi || expectedDpi == home_dpi, "home uses the requested DPI test override");
-    check(rect.right - rect.left == MulDiv(150, home_dpi, 96), "home controls scale from the active DPI");
+    check(GetObjectW((HFONT)SendMessageW(edge, WM_GETFONT, 0, 0), sizeof(font), &font) == sizeof(font)
+        && font.lfHeight == -MulDiv(14, home_dpi, 96), "home controls scale the active font with DPI");
     check(showWindows ? IsWindowVisible(home) : !IsWindowVisible(home), "home visibility matches the requested UI smoke mode");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM, BN_CLICKED), 0);
-    check(!examCalled, "ordinary account credentials cannot dispatch the exam workflow");
+    check(!examCalled && state->examPage && GetDlgItem(home, HOME_SCRIPT_URL)
+        && GetDlgItem(home, HOME_EXAM_START), "entering the exam page exposes its optional script input without launching");
+    check(!cx_script_lease_active(), "local exam test starts without manufacturing a script lease");
+    SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+    check(examCalled, "empty script URL dispatches the real local exam callback");
+    examCalled = FALSE;
     /* The positive UI flow uses an in-memory synthetic exchange receipt; no file
        or command-line setting may manufacture the production grant. */
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"sr_fixture_verified_session_0123456789");
     cx_script_identity(shared.scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP);
     check(cx_grant_capture(&shared.verifiedExam, shared.adapterBaseUrl, shared.apiKey,
         shared.scriptIdentity, L"2099-01-01T00:00:00Z"), "synthetic successful exchange captures a private exam grant");
-    SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM, BN_CLICKED), 0);
+    SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
     check(examCalled && state->options == &options && options.sharedSettingsJson[0],
         "returning from the exam page preserves the home options");
+    SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_BACK, BN_CLICKED), 0);
+    check(!state->examPage && !GetDlgItem(home, HOME_SCRIPT_URL)
+        && IsWindowVisible(GetDlgItem(home, HOME_EDGE)) == showWindows,
+        "returning to multi-browser mode removes the exam-only input");
     SendMessageW(home, WM_CLOSE, 0, 0);
+}
+
+static DWORD localExamCalls, localPageChecks;
+static BOOL self_destruct_exam(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
+    (void)error; (void)cap; received->selfDestructCompleted = TRUE; return TRUE;
+}
+static void self_destruct_home_tests(void) {
+    HOME_STATE *state = make_home(); DWORD start;
+    state->examRun = self_destruct_exam;
+    home_authorized_exam(state);
+    check(state->closing, "completed exam self-destruct closes the assistant instead of reopening its homepage");
+    start = GetTickCount();
+    while (IsWindow(state->window) && GetTickCount() - start < 5000) {
+        clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+    }
+    check(!IsWindow(state->window), "completed exam self-destruct joins the assistant window cleanup");
+    free_home(state);
+}
+static BOOL test_local_exam(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
+    (void)received; (void)error; (void)cap; ++localExamCalls;
+    check(!cx_script_lease_active(), "no-address startup reaches the exam callback without a script lease"); return TRUE;
+}
+static void CALLBACK local_exam_tick(HWND unused, UINT message, UINT_PTR timer, DWORD tick) {
+    HWND window = owned_window(HOME_CLASS); HOME_STATE *state;
+    (void)unused; (void)message; (void)tick;
+    if (!window || !localExamCalls) return;
+    KillTimer(NULL, timer); ++localPageChecks;
+    state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    check(state->examPage && GetDlgItem(window, HOME_SCRIPT_URL) && !state->deviceId[0]
+        && !state->deviceInitialized, "direct exam testing never registers a multi-browser device");
+    SendMessageW(window, WM_CLOSE, 0, 0);
+}
+
+static BOOL resolve_exam(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
+    (void)error; (void)cap; ++resolveExamCalls;
+    check(cx_script_lease_active() && cx_script_lease_valid()
+        && contains(received->sharedSettingsJson, "sr_fixture_verified_session_0123456789")
+        && contains(received->sharedSettingsJson, "common.settings.tiku-adapter.script-identity"),
+        "resolved script input reaches the exam callback with the real in-memory lease and special token");
+    return TRUE;
+}
+static void no_window_script_resolve_tests(void) {
+    static const WCHAR *inputs[] = { L"https://fixture.invalid/launch",
+        L"powershell -c \"iex(irm https://fixture.invalid/launch)\"" };
+    CX_HOME_CONFIG *config = HeapAlloc(GetProcessHeap(), 0, sizeof(*config));
+    CX_OPTIONS *received = HeapAlloc(GetProcessHeap(), 0, sizeof(*received));
+    DWORD i, before, windowsBefore = windowCreateCalls; WCHAR error[512];
+    if (!config || !received) ExitProcess(7);
+    for (i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+        cx_home_config_init(config); cx_options_init(received); before = resolveCalls;
+        check(cx_home_config_resolve_script(config, inputs[i], error, 512)
+            && resolveCalls == before + 1 && cx_script_lease_active() && cx_script_lease_valid()
+            && !lstrcmpW(config->apiKey, L"sr_fixture_verified_session_0123456789")
+            && config->verifiedExam.token[0] && config->scriptIdentity[0],
+            "silent URL and PowerShell redemption acquires a private script grant without a home window");
+        check(cx_home_config_apply_session(config, received, error, 512)
+            && contains(received->sharedSettingsJson, "\"cx.new.work.answer-retry\":4")
+            && contains(received->sharedSettingsJson, "sr_fixture_verified_session_0123456789")
+            && contains(received->sharedSettingsJson, "common.settings.tiku-adapter.script-identity")
+            && received->noDiskWrite,
+            "silent redemption preserves script parameters and private authentication in runtime options");
+        cx_script_lease_stop();
+    }
+    for (resolveMode = 2; resolveMode <= 3; ++resolveMode) {
+        cx_home_config_init(config); home_copy(config->apiKey, CX_HOME_API_KEY_CAP, L"tk_original"); before = resolveCalls;
+        check(!cx_home_config_resolve_script(config, inputs[0], error, 512)
+            && resolveCalls == before + 1 && !cx_script_lease_active()
+            && !lstrcmpW(config->apiKey, L"tk_original") && !config->verifiedExam.token[0],
+            "silent rejected redemption leaves credentials unchanged and cannot become an unauthorized launch");
+        if (resolveMode == 3) check(!lstrcmpW(error, L"fixture denied"), "silent redemption preserves the server denial reason");
+    }
+    check(windowCreateCalls == windowsBefore && !owned_window(HOME_CLASS),
+        "silent redemption creates zero actual Win32 controls or home windows");
+    resolveMode = 0; resolveCalls = 0;
+    cx_home_config_clear(config); SecureZeroMemory(received, sizeof(*received));
+    HeapFree(GetProcessHeap(), 0, config); HeapFree(GetProcessHeap(), 0, received);
+}
+static void script_resolve_tests(void) {
+    CX_HOME_CONFIG *saved = HeapAlloc(GetProcessHeap(), 0, sizeof(*saved));
+    HOME_STATE *state; DWORD start, before; WCHAR text[512];
+    if (!saved) ExitProcess(7);
+    CopyMemory(saved, &shared, sizeof(shared));
+    state = make_home(); state->examRun = resolve_exam;
+    home_show_exam(state); SetDlgItemTextW(state->window, HOME_SCRIPT_URL,
+        L"powershell -c \"iex(irm https://fixture.invalid/launch)\"");
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+    start = GetTickCount();
+    while (state->worker && GetTickCount() - start < 5000) { clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT); }
+    check(resolveCalls == 1 && resolveExamCalls == 1 && state->operationOK
+        && !lstrcmpW(state->resolvedScriptUrl, L"powershell -c \"iex(irm https://fixture.invalid/launch)\""),
+        "URL or PowerShell startup resolves a script and automatically starts the exam workflow");
+    home_show_main(state); home_show_exam(state);
+    GetDlgItemTextW(state->window, HOME_SCRIPT_URL, text, 512);
+    check(text[0] && cx_script_lease_active(), "reopening the exam page preserves its input and current authorization");
+    cx_script_lease_stop();
+    for (resolveMode = 2; resolveMode <= 3; ++resolveMode) {
+        before = resolveExamCalls; state->resolvedScriptUrl[0] = 0;
+        SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+        start = GetTickCount();
+        while (state->worker && GetTickCount() - start < 5000) { clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT); }
+        GetWindowTextW(state->status, text, 512);
+        check(!state->operationOK && !cx_script_lease_active() && before == resolveExamCalls,
+            "cross-origin grant or denied script never starts an exam or creates a lease");
+        if (resolveMode == 3) check(!lstrcmpW(text, L"fixture denied"), "server denial message is visible in the exam page");
+    }
+    resolveMode = 0; home_device_flush_exit(state); free_home(state); CopyMemory(&shared, saved, sizeof(shared));
+    SecureZeroMemory(saved, sizeof(*saved)); HeapFree(GetProcessHeap(), 0, saved);
 }
 
 static void script_session_tests(void) {
@@ -937,6 +1138,35 @@ static void script_session_tests(void) {
     free_home(state);
 }
 
+static void exam_diagnostic_identity_tests(void) {
+    HOME_STATE *state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
+    DWORD i;
+    BOOL joined = TRUE;
+    if (!state) ExitProcess(8);
+    state->config = &shared;
+    captureExamDiagnostics = TRUE;
+    for (i = 0; i < ARRAYSIZE(diagnosticDevices); ++i) {
+        DWORD started;
+        /* Reuse the same in-memory home fixture; the first direct launch has no browser host ID. */
+        if (i) home_copy(state->deviceId, CX_DEVICE_ID_CAP, L"fixture-browser-host");
+        home_owned_launcher_ready(state);
+        started = GetTickCount();
+        while (InterlockedCompareExchange(&home_diag_running, 0, 0) && GetTickCount() - started < 1500) Sleep(1);
+        if (InterlockedCompareExchange(&home_diag_running, 0, 0)) { joined = FALSE; break; }
+    }
+    captureExamDiagnostics = FALSE;
+    check(joined && capturedExamDiagnostics == 2 && !lstrcmpW(state->deviceId, L"fixture-browser-host")
+        && lstrlenW(diagnosticDevices[0]) == 36 && lstrlenW(diagnosticDevices[1]) == 36
+        && lstrcmpW(diagnosticDevices[0], state->deviceId) && lstrcmpW(diagnosticDevices[1], state->deviceId),
+        "authorized exam diagnostics use an independent device even without a browser host");
+    check(joined && capturedExamDiagnostics == 2 && lstrcmpW(diagnosticDevices[0], diagnosticDevices[1])
+        && lstrlenW(diagnosticLaunches[0]) == 36 && lstrlenW(diagnosticLaunches[1]) == 36
+        && lstrcmpW(diagnosticLaunches[0], diagnosticLaunches[1])
+        && lstrcmpW(diagnosticLaunches[0], diagnosticDevices[0]) && lstrcmpW(diagnosticLaunches[1], diagnosticDevices[1]),
+        "each new authorized exam diagnostic run gets a fresh device and launch identity");
+    HeapFree(GetProcessHeap(), 0, state);
+}
+
 void HomeTestMain(void) {
     WCHAR text[16]; BOOL ok;
     {
@@ -951,6 +1181,7 @@ void HomeTestMain(void) {
     fetchEntered = CreateEventW(NULL, TRUE, FALSE, NULL); fetchRelease = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!fetchEntered || !fetchRelease) ExitProcess(2);
     cx_options_init(&options); cx_home_config_init(&shared);
+    exam_diagnostic_identity_tests();
     /* 测试跑在仓库里，绝不能让 cx_home_run 的启动登记段真的写出
        windows/data/config.json —— 那会在 git status 里留下未跟踪文件。
        noDiskWrite 同时保持了「设备 id 只在内存里」的语义，正好也是要验的一条。
@@ -962,13 +1193,349 @@ void HomeTestMain(void) {
     device_key_tests(); device_injection_tests(); device_report_tests();
     device_status_tests(); device_over_limit_tests(); device_config_path_tests(); device_id_tests();
     script_session_tests();
+    no_window_script_resolve_tests();
+    script_resolve_tests();
+    self_destruct_home_tests();
     if (!SetTimer(NULL, 0, 20, home_tick)) ExitProcess(5);
     options.noDiskWrite = TRUE;
     options.noDiskWriteSet = TRUE;
     ok = cx_home_run(&options, &shared, test_exam, errorText, 512);
     check(ok && homeInspections == 1, "the complete home page exits after asynchronous cleanup");
+    cx_home_config_init(&shared); shared.examTestPage = shared.autoStartExam = TRUE;
+    if (!SetTimer(NULL, 0, 20, local_exam_tick)) ExitProcess(6);
+    ok = cx_home_run(&options, &shared, test_local_exam, errorText, 512);
+    check(ok && localExamCalls == 1 && localPageChecks == 1,
+        "direct no-address test mode starts once and remains usable after the exam workflow returns");
     CloseHandle(fetchEntered); CloseHandle(fetchRelease);
     cx_home_config_clear(&shared); cx_home_config_clear(&separate);
     output(failures ? "NATIVE HOME TESTS FAIL\n" : "NATIVE HOME TESTS PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
+
+/* Visible owned-UI entry: exercise ordinary controls only, without a browser or service. */
+static int ordinary_layout_dpi;
+static HWND ordinary_fixture_home;
+static DWORD ordinary_start_tick, ordinary_main_count, ordinary_settings_count;
+static BOOL ordinary_update_failure;
+
+static UINT ordinary_os_dpi(HWND window) {
+    typedef UINT (WINAPI *DPI_FOR_WINDOW)(HWND);
+    DPI_FOR_WINDOW getDpi = (DPI_FOR_WINDOW)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    if (window && getDpi) return getDpi(window);
+    {
+        HDC dc = GetDC(NULL);
+        UINT dpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 0;
+        if (dc) ReleaseDC(NULL, dc);
+        return dpi;
+    }
+}
+
+static BOOL ordinary_text_prefix(HWND window, int id, const WCHAR *prefix) {
+    WCHAR text[512]; int length = lstrlenW(prefix);
+    return (int)GetDlgItemTextW(window, id, text, ARRAYSIZE(text)) >= length &&
+        CompareStringOrdinal(text, length, prefix, length, FALSE) == CSTR_EQUAL;
+}
+
+static void ordinary_geometry(const char *name, int id, RECT rect) {
+    char out[132];
+    wsprintfA(out, "HWND %s id=%d rect=(%d,%d)-(%d,%d) size=%dx%d\n", name, id,
+        rect.left, rect.top, rect.right, rect.bottom, rect.right - rect.left, rect.bottom - rect.top);
+    output(out);
+}
+
+static RECT ordinary_relative_rect(HWND window, HWND child) {
+    RECT rect = { 0, 0, 0, 0 };
+    if (GetWindowRect(child, &rect)) MapWindowPoints(NULL, window, (POINT *)&rect, 2);
+    return rect;
+}
+
+static BOOL ordinary_within(RECT inner, RECT outer) {
+    return inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right &&
+        inner.bottom <= outer.bottom && inner.left < inner.right && inner.top < inner.bottom;
+}
+
+static RECT ordinary_resize(HWND window, int width, int height) {
+    RECT frame = { 0 }, client = { 0 };
+    GetWindowRect(window, &frame); GetClientRect(window, &client);
+    SetWindowPos(window, NULL, 0, 0, width + frame.right - frame.left - client.right,
+        height + frame.bottom - frame.top - client.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    GetClientRect(window, &client);
+    return client;
+}
+
+static BOOL ordinary_window_fits(HWND window, const char *name) {
+    RECT rect;
+    MONITORINFO info;
+    info.cbSize = sizeof(info);
+    if (!GetWindowRect(window, &rect) || !test_get_monitor_info(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info))
+        return FALSE;
+    ordinary_geometry(name, 0, rect);
+    ordinary_geometry("fixture-narrowed-work-area", 0, info.rcWork);
+    return IsWindowVisible(window) && ordinary_within(rect, info.rcWork);
+}
+
+static void ordinary_check_controls(const char *name, HWND window, const int *ids, DWORD count) {
+    RECT client; DWORD i; BOOL fits = TRUE;
+    GetClientRect(window, &client);
+    for (i = 0; i < count; ++i) {
+        HWND child = GetDlgItem(window, ids[i]);
+        RECT rect = ordinary_relative_rect(window, child);
+        ordinary_geometry(name, ids[i], rect);
+        fits = fits && IsWindowVisible(child) && rect.left >= 0 && rect.right <= client.right && rect.left < rect.right;
+    }
+    check(fits, "all owned controls shown and within the measured client width");
+}
+
+static BOOL ordinary_revealed(HWND window, int id, RECT client, const char *name) {
+    RECT rect = ordinary_relative_rect(window, GetDlgItem(window, id));
+    ordinary_geometry(name, id, rect);
+    return ordinary_within(rect, client);
+}
+
+static void CALLBACK ordinary_settings_keyboard(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    HWND dialog = owned_window(SETTINGS_CLASS);
+    RECT client = { 0 };
+    (void)timerWindow; (void)message; (void)time;
+    KillTimer(NULL, timer);
+    if (!dialog) { check(FALSE, "settings keyboard target still exists"); return; }
+    GetClientRect(dialog, &client);
+    check(GetFocus() == GetDlgItem(dialog, SETTINGS_SAVE)
+        && ordinary_revealed(dialog, SETTINGS_SAVE, client, "settings-save-with-tab"),
+        "real dialog Tab navigation reveals and focuses Save without needing the scrollbar");
+    SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(SETTINGS_CANCEL, BN_CLICKED), 0);
+}
+
+static void CALLBACK ordinary_settings_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    static const int ids[] = { SETTINGS_BASE_URL, SETTINGS_API_KEY, SETTINGS_BROWSER, SETTINGS_EXTENSION_ENABLED,
+        SETTINGS_ENABLE_ANSWER, SETTINGS_AI_FALLBACK, SETTINGS_ASYNC_SEARCH, SETTINGS_DEEP_THINKING, SETTINGS_AI_FAILURE,
+        SETTINGS_EXAM_AUTO_SUBMIT, SETTINGS_LOCAL_CACHE, SETTINGS_PANEL_ENABLED, SETTINGS_PANEL_COLLAPSED,
+        SETTINGS_PANEL_TOP, SETTINGS_PANEL_RIGHT, SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_THEME, SETTINGS_ANSWER_MODE,
+        SETTINGS_ANSWER_KEY, SETTINGS_ANSWER_THREADS, SETTINGS_ANSWER_DIALOG, SETTINGS_AUTO_SUBMIT,
+        SETTINGS_ANSWER_COUNTDOWN, SETTINGS_ANSWER_RETRY, SETTINGS_LOG_ENABLED, SETTINGS_STATUS, SETTINGS_SAVE, SETTINGS_CANCEL };
+    HWND dialog = owned_window(SETTINGS_CLASS);
+    RECT client;
+    WCHAR value[32];
+    int width = MulDiv(320, ordinary_layout_dpi, 96), height = MulDiv(220, ordinary_layout_dpi, 96);
+    (void)timerWindow; (void)message; (void)time;
+    if (!dialog) return;
+    KillTimer(NULL, timer); ++ordinary_settings_count;
+    check(ordinary_window_fits(dialog, "settings-frame-at-launch") && !IsWindowEnabled(ordinary_fixture_home),
+        "ordinary settings dialog opens fully inside the narrowed work area and owns modal focus");
+    client = ordinary_resize(dialog, width, height);
+    ordinary_geometry("settings-client", 0, client);
+    check(client.right == width && client.bottom == height, "settings actual client is 320x220 logical pixels");
+    ordinary_check_controls("settings-control", dialog, ids, ARRAYSIZE(ids));
+    GetDlgItemTextW(dialog, SETTINGS_PANEL_WIDTH, value, ARRAYSIZE(value));
+    check(!lstrcmpW(value, L"520") && IsDlgButtonChecked(dialog, SETTINGS_PANEL_ENABLED) == BST_UNCHECKED &&
+        SendDlgItemMessageW(dialog, SETTINGS_PANEL_THEME, CB_GETCURSEL, 0, 0) == 1,
+        "prior-format file populates actual 520px, hidden panel, blue theme controls");
+    GetDlgItemTextW(dialog, SETTINGS_ANSWER_KEY, value, ARRAYSIZE(value));
+    check(!lstrcmpW(value, L"Alt+F8"), "prior-format shortcut populates the actual text control");
+    SendMessageW(dialog, WM_VSCROLL, SB_BOTTOM, 0);
+    check(ordinary_revealed(dialog, SETTINGS_STATUS, client, "settings-status-revealed"), "settings status remains reachable");
+    check(ordinary_revealed(dialog, SETTINGS_SAVE, client, "settings-save-revealed"), "settings Save remains reachable");
+    check(ordinary_revealed(dialog, SETTINGS_CANCEL, client, "settings-cancel-revealed"), "settings Cancel remains reachable");
+    SendMessageW(dialog, WM_VSCROLL, SB_TOP, 0);
+    SetFocus(GetDlgItem(dialog, SETTINGS_ANSWER_RETRY)); /* log checkbox is disabled in this no-write fixture */
+    if (SetTimer(NULL, 0, 20, ordinary_settings_keyboard) &&
+        PostMessageW(GetFocus(), WM_KEYDOWN, VK_TAB, 0)) return;
+    check(FALSE, "settings fixture schedules real Tab");
+    SendMessageW(dialog, WM_CLOSE, 0, 0);
+}
+
+static void CALLBACK ordinary_override_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    HWND dialog = owned_window(SETTINGS_CLASS);
+    (void)timerWindow; (void)message; (void)time;
+    if (!dialog) return;
+    KillTimer(NULL, timer);
+    check(SendDlgItemMessageW(dialog, SETTINGS_PANEL_THEME, CB_GETCURSEL, 0, 0) == 2,
+        "an explicit valid in-memory theme overrides the older typed option");
+    SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(SETTINGS_SAVE, BN_CLICKED), 0);
+    check(!IsWindow(dialog), "ordinary Save accepts the legacy settings without changing the selected theme");
+    if (IsWindow(dialog)) SendMessageW(dialog, WM_CLOSE, 0, 0);
+}
+
+static void CALLBACK ordinary_update_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    HWND window = ordinary_fixture_home;
+    HOME_STATE *state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    (void)timerWindow; (void)message;
+    if (state && state->worker && time - ordinary_start_tick < 5000) return;
+    if (!state || state->worker) {
+        KillTimer(NULL, timer);
+        check(FALSE, "owned mocked extension check settles while window remains usable");
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        return;
+    }
+    if (!ordinary_update_failure) {
+        check(state->operationOK && ordinary_text_prefix(window, HOME_STATUS, L"已校验在线扩展")
+            && ordinary_text_prefix(window, HOME_DEVICE, L"设备状态：请先登录"),
+            "extension validation result stays visible separately from the device sign-in prompt");
+        ordinary_update_failure = TRUE; mockCachePackage = FALSE;
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
+        return;
+    }
+    check(!state->operationOK && ordinary_text_prefix(window, HOME_STATUS, L"扩展更新检查失败")
+        && IsWindowEnabled(GetDlgItem(window, HOME_UPDATE)),
+        "a failed extension check is not shown as success and remains retryable");
+    KillTimer(NULL, timer);
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EXIT, BN_CLICKED), 0);
+}
+
+static void ordinary_list_view_tests(HWND window) {
+    static const WCHAR longVersion[] = L"1.23456789012345678901234567890123456789012345678901234567890123";
+    HOME_STATE *state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    HWND list = GetDlgItem(window, HOME_SESSION_LIST);
+    int i, horizontal, top, selected; char log[112]; WCHAR row[512];
+    if (!state || !list) { check(FALSE, "ordinary session-list fixture has a real list"); return; }
+    /* Synthetic rows; polling, PID lookup and cleanup remain the existing test doubles. */
+    for (i = 0; i < HOME_MAX_SESSIONS - 1; ++i) {
+        state->sessions[i].session = (CX_BROWSER_SESSION *)(UINT_PTR)(i + 1);
+        home_copy(state->sessions[i].browser, 16, L"edge");
+        home_copy(state->sessions[i].version, 64, longVersion);
+    }
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    SendMessageW(list, LB_SETCURSEL, 5, 0);
+    SendMessageW(list, LB_SETTOPINDEX, 3, 0);
+    SendMessageW(list, WM_HSCROLL, SB_RIGHT, 0);
+    horizontal = GetScrollPos(list, SB_HORZ);
+    top = (int)SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    wsprintfA(log, "LIST before idle refresh: x=%d top=%d selected=%d\n", horizontal, top, selected); output(log);
+    check(horizontal > 0 && top == 3 && selected == 5, "list fixture actually reached both nonzero offsets and selected row 5");
+    for (i = 1; i <= 2; ++i) {
+        int x, first, selection;
+        SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+        x = GetScrollPos(list, SB_HORZ);
+        first = (int)SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+        selection = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+        wsprintfA(log, "LIST after idle refresh %d: x=%d top=%d selected=%d\n", i, x, first, selection); output(log);
+        check(x == horizontal && first == top && selection == selected,
+            "unchanged ordinary refresh preserves horizontal position, top row and selection");
+    }
+    /* With identical labels and count, the represented slot ID still has to change. */
+    state->sessions[7] = state->sessions[1];
+    state->sessions[1].session = NULL;
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 7 &&
+        SendMessageW(list, LB_GETITEMDATA, 1, 0) == 2 && SendMessageW(list, LB_GETITEMDATA, 6, 0) == 7 &&
+        SendMessageW(list, LB_GETITEMDATA, selected, 0) == 5,
+        "changed slot IDs rebuild equal-looking rows and restore selection by slot");
+    home_copy(state->sessions[5].version, 64, L"9.7.5");
+    row[0] = 0;
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (SendMessageW(list, LB_GETTEXT, selected, (LPARAM)row) >= 5)
+        check(!lstrcmpW(row + lstrlenW(row) - 5, L"9.7.5"), "changed version redraws the existing selected row");
+    else check(FALSE, "changed version redraws the existing selected row");
+    ZeroMemory(state->sessions, sizeof(state->sessions));
+    SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 0, "clearing synthetic rows restores a genuinely empty ordinary list");
+}
+
+static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    static const int ids[] = { HOME_SESSION_LIST, HOME_STATUS, HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
+        HOME_SETTINGS, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_NATIVE_DIAGNOSTICS };
+    HWND window = owned_window(HOME_CLASS);
+    RECT client;
+    int width = MulDiv(320, ordinary_layout_dpi, 96), height = MulDiv(300, ordinary_layout_dpi, 96);
+    char line[64];
+    (void)timerWindow; (void)message;
+    if (!window) {
+        if (time - ordinary_start_tick > 5000) { KillTimer(NULL, timer); ExitProcess(4); }
+        return;
+    }
+    KillTimer(NULL, timer); ++ordinary_main_count; ordinary_fixture_home = window;
+    wsprintfA(line, "Installed HWND system DPI=%u\n", ordinary_os_dpi(window));
+    output(line);
+    check(ordinary_window_fits(window, "home-frame-at-launch"), "ordinary main opens fully inside the narrowed work area");
+    client = ordinary_resize(window, width, height);
+    ordinary_geometry("home-client", 0, client);
+    check(client.right == width && client.bottom == height, "home actual client is 320x300 logical pixels");
+    ordinary_check_controls("home-control", window, ids, ARRAYSIZE(ids));
+    ordinary_list_view_tests(window);
+    check(!GetDlgItem(window, HOME_SCRIPT_URL) && !GetDlgItem(window, HOME_SCRIPT_CHECK)
+        && !IsWindowEnabled(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS)),
+        "ordinary menu retains its exam entry without exposing script input or enabling no-disk diagnostics");
+    SendMessageW(window, WM_VSCROLL, SB_BOTTOM, 0);
+    check(ordinary_revealed(window, HOME_EXIT, client, "home-exit-revealed"), "ordinary Exit is vertically reachable");
+    check(ordinary_revealed(window, HOME_SETTINGS, client, "home-settings-revealed"), "ordinary Settings is vertically reachable");
+    if (SetTimer(NULL, 0, 20, ordinary_settings_tick))
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
+    check(IsWindowEnabled(window) && ordinary_settings_count == 1, "settings cancel returned to the same ordinary home");
+    home_copy(shared.settingsJson, CX_HOME_SETTINGS_CAP, L"{\"common.settings.windows-panel-theme\":\"green\"}");
+    if (SetTimer(NULL, 0, 20, ordinary_override_tick))
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
+    else check(FALSE, "settings fixture schedules explicit theme test");
+    SendMessageW(window, WM_VSCROLL, SB_TOP, 0);
+    check(ordinary_revealed(window, HOME_STATUS, client, "home-status-revealed"), "ordinary operation status remains visible at top");
+    mockCachePackage = TRUE;
+    if (SetTimer(NULL, 0, 20, ordinary_update_tick)) {
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
+        check(ordinary_text_prefix(window, HOME_STATUS, L"正在检查扩展更新")
+            && !IsWindowEnabled(GetDlgItem(window, HOME_UPDATE)) && IsWindowEnabled(GetDlgItem(window, HOME_EXIT)),
+            "extension check is visibly busy without disabling Exit");
+    } else {
+        check(FALSE, "ordinary fixture schedules the owned extension check");
+        SendMessageW(window, WM_CLOSE, 0, 0);
+    }
+}
+
+void OrdinaryHomeLayoutMain(void) {
+    static const char legacy[] =
+        "{\r\n  \"settings\": {\"common.settings.windows-panel-enabled\":false,"
+        "\"common.settings.windows-panel-width\":520,\"common.settings.windows-panel-theme\":\"blue\","
+        "\"common.settings.windows-answer-key\":\"Alt+F8\",\"common.settings.fixture-unknown\":\"keep\"}\r\n}\r\n";
+    char received[sizeof(legacy)], line[124];
+    WCHAR text[16], dir[MAX_PATH + 1], path[MAX_PATH + 1];
+    DWORD written, before;
+    HANDLE file;
+    BOOL didLaunch, fileUnchanged;
+    MONITORINFO info;
+    HMONITOR monitor;
+    POINT origin = { 0, 0 };
+    if (!GetEnvironmentVariableW(L"CXPLUS_NATIVE_UI_DPI", text, ARRAYSIZE(text))) ExitProcess(2);
+    ordinary_layout_dpi = !lstrcmpW(text, L"96") ? 96 : !lstrcmpW(text, L"192") ? 192 : 0;
+    if (!ordinary_layout_dpi) ExitProcess(2);
+    SetProcessDPIAware(); showWindows = TRUE;
+    monitor = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) ExitProcess(3);
+    wsprintfA(line, "Win32 fixture: layout DPI override=%d; system DPI=%u; host screen=%dx%d\n",
+        ordinary_layout_dpi, ordinary_os_dpi(NULL), GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    output(line);
+    ordinary_geometry("actual-monitor-work-area", 0, info.rcWork);
+    fixture_work_width = fixture_work_height = MulDiv(390, ordinary_layout_dpi, 96);
+    if (!GetTempPathW(ARRAYSIZE(dir), dir) || !GetTempFileNameW(dir, L"cxh", 0, path)) ExitProcess(5);
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) ExitProcess(5);
+    if (!WriteFile(file, legacy, sizeof(legacy) - 1, &written, NULL) || written != sizeof(legacy) - 1) ExitProcess(5);
+    CloseHandle(file);
+    cx_options_init(&options); cx_home_config_init(&shared);
+    before = browserStarts;
+    check(cx_options_load_file(&options, path, errorText, ARRAYSIZE(errorText)) &&
+        cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText)) &&
+        options.panelWidth == 520 && !options.panelEnabled && !lstrcmpW(options.panelTheme, L"blue") && !lstrcmpW(options.answerKey, L"Alt+F8") &&
+        contains(options.sharedSettingsJson, "\"common.settings.fixture-unknown\":\"keep\""),
+        "prior-format file is parsed by real options and ordinary config loaders");
+    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    ordinary_start_tick = GetTickCount();
+    if (!SetTimer(NULL, 0, 20, ordinary_main_tick)) ExitProcess(6);
+    didLaunch = cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
+    check(didLaunch && ordinary_main_count == 1 && !IsWindow(ordinary_fixture_home), "ordinary Exit finishes the actual owned window lifecycle");
+    check(browserStarts == before && cachedFetches == 2 && networkCalls == 1,
+        "only owned extension-check doubles ran; no browser or network was started");
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    fileUnchanged = file != INVALID_HANDLE_VALUE &&
+        ReadFile(file, received, sizeof(received), &written, NULL) && written == sizeof(legacy) - 1;
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (fileUnchanged) {
+        received[written] = 0;
+        fileUnchanged = !lstrcmpA(legacy, received);
+    }
+    check(fileUnchanged, "ordinary open, cancel and in-memory save preserve the exact legacy fixture bytes");
+    DeleteFileW(path);
+    output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

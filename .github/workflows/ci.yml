@@ -37,7 +37,8 @@ jobs:
           if ! /usr/bin/python3 -c 'import yaml'; then
             sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends python3-yaml
           fi
-          /usr/bin/python3 scripts/ci/check-joint-workflow.py .github/workflows/ci.yml
+          /usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci.yml
+          /usr/bin/python3 -B scripts/ci/check-windows-build-workflow.test.py
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
@@ -89,6 +90,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: liu23zhi/TiKuHelper
+          ref: 724b497a03ad6b8d27377cd437e440007de70341
+          path: .joint-service
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: liu23zhi/TiKuHelper
+          ref: 323227b75fa8ae2151a5f0cb361d1006a6c1aa2a
+          path: .t04-owned-provider
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: .joint-service/go.mod
+          cache-dependency-path: .joint-service/go.sum
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
@@ -96,11 +113,50 @@ jobs:
       # npm's locked Puppeteer installs Chrome for Testing, which can load an unpacked MV3 extension.
       - run: npm ci
       - run: npm run build
+      - name: 普通 Windows 测试构建仅返回协议授权结果
+        shell: pwsh
+        env:
+          GOMAXPROCS: "2"
+        run: ./scripts/ci/ordinary-win-agreement.ps1 -TiKuHelperRoot ./.t04-owned-provider
+
       - name: 实际扩展重启与同一宿主的三个隔离浏览器资料
-        run: node --test --test-concurrency=1 scripts/extension-diagnostics.browser.test.mjs scripts/ci/owned-profiles.browser.test.mjs
+        run: node --test --test-concurrency=1 scripts/extension-diagnostics.browser.test.mjs scripts/ci/owned-profiles.browser.test.mjs scripts/extension-popup-ui.browser.test.mjs
       - name: 编译并运行自有 x86 名额、授权与回环 WinHTTP 夹具
         shell: pwsh
         run: ./scripts/ci/owned-native-contracts.ps1
+      - name: TiKu 实际 PS1 与原生启动配置和授权兼容
+        shell: pwsh
+        run: ./scripts/ci/tiku-launcher-native-contract.ps1 -TiKuHelperRoot ./.joint-service
+
+      - name: 验证非交互提示与构建产物门禁
+        shell: pwsh
+        run: ./scripts/ci/windows-build-entry.test.ps1
+      - name: 试编译 windows/native-source/build-windows.cmd
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/ci/windows-build-entry.ps1 -Entry 'windows/native-source/build-windows.cmd'
+      - name: 试编译 windows/native-source/build-windows.ps1
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/ci/windows-build-entry.ps1 -Entry 'windows/native-source/build-windows.ps1'
+      - name: 试编译 windows/native-source/build-windows.sh
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/ci/windows-build-entry.ps1 -Entry 'windows/native-source/build-windows.sh'
+      - name: 试编译 windows/hook-source/build-proxy.ps1
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/ci/windows-build-entry.ps1 -Entry 'windows/hook-source/build-proxy.ps1'
+      - name: 保留各构建入口的日志、版本和退出码
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-build-logs
+          path: |
+            ${{ runner.temp }}/windows-build-logs/*/build.log
+            ${{ runner.temp }}/windows-build-logs/*/result.txt
+          if-no-files-found: error
+          retention-days: 7
 
   joint-gate:
     name: 三模式联合门禁

@@ -1,37 +1,20 @@
 /**
- * 设备标识（依据 141 §4.1 / §4.3 / §7）。
- *
- * 只做一件事：给出两个请求头 `X-Device-Id` / `X-Device-Instance` 的值。
- * **两个字段的生命周期刻意不同，这是整个冲突检测能成立的前提**：
- *
- * | 字段 | 生命周期 | 语义 |
- * |---|---|---|
- * | `deviceId` | **持久化**（`chrome.storage.local`） | 「这个浏览器 profile」 |
- * | `clientInstance` | **每次扩展加载新生成，永不落盘** | 「这次运行」 |
- *
- * ⚠️ `clientInstance` 绝对不能持久化。一套系统镜像被复制成多份时，`chrome.storage`
- * 里的内容会**一起被复制**（141 §4.3 原话）。若 instance 也存在里面，镜像 A、B 的
- * instance 完全相同 ⇒ 服务端看到「同 device_id + 同 instance」，判定成「同一实例重连」
- * ⇒ **冲突检测完全失效**，两个镜像抢同一个槽位却谁也发现不了。
- * instance 每次加载新生成，镜像 A、B 首次运行各得不同 instance，服务端才能识别出
- * 「同 device_id + 不同 instance」＝冲突，让后到者换 ID。
- *
- * 为什么走 `runtimeStore` 而不是直接 `localStorage`：
- * `store.ts:100-102` 记录了 Windows 端会注入 about:blank/srcdoc 等**不透明 origin** 的
- * frame，那里访问 `localStorage` 会抛 SecurityError。`runtimeStore` 已经把
- * 「localStorage 抛错 → 内存 + documentElement 属性镜像」这条降级路径写好了。
- *
- * `common.settings.device-id` 这个 key 落在 `store.ts` 的 `SHARED_STORE_PREFIXES`
- * （`common.settings.`）里，因此 `extension-entry.js` 的 shared-store 通道会自动把它
- * 同步进 `chrome.storage.local`（`extension-entry.js:158`）—— **不需要改
- * extension-entry.js 的白名单**。除此之外下面还会显式写一次 `chrome.storage.local`，
- * 不依赖那条事件桥：设备 ID 是所有限设备请求的钥匙，值得两条独立的落盘路径。
+ * Native/script sessions keep their existing injected identity. An ordinary
+ * browser uses only a receipt confirmed by the isolated extension worker.
+ * Client instances are never persisted in a clonable profile.
  */
-
 import { runtimeStore } from './store.js';
+import { browserExtensionRuntime, usesBrowserAgreementGate } from './agreement-gate.js';
+
+declare const __CXPLUS_ORDINARY_NATIVE__: boolean;
+declare const __DEFAULT_TIKU_BASE_URL__: string;
 
 /** 持久化 key。归属 `common.settings.` 前缀，才能被 shared-store 通道同步。 */
 export const DEVICE_ID_STORAGE_KEY = 'common.settings.device-id';
+const HOST_BROWSER_STORAGE_KEY = 'common.settings.device-instance';
+const SCRIPT_STORAGE_KEY = 'common.settings.tiku-adapter.script-identity';
+const PROVIDER_STORAGE_KEY = 'common.settings.tiku-adapter.baseurl';
+const UUID_V4 = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
 
 /** 141 §7 规定的两个请求头名（服务端按这两个名字读）。 */
 export const DEVICE_ID_HEADER = 'X-Device-Id';
@@ -43,13 +26,13 @@ export const DEVICE_ID_CONFLICT_CODE = 'DEVICE_ID_CONFLICT';
 /**
  * 本次运行的实例标识。
  *
- * **模块级常量，没有 setter、不读也不写任何 storage。** 每次 bundle 执行（＝每次扩展
- * 加载 / 每个新开的页面上下文）都会重新求值一次，这正是设计要的「每次运行一个新实例」。
+ * 普通扩展的模块级实例不读写 storage。每次 bundle 执行（＝每个新开的页面上下文）
+ * 都会重新求值一次；托管浏览器则使用宿主为本次临时会话注入的实例。
  * 见文件头那段 ⚠️：一旦把它写进 storage，镜像复制的两份就再也分不开了。
  */
 const clientInstance = createRandomId();
 
-/** 本次运行解析出的 deviceId（持久化值的缓存，避免每次请求都读一遍 storage）。 */
+/** 共享存储不可用时保留本次运行的 ID。 */
 let cachedDeviceId: string | undefined;
 
 /**
@@ -139,44 +122,117 @@ function persistDeviceId(deviceId: string) {
  * 取本次运行要用的 deviceId：有持久化值就复用（＝复用槽位，不新增设备），没有才生成。
  */
 function ensureDeviceId(): string {
-  if (cachedDeviceId) {
-    return cachedDeviceId;
-  }
+  // The extension bridge also hydrates updates from other tabs. A live page must not
+  // keep using its stale cached ID after that shared value changes.
   const persisted = readPersistedDeviceId();
-  cachedDeviceId = persisted || createRandomId();
-  if (!persisted) {
-    persistDeviceId(cachedDeviceId);
+  if (persisted) {
+    cachedDeviceId = persisted;
+    return persisted;
   }
+  if (cachedDeviceId) return cachedDeviceId;
+  cachedDeviceId = createRandomId();
+  persistDeviceId(cachedDeviceId);
   return cachedDeviceId;
 }
 
-/**
- * 当前设备身份。
- *
- * 同步返回（5 处请求入口都在同步构造 header），因此这里只做「读缓存 / 读一次 storage」
- * 这类同步动作 —— 刻意**不**在首帧去 await `chrome.storage.local.get`：
- * 那会让第一次请求用一个临时 ID、异步回来再改，同一个运行里出现两个 ID，
- * 比直接依赖 localStorage 镜像更难排查。真实扩展里 `extension-entry.js:167` 在注入
- * 主 bundle **之前** 已把 `chrome.storage.local` 的 `common.settings.*` 全量镜像到
- * documentElement 属性与 localStorage，所以同步读得到持久化值。
- */
-export function getDeviceIdentity(): { deviceId: string; clientInstance: string } {
-  return { deviceId: ensureDeviceId(), clientInstance };
+function hostBrowserId(): string {
+  return normalizeId(runtimeStore.get(HOST_BROWSER_STORAGE_KEY, ''));
 }
 
-/** 141 §7：5 处请求入口统一从这里取 header，不复制粘贴逻辑。 */
+export const DEVICE_ADMISSION_REQUIRED_MESSAGE = '设备登记未确认。请核对当前用户协议和设备名额后重试。';
+type ReceiptIdentity = { deviceId: string; clientInstance: string };
+type AdmissionOptions = { readOnly?: boolean; rejectedId?: string; mayDispatch?: () => boolean };
+type AdmissionSource = { baseurl: string; key: string };
+let lastReceipt: { identity: ReceiptIdentity; revision: number | undefined } | undefined;
+
+export function usesOrdinaryDeviceAdmission(): boolean {
+  return usesBrowserAgreementGate()
+    && !(typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__)
+    && !hostBrowserId() && !runtimeStore.get(SCRIPT_STORAGE_KEY, '')
+    && !(globalThis as { __CX_WIN_HOST__?: unknown }).__CX_WIN_HOST__;
+}
+
+/** Generic /api paths are not evidence that the destination is the configured adapter. */
+export function matchesOrdinaryDeviceProvider(baseurl: string): boolean {
+  const configured = normalizeId(runtimeStore.get(PROVIDER_STORAGE_KEY, ''))
+    || (typeof __DEFAULT_TIKU_BASE_URL__ === 'string' ? __DEFAULT_TIKU_BASE_URL__ : '');
+  try {
+    const url = new URL(configured);
+    return baseurl === url.origin + url.pathname.replace(/\/+$/, '');
+  } catch { return false; }
+}
+
+/** Passive calls never manufacture a browser profile identity. */
+export function getDeviceIdentity(): ReceiptIdentity {
+  if (usesOrdinaryDeviceAdmission()) {
+    if (lastReceipt && lastReceipt.revision === runtimeStore.getProviderConfigRevision()
+      && lastReceipt.identity.deviceId === readPersistedDeviceId()) return lastReceipt.identity;
+    return { deviceId: '', clientInstance: '' };
+  }
+  const browser = hostBrowserId();
+  return { deviceId: ensureDeviceId(), clientInstance: UUID_V4.test(browser) ? browser : clientInstance };
+}
+
+function asHeaders(identity: ReceiptIdentity): Record<string, string> {
+  return identity.deviceId && identity.clientInstance
+    ? { [DEVICE_ID_HEADER]: identity.deviceId, [DEVICE_INSTANCE_HEADER]: identity.clientInstance } : {};
+}
+
+/** Synchronous callers are never a registration path. */
 export function tikuAdapterDeviceHeaders(): Record<string, string> {
-  const { deviceId } = getDeviceIdentity();
-  return {
-    [DEVICE_ID_HEADER]: deviceId,
-    [DEVICE_INSTANCE_HEADER]: clientInstance
-  };
+  return usesOrdinaryDeviceAdmission() ? {} : asHeaders(getDeviceIdentity());
+}
+
+async function requestBrowserAdmission(source: AdmissionSource, options: AdmissionOptions): Promise<ReceiptIdentity | undefined> {
+  const runtime = browserExtensionRuntime();
+  if (!runtime || !source.baseurl || !source.key || globalThis.navigator?.onLine === false) return;
+  const revision = runtimeStore.getProviderConfigRevision();
+  const valid = () => revision === runtimeStore.getProviderConfigRevision() && (!options.mayDispatch || options.mayDispatch());
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(source.key));
+    const keyHash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+    if (!valid()) return;
+    return await new Promise(resolve => {
+      let settled = false;
+      const finish = (value?: ReceiptIdentity) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        globalThis.window?.removeEventListener('pagehide', onLeave);
+        resolve(value);
+      };
+      const onLeave = () => finish();
+      const timer = setTimeout(onLeave, 19000);
+      globalThis.window?.addEventListener('pagehide', onLeave, { once: true });
+      void Promise.resolve().then(() => {
+        if (settled || !valid()) return;
+        return runtime.sendMessage?.({ kind: 'chaoxing-plus:agreement', operation: 'admit-device',
+          base: source.baseurl, keyHash, ...(options.readOnly ? { readOnly: true } : {}),
+          ...(options.rejectedId ? { rejectedId: options.rejectedId } : {}) });
+      }).then(reply => {
+        if (settled || !reply || Object.keys(reply).length !== 2 || typeof reply.deviceId !== 'string'
+          || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(reply.deviceId) || typeof reply.clientInstance !== 'string'
+          || !UUID_V4.test(reply.clientInstance) || !valid()) { finish(); return; }
+        const identity = { deviceId: reply.deviceId, clientInstance: reply.clientInstance };
+        lastReceipt = { identity, revision };
+        finish(identity);
+      }, onLeave);
+    });
+  } catch { return; }
+}
+
+export async function tikuAdapterAdmittedDeviceHeaders(source: AdmissionSource, options: AdmissionOptions = {}): Promise<Record<string, string>> {
+  if (!usesOrdinaryDeviceAdmission()) return tikuAdapterDeviceHeaders();
+  const identity = await requestBrowserAdmission(source, options);
+  if (identity) return asHeaders(identity);
+  if (options.readOnly) return {};
+  throw new Error(DEVICE_ADMISSION_REQUIRED_MESSAGE);
 }
 
 /**
  * 服务端判 409 `DEVICE_ID_CONFLICT` 时调用：换一个新 device_id 并写回 storage。
  *
- * 只换 device_id，**不动 clientInstance**：
+ * 仅普通扩展可换 device_id，**不动 clientInstance**：
  * instance 表示「这次运行」，换 ID 后这次运行仍然是同一次运行；服务端也只在
  * 「device_id 首次登记」时比对 instance（141 §4.3 末段），之后不再校验。
  * 顺手把 instance 也换掉会让「本次运行」这一语义自相矛盾，且没有任何收益。
@@ -184,11 +240,28 @@ export function tikuAdapterDeviceHeaders(): Record<string, string> {
  * ⚠️ 调用方**只能重试一次**（141 §4.2）：第二次仍冲突说明不是镜像复制问题
  * （多半是服务端数据异常），继续换 ID 只会把设备槽位一个个耗尽。
  */
-export function regenerateDeviceId(): string {
+export function regenerateDeviceId(rejectedId?: string): string | undefined {
+  // Only an ordinary profile owns the ID it can replace. A page cannot persist a
+  // replacement in its native owner's config, so leave that explicit conflict intact.
+  if (usesBrowserAgreementGate() || hostBrowserId() || (globalThis as { __CX_WIN_HOST__?: unknown }).__CX_WIN_HOST__) return;
+  const current = ensureDeviceId();
+  // The stale response may have arrived after another request already replaced this ID.
+  if (rejectedId && current !== rejectedId) return current;
   const next = createRandomId();
-  cachedDeviceId = next;
   persistDeviceId(next);
+  // If the shared mirror still reports the rejected ID (for example read-only
+  // storage), do not replay the operation under the same or a transient ID.
+  if (readPersistedDeviceId() !== next) return;
+  cachedDeviceId = next;
   return next;
+}
+
+/** A protected caller may report a conflict; only the worker's own admission response may rotate the ID. */
+export async function recoverDeviceIdAfterConflict(rejectedId?: string, source?: AdmissionSource, mayDispatch?: () => boolean): Promise<string | undefined> {
+  if (!usesBrowserAgreementGate()) return regenerateDeviceId(rejectedId);
+  if (!usesOrdinaryDeviceAdmission() || !source || !rejectedId) return;
+  const receipt = await requestBrowserAdmission(source, { rejectedId, mayDispatch });
+  return receipt && receipt.deviceId !== rejectedId ? receipt.deviceId : undefined;
 }
 
 /**
@@ -225,4 +298,5 @@ export function isDeviceIdConflict(status: number, body: unknown): boolean {
  */
 export function __resetDeviceIdentityCacheForTests(): void {
   cachedDeviceId = undefined;
+  lastReceipt = undefined;
 }

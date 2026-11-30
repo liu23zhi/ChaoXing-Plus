@@ -1,0 +1,116 @@
+{
+  "version": "tiku-owned-answer/v1",
+  "corpusSHA256": "96725cbf2184d50931d0bd470f1d6af70b056b2bc47cb74378b05665cb963860",
+  "cases": [
+    {
+      "id": "single",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：哪项为颜色？\",\"answer\":\"蓝色\",\"answers\":[\"蓝色\"]}}",
+      "bodySHA256": "16b09562aca372628ea04c9b05838f9f04f08901c4ecbf85aa55f35bc01e776d"
+    },
+    {
+      "id": "multiple",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：以下哪些是颜色？\",\"answer\":\"蓝#绿\",\"answers\":[\"蓝\",\"绿\"]}}",
+      "bodySHA256": "f010a91bb2f84d9a80a3f52b120fa811a7fbdb58d9bfebf21f323e43b6922379"
+    },
+    {
+      "id": "judge-negative",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：1 大于 2。\",\"answer\":\"错误\",\"answers\":[\"错误\"]}}",
+      "bodySHA256": "ffb3f4e43824230d5d5099cf232049e3cfe0be49c08692ac0e3ad35532248fea"
+    },
+    {
+      "id": "fill-repeat",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：七的数字写法；再写一次。\",\"answer\":\"7#7\",\"answers\":[\"7\",\"7\"]}}",
+      "bodySHA256": "db172988d58542d500ac15460eda920bbe43b6568094d674aed4c8d6c6df7ceb"
+    },
+    {
+      "id": "numbered-prose",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：(1) 写二；(2) 写三。\",\"answer\":\"(1) 二\\n(2) 三\",\"answers\":[\"(1) 二\\n(2) 三\"]}}",
+      "bodySHA256": "b7ce43fbfb07f39908ddbb7cd3a4cf455a5007a75090c9ff4e1a0a446c36d75c"
+    },
+    {
+      "id": "numbered-array",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成短句：木与石。(1) 第一个字；(2) 第二个字。\",\"answer\":\"木#石\",\"answers\":[\"木\",\"石\"]}}",
+      "bodySHA256": "28a652e92ed300c1a464548d5bd24d6a940dcb05b20a70d73725b13c96042e00"
+    },
+    {
+      "id": "formula-code",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：逐字抄写两个演示字符串，包括符号。\",\"answer\":\"x \\u003c y; C:\\\\tmp\\\\a\\nprintf(\\\"\\u003ctag\\u003e\\\");#\\\\frac{a}{b}\",\"answers\":[\"x \\u003c y; C:\\\\tmp\\\\a\\nprintf(\\\"\\u003ctag\\u003e\\\");\",\"\\\\frac{a}{b}\"]}}",
+      "bodySHA256": "9039283487ce38dbbf19e4794046d207a9c786a13f4340e36136d3a05c3d7521"
+    },
+    {
+      "id": "negative-single",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：以下哪项不是绿？\",\"answer\":\"青\",\"answers\":[\"青\"]}}",
+      "bodySHA256": "426d05e3e10a3d594dc74b58afd08e528ed345e8ba4a8a07621790573d31e1e5"
+    },
+    {
+      "id": "explicit-empty",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "missing-image",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "unmatched-choice",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "malformed-prose",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "tool-failure",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"UPSTREAM_ERROR\",\"message\":\"服务器内部错误，搜题失败。\"}}",
+      "bodySHA256": "08c9e43613206563ede86861fc4a644050b76eacc8385fcc38e72ab8b2e0a13d"
+    },
+    {
+      "id": "fill-zero",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：两个空分别是零和正十，按空位输出。\",\"answer\":\"0#+10\",\"answers\":[\"0\",\"+10\"]}}",
+      "bodySHA256": "ad69106cbd48b1d989ec2d8c31a94d13dd22585852390fad376216c2e003aea9"
+    },
+    {
+      "id": "fill-hash-literal",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：两个空输入相同的包含井号的标签。\",\"answer\":\"块#纸#块#纸\",\"answers\":[\"块#纸\",\"块#纸\"]}}",
+      "bodySHA256": "36a3cf0c26afcd09dc9a56153fdbd76bcff3ab58d473ccb4a8c15e65539d0278"
+    },
+    {
+      "id": "multiple-partial",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "single-conflicting",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "duplicate-option-text",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "fill-null-member",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "fill-blank-member",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "unrecognized-json",
+      "bodyUtf8": "{\"success\":false,\"error\":{\"code\":\"NO_ANSWER\",\"message\":\"未找到可用答案\"}}",
+      "bodySHA256": "5554251439f4f65ecc114b6047c6c95064d983735e07ffe26f214d1243cd6236"
+    },
+    {
+      "id": "legacy-json-alias",
+      "bodyUtf8": "{\"success\":true,\"result\":{\"question\":\"合成练习：旧格式合成回复仍应兼容，保留换行。\",\"answer\":\"甲\\n乙\",\"answers\":[\"甲\\n乙\"]}}",
+      "bodySHA256": "f5942398fc649ead71b43e37fe2ef7835954a2677a8cd06b7312e95b134c6c21"
+    }
+  ]
+}

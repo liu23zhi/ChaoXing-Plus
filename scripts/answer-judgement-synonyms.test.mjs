@@ -220,31 +220,5 @@ test('clearString keeps the four polarity symbols when they are excluded explici
   }
 });
 
-test('judgement resolver keeps ✓ and ✗ in its comparison (not just √ and ×)', () => {
-  // resolver 的 matches() 用 clearString(..., '√', '×', '✓', '✗')。
-  // 少列 ✓/✗ 时，✓/✗ 写法的页面会静默配不上 —— 这条钉子盯的就是那四个参数。
-  const resolverSource = readFileSync(resolve(here, '../src/core/worker/question.resolver.ts'), 'utf8');
-  const matchesBody = resolverSource.match(/function matches\(target: string, options: string\[\]\) \{[\s\S]*?\n        \}/u);
-  assert.ok(matchesBody, '应能定位 matches() 实现');
-  for (const symbol of ['√', '×', '✓', '✗']) {
-    assert.ok(matchesBody[0].includes(`'${symbol}'`), `matches() 的 clearString exclude 参数缺少「${symbol}」`);
-  }
-});
-
-test('judgement resolver polarity words cover T/F, Y/N, √/×, ✓/✗, 1/0', () => {
-  const resolverSource = readFileSync(resolve(here, '../src/core/worker/question.resolver.ts'), 'utf8');
-  const correctBlock = resolverSource.match(/const correctWords = \[([\s\S]*?)\];/u);
-  const incorrectBlock = resolverSource.match(/const incorrectWords = \[([\s\S]*?)\];/u);
-  assert.ok(correctBlock && incorrectBlock);
-
-  const words = (block) => new Set(block[1].split(',').map((item) => item.trim().replace(/^'|'$/gu, '')).filter(Boolean));
-  const correct = words(correctBlock);
-  const incorrect = words(incorrectBlock);
-
-  for (const word of ['T', 't', 'Y', 'y', '√', '✓', '1']) {
-    assert.ok(correct.has(word), `correctWords 缺少「${word}」`);
-  }
-  for (const word of ['F', 'f', 'N', 'n', '×', '✗', 'X', 'x', '0']) {
-    assert.ok(incorrect.has(word), `incorrectWords 缺少「${word}」`);
-  }
-});
+// The resolver's truth/false token checks run against its compiled runtime
+// in question-resolver.test.mjs, also on the explicit owned CI allowlist.

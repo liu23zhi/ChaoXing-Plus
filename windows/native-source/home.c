@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <limits.h>
 #include "home.h"
 #include "browser-session.h"
 #include "browser-extension.h"
@@ -10,6 +11,8 @@
 #include "json.h"
 #include "resource.h"
 #include "script-lease.h"
+#include "ordinary-channel.h"
+#include "ordinary-receipts.inc"
 
 #define HOME_CLASS L"CXPlusNativeHome"
 #define SETTINGS_CLASS L"CXPlusNativeHomeSettings"
@@ -31,6 +34,16 @@
 #define HOME_DEVICE 1414
 #define HOME_SCRIPT_URL 1415
 #define HOME_SCRIPT_CHECK 1416
+#define HOME_EXAM_START 1417
+#define HOME_EXAM_BACK 1418
+#define HOME_EXAM_STATUS 1419
+#define HOME_ORDINARY_ADMIT 1420
+#define HOME_NATIVE_DIAGNOSTICS 1421
+#define HOME_TITLE 1422
+#define HOME_SESSION_HEADING 1423
+#define HOME_FIXED_STYLE (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
+#define HOME_REFLOW_STYLE (WS_THICKFRAME | WS_VSCROLL | WS_CLIPCHILDREN)
+#define HOME_ORDINARY_EXTENSION_ID L"lcmeenlnjihhjcjoakekikoaldigonac"
 #define HOME_OPERATION_DONE (WM_APP + 24)
 /* 设备线程完成一次配额查询/会话上报后回到 UI 线程的唯一通道：
    所有 state->quota 的读取都发生在 UI 线程，与设备线程之间只经这条消息交接。 */
@@ -69,15 +82,46 @@
 #define SETTINGS_AI_FAILURE 1529
 #define SETTINGS_EXAM_AUTO_SUBMIT 1530
 #define SETTINGS_LOCAL_CACHE 1531
+#define SETTINGS_BASE_LABEL 1532
+#define SETTINGS_KEY_LABEL 1533
+#define SETTINGS_BROWSER_LABEL 1534
+#define SETTINGS_EXTENSION_HEADING 1535
+#define SETTINGS_PANEL_HEADING 1536
+#define SETTINGS_TOP_LABEL 1537
+#define SETTINGS_RIGHT_LABEL 1538
+#define SETTINGS_WIDTH_LABEL 1539
+#define SETTINGS_THEME_LABEL 1540
+#define SETTINGS_HOST_HEADING 1541
+#define SETTINGS_SHORTCUT_LABEL 1542
+#define SETTINGS_THREADS_LABEL 1543
+#define SETTINGS_COUNTDOWN_LABEL 1544
+#define SETTINGS_RETRY_LABEL 1545
 
+typedef struct HOME_VIEW { int offset, height, wheel; } HOME_VIEW;
+
+typedef struct HOME_NATIVE_SCOPE HOME_NATIVE_SCOPE;
 typedef struct HOME_SESSION_SLOT {
     CX_BROWSER_SESSION *session;
+    HOME_NATIVE_SCOPE *native;
     WCHAR browser[16];
     WCHAR version[64];
     /* 该会话独有的 client_instance（141 §4.3：不持久化、不跨会话复用）。
        注入到 chrome.storage.local 的 common.settings.device-instance。 */
     WCHAR instance[CX_DEVICE_INSTANCE_CAP];
 } HOME_SESSION_SLOT;
+
+/* Trusted, never serialized to a profile, CDP or the shared settings bridge. */
+typedef struct HA_NATIVE_OWNER {
+    WCHAR base[CX_HOME_ADAPTER_URL_CAP];
+    WCHAR key[CX_HOME_API_KEY_CAP];
+    WCHAR device[CX_DEVICE_ID_CAP];
+    WCHAR logicalDevice[37], proof[48];
+    char version[49], hash[65];
+} HA_NATIVE_OWNER;
+
+typedef struct HOME_NATIVE_READY {
+    WCHAR instance[CX_DEVICE_INSTANCE_CAP], version[64];
+} HOME_NATIVE_READY;
 
 typedef struct HOME_STATE {
     CX_OPTIONS *options;
@@ -90,10 +134,24 @@ typedef struct HOME_STATE {
     HOME_SESSION_SLOT sessions[HOME_MAX_SESSIONS];
     WCHAR error[512];
     BOOL closing;
+    volatile LONG agreementCancelled;
+    volatile LONG diagnosticEpoch;
+    HOME_NATIVE_READY diagnosticReady[HOME_MAX_SESSIONS];
+    DWORD diagnosticReadyCount;
+    struct HA_RECORD *agreementMemory;
+    WCHAR agreementMemoryScope[65];
     HANDLE worker;
     DWORD operation;
     WCHAR pendingBrowser[16];
     WCHAR pendingScriptUrl[CX_HOME_ADAPTER_URL_CAP];
+    WCHAR resolvedScriptUrl[CX_HOME_ADAPTER_URL_CAP];
+    BOOL launchAfterCheck;
+    BOOL examPage;
+    BOOL ordinaryLayout;
+    HOME_VIEW view;
+    RECT ordinaryBounds;
+    BOOL deviceInitialized;
+    HWND mainStatus;
     CX_HOME_CONFIG pendingConfig;
     CX_BROWSER_SESSION *pendingSession;
     DWORD pendingSlot;
@@ -101,7 +159,9 @@ typedef struct HOME_STATE {
     BOOL operationOK;
     /* ---- 设备槽位（141 §5/§8） ---- */
     WCHAR deviceId[CX_DEVICE_ID_CAP];
-    WCHAR diagnosticLaunchId[CX_DEVICE_ID_CAP];
+    HA_NATIVE_OWNER admittedOwner, pendingOwner;
+    BOOL pendingAdmitted;
+    WCHAR injectDeviceId[CX_DEVICE_ID_CAP];
     /* 会话注入上下文：只在「启动临时浏览器会话」那一次调用前由 home_work 填好。
        injectDeviceKeys 为 FALSE 时 home_build_settings 不写设备两键 ——
        考试模式与设置对话框的预览/校验路径因此天然不参与设备判定（红线 2）。 */
@@ -119,6 +179,40 @@ typedef struct HOME_STATE {
     BOOL devicePending;         /* TRUE = 有设备操作在飞，UI 线程不再派新的 */
     DWORD heartbeatAt;          /* 上次心跳的 GetTickCount，0 = 还没跑过 */
 } HOME_STATE;
+
+typedef enum { HOME_NATIVE_UNKNOWN, HOME_NATIVE_DENIED, HOME_NATIVE_CURRENT } HOME_NATIVE_DECISION;
+struct HOME_NATIVE_SCOPE {
+    HOME_STATE *home;
+    HA_NATIVE_OWNER owner;
+    CX_ORDINARY_CHANNEL *channel;
+    volatile LONG revoked;
+};
+static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner);
+typedef struct HOME_RECEIPT_GUARD {
+    HOME_STATE *home;
+    LONG epoch;
+} HOME_RECEIPT_GUARD;
+static LONG home_diagnostic_epoch(HOME_STATE *state) {
+    return InterlockedCompareExchange(&state->diagnosticEpoch, 0, 0);
+}
+static BOOL home_diagnostic_current(void *opaque) {
+    const HOME_RECEIPT_GUARD *guard = (const HOME_RECEIPT_GUARD *)opaque;
+    return guard->epoch == home_diagnostic_epoch(guard->home);
+}
+static void home_diagnostic_revoke(HOME_STATE *state) {
+    InterlockedIncrement(&state->diagnosticEpoch);
+    (void)cx_ordinary_receipts_discard(state->options->dataDir);
+}
+
+static void home_ordinary_close_channel(HOME_SESSION_SLOT *slot) {
+    HOME_NATIVE_SCOPE *scope = slot->native;
+    if (!scope) return;
+    InterlockedExchange(&scope->revoked, 1);
+    cx_ordinary_channel_close(scope->channel);
+    SecureZeroMemory(scope, sizeof(*scope));
+    HeapFree(GetProcessHeap(), 0, scope);
+    slot->native = NULL;
+}
 
 typedef struct SETTINGS_STATE {
     HOME_STATE *home;
@@ -154,6 +248,7 @@ typedef struct SETTINGS_STATE {
     WCHAR browserKind[16];
     BOOL persist;
     BOOL accepted;
+    HOME_VIEW view;
 } SETTINGS_STATE;
 
 static HINSTANCE home_instance;
@@ -177,6 +272,12 @@ static void home_append(WCHAR *out, DWORD cap, const WCHAR *value) {
 
 static BOOL home_json_append_char(char *out, DWORD cap, DWORD *at, char c);
 static BOOL home_json_append_utf8(char *out, DWORD cap, DWORD *at, const WCHAR *value);
+static BOOL home_json_append_pair(char *out, DWORD cap, DWORD *at, const char *key,
+    const WCHAR *value, BOOL *first);
+static void home_show_exam(HOME_STATE *state);
+static void home_show_main(HOME_STATE *state);
+static void home_exam(HOME_STATE *state);
+static void home_initialize_device(HOME_STATE *state);
 
 static BOOL home_build_script_identity(WCHAR *out, DWORD cap) { return cx_script_identity(out, cap); }
 
@@ -343,6 +444,217 @@ static HWND home_control(DWORD exStyle, const WCHAR *className, const WCHAR *tex
     return control;
 }
 
+
+/* Ordinary HWNDs keep their original commands, tab order and form state.
+   Reflow their existing children in client coordinates, then scroll vertically. */
+static int home_px(int value) { return MulDiv(value, home_dpi, 96); }
+
+static void home_fit_work_area(HWND window, HWND anchor) {
+    MONITORINFO info;
+    RECT frame; int width, height;
+    info.cbSize = sizeof(info);
+    if (!GetWindowRect(window, &frame) ||
+        !GetMonitorInfoW(MonitorFromWindow(anchor ? anchor : window, MONITOR_DEFAULTTONEAREST), &info)) return;
+    width = min(frame.right - frame.left, info.rcWork.right - info.rcWork.left);
+    height = min(frame.bottom - frame.top, info.rcWork.bottom - info.rcWork.top);
+    if (width <= 0 || height <= 0) return;
+    SetWindowPos(window, NULL,
+        max(info.rcWork.left, min(frame.left, info.rcWork.right - width)),
+        max(info.rcWork.top, min(frame.top, info.rcWork.bottom - height)),
+        width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static RECT home_child_rect(HWND window, HWND child) {
+    RECT rect = { 0, 0, 0, 0 };
+    if (GetWindowRect(child, &rect)) MapWindowPoints(NULL, window, (POINT *)&rect, 2);
+    return rect;
+}
+
+static void home_scroll_to(HWND window, HOME_VIEW *view, int position) {
+    RECT client; SCROLLINFO info; int delta; HWND child;
+    if (!view->height || IsIconic(window) || !GetClientRect(window, &client) || !client.bottom) return;
+    ZeroMemory(&info, sizeof(info)); info.cbSize = sizeof(info);
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL;
+    info.nMax = max(0, view->height - 1); info.nPage = (UINT)client.bottom; info.nPos = position;
+    position = SetScrollInfo(window, SB_VERT, &info, TRUE);
+    delta = view->offset - position; view->offset = position;
+    if (!delta) return;
+    for (child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        RECT rect = home_child_rect(window, child);
+        SetWindowPos(child, NULL, rect.left, rect.top + delta, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static BOOL home_scroll_message(HWND window, HOME_VIEW *view, UINT message, WPARAM wParam, LPARAM lParam) {
+    RECT client; SCROLLINFO info; int position = view->offset;
+    if (message == WM_MOUSEWHEEL) {
+        int steps; UINT lines = 3;
+        view->wheel += GET_WHEEL_DELTA_WPARAM(wParam);
+        steps = view->wheel / WHEEL_DELTA; view->wheel %= WHEEL_DELTA;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        GetClientRect(window, &client);
+        position -= steps * (lines == WHEEL_PAGESCROLL ? client.bottom : (int)lines * home_px(18));
+    } else if (message == WM_VSCROLL && !lParam) {
+        GetClientRect(window, &client);
+        switch (LOWORD(wParam)) {
+        case SB_TOP: position = 0; break;
+        case SB_BOTTOM: position = view->height; break;
+        case SB_LINEUP: position -= home_px(24); break;
+        case SB_LINEDOWN: position += home_px(24); break;
+        case SB_PAGEUP: position -= client.bottom; break;
+        case SB_PAGEDOWN: position += client.bottom; break;
+        case SB_THUMBPOSITION: case SB_THUMBTRACK:
+            ZeroMemory(&info, sizeof(info)); info.cbSize = sizeof(info); info.fMask = SIF_TRACKPOS;
+            if (GetScrollInfo(window, SB_VERT, &info)) position = info.nTrackPos;
+            break;
+        default: return TRUE;
+        }
+    } else return FALSE;
+    home_scroll_to(window, view, position); return TRUE;
+}
+
+static void home_reveal_control(HWND window, HOME_VIEW *view, HWND control) {
+    RECT client, rect;
+    if (!control || GetParent(control) != window || !GetClientRect(window, &client)) return;
+    rect = home_child_rect(window, control);
+    if (rect.top < 0) home_scroll_to(window, view, view->offset + rect.top - home_px(8));
+    else if (rect.bottom > client.bottom) home_scroll_to(window, view, view->offset + rect.bottom - client.bottom + home_px(8));
+}
+
+static void home_dispatch(HWND window, HOME_VIEW *view, MSG *message) {
+    HWND previous = GetFocus(), focus;
+    if (!IsDialogMessageW(window, message)) { TranslateMessage(message); DispatchMessageW(message); }
+    focus = GetFocus();
+    if (view && focus != previous && (GetWindowLongW(window, GWL_STYLE) & WS_VSCROLL))
+        home_reveal_control(window, view, focus);
+}
+
+static int home_view_width(HWND window) {
+    RECT client = { 0, 0, 0, 0 };
+    GetClientRect(window, &client);
+    return client.right;
+}
+
+static void home_place(HWND window, HOME_VIEW *view, int id, int x, int y, int width, int height) {
+    HWND child = GetDlgItem(window, id);
+    if (child) SetWindowPos(child, NULL, x, y - view->offset, max(1, width), height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static int home_view_text(HWND window, HOME_VIEW *view, int id, int x, int y, int width, int height) {
+    WCHAR text[512]; RECT extent = { 0, 0, 0, 0 };
+    HWND control = GetDlgItem(window, id); HDC dc;
+    if (control && GetWindowTextW(control, text, ARRAYSIZE(text)) && (dc = GetDC(control))) {
+        HFONT font = (HFONT)SendMessageW(control, WM_GETFONT, 0, 0);
+        HGDIOBJ old = font ? SelectObject(dc, font) : NULL;
+        extent.right = width;
+        DrawTextW(dc, text, -1, &extent, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+        if (old) SelectObject(dc, old);
+        ReleaseDC(control, dc);
+        height = max(height, extent.bottom + home_px(2));
+    }
+    home_place(window, view, id, x, y, width, height);
+    return y + height;
+}
+
+typedef struct HOME_CELL { int control, label, labelWidth, span; BOOL dropDown; } HOME_CELL;
+#define HOME_BUTTON(id) { id, 0, 0, 1, FALSE }
+#define HOME_EDIT(id, label, width, span) { id, label, width, span, FALSE }
+#define HOME_COMBO(id, label, width, span) { id, label, width, span, TRUE }
+
+static int home_view_grid(HWND window, HOME_VIEW *view, int x, int y, int width, int columns, int rowHeight,
+    const HOME_CELL *cells, DWORD count) {
+    int column = 0, gap = home_px(8);
+    int step = max(1, (width + gap) / columns);
+    DWORD i;
+    for (i = 0; i < count; ++i) {
+        const HOME_CELL *cell = &cells[i];
+        int span = min(columns, cell->span), left, length, labelWidth;
+        if (column + span > columns) { y += rowHeight + gap; column = 0; }
+        left = x + step * column; length = column + span == columns ? x + width - left : step * span - gap;
+        labelWidth = cell->label ? min(home_px(cell->labelWidth), length / 2) : 0;
+        if (cell->label)
+            home_place(window, view, cell->label, left, y + home_px(4), labelWidth, rowHeight - home_px(4));
+        home_place(window, view, cell->control, left + labelWidth, y, length - labelWidth,
+            cell->dropDown ? home_px(112) : rowHeight);
+        column += span;
+    }
+    return y + rowHeight + gap;
+}
+
+static void home_layout_main(HOME_STATE *state) {
+    static const HOME_CELL actions[] = {
+        HOME_BUTTON(HOME_EDGE), HOME_BUTTON(HOME_SEPARATE), HOME_BUTTON(HOME_CLOSE_SESSION), HOME_BUTTON(HOME_SETTINGS),
+        HOME_BUTTON(HOME_EXAM), HOME_BUTTON(HOME_EXIT), HOME_BUTTON(HOME_ACCOUNT), HOME_BUTTON(HOME_UPDATE)
+    };
+    HWND window = state->window; HOME_VIEW *view = &state->view;
+    int width = home_view_width(window), margin = home_px(12), gap = home_px(8), y = margin, columns, listHeight;
+    if (!state->ordinaryLayout || state->examPage || !state->list || !state->status || IsIconic(window) || width <= 2 * margin)
+        return;
+    width -= 2 * margin;
+    columns = max(1, min(4, (width + gap) / home_px(144)));
+    y = home_view_text(window, view, HOME_TITLE, margin, y, width, home_px(20)) + gap;
+    y = home_view_text(window, view, HOME_STATUS, margin, y, width, home_px(22)) + gap;
+    y = home_view_text(window, view, HOME_DEVICE, margin, y, width, home_px(22)) + gap;
+    y = home_view_text(window, view, HOME_SESSION_HEADING, margin, y, width, home_px(20)) + gap / 2;
+    listHeight = home_px(columns >= 4 ? 192 : 86);
+    home_place(window, view, HOME_SESSION_LIST, margin, y, width, listHeight);
+    y = home_view_grid(window, view, margin, y + listHeight + gap, width, columns, home_px(36), actions, ARRAYSIZE(actions));
+    home_place(window, view, HOME_NATIVE_DIAGNOSTICS, margin, y, width, home_px(32));
+    view->height = y + home_px(32) + margin;
+    home_scroll_to(window, view, view->offset);
+}
+
+static void settings_layout(SETTINGS_STATE *state) {
+    static const HOME_CELL owner[] = {
+        HOME_EDIT(SETTINGS_BASE_URL, SETTINGS_BASE_LABEL, 124, 1),
+        HOME_EDIT(SETTINGS_API_KEY, SETTINGS_KEY_LABEL, 124, 1),
+        HOME_COMBO(SETTINGS_BROWSER, SETTINGS_BROWSER_LABEL, 124, 1)
+    };
+    static const HOME_CELL extension[] = {
+        HOME_BUTTON(SETTINGS_EXTENSION_ENABLED), HOME_BUTTON(SETTINGS_ENABLE_ANSWER),
+        HOME_BUTTON(SETTINGS_AI_FALLBACK), HOME_BUTTON(SETTINGS_DEEP_THINKING),
+        HOME_COMBO(SETTINGS_ASYNC_SEARCH, 0, 0, 1), HOME_COMBO(SETTINGS_AI_FAILURE, 0, 0, 2),
+        HOME_BUTTON(SETTINGS_EXAM_AUTO_SUBMIT), HOME_BUTTON(SETTINGS_LOCAL_CACHE)
+    };
+    static const HOME_CELL panel[] = {
+        HOME_BUTTON(SETTINGS_PANEL_ENABLED), HOME_BUTTON(SETTINGS_PANEL_COLLAPSED),
+        HOME_EDIT(SETTINGS_PANEL_TOP, SETTINGS_TOP_LABEL, 49, 1),
+        HOME_EDIT(SETTINGS_PANEL_RIGHT, SETTINGS_RIGHT_LABEL, 49, 1),
+        HOME_EDIT(SETTINGS_PANEL_WIDTH, SETTINGS_WIDTH_LABEL, 49, 1),
+        HOME_COMBO(SETTINGS_PANEL_THEME, SETTINGS_THEME_LABEL, 40, 1)
+    };
+    static const HOME_CELL host[] = {
+        HOME_COMBO(SETTINGS_ANSWER_MODE, 0, 0, 1), HOME_EDIT(SETTINGS_ANSWER_KEY, SETTINGS_SHORTCUT_LABEL, 82, 2),
+        HOME_EDIT(SETTINGS_ANSWER_THREADS, SETTINGS_THREADS_LABEL, 58, 1),
+        HOME_BUTTON(SETTINGS_ANSWER_DIALOG), HOME_BUTTON(SETTINGS_AUTO_SUBMIT),
+        HOME_EDIT(SETTINGS_ANSWER_COUNTDOWN, SETTINGS_COUNTDOWN_LABEL, 85, 1),
+        HOME_EDIT(SETTINGS_ANSWER_RETRY, SETTINGS_RETRY_LABEL, 70, 1), HOME_BUTTON(SETTINGS_LOG_ENABLED)
+    };
+    static const HOME_CELL actions[] = { HOME_BUTTON(SETTINGS_SAVE), HOME_BUTTON(SETTINGS_CANCEL) };
+    HWND window = state->window; HOME_VIEW *view = &state->view;
+    int width = home_view_width(window), margin = home_px(12), gap = home_px(8), y = margin, columns, actionWidth;
+    if (!state->home->ordinaryLayout || !state->status || IsIconic(window) || width <= 2 * margin) return;
+    width -= 2 * margin;
+    columns = max(1, min(6, (width + gap) / home_px(144)));
+    y = home_view_grid(window, view, margin, y, width, 1, home_px(28), owner, ARRAYSIZE(owner));
+    y = home_view_text(window, view, SETTINGS_EXTENSION_HEADING, margin, y, width, home_px(20)) + gap / 2;
+    y = home_view_grid(window, view, margin, y, width, columns, home_px(28), extension, ARRAYSIZE(extension));
+    y = home_view_text(window, view, SETTINGS_PANEL_HEADING, margin, y, width, home_px(20)) + gap / 2;
+    y = home_view_grid(window, view, margin, y, width, columns, home_px(28), panel, ARRAYSIZE(panel));
+    y = home_view_text(window, view, SETTINGS_HOST_HEADING, margin, y, width, home_px(20)) + gap / 2;
+    y = home_view_grid(window, view, margin, y, width, columns, home_px(28), host, ARRAYSIZE(host));
+    y = home_view_text(window, view, SETTINGS_STATUS, margin, y, width, home_px(24)) + gap;
+    actionWidth = min(width, home_px(248));
+    y = home_view_grid(window, view, margin + width - actionWidth, y, actionWidth, min(2, columns), home_px(32),
+        actions, ARRAYSIZE(actions));
+    view->height = y + margin;
+    home_scroll_to(window, view, view->offset);
+}
+
+#undef HOME_BUTTON
+#undef HOME_EDIT
+#undef HOME_COMBO
+
 static BOOL home_find_browser(const WCHAR *browser, WCHAR *out, DWORD cap) {
     static const WCHAR *roots[] = { L"LOCALAPPDATA", L"ProgramW6432", L"ProgramFiles", L"ProgramFiles(x86)" };
     WCHAR *path; DWORD length, i; BOOL found = FALSE;
@@ -442,19 +754,101 @@ static BOOL home_adapter_patch(const CX_HOME_CONFIG *config, char *patch, DWORD 
     return home_json_append_char(patch, cap, &n, '}');
 }
 
+BOOL cx_home_config_resolve_script(CX_HOME_CONFIG *config, const WCHAR *input,
+    WCHAR *error, DWORD errorCap) {
+    CX_ADAPTER_REPLY reply; CX_HOME_CONFIG *candidate = NULL;
+    JT *tokens = NULL; char *json = NULL;
+    WCHAR *buffers = NULL, *url, *origin, *returnedOrigin, *identity, *returnedIdentity, *token, *expiry, *heartbeat;
+    DWORD n = 0; BOOL first = TRUE, ok = FALSE; int count, parameters, converted;
+    if (error && errorCap) error[0] = 0;
+    ZeroMemory(&reply, sizeof(reply));
+    if (!config || !input || !input[0]) {
+        home_copy(error, errorCap, L"请填写脚本 URL 或系统生成的简短 PowerShell 指令。");
+        return FALSE;
+    }
+    candidate = (CX_HOME_CONFIG *)HeapAlloc(GetProcessHeap(), 0, sizeof(*candidate));
+    buffers = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        (4 * CX_HOME_ADAPTER_URL_CAP + 256 + CX_HOME_API_KEY_CAP + 64) * sizeof(WCHAR));
+    if (!candidate || !buffers) goto done;
+    CopyMemory(candidate, config, sizeof(*candidate));
+    url = buffers; origin = url + CX_HOME_ADAPTER_URL_CAP; returnedOrigin = origin + CX_HOME_ADAPTER_URL_CAP;
+    identity = returnedOrigin + CX_HOME_ADAPTER_URL_CAP; returnedIdentity = identity + 128;
+    token = returnedIdentity + 128; expiry = token + CX_HOME_API_KEY_CAP; heartbeat = expiry + 64;
+    if (!cx_adapter_script_address_parts(input, url, CX_HOME_ADAPTER_URL_CAP,
+        origin, CX_HOME_ADAPTER_URL_CAP, error, errorCap) || !cx_script_identity(identity, 128)) goto done;
+    json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 16384);
+    tokens = (JT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 8192 * sizeof(JT));
+    if (!json || !tokens || !home_json_append_char(json, 16384, &n, '{')
+        || !home_json_append_pair(json, 16384, &n, "address", url, &first)
+        || !home_json_append_pair(json, 16384, &n, "identity", identity, &first)
+        || !home_json_append_char(json, 16384, &n, '}')) goto done;
+    if (!cx_adapter_request(origin, L"POST", L"/api/script-launch/resolve", NULL, json,
+        15000, CX_OPTIONS_JSON_CAP, &reply, error, errorCap)) goto done;
+    if (reply.status < 200 || reply.status >= 300) {
+        (void)home_response_string(&reply, "message", error, errorCap); goto done;
+    }
+    if (!home_response_string(&reply, "origin", returnedOrigin, CX_HOME_ADAPTER_URL_CAP)
+        || lstrcmpiW(returnedOrigin, origin)
+        || !home_response_string(&reply, "identity", returnedIdentity, 128) || lstrcmpW(returnedIdentity, identity)
+        || !home_response_string(&reply, "token", token, CX_HOME_API_KEY_CAP)
+        || !home_response_string(&reply, "expiresAt", expiry, 64)
+        || !home_response_string(&reply, "heartbeatUrl", heartbeat, CX_HOME_ADAPTER_URL_CAP)) goto done;
+    count = jparse(reply.body, (int)reply.length, tokens, 8192);
+    parameters = count > 0 ? jkey(reply.body, tokens, 0, "parameters") : -1;
+    if (parameters < 0 || tokens[parameters].type != '{') goto done;
+    converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reply.body + tokens[parameters].start,
+        tokens[parameters].end - tokens[parameters].start, candidate->settingsJson, CX_HOME_SETTINGS_CAP - 1);
+    if (!converted) goto done;
+    candidate->settingsJson[converted] = 0;
+    home_copy(candidate->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, origin);
+    home_copy(candidate->apiKey, CX_HOME_API_KEY_CAP, token);
+    home_copy(candidate->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, identity);
+    if (!cx_grant_capture(&candidate->verifiedExam, origin, token, identity, expiry)
+        || !cx_script_lease_start(origin, heartbeat, token, identity, expiry, error, errorCap)) goto done;
+    CopyMemory(config, candidate, sizeof(*config)); ok = TRUE;
+done:
+    if (!ok && error && errorCap && !error[0]) home_copy(error, errorCap, L"脚本授权响应无效，未启动客户端。");
+    cx_adapter_reply_free(&reply);
+    if (json) { SecureZeroMemory(json, 16384); HeapFree(GetProcessHeap(), 0, json); }
+    if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
+    if (candidate) { cx_home_config_clear(candidate); HeapFree(GetProcessHeap(), 0, candidate); }
+    if (buffers) {
+        SecureZeroMemory(buffers, (4 * CX_HOME_ADAPTER_URL_CAP + 256 + CX_HOME_API_KEY_CAP + 64) * sizeof(WCHAR));
+        HeapFree(GetProcessHeap(), 0, buffers);
+    }
+    return ok;
+}
+
 BOOL cx_home_config_apply_session(const CX_HOME_CONFIG *config, CX_OPTIONS *options,
     WCHAR *error, DWORD errorCap) {
-    char *patch; DWORD n, length; BOOL ok = FALSE;
+    char *patch; CX_OPTIONS *copy; DWORD n, length; int converted; BOOL ok = FALSE;
+    if (!config || !options) return FALSE;
     if (!config->scriptIdentity[0]) return TRUE;
     patch = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_OPTIONS_JSON_CAP);
-    if (!patch) return FALSE;
+    copy = (CX_OPTIONS *)HeapAlloc(GetProcessHeap(), 0, sizeof(*copy));
+    if (!patch || !copy) goto done;
+    CopyMemory(copy, options, sizeof(*copy));
+    /* URL redemption supplies the same page parameters as the GUI exam path.
+       Apply them before the private session patch so they cannot replace auth. */
+    CopyMemory(patch, "{\"settings\":", 12);
+    converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, config->settingsJson, -1,
+        patch + 12, CX_OPTIONS_JSON_CAP - 14, NULL, NULL);
+    if (!converted) goto done;
+    patch[11 + converted] = '}'; patch[12 + converted] = 0;
+    if (!cx_options_apply_json_utf8(copy, patch, converted + 12, error, errorCap)) goto done;
+    SecureZeroMemory(patch, CX_OPTIONS_JSON_CAP);
     CopyMemory(patch, "{\"settings\":", 12);
     if (home_adapter_patch(config, patch + 12, CX_OPTIONS_JSON_CAP - 64)) {
         n = (DWORD)lstrlenA(patch);
         CopyMemory(patch + n, ",\"noDiskWrite\":true}", 21); length = n + 20;
-        ok = cx_options_apply_json_utf8(options, patch, (int)length, error, errorCap);
+        ok = cx_options_apply_json_utf8(copy, patch, (int)length, error, errorCap)
+            && cx_options_finalize(copy, error, errorCap);
+        if (ok) CopyMemory(options, copy, sizeof(*options));
     }
-    SecureZeroMemory(patch, CX_OPTIONS_JSON_CAP); HeapFree(GetProcessHeap(), 0, patch); return ok;
+done:
+    if (copy) { SecureZeroMemory(copy, sizeof(*copy)); HeapFree(GetProcessHeap(), 0, copy); }
+    if (patch) { SecureZeroMemory(patch, CX_OPTIONS_JSON_CAP); HeapFree(GetProcessHeap(), 0, patch); }
+    return ok;
 }
 
 /*
@@ -470,7 +864,7 @@ static BOOL home_device_patch(const HOME_STATE *state, char *patch, DWORD cap) {
     BOOL first = TRUE;
     if (!state || !patch || cap < 8 || !home_json_append_char(patch, cap, &n, '{')) return FALSE;
     if (!state->injectDeviceKeys) return home_json_append_char(patch, cap, &n, '}');
-    if (!home_json_append_pair(patch, cap, &n, CX_DEVICE_ID_KEY, state->deviceId, &first)) return FALSE;
+    if (!home_json_append_pair(patch, cap, &n, CX_DEVICE_ID_KEY, state->injectDeviceId, &first)) return FALSE;
     if (!home_json_append_pair(patch, cap, &n, CX_DEVICE_INSTANCE_KEY, state->injectInstance, &first)) return FALSE;
     return home_json_append_char(patch, cap, &n, '}');
 }
@@ -487,7 +881,11 @@ static BOOL home_build_settings(const HOME_STATE *state, const CX_HOME_CONFIG *c
     device = patch + CX_OPTIONS_JSON_CAP;
     base[0] = '{'; CopyMemory(base + 1, state->options->sharedSettingsJson, shared); base[shared + 1] = '}';
     converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, config->settingsJson, -1, custom, CX_OPTIONS_JSON_CAP, NULL, NULL);
-    if (!converted || !cx_config_merge_settings(base, shared + 2, custom, (DWORD)converted - 1,
+    if (!converted) goto done;
+    if (state->injectDeviceKeys) {
+        if (!cx_options_merge_ordinary_panel_settings(state->options, base, shared + 2, custom,
+            (DWORD)converted - 1, out, cap, &merged, error, errorCap)) goto done;
+    } else if (!cx_config_merge_settings(base, shared + 2, custom, (DWORD)converted - 1,
         out, cap, &merged, error, errorCap)) goto done;
     if (!home_adapter_patch(config, patch, CX_OPTIONS_JSON_CAP)) goto done;
     if (!cx_config_merge_settings(out, merged, patch, (DWORD)lstrlenA(patch), out, cap, &merged, error, errorCap)) goto done;
@@ -523,7 +921,9 @@ done:
 }
 
 static void home_status(HOME_STATE *state, const WCHAR *text) {
-    if (state && state->status) SetWindowTextW(state->status, text ? text : L"");
+    if (!state || !state->status) return;
+    SetWindowTextW(state->status, text ? text : L"");
+    if (state->ordinaryLayout && !state->examPage) home_layout_main(state);
 }
 
 /* ============================================================================
@@ -539,8 +939,14 @@ static void home_status(HOME_STATE *state, const WCHAR *text) {
 
 #define HOME_DEVICE_FETCH  0x1u
 #define HOME_DEVICE_REPORT 0x2u
+#define HOME_DEVICE_RECEIPTS 0x4u
 
 typedef struct HOME_DEVICE_JOB {
+    HA_NATIVE_OWNER owner;
+    DWORD operation;
+    LONG count;
+    HOME_RECEIPT_GUARD diagnosticGuard;
+    HOME_NATIVE_READY ready;
     CX_DEVICE_QUOTA quota;
     BOOL quotaOk;
     BOOL reportOk;
@@ -566,7 +972,7 @@ static BOOL home_device_config_path(const HOME_STATE *state, WCHAR *out, DWORD c
 static void home_refresh_status(HOME_STATE *state) {
     WCHAR text[512];
     int sessions;
-    if (!state) return;
+    if (!state || state->examPage) return;
     sessions = home_open_sessions(state);
     if (!cx_device_status_text(&state->quota, sessions, text, 512)) return;
     home_copy(state->deviceText, 256, text);
@@ -576,7 +982,18 @@ static void home_refresh_status(HOME_STATE *state) {
         home_append(text, 512, L"\r\n");
         home_append(text, 512, state->deviceNotice);
     }
-    home_status(state, text);
+    if (state->ordinaryLayout && GetDlgItem(state->window, HOME_DEVICE)) {
+        const WCHAR *display = text;
+        if (!state->deviceInitialized && !state->config->apiKey[0])
+            display = L"设备状态：请先登录或配置 API key。";
+        else if (!state->deviceInitialized && state->options->noDiskWrite)
+            display = L"设备状态：本次运行未检查。";
+        else if (!state->quota.known &&
+            ((state->worker && state->operation == HOME_ORDINARY_ADMIT) || (state->devicePending && !state->deviceNotice[0])))
+            display = L"正在检查设备状态…";
+        SetDlgItemTextW(state->window, HOME_DEVICE, display);
+        home_layout_main(state);
+    } else home_status(state, text);
 }
 
 static void home_device_notice(HOME_STATE *state, const WCHAR *notice) {
@@ -590,19 +1007,24 @@ static DWORD WINAPI home_device_work(LPVOID context) {
     HOME_STATE *state = (HOME_STATE *)context;
     HOME_DEVICE_JOB *job = state ? state->deviceJob : NULL;
     if (!state || !job) { if (state) PostMessageW(state->window, HOME_DEVICE_DONE, 0, 0); return 0; }
-    if (state->deviceOperation & HOME_DEVICE_FETCH) {
-        job->quotaOk = cx_device_quota_fetch(state->config ? state->config->adapterBaseUrl : L"",
-            state->config ? state->config->apiKey : L"", 8000, &job->quota);
+    if (job->operation & HOME_DEVICE_FETCH) {
+        job->quotaOk = cx_device_quota_fetch(job->owner.base, job->owner.key, 8000, &job->quota);
     }
-    if (state->deviceOperation & HOME_DEVICE_REPORT) {
+    if (job->operation & HOME_DEVICE_REPORT) {
         WCHAR error[256];
         error[0] = 0;
-        /* count 取 state->deviceReportCount（home_device_kick 在派活前写好），
-           不是 job 自己的字段 —— job 由调用方保留，count 由 UI 线程按「当前会话数」更新，
-           混用会让上报值永远停在第一次分配时的 0。 */
-        job->reportOk = cx_device_sessions_report(state->config ? state->config->adapterBaseUrl : L"",
-            state->config ? state->config->apiKey : L"", state->deviceId, state->deviceReportCount, 8000, error, 256);
+        /* UI snapshots the current count. Any newer report is queued for the next worker. */
+        job->reportOk = cx_device_sessions_report(job->owner.base, job->owner.key, job->owner.device, job->count, 8000, error, 256);
         home_copy(job->reportError, 256, error);
+    }
+    if ((job->operation & HOME_DEVICE_RECEIPTS) && home_diagnostic_current(&job->diagnosticGuard)
+        && cx_ordinary_receipts_local_enabled(state->options->dataDir)) {
+        HOME_NATIVE_DECISION decision = home_ordinary_owner_decision(&job->owner);
+        if (decision == HOME_NATIVE_DENIED && home_diagnostic_current(&job->diagnosticGuard)) home_diagnostic_revoke(state);
+        else if (decision == HOME_NATIVE_CURRENT && home_diagnostic_current(&job->diagnosticGuard))
+            (void)cx_ordinary_receipts_pump_guarded(state->options->dataDir, job->owner.base, job->owner.key,
+                job->owner.proof, job->owner.device, job->ready.instance, job->ready.version,
+                job->ready.instance[0] != 0, home_diagnostic_current, &job->diagnosticGuard);
     }
     PostMessageW(state->window, HOME_DEVICE_DONE, 0, 0);
     return 0;
@@ -614,7 +1036,7 @@ static DWORD WINAPI home_device_work(LPVOID context) {
    最新的一次天然覆盖旧的。
 */
 static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
-    if (!state) return;
+    if (!state || !state->deviceInitialized || !state->admittedOwner.key[0]) return;
     if (operation & HOME_DEVICE_REPORT) {
         /* 没有 device_id 时上报无意义（服务端无从定位设备）；查询配额仍可做。 */
         if (!state->deviceId[0]) operation &= ~HOME_DEVICE_REPORT;
@@ -626,6 +1048,20 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     if (!state->deviceJob) {
         state->deviceJob = (HOME_DEVICE_JOB *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(HOME_DEVICE_JOB));
         if (!state->deviceJob) { state->deviceOperation = 0; return; }
+    }
+    ZeroMemory(state->deviceJob, sizeof(*state->deviceJob));
+    CopyMemory(&state->deviceJob->owner, &state->admittedOwner, sizeof(state->admittedOwner));
+    state->deviceJob->operation = state->deviceOperation;
+    state->deviceJob->count = state->deviceReportCount;
+    state->deviceJob->diagnosticGuard.home = state;
+    state->deviceJob->diagnosticGuard.epoch = home_diagnostic_epoch(state);
+    state->deviceOperation = 0;
+    if ((state->deviceJob->operation & HOME_DEVICE_RECEIPTS) && state->diagnosticReadyCount) {
+        DWORD i;
+        state->deviceJob->ready = state->diagnosticReady[0];
+        for (i = 1; i < state->diagnosticReadyCount; ++i) state->diagnosticReady[i - 1] = state->diagnosticReady[i];
+        --state->diagnosticReadyCount;
+        if (state->diagnosticReadyCount) state->deviceOperation |= HOME_DEVICE_RECEIPTS;
     }
     state->devicePending = TRUE;
     state->deviceWorker = CreateThread(NULL, 0, home_device_work, state, 0, NULL);
@@ -666,23 +1102,24 @@ static void home_device_wait(HOME_STATE *state) {
 */
 static void home_device_flush_exit(HOME_STATE *state) {
     WCHAR error[256];
-    if (!state || !state->deviceId[0]) return;
-    /* 先把在飞的线程收干净，避免它随后又用旧 count 覆盖掉我们刚发的 0。 */
+    if (!state || !state->deviceInitialized || !state->admittedOwner.device[0]) return;
+    /* The worker owns the job until exit, even when its deadline elapsed. */
     home_device_wait(state);
+    if (state->deviceWorker) return;
     if (state->deviceJob) {
         SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob));
         HeapFree(GetProcessHeap(), 0, state->deviceJob);
         state->deviceJob = NULL;
     }
     error[0] = 0;
-    (void)cx_device_sessions_report(state->config ? state->config->adapterBaseUrl : L"",
-        state->config ? state->config->apiKey : L"", state->deviceId, 0, 3000, error, 256);
+    (void)cx_device_sessions_report(state->admittedOwner.base, state->admittedOwner.key, state->admittedOwner.device, 0, 3000, error, 256);
     if (error[0]) home_device_notice(state, error);
 }
 
 /* HOME_DEVICE_DONE：把设备线程结果搬到 UI 线程的 state 上。 */
-static void home_device_settle(HOME_STATE *state) {    HOME_DEVICE_JOB *job = state->deviceJob;
-    DWORD operation = state->deviceOperation;
+static void home_device_settle(HOME_STATE *state) {
+    HOME_DEVICE_JOB *job = state->deviceJob;
+    DWORD operation = job ? job->operation : 0, queued = state->deviceOperation;
     if (state->deviceWorker) { WaitForSingleObject(state->deviceWorker, INFINITE); CloseHandle(state->deviceWorker); state->deviceWorker = NULL; }
     state->devicePending = FALSE;
     state->deviceOperation = 0;
@@ -695,8 +1132,10 @@ static void home_device_settle(HOME_STATE *state) {    HOME_DEVICE_JOB *job = st
             /* fail-open：只改文案，不影响任何本地能力（含「新会话」）。 */
             WCHAR notice[256];
             notice[0] = 0;
-            home_copy(notice, 256, L"无法获取设备配额");
-            if (job->quota.error[0]) { home_append(notice, 256, L"："); home_append(notice, 256, job->quota.error); }
+            home_copy(notice, 256, state->ordinaryLayout ? L"设备配额检查失败；稍后会自动重试。" : L"无法获取设备配额");
+            if (!state->ordinaryLayout && job->quota.error[0]) {
+                home_append(notice, 256, L"："); home_append(notice, 256, job->quota.error);
+            }
             home_device_notice(state, notice);
         }
     }
@@ -705,13 +1144,17 @@ static void home_device_settle(HOME_STATE *state) {    HOME_DEVICE_JOB *job = st
         else if (job->reportError[0]) {
             WCHAR notice[256];
             notice[0] = 0;
-            home_append(notice, 256, L"会话数未能上报：");
-            home_append(notice, 256, job->reportError);
+            if (state->ordinaryLayout) home_copy(notice, 256, L"会话状态同步失败；稍后会自动重试。");
+            else {
+                home_append(notice, 256, L"会话数未能上报：");
+                home_append(notice, 256, job->reportError);
+            }
             home_device_notice(state, notice);
         }
     }
     /* 刷新配额失败后重试一次心跳（心跳本身也会刷新配额）。 */
     if (!(operation & HOME_DEVICE_FETCH)) home_refresh_status(state);
+    if (queued && !state->closing) home_device_kick(state, queued, home_open_sessions(state));
 }
 
 /*
@@ -846,8 +1289,9 @@ static BOOL home_device_confirm_over_limit(HOME_STATE *state) {
    来断言「不同会话不同 instance」—— 若测试自己去调 cx_device_instance_new，
    把这里改成固定值时用例仍会绿（假钉子，2026-11-13 t143 踩过）。
 */
-static BOOL home_device_begin_injection(HOME_STATE *state) {
-    if (!state) return FALSE;
+static BOOL home_device_begin_injection(HOME_STATE *state, const WCHAR *confirmedId) {
+    if (!state || !confirmedId || !confirmedId[0] || lstrlenW(confirmedId) >= ARRAYSIZE(state->injectDeviceId)) return FALSE;
+    home_copy(state->injectDeviceId, ARRAYSIZE(state->injectDeviceId), confirmedId);
     state->injectDeviceKeys = TRUE;
     if (!cx_device_instance_new(state->injectInstance, CX_DEVICE_INSTANCE_CAP)) {
         /* 拿不到随机源时宁可不注入，也不要让多个会话共用同一个 instance
@@ -863,27 +1307,72 @@ static void home_device_end_injection(HOME_STATE *state) {
     if (!state) return;
     state->injectDeviceKeys = FALSE;
     SecureZeroMemory(state->injectInstance, sizeof(state->injectInstance));
+    SecureZeroMemory(state->injectDeviceId, sizeof(state->injectDeviceId));
+}
+
+static void home_session_label(const HOME_SESSION_SLOT *slot, WCHAR *line, DWORD cap) {
+    WCHAR pid[24];
+    line[0] = 0;
+    home_append(line, cap, lstrcmpiW(slot->browser, L"edge") == 0 ? L"Edge" : L"Chrome");
+    home_append(line, cap, L" 临时会话  PID ");
+    wsprintfW(pid, L"%lu", (unsigned long)cx_browser_pid(slot->session));
+    home_append(line, cap, pid);
+    home_append(line, cap, L"  扩展版本 ");
+    home_append(line, cap, slot->version);
+}
+
+static BOOL home_list_rows_match(const HOME_STATE *state, LRESULT count) {
+    WCHAR label[512], shown[512]; DWORD i; LRESULT row = 0;
+    for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
+        int length;
+        if (!state->sessions[i].session) continue;
+        if (row >= count || SendMessageW(state->list, LB_GETITEMDATA, row, 0) != (LRESULT)i) return FALSE;
+        home_session_label(&state->sessions[i], label, ARRAYSIZE(label));
+        length = lstrlenW(label);
+        if (SendMessageW(state->list, LB_GETTEXTLEN, row, 0) != length ||
+            SendMessageW(state->list, LB_GETTEXT, row, (LPARAM)shown) != length ||
+            CompareStringOrdinal(label, length, shown, length, FALSE) != CSTR_EQUAL) return FALSE;
+        ++row;
+    }
+    return row == count;
+}
+
+static void home_update_session_heading(HOME_STATE *state, LRESULT count) {
+    const WCHAR *heading = !count && !home_open_sessions(state) ? L"暂无普通会话" : L"普通会话";
+    HWND control = GetDlgItem(state->window, HOME_SESSION_HEADING);
+    WCHAR current[32];
+    if (control && GetWindowTextW(control, current, ARRAYSIZE(current)) && lstrcmpW(heading, current))
+        SetWindowTextW(control, heading);
 }
 
 static void home_refresh_list(HOME_STATE *state) {
-    DWORD i; WCHAR line[512]; LRESULT selected, oldSlot = LB_ERR; BOOL restored = FALSE;
+    DWORD i; WCHAR line[512]; LRESULT selected, oldSlot = LB_ERR, count;
+    BOOL ordinary, restored = FALSE; HDC dc = NULL; HGDIOBJ old = NULL; int extent = 0;
     if (!state || !state->list) return;
+    ordinary = state->ordinaryLayout && !state->examPage;
+    if (ordinary) {
+        count = SendMessageW(state->list, LB_GETCOUNT, 0, 0);
+        /* The 500ms idle poll must not reset Win32's horizontal origin or top row. */
+        if (home_list_rows_match(state, count)) {
+            home_update_session_heading(state, count);
+            return;
+        }
+        dc = GetDC(state->list);
+        if (dc) {
+            HFONT font = (HFONT)SendMessageW(state->list, WM_GETFONT, 0, 0);
+            if (font) old = SelectObject(dc, font);
+        }
+    }
     selected = SendMessageW(state->list, LB_GETCURSEL, 0, 0);
     if (selected != LB_ERR) oldSlot = SendMessageW(state->list, LB_GETITEMDATA, selected, 0);
     SendMessageW(state->list, LB_RESETCONTENT, 0, 0);
     for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
-        CX_BROWSER_SESSION *session = state->sessions[i].session;
-        if (session) {
-            line[0] = 0;
-            home_append(line, 512, lstrcmpiW(state->sessions[i].browser, L"edge") == 0 ? L"Edge" : L"Chrome");
-            home_append(line, 512, L" 临时会话  PID ");
-            {
-                WCHAR pid[24];
-                wsprintfW(pid, L"%lu", (unsigned long)cx_browser_pid(session));
-                home_append(line, 512, pid);
+        if (state->sessions[i].session) {
+            home_session_label(&state->sessions[i], line, ARRAYSIZE(line));
+            if (dc) {
+                SIZE size;
+                if (GetTextExtentPoint32W(dc, line, lstrlenW(line), &size)) extent = max(extent, size.cx + home_px(8));
             }
-            home_append(line, 512, L"  扩展版本 ");
-            home_append(line, 512, state->sessions[i].version);
             selected = SendMessageW(state->list, LB_ADDSTRING, 0, (LPARAM)line);
             if (selected != LB_ERR) {
                 SendMessageW(state->list, LB_SETITEMDATA, selected, i);
@@ -893,8 +1382,14 @@ static void home_refresh_list(HOME_STATE *state) {
             }
         }
     }
-    if (!restored && SendMessageW(state->list, LB_GETCOUNT, 0, 0) > 0)
-        SendMessageW(state->list, LB_SETCURSEL, 0, 0);
+    count = SendMessageW(state->list, LB_GETCOUNT, 0, 0);
+    if (!restored && count > 0) SendMessageW(state->list, LB_SETCURSEL, 0, 0);
+    if (dc) {
+        if (old) SelectObject(dc, old);
+        ReleaseDC(state->list, dc);
+        SendMessageW(state->list, LB_SETHORIZONTALEXTENT, extent, 0);
+    }
+    if (ordinary) home_update_session_heading(state, count);
 }
 
 static void home_poll_sessions(HOME_STATE *state) {
@@ -911,6 +1406,7 @@ static void home_poll_sessions(HOME_STATE *state) {
             if (error[0]) home_status(state, error);
         } else if (!running) {
             /* 时机 2/4（141 §5.3）：进程自己退出 → 会话数 -1 后立即上报。 */
+            home_ordinary_close_channel(&state->sessions[i]);
             cx_browser_destroy(state->sessions[i].session);
             state->sessions[i].session = NULL;
             state->sessions[i].instance[0] = 0;
@@ -925,14 +1421,17 @@ static void home_poll_sessions(HOME_STATE *state) {
     }
     /* 时机 5：心跳。复用本 500ms 的 poll 循环做 60 秒分频（不新开 timer）。
        心跳同时刷新配额，服务端 3 分钟收不到就把它记 0（141 §5.4）。 */
-    {
+    if (state->deviceInitialized && !state->examPage && !state->closing) {
         DWORD now = GetTickCount();
         if (!state->heartbeatAt || now - state->heartbeatAt >= HOME_HEARTBEAT_MS) {
             state->heartbeatAt = now;
-            home_device_kick(state, HOME_DEVICE_REPORT | HOME_DEVICE_FETCH, home_open_sessions(state));
+            home_device_kick(state, HOME_DEVICE_REPORT | HOME_DEVICE_FETCH | HOME_DEVICE_RECEIPTS, home_open_sessions(state));
         }
     }
 }
+
+#include "home-agreement.inc"
+#include "home-native-admission.inc"
 
 static DWORD WINAPI home_work(LPVOID context) {
     HOME_STATE *state = (HOME_STATE *)context;
@@ -940,11 +1439,18 @@ static DWORD WINAPI home_work(LPVOID context) {
     char *settings = NULL;
     BYTE *data = NULL; DWORD size = 0, settingsLength = 0, i;
     CX_BROWSER_OPTIONS options;
+    CX_BROWSER_ORDINARY native;
+    HOME_NATIVE_SCOPE *scope = NULL;
     BOOL forceRefresh;
     state->operationOK = FALSE; state->error[0] = 0;
     if (state->operation == HOME_SCRIPT_CHECK) {
-        state->operationOK = cx_adapter_script_address_check(state->pendingScriptUrl, state->error, 512);
-        SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
+        if (!state->examRun) {
+            state->operationOK = cx_adapter_script_address_check(state->pendingScriptUrl, state->error, 512);
+        } else {
+            CopyMemory(&state->pendingConfig, state->config, sizeof(state->pendingConfig));
+            state->operationOK = cx_home_config_resolve_script(&state->pendingConfig,
+                state->pendingScriptUrl, state->error, 512);
+        }
         PostMessageW(state->window, HOME_OPERATION_DONE, 0, 0);
         return 0;
     }
@@ -953,10 +1459,16 @@ static DWORD WINAPI home_work(LPVOID context) {
         for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
             if (state->operation == HOME_CLOSE_SESSION && i != state->pendingSlot) continue;
             if (!state->sessions[i].session) continue;
+            home_ordinary_close_channel(&state->sessions[i]);
             if (cx_browser_close(state->sessions[i].session, state->error, 512)) {
                 cx_browser_destroy(state->sessions[i].session); state->sessions[i].session = NULL;
             } else state->operationOK = FALSE;
         }
+        goto done;
+    }
+    if (state->operation == HOME_ORDINARY_ADMIT) {
+        if (!home_ordinary_device_admit(state)) goto done;
+        state->operationOK = TRUE;
         goto done;
     }
     browserPath = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, CX_HOME_EXTENSION_PATH_CAP * sizeof(WCHAR));
@@ -981,32 +1493,55 @@ static DWORD WINAPI home_work(LPVOID context) {
     if (!cx_adapter_extension_fetch_cached(state->pendingConfig.adapterBaseUrl, L"edge", cacheDir,
         state->options->noDiskWrite, forceRefresh, &data, &size, state->extensionVersion, 64,
         state->error, 512)) goto done;
-    if (!cx_browser_extension_verify(data, size, L"lcmeenlnjihhjcjoakekikoaldigonac", state->error, 512)) {
+    if (forceRefresh ? !cx_browser_extension_verify(data, size, HOME_ORDINARY_EXTENSION_ID, state->error, 512)
+        : !cx_browser_extension_verify_ordinary(data, size, HOME_ORDINARY_EXTENSION_ID, state->error, 512)) {
         if (forceRefresh) goto done;
         if (data) { HeapFree(GetProcessHeap(), 0, data); data = NULL; size = 0; }
         state->error[0] = 0;
         if (!cx_adapter_extension_fetch_cached(state->pendingConfig.adapterBaseUrl, L"edge", cacheDir,
             state->options->noDiskWrite, TRUE, &data, &size, state->extensionVersion, 64,
             state->error, 512)) goto done;
-        if (!cx_browser_extension_verify(data, size, L"lcmeenlnjihhjcjoakekikoaldigonac", state->error, 512)) goto done;
+        if (!cx_browser_extension_verify_ordinary(data, size, HOME_ORDINARY_EXTENSION_ID, state->error, 512)) goto done;
     }
     if (state->operation == HOME_UPDATE) { state->operationOK = TRUE; goto done; }
+    if (!home_ordinary_device_admit(state)) goto done;
     /* 注入上下文只在这里填：这就是「临时浏览器会话」那一次构造。
        考试模式（home_exam）与设置对话框的预览/校验都走 home_build_settings，
        但它们不会置 injectDeviceKeys，所以天然不带设备两键（红线 2）。
        实例标识每次点击都新生成 —— 不同会话一定不同值（141 §4.3）。 */
-    /* 注入上下文只在这里填：这就是「临时浏览器会话」那一次构造。
-       考试模式（home_exam）与设置对话框的预览/校验都走 home_build_settings，
-       但它们不会置 injectDeviceKeys，所以天然不带设备两键（红线 2）。
-       实例标识每次点击都新生成 —— 不同会话一定不同值（141 §4.3）。 */
-    (void)home_device_begin_injection(state);
+    if (ha_cancelled(state) || !home_device_begin_injection(state, state->pendingOwner.device)) goto done;
     if (!home_build_settings(state, &state->pendingConfig, settings, CX_OPTIONS_JSON_CAP, &settingsLength, state->error, 512)) goto done;
     ZeroMemory(&options, sizeof(options)); options.browserPath = browserPath;
     options.crxData = data; options.crxSize = size; options.initialUrl = L"https://www.chaoxing.com/";
     options.settingsJsonUTF8 = settings;
-    if (!cx_script_lease_valid()) goto done;
+    if (!cx_script_lease_valid() || ha_cancelled(state) || !home_ordinary_owner_current(&state->pendingOwner)) goto done;
+    scope = (HOME_NATIVE_SCOPE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*scope));
+    if (!scope || state->pendingSlot >= HOME_MAX_SESSIONS) goto done;
+    scope->home = state;
+    CopyMemory(&scope->owner, &state->pendingOwner, sizeof(scope->owner));
+    if (!cx_ordinary_channel_open(state->injectInstance, HOME_ORDINARY_EXTENSION_ID, state->pendingBrowser,
+        home_ordinary_verify_channel, scope, &scope->channel)) {
+        home_copy(state->error, ARRAYSIZE(state->error), L"无法启动独立的 Windows 授权通道。"); goto done;
+    }
+    native.hostName = cx_ordinary_channel_name(scope->channel);
+    native.instance = state->injectInstance;
+    native.attach = home_ordinary_attach_channel;
+    native.context = scope->channel;
+    options.ordinary = &native;
     state->operationOK = cx_browser_start(&options, &state->pendingSession, state->error, 512);
+    if (state->operationOK) {
+        HOME_SESSION_SLOT *slot = &state->sessions[state->pendingSlot];
+        slot->native = scope;
+        scope = NULL;
+        home_copy(slot->instance, ARRAYSIZE(slot->instance), state->injectInstance);
+        home_copy(state->extensionVersion, ARRAYSIZE(state->extensionVersion), cx_browser_extension_version(state->pendingSession));
+    }
 done:
+    if (scope) {
+        cx_ordinary_channel_close(scope->channel);
+        SecureZeroMemory(scope, sizeof(*scope));
+        HeapFree(GetProcessHeap(), 0, scope);
+    }
     /* 注入上下文只在本次调用内有效：任何后续（设置对话框预览、考试模式）
        都不得意外带上设备两键。 */
     home_device_end_injection(state);
@@ -1019,7 +1554,7 @@ done:
 }
 
 static void home_buttons(HOME_STATE *state, BOOL enabled) {
-    static const int ids[] = { HOME_EDGE, HOME_CHROME, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE, HOME_SCRIPT_URL, HOME_SCRIPT_CHECK };
+    static const int ids[] = { HOME_EDGE, HOME_CHROME, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE, HOME_SCRIPT_URL, HOME_SCRIPT_CHECK, HOME_EXAM_START, HOME_EXAM_BACK };
     DWORD i;
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) EnableWindow(GetDlgItem(state->window, ids[i]), enabled);
 }
@@ -1030,6 +1565,11 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     if (state->worker) return;
     isNewSession = operation == HOME_EDGE || operation == HOME_CHROME;
     if (isNewSession && !cx_script_lease_valid()) { SendMessageW(state->window, WM_CLOSE, 0, 0); return; }
+    if (isNewSession || operation == HOME_ORDINARY_ADMIT) {
+        InterlockedExchange(&state->agreementCancelled, 0);
+        ZeroMemory(&state->pendingOwner, sizeof(state->pendingOwner));
+        state->pendingAdmitted = FALSE;
+    }
     state->pendingSlot = HOME_MAX_SESSIONS;
     if (operation == HOME_CLOSE_SESSION) {
         selected = SendMessageW(state->list, LB_GETCURSEL, 0, 0);
@@ -1052,7 +1592,9 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     if (config) CopyMemory(&state->pendingConfig, config, sizeof(*config));
     home_copy(state->pendingBrowser, 16, browser); state->operation = operation;
     home_buttons(state, FALSE);
-    home_status(state, operation == HOME_SCRIPT_CHECK ? L"正在检查脚本地址…"
+    home_status(state, operation == HOME_ORDINARY_ADMIT ? L"正在确认普通宿主协议与设备登记…"
+        : state->ordinaryLayout && !state->examPage && operation == HOME_UPDATE ? L"正在检查扩展更新…"
+        : operation == HOME_SCRIPT_CHECK ? L"正在获取脚本授权…"
         : operation == HOME_EXIT || operation == HOME_CLOSE_SESSION ? L"正在关闭并清理临时会话..." : L"正在从 tikuAdapter 获取扩展，请稍候...");
     state->worker = CreateThread(NULL, 0, home_work, state, 0, NULL);
     if (!state->worker) { home_buttons(state, TRUE); state->closing = FALSE; home_status(state, L"无法创建工作线程"); }
@@ -1064,7 +1606,12 @@ static void settings_copy(CX_HOME_CONFIG *out, const CX_HOME_CONFIG *in) {
 }
 
 static void settings_set_status(SETTINGS_STATE *state, const WCHAR *text) {
-    if (state && state->status) SetWindowTextW(state->status, text ? text : L"");
+    if (!state || !state->status) return;
+    SetWindowTextW(state->status, text ? text : L"");
+    if (state->home->ordinaryLayout) {
+        settings_layout(state);
+        home_reveal_control(state->window, &state->view, state->status);
+    }
 }
 
 static BOOL settings_read_int(HWND control, int minimum, int maximum, int *value) {
@@ -1248,6 +1795,9 @@ static BOOL settings_populate(SETTINGS_STATE *state) {
     BOOL extension = options->extensionEnabled, answer = TRUE, aiFallback = TRUE, asyncSearch = TRUE;
     BOOL deepThinking = FALSE, examSubmit = FALSE, localCache = TRUE;
     int failureMode = 0;
+    int theme = state->home->ordinaryLayout
+        ? (!lstrcmpiW(options->panelTheme, L"blue") ? 1 : !lstrcmpiW(options->panelTheme, L"green") ? 2 : 0)
+        : -1;
     int top = options->panelTop, right = options->panelRight, width = options->panelWidth;
     int threads = options->answerThreads, countdown = options->answerCountdown, retry = options->answerRetry;
     BOOL autoMode = options->answerModeAuto; home_copy(wide, CX_OPTIONS_SHORT_CAP, options->answerKey);
@@ -1282,7 +1832,10 @@ static BOOL settings_populate(SETTINGS_STATE *state) {
             if (value >= 0) jwstr(json, tokens, value, wide, CX_OPTIONS_SHORT_CAP);
             value = jkey(json, tokens, 0, "common.settings.windows-panel-theme");
             if (value >= 0 && jwstr(json, tokens, value, text, 32)) {
-                SendMessageW(state->panelTheme, CB_SETCURSEL, lstrcmpiW(text, L"blue") == 0 ? 1 : lstrcmpiW(text, L"green") == 0 ? 2 : 0, 0);
+                if (!lstrcmpiW(text, L"pink")) theme = 0;
+                else if (!lstrcmpiW(text, L"blue")) theme = 1;
+                else if (!lstrcmpiW(text, L"green")) theme = 2;
+                else if (!state->home->ordinaryLayout) theme = 0;
             }
             value = jkey(json, tokens, 0, "cx.new.study.aiFallbackFailureAction");
             if (value >= 0 && jwstr(json, tokens, value, text, 32)) failureMode = lstrcmpiW(text, L"skip") == 0 ? 1 : 0;
@@ -1308,6 +1861,7 @@ static BOOL settings_populate(SETTINGS_STATE *state) {
     wsprintfW(text, L"%d", threads); SetWindowTextW(state->answerThreads, text);
     wsprintfW(text, L"%d", countdown); SetWindowTextW(state->answerCountdown, text);
     wsprintfW(text, L"%d", retry); SetWindowTextW(state->answerRetry, text);
+    if (theme >= 0) SendMessageW(state->panelTheme, CB_SETCURSEL, theme, 0);
     SendMessageW(state->answerMode, CB_SETCURSEL, autoMode ? 0 : 1, 0);
     SetWindowTextW(state->answerKey, wide);
     SendMessageW(state->answerDialog, BM_SETCHECK, dialog ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1361,6 +1915,10 @@ static LRESULT CALLBACK settings_proc(HWND window, UINT message, WPARAM wParam, 
         home_set_icon(window);
     }
     if (!state) return DefWindowProcW(window, message, wParam, lParam);
+    if (state->home->ordinaryLayout) {
+        if (message == WM_SIZE) { settings_layout(state); return 0; }
+        if (home_scroll_message(window, &state->view, message, wParam, lParam)) return 0;
+    }
     if (message == WM_COMMAND) {
         switch (LOWORD(wParam)) {
         case SETTINGS_SAVE:
@@ -1393,19 +1951,20 @@ static BOOL home_settings_dialog(HOME_STATE *home, BOOL persist, const WCHAR *br
     home_copy(state->browserKind, 16, browser && browser[0] ? browser : L"edge");
     if (!settings_register()) { HeapFree(GetProcessHeap(), 0, state); return FALSE; }
     state->window = CreateWindowExW(WS_EX_DLGMODALFRAME, SETTINGS_CLASS, L"超星学习助手 - 注入设置",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
-        MulDiv(940, home_dpi, 96), MulDiv(540, home_dpi, 96), parent, NULL, home_instance, state);
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | (home->ordinaryLayout ? HOME_REFLOW_STYLE : 0),
+        CW_USEDEFAULT, CW_USEDEFAULT, home_px(940), home_px(540), parent, NULL, home_instance, state);
     if (!state->window) { HeapFree(GetProcessHeap(), 0, state); return FALSE; }
+    if (home->ordinaryLayout) home_fit_work_area(state->window, parent);
     state->font = home_default_font;
-    home_control(0, L"STATIC", L"tikuAdapter 地址", WS_CHILD | WS_VISIBLE, 24, 24, 120, 24, state->window, 0);
+    home_control(0, L"STATIC", L"tikuAdapter 地址", WS_CHILD | WS_VISIBLE, 24, 24, 120, 24, state->window, SETTINGS_BASE_LABEL);
     state->baseUrl = home_control(WS_EX_CLIENTEDGE, L"EDIT", state->value.adapterBaseUrl, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 150, 20, 760, 28, state->window, SETTINGS_BASE_URL);
-    home_control(0, L"STATIC", L"API key", WS_CHILD | WS_VISIBLE, 24, 64, 120, 24, state->window, 0);
+    home_control(0, L"STATIC", L"API key", WS_CHILD | WS_VISIBLE, 24, 64, 120, 24, state->window, SETTINGS_KEY_LABEL);
     state->apiKey = home_control(WS_EX_CLIENTEDGE, L"EDIT", state->value.apiKey, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD, 150, 60, 760, 28, state->window, SETTINGS_API_KEY);
-    home_control(0, L"STATIC", L"单独会话浏览器", WS_CHILD | WS_VISIBLE, 24, 104, 120, 24, state->window, 0);
+    home_control(0, L"STATIC", L"单独会话浏览器", WS_CHILD | WS_VISIBLE, 24, 104, 120, 24, state->window, SETTINGS_BROWSER_LABEL);
     state->browser = home_control(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 150, 100, 260, 120, state->window, SETTINGS_BROWSER);
     SendMessageW(state->browser, CB_ADDSTRING, 0, (LPARAM)L"Microsoft Edge"); SendMessageW(state->browser, CB_ADDSTRING, 0, (LPARAM)L"Google Chrome");
     SendMessageW(state->browser, CB_SETCURSEL, lstrcmpiW(state->browserKind, L"chrome") == 0 ? 1 : 0, 0);
-    home_control(0, L"STATIC", L"扩展考试设置（与悬浮面板同步）", WS_CHILD | WS_VISIBLE, 24, 140, 360, 24, state->window, 0);
+    home_control(0, L"STATIC", L"扩展考试设置（与悬浮面板同步）", WS_CHILD | WS_VISIBLE, 24, 140, 360, 24, state->window, SETTINGS_EXTENSION_HEADING);
     state->extensionEnabled = home_control(0, L"BUTTON", L"启用注入/扩展", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 24, 164, 150, 26, state->window, SETTINGS_EXTENSION_ENABLED);
     state->enableAnswer = home_control(0, L"BUTTON", L"自动答题", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 184, 164, 115, 26, state->window, SETTINGS_ENABLE_ANSWER);
     state->aiFallback = home_control(0, L"BUTTON", L"AI 兜底搜题", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 309, 164, 135, 26, state->window, SETTINGS_AI_FALLBACK);
@@ -1418,48 +1977,56 @@ static BOOL home_settings_dialog(HOME_STATE *home, BOOL persist, const WCHAR *br
     SendMessageW(state->aiFailure, CB_ADDSTRING, 0, (LPARAM)L"AI 失败后继续后续流程");
     state->examAutoSubmit = home_control(0, L"BUTTON", L"考试自动交卷", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 24, 202, 145, 26, state->window, SETTINGS_EXAM_AUTO_SUBMIT);
     state->localCache = home_control(0, L"BUTTON", L"本地题库缓存", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 184, 202, 135, 26, state->window, SETTINGS_LOCAL_CACHE);
-    home_control(0, L"STATIC", L"悬浮面板", WS_CHILD | WS_VISIBLE, 24, 240, 120, 24, state->window, 0);
+    home_control(0, L"STATIC", L"悬浮面板", WS_CHILD | WS_VISIBLE, 24, 240, 120, 24, state->window, SETTINGS_PANEL_HEADING);
     state->panelEnabled = home_control(0, L"BUTTON", L"显示面板", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 24, 264, 130, 26, state->window, SETTINGS_PANEL_ENABLED);
     state->panelCollapsed = home_control(0, L"BUTTON", L"默认折叠", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 170, 264, 130, 26, state->window, SETTINGS_PANEL_COLLAPSED);
-    home_control(0, L"STATIC", L"Top", WS_CHILD | WS_VISIBLE, 325, 266, 40, 22, state->window, 0);
+    home_control(0, L"STATIC", L"Top", WS_CHILD | WS_VISIBLE, 325, 266, 40, 22, state->window, SETTINGS_TOP_LABEL);
     state->panelTop = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 365, 262, 70, 27, state->window, SETTINGS_PANEL_TOP);
-    home_control(0, L"STATIC", L"Right", WS_CHILD | WS_VISIBLE, 455, 266, 45, 22, state->window, 0);
+    home_control(0, L"STATIC", L"Right", WS_CHILD | WS_VISIBLE, 455, 266, 45, 22, state->window, SETTINGS_RIGHT_LABEL);
     state->panelRight = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 500, 262, 70, 27, state->window, SETTINGS_PANEL_RIGHT);
-    home_control(0, L"STATIC", L"Width", WS_CHILD | WS_VISIBLE, 590, 266, 45, 22, state->window, 0);
+    home_control(0, L"STATIC", L"Width", WS_CHILD | WS_VISIBLE, 590, 266, 45, 22, state->window, SETTINGS_WIDTH_LABEL);
     state->panelWidth = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 635, 262, 70, 27, state->window, SETTINGS_PANEL_WIDTH);
-    home_control(0, L"STATIC", L"主题", WS_CHILD | WS_VISIBLE, 725, 266, 35, 22, state->window, 0);
+    home_control(0, L"STATIC", L"主题", WS_CHILD | WS_VISIBLE, 725, 266, 35, 22, state->window, SETTINGS_THEME_LABEL);
     state->panelTheme = home_control(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 765, 262, 145, 90, state->window, SETTINGS_PANEL_THEME);
     SendMessageW(state->panelTheme, CB_ADDSTRING, 0, (LPARAM)L"Pink");
     SendMessageW(state->panelTheme, CB_ADDSTRING, 0, (LPARAM)L"Blue");
     SendMessageW(state->panelTheme, CB_ADDSTRING, 0, (LPARAM)L"Green");
-    home_control(0, L"STATIC", L"宿主答题调度", WS_CHILD | WS_VISIBLE, 24, 304, 160, 24, state->window, 0);
+    home_control(0, L"STATIC", L"宿主答题调度", WS_CHILD | WS_VISIBLE, 24, 304, 160, 24, state->window, SETTINGS_HOST_HEADING);
     state->answerMode = home_control(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 24, 328, 110, 90, state->window, SETTINGS_ANSWER_MODE);
     SendMessageW(state->answerMode, CB_ADDSTRING, 0, (LPARAM)L"自动答题");
     SendMessageW(state->answerMode, CB_ADDSTRING, 0, (LPARAM)L"快捷键答题");
-    home_control(0, L"STATIC", L"答题快捷键", WS_CHILD | WS_VISIBLE, 155, 332, 90, 22, state->window, 0);
+    home_control(0, L"STATIC", L"答题快捷键", WS_CHILD | WS_VISIBLE, 155, 332, 90, 22, state->window, SETTINGS_SHORTCUT_LABEL);
     state->answerKey = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 245, 328, 210, 27, state->window, SETTINGS_ANSWER_KEY);
-    home_control(0, L"STATIC", L"线程数", WS_CHILD | WS_VISIBLE, 480, 332, 60, 22, state->window, 0);
+    home_control(0, L"STATIC", L"线程数", WS_CHILD | WS_VISIBLE, 480, 332, 60, 22, state->window, SETTINGS_THREADS_LABEL);
     state->answerThreads = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 540, 328, 54, 27, state->window, SETTINGS_ANSWER_THREADS);
     state->answerDialog = home_control(0, L"BUTTON", L"显示答题弹窗", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 615, 328, 140, 26, state->window, SETTINGS_ANSWER_DIALOG);
     state->autoSubmit = home_control(0, L"BUTTON", L"自动提交", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 770, 328, 125, 26, state->window, SETTINGS_AUTO_SUBMIT);
-    home_control(0, L"STATIC", L"倒计时（秒）", WS_CHILD | WS_VISIBLE, 24, 368, 90, 22, state->window, 0);
+    home_control(0, L"STATIC", L"倒计时（秒）", WS_CHILD | WS_VISIBLE, 24, 368, 90, 22, state->window, SETTINGS_COUNTDOWN_LABEL);
     state->answerCountdown = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 115, 364, 65, 27, state->window, SETTINGS_ANSWER_COUNTDOWN);
-    home_control(0, L"STATIC", L"失败重试", WS_CHILD | WS_VISIBLE, 205, 368, 70, 22, state->window, 0);
+    home_control(0, L"STATIC", L"失败重试", WS_CHILD | WS_VISIBLE, 205, 368, 70, 22, state->window, SETTINGS_RETRY_LABEL);
     state->answerRetry = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 275, 364, 65, 27, state->window, SETTINGS_ANSWER_RETRY);
     state->logEnabled = home_control(0, L"BUTTON", L"写入宿主日志", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 380, 364, 150, 26, state->window, SETTINGS_LOG_ENABLED);
     settings_populate(state);
     SendMessageW(state->baseUrl, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP - 1, 0);
     SendMessageW(state->apiKey, EM_SETLIMITTEXT, CX_HOME_API_KEY_CAP - 1, 0);
+    if (!persist) {
+        EnableWindow(state->baseUrl, FALSE);
+        EnableWindow(state->apiKey, FALSE);
+    }
     SendMessageW(state->answerKey, EM_SETLIMITTEXT, CX_OPTIONS_SHORT_CAP - 1, 0);
     SendMessageW(state->panelTop, EM_SETLIMITTEXT, 5, 0); SendMessageW(state->panelRight, EM_SETLIMITTEXT, 5, 0);
     SendMessageW(state->panelWidth, EM_SETLIMITTEXT, 3, 0); SendMessageW(state->answerThreads, EM_SETLIMITTEXT, 1, 0);
     SendMessageW(state->answerCountdown, EM_SETLIMITTEXT, 4, 0); SendMessageW(state->answerRetry, EM_SETLIMITTEXT, 2, 0);
-    state->status = home_control(0, L"STATIC", L"设置仅保留在当前进程。表单值会合并进共享设置；单独会话不会覆盖公共设置。", WS_CHILD | WS_VISIBLE, 24, 410, 886, 42, state->window, SETTINGS_STATUS);
+    state->status = home_control(0, L"STATIC", persist
+        ? L"设置保留在当前进程，表单值会并入公共设置。"
+        : L"单独会话只改变此会话的浏览器和非鉴权偏好；题库地址与账号沿用 Windows 宿主公共设置。",
+        WS_CHILD | WS_VISIBLE | (home->ordinaryLayout ? SS_NOPREFIX | SS_EDITCONTROL : 0), 24, 410, 886, 42, state->window, SETTINGS_STATUS);
     home_control(0, L"BUTTON", persist ? L"保存" : L"启动此会话", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 670, 470, 110, 30, state->window, SETTINGS_SAVE);
     home_control(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE, 800, 470, 110, 30, state->window, SETTINGS_CANCEL);
+    settings_layout(state);
     ShowWindow(state->window, SW_SHOW); ShowWindow(state->window, SW_SHOW); UpdateWindow(state->window); EnableWindow(parent, FALSE);
     while (IsWindow(state->window) && (got = GetMessageW(&message, NULL, 0, 0)) > 0) {
-        if (!IsDialogMessageW(state->window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+        home_dispatch(state->window, home->ordinaryLayout ? &state->view : NULL, &message);
     }
     if (IsWindow(state->window)) DestroyWindow(state->window);
     if (!got) PostQuitMessage((int)message.wParam);
@@ -1467,7 +2034,13 @@ static BOOL home_settings_dialog(HOME_STATE *home, BOOL persist, const WCHAR *br
     accepted = state->accepted;
     if (accepted) {
         if (persist) settings_copy(home->config, &state->value);
-        if (out) settings_copy(out, &state->value);
+        if (out) {
+            settings_copy(out, &state->value);
+            if (!persist) {
+                home_copy(out->adapterBaseUrl, ARRAYSIZE(out->adapterBaseUrl), home->config->adapterBaseUrl);
+                home_copy(out->apiKey, ARRAYSIZE(out->apiKey), home->config->apiKey);
+            }
+        }
         if (browserOut) home_copy(browserOut, browserCap, state->browserKind);
     }
     SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
@@ -1484,16 +2057,22 @@ static DWORD WINAPI home_run_owned_diagnostic(void *arg) {
     SecureZeroMemory(j,sizeof(*j));HeapFree(GetProcessHeap(),0,j);InterlockedExchange(&home_diag_running,0);return 0;
 }
 static void home_owned_launcher_ready(HOME_STATE *state) {
-    HOME_DIAGNOSTIC_JOB *j; HANDLE thread;
-    if (!state->deviceId[0] || InterlockedCompareExchange(&home_diag_running,1,0))return;
-    if (!state->diagnosticLaunchId[0] && !cx_device_uuid_v4(state->diagnosticLaunchId,CX_DEVICE_ID_CAP)) goto failed;
-    j=(HOME_DIAGNOSTIC_JOB*)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*j));if(!j)goto failed;
-    CopyMemory(&j->grant,&state->config->verifiedExam,sizeof(j->grant));lstrcpynW(j->device,state->deviceId,CX_DEVICE_ID_CAP);
-    lstrcpynW(j->launch,state->diagnosticLaunchId,CX_DEVICE_ID_CAP);
-    thread=CreateThread(NULL,0,home_run_owned_diagnostic,j,0,NULL);
-    if(thread){CloseHandle(thread);return;}
-    SecureZeroMemory(j,sizeof(*j));HeapFree(GetProcessHeap(),0,j);
-failed: InterlockedExchange(&home_diag_running,0);
+    HOME_DIAGNOSTIC_JOB *j;
+    HANDLE thread;
+    if (InterlockedCompareExchange(&home_diag_running, 1, 0)) return;
+    j = (HOME_DIAGNOSTIC_JOB *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*j));
+    if (!j) goto failed;
+    /* This authorized run is not a managed browser. These IDs are diagnostic-only
+       and remain identical across the HTTP adapter's bounded retry. */
+    if (cx_device_uuid_v4(j->device, ARRAYSIZE(j->device)) && cx_device_uuid_v4(j->launch, ARRAYSIZE(j->launch))) {
+        CopyMemory(&j->grant, &state->config->verifiedExam, sizeof(j->grant));
+        thread = CreateThread(NULL, 0, home_run_owned_diagnostic, j, 0, NULL);
+        if (thread) { CloseHandle(thread); return; }
+    }
+    SecureZeroMemory(j, sizeof(*j));
+    HeapFree(GetProcessHeap(), 0, j);
+failed:
+    InterlockedExchange(&home_diag_running, 0);
 }
 static void home_authorized_exam(void *context) {
     HOME_STATE *state=(HOME_STATE *)context;
@@ -1513,8 +2092,13 @@ static void home_authorized_exam(void *context) {
             state->error, 512)) { home_status(state, state->error); goto done; }
     }
     ShowWindow(state->window, SW_HIDE);
-    home_owned_launcher_ready(state); /* first-party UI dispatch only; delivery cannot gate execution */
+    if (cx_script_lease_active()) home_owned_launcher_ready(state); /* only an actual script session reports readiness */
     state->examRun(options, state->error, 512);
+    if (options->selfDestructCompleted) {
+        /* The assistant is leaving; the exam process remains independent. */
+        SendMessageW(state->window, WM_CLOSE, 0, 0);
+        goto done;
+    }
     home_status(state, state->error[0] ? state->error : L"考试客户端流程已返回");
     ShowWindow(state->window, SW_SHOW); SetForegroundWindow(state->window);
 done:
@@ -1524,9 +2108,11 @@ done:
 
 static void home_exam(HOME_STATE *state) {
     if (!state || !state->config || !state->examRun) return;
+    /* 本地无地址测试可以启动客户端，但不会伪造脚本授权或占用服务端租约。 */
+    if (!cx_script_lease_active()) { home_authorized_exam(state); return; }
     if (!cx_grant_dispatch(&state->config->verifiedExam, state->config->adapterBaseUrl, state->config->apiKey, state->config->scriptIdentity,
                            home_authorized_exam, state)) {
-        home_status(state, L"可先填写脚本 URL 测试。正式启动考试客户端仍需通过已授权的脚本命令。");
+        home_status(state, L"脚本授权已失效，请重新填写脚本 URL 获取授权。");
         SetFocus(GetDlgItem(state->window, HOME_SCRIPT_URL));
     }
 }
@@ -1538,26 +2124,62 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         state->window = window; SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)state); home_set_icon(window);
     }
     if (!state) return DefWindowProcW(window, message, wParam, lParam);
+    if (state->ordinaryLayout && !state->examPage) {
+        if (message == WM_SIZE) { home_layout_main(state); return 0; }
+        if (home_scroll_message(window, &state->view, message, wParam, lParam)) return 0;
+    }
     if (message == HOME_OPERATION_DONE) {
         if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
         if (state->operation == HOME_SCRIPT_CHECK) {
             if (state->closing && !state->examRun) { DestroyWindow(window); return 0; }
             home_buttons(state, TRUE);
-            home_status(state, state->operationOK ? L"脚本地址可用。只读测试已完成。" : state->error);
+            if (!state->examRun) {
+                SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
+                home_status(state, state->operationOK ? L"脚本地址可用。只读测试已完成。" : state->error);
+                return 0;
+            }
+            if (state->operationOK) {
+                CopyMemory(state->config, &state->pendingConfig, sizeof(*state->config));
+                home_copy(state->resolvedScriptUrl, CX_HOME_ADAPTER_URL_CAP, state->pendingScriptUrl);
+            }
+            SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
+            cx_home_config_clear(&state->pendingConfig);
+            home_status(state, state->operationOK ? L"脚本授权已就绪，可以启动考试客户端。" : state->error);
+            if (state->operationOK && state->launchAfterCheck && !state->closing) home_exam(state);
+            state->launchAfterCheck = FALSE;
             if (state->closing) home_begin(state, HOME_EXIT, NULL, NULL);
             return 0;
         }
+        if (state->pendingAdmitted) {
+            BOOL scopeChanged = !home_ordinary_same_owner(&state->admittedOwner, &state->pendingOwner);
+            if (scopeChanged) ZeroMemory(&state->quota, sizeof(state->quota));
+            CopyMemory(&state->admittedOwner, &state->pendingOwner, sizeof(state->admittedOwner));
+            home_copy(state->deviceId, ARRAYSIZE(state->deviceId), state->admittedOwner.device);
+            state->deviceInitialized = TRUE; state->pendingAdmitted = FALSE;
+        }
+        SecureZeroMemory(&state->pendingOwner, sizeof(state->pendingOwner));
+        if (state->operation == HOME_ORDINARY_ADMIT && state->operationOK && !state->closing)
+            home_device_kick(state, HOME_DEVICE_FETCH | HOME_DEVICE_RECEIPTS, 0);
         if (state->pendingSession) {
             state->sessions[state->pendingSlot].session = state->pendingSession;
             home_copy(state->sessions[state->pendingSlot].browser, 16, state->pendingBrowser); state->pendingSession = NULL;
             home_copy(state->sessions[state->pendingSlot].version, 64, state->extensionVersion);
             /* 时机 1（141 §5.3）：cx_browser_start 成功 → 会话数 +1，立即上报。
                只有真拿到 session 才计数，失败路径不虚增。 */
-            home_device_report(state);
+            if (!state->closing && state->sessions[state->pendingSlot].native
+                && cx_ordinary_receipts_local_enabled(state->options->dataDir)
+                && state->diagnosticReadyCount < ARRAYSIZE(state->diagnosticReady)) {
+                HOME_NATIVE_READY *ready = &state->diagnosticReady[state->diagnosticReadyCount++];
+                const HOME_SESSION_SLOT *slot = &state->sessions[state->pendingSlot];
+                home_copy(ready->instance, ARRAYSIZE(ready->instance), slot->instance);
+                home_copy(ready->version, ARRAYSIZE(ready->version), slot->version);
+                home_device_kick(state, HOME_DEVICE_REPORT | HOME_DEVICE_RECEIPTS, home_open_sessions(state));
+            } else home_device_report(state);
         }
         cx_home_config_clear(&state->pendingConfig); home_buttons(state, TRUE); home_refresh_list(state);
         if (!state->operationOK) {
-            home_status(state, state->error);
+            home_status(state, state->ordinaryLayout && !state->examPage && state->operation == HOME_UPDATE
+                ? L"扩展更新检查失败；请检查连接后重试。" : state->error);
             if (state->closing && state->operation != HOME_EXIT) home_begin(state, HOME_EXIT, NULL, NULL);
             else state->closing = FALSE;
             return 0;
@@ -1572,6 +2194,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             home_copy(state->error, 512, L"已校验在线扩展 "); home_append(state->error, 512, state->extensionVersion);
             home_append(state->error, 512, L"；新会话将获取当前发布版本。"); home_status(state, state->error);
         } else home_status(state, state->operation == HOME_CLOSE_SESSION ? L"已关闭并清理临时会话"
+            : state->operation == HOME_ORDINARY_ADMIT ? L"普通宿主协议与设备登记已确认"
             : L"临时会话已启动；关闭浏览器窗口后资料会自动清理");
         home_refresh_status(state);
         if (state->closing) home_begin(state, HOME_EXIT, NULL, NULL);
@@ -1581,11 +2204,12 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
     if (message == HOME_DEVICE_DONE) { home_device_settle(state); return 0; }
     if (message == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) {
         CX_HOME_CONFIG *separate; WCHAR browser[16];
-        if (state->worker && LOWORD(wParam) != HOME_EXIT) return 0;
+        if (state->worker && LOWORD(wParam) != HOME_EXIT && LOWORD(wParam) != HOME_NATIVE_DIAGNOSTICS) return 0;
         switch (LOWORD(wParam)) {
         case HOME_SCRIPT_CHECK:
             GetDlgItemTextW(window, HOME_SCRIPT_URL, state->pendingScriptUrl, CX_HOME_ADAPTER_URL_CAP);
-            if (!state->pendingScriptUrl[0]) { home_status(state, L"请填写脚本 URL 或粘贴生成的命令。"); SetFocus(GetDlgItem(window, HOME_SCRIPT_URL)); return 0; }
+            if (!state->pendingScriptUrl[0]) { home_status(state, L"地址可留空，点击「启动考试客户端」进入无地址测试模式。"); return 0; }
+            state->launchAfterCheck = FALSE;
             home_begin(state, HOME_SCRIPT_CHECK, NULL, NULL);
             if (!state->worker) SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
             return 0;
@@ -1600,16 +2224,66 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             cx_home_config_clear(separate); HeapFree(GetProcessHeap(), 0, separate);
             return 0;
         case HOME_CLOSE_SESSION: home_begin(state, HOME_CLOSE_SESSION, NULL, NULL); return 0;
-        case HOME_SETTINGS: home_settings_dialog(state, TRUE, L"edge", NULL, NULL, 0); return 0;
-        case HOME_ACCOUNT:
-            if (cx_account_window(window, state->config)) home_status(state, L"账号凭据已准备好，新会话将使用该 API key。");
+        case HOME_NATIVE_DIAGNOSTICS: {
+            BOOL enabled;
+            if (!state->examRun || state->examPage || state->options->noDiskWrite || state->closing) return 0;
+            enabled = IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_CHECKED;
+            if (!cx_ordinary_receipts_set_local_enabled(state->options->dataDir, enabled)) {
+                CheckDlgButton(window, HOME_NATIVE_DIAGNOSTICS,
+                    cx_ordinary_receipts_local_enabled(state->options->dataDir) ? BST_CHECKED : BST_UNCHECKED);
+                home_status(state, L"无法保存原生诊断设置，请稍后重试。");
+                return 0;
+            }
+            if (!enabled) {
+                state->diagnosticReadyCount = 0;
+                home_diagnostic_revoke(state);
+            }
+            home_status(state, enabled ? L"已开启普通 Windows 诊断回传；仍需当前协议和服务允许。"
+                                      : L"已关闭普通 Windows 诊断回传，并停止新的发送。");
             return 0;
-        case HOME_EXAM: home_exam(state); return 0;
+        }
+        case HOME_SETTINGS:
+        case HOME_ACCOUNT: {
+            BOOL changed;
+            if (home_open_sessions(state)) {
+                home_status(state, L"请先关闭普通会话，再修改宿主设置或账号。"); return 0;
+            }
+            if (state->devicePending) {
+                home_status(state, L"正在核对设备与诊断回执，请稍后修改设置。"); return 0;
+            }
+            changed = LOWORD(wParam) == HOME_ACCOUNT ? cx_account_window(window, state->config)
+                : home_settings_dialog(state, TRUE, L"edge", NULL, NULL, 0);
+            if (changed) {
+                if (state->admittedOwner.key[0] && !home_ordinary_config_matches(&state->admittedOwner, state->config)) {
+                    state->diagnosticReadyCount = 0;
+                    home_diagnostic_revoke(state);
+                    SecureZeroMemory(&state->admittedOwner, sizeof(state->admittedOwner));
+                    SecureZeroMemory(state->deviceId, sizeof(state->deviceId));
+                    ZeroMemory(&state->quota, sizeof(state->quota));
+                    state->deviceInitialized = FALSE;
+                }
+                home_initialize_device(state);
+            }
+            return 0;
+        }
+        case HOME_EXAM:
+            if (home_open_sessions(state)) home_status(state, L"请先关闭普通会话。");
+            else home_show_exam(state);
+            return 0;
+        case HOME_EXAM_BACK: home_show_main(state); return 0;
+        case HOME_EXAM_START:
+            GetDlgItemTextW(window, HOME_SCRIPT_URL, state->pendingScriptUrl, CX_HOME_ADAPTER_URL_CAP);
+            if (state->pendingScriptUrl[0] && lstrcmpW(state->pendingScriptUrl, state->resolvedScriptUrl)) {
+                state->launchAfterCheck = TRUE;
+                home_begin(state, HOME_SCRIPT_CHECK, NULL, NULL);
+            } else home_exam(state);
+            return 0;
         case HOME_EXIT: SendMessageW(window, WM_CLOSE, 0, 0); return 0;
         default: break;
         }
     }
     if (message == WM_CLOSE) {
+        InterlockedExchange(&state->agreementCancelled, 1);
         if (!state->examRun) {
             state->closing = TRUE;
             if (state->worker) home_status(state, L"检查结束后将关闭窗口…");
@@ -1639,7 +2313,63 @@ static void home_script_controls(HWND window, int y) {
     url = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
         158, y, 512, 30, window, HOME_SCRIPT_URL);
     SendMessageW(url, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP - 1, 0);
-    home_control(0, L"BUTTON", L"测试地址", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 680, y, 124, 30, window, HOME_SCRIPT_CHECK);
+    home_control(0, L"BUTTON", L"获取脚本授权", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 680, y, 124, 30, window, HOME_SCRIPT_CHECK);
+}
+
+static BOOL CALLBACK home_hide_main_control(HWND child, LPARAM unused) {
+    (void)unused; SetPropW(child, L"CXPlusMainControl", (HANDLE)1); ShowWindow(child, SW_HIDE); return TRUE;
+}
+static BOOL CALLBACK home_restore_main_control(HWND child, LPARAM unused) {
+    (void)unused;
+    if (RemovePropW(child, L"CXPlusMainControl")) ShowWindow(child, SW_SHOW);
+    else DestroyWindow(child);
+    return TRUE;
+}
+static void home_initialize_device(HOME_STATE *state) {
+    if (!state || state->deviceInitialized || state->worker || state->examPage) return;
+    if (state->config->apiKey[0] && !state->options->noDiskWrite && !cx_script_lease_active())
+        home_begin(state, HOME_ORDINARY_ADMIT, NULL, state->config);
+    else home_refresh_status(state);
+}
+
+static void home_show_exam(HOME_STATE *state) {
+    if (!state || state->examPage) return;
+    state->mainStatus = state->status;
+    EnumChildWindows(state->window, home_hide_main_control, 0); state->examPage = TRUE;
+    /* Keep the pre-existing fixed frame for the separate exam page. */
+    if (state->ordinaryLayout) {
+        GetWindowRect(state->window, &state->ordinaryBounds);
+        SetWindowLongW(state->window, GWL_STYLE, GetWindowLongW(state->window, GWL_STYLE) & ~HOME_REFLOW_STYLE);
+        SetWindowPos(state->window, NULL, 0, 0, home_px(840), home_px(572),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    SetWindowTextW(state->window, L"考试客户端 · 测试启动");
+    home_control(0, L"STATIC", L"考试客户端", WS_CHILD | WS_VISIBLE, 24, 20, 700, 32, state->window, 0);
+    home_control(0, L"STATIC", L"地址可留空直接测试；填写脚本 URL 或 PowerShell 指令后按正式脚本流程获取授权。", WS_CHILD | WS_VISIBLE, 24, 56, 780, 28, state->window, 0);
+    home_script_controls(state->window, 96);
+    state->status = home_control(0, L"STATIC", cx_script_lease_active()
+        ? L"当前脚本授权仍有效；长短命令共用本次运行会话。"
+        : L"当前为无地址测试模式；未取得脚本特殊令牌。", WS_CHILD | WS_VISIBLE, 24, 142, 780, 72, state->window, HOME_EXAM_STATUS);
+    home_control(0, L"BUTTON", L"启动考试客户端", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 230, 160, 34, state->window, HOME_EXAM_START);
+    home_control(0, L"BUTTON", L"返回多浏览器", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 200, 230, 140, 34, state->window, HOME_EXAM_BACK);
+    SetDlgItemTextW(state->window, HOME_SCRIPT_URL, state->config->diagnosticScriptInput[0]
+        ? state->config->diagnosticScriptInput : state->resolvedScriptUrl);
+    SecureZeroMemory(state->config->diagnosticScriptInput, sizeof(state->config->diagnosticScriptInput));
+}
+static void home_show_main(HOME_STATE *state) {
+    if (!state || !state->examPage) return;
+    EnumChildWindows(state->window, home_restore_main_control, 0); state->examPage = FALSE;
+    state->status = state->mainStatus; SetWindowTextW(state->window, L"超星学习助手");
+    if (state->ordinaryLayout) {
+        RECT bounds = state->ordinaryBounds;
+        SetWindowLongW(state->window, GWL_STYLE, GetWindowLongW(state->window, GWL_STYLE) | HOME_REFLOW_STYLE);
+        SetWindowPos(state->window, NULL, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        home_fit_work_area(state->window, NULL);
+        home_layout_main(state);
+    }
+    home_initialize_device(state);
+    home_refresh_list(state); home_refresh_status(state);
 }
 
 BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
@@ -1652,6 +2382,7 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     state = (HOME_STATE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state) return FALSE;
     state->options = options; state->config = config; state->examRun = examRun;
+    state->ordinaryLayout = examRun && !config->examTestPage && !config->autoStartExam && !cx_script_lease_active();
     home_instance = GetModuleHandleW(NULL);
     user32 = GetModuleHandleW(L"user32.dll"); getDpi = (HOME_GET_DPI)GetProcAddress(user32, "GetDpiForSystem");
     home_dpi = getDpi ? getDpi() : 0;
@@ -1667,8 +2398,9 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
         if (error && errorCap) lstrcpynW(error, L"无法注册原生主页窗口", (int)errorCap);
         if (home_default_font) DeleteObject(home_default_font); HeapFree(GetProcessHeap(), 0, state); return FALSE;
     }
-    window = CreateWindowExW(0, HOME_CLASS, examRun ? L"超星学习助手" : L"考试客户端 · 脚本地址测试", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(840, home_dpi, 96), MulDiv(examRun ? 572 : 220, home_dpi, 96), NULL, NULL, home_instance, state);
+    window = CreateWindowExW(0, HOME_CLASS, examRun ? L"超星学习助手" : L"考试客户端 · 脚本地址测试",
+        HOME_FIXED_STYLE | (state->ordinaryLayout ? HOME_REFLOW_STYLE : 0),
+        CW_USEDEFAULT, CW_USEDEFAULT, home_px(840), home_px(examRun ? 572 : 220), NULL, NULL, home_instance, state);
     if (!window) {
         if (error && errorCap) lstrcpynW(error, L"无法创建原生主页窗口", (int)errorCap);
         if (home_default_font) DeleteObject(home_default_font); HeapFree(GetProcessHeap(), 0, state); return FALSE;
@@ -1686,10 +2418,16 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
             PostMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
         goto message_loop;
     }
-    home_control(0, L"STATIC", L"超星学习助手", WS_CHILD | WS_VISIBLE, 24, 20, 300, 34, window, 0);
-    home_control(0, L"STATIC", L"创建互相隔离的浏览器临时会话，也可打开考试客户端。", WS_CHILD | WS_VISIBLE, 24, 52, 700, 24, window, 0);
-    state->list = home_control(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_NOTIFY | WS_VSCROLL, 24, 88, 780, 230, window, HOME_SESSION_LIST);
-    state->status = home_control(0, L"STATIC", L"扩展从 tikuAdapter 在线获取；临时资料在关闭会话后自动清理。", WS_CHILD | WS_VISIBLE, 24, 330, 780, 55, window, HOME_STATUS);
+    if (state->ordinaryLayout) home_fit_work_area(window, NULL);
+    home_control(0, L"STATIC", L"超星学习助手", WS_CHILD | WS_VISIBLE, 24, 20, 300, 34, window, HOME_TITLE);
+    home_control(0, L"STATIC", state->ordinaryLayout ? L"普通会话" : L"创建互相隔离的浏览器临时会话，也可打开考试客户端。",
+        WS_CHILD | WS_VISIBLE, 24, 52, 700, 24, window, HOME_SESSION_HEADING);
+    state->list = home_control(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_NOTIFY | WS_VSCROLL |
+        (state->ordinaryLayout ? WS_HSCROLL : 0), 24, 88, 780, 230, window, HOME_SESSION_LIST);
+    state->status = home_control(0, L"STATIC", L"扩展从 tikuAdapter 在线获取；临时资料在关闭会话后自动清理。",
+        WS_CHILD | WS_VISIBLE | (state->ordinaryLayout ? SS_NOPREFIX | SS_EDITCONTROL : 0), 24, 330, 780, 55, window, HOME_STATUS);
+    if (state->ordinaryLayout)
+        home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_EDITCONTROL, 0, 0, 0, 0, window, HOME_DEVICE);
     home_control(0, L"BUTTON", L"新会话（Edge优先）", WS_CHILD | WS_VISIBLE, 24, 395, 150, 32, window, HOME_EDGE);
     home_control(0, L"BUTTON", L"单独配置会话", WS_CHILD | WS_VISIBLE, 182, 395, 120, 32, window, HOME_SEPARATE);
     home_control(0, L"BUTTON", L"关闭选中会话", WS_CHILD | WS_VISIBLE, 310, 395, 120, 32, window, HOME_CLOSE_SESSION);
@@ -1698,42 +2436,38 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     home_control(0, L"BUTTON", L"退出", WS_CHILD | WS_VISIBLE, 650, 395, 52, 32, window, HOME_EXIT);
     home_control(0, L"BUTTON", L"账号 / API key", WS_CHILD | WS_VISIBLE, 24, 435, 150, 30, window, HOME_ACCOUNT);
     home_control(0, L"BUTTON", L"检查扩展更新", WS_CHILD | WS_VISIBLE, 185, 435, 150, 30, window, HOME_UPDATE);
-    home_script_controls(window, 476);
+    if (!options->noDiskWrite && !config->examTestPage && options->dataDir[0]
+        && GetFileAttributesW(options->dataDir) == INVALID_FILE_ATTRIBUTES)
+        (void)CreateDirectoryW(options->dataDir, NULL);
+    home_control(0, L"BUTTON", L"普通 Windows 诊断回传", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+        360, 435, 250, 30, window, HOME_NATIVE_DIAGNOSTICS);
+    CheckDlgButton(window, HOME_NATIVE_DIAGNOSTICS,
+        !options->noDiskWrite && cx_ordinary_receipts_local_enabled(options->dataDir) ? BST_CHECKED : BST_UNCHECKED);
+    EnableWindow(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS), !options->noDiskWrite);
+    if (config->examTestPage) home_show_exam(state);
+    home_layout_main(state);
     ShowWindow(window, SW_SHOW); ShowWindow(window, SW_SHOW); UpdateWindow(window); SetTimer(window, HOME_TIMER, 500, NULL);
+    if (config->autoStartExam) PostMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
     home_refresh_list(state);
-    /*
-       C4-1 + C4-2（141 §5.1 / R5）：
-         1) 取宿主 device_id（没有就生成并写回 windows/data/config.json）；
-         2) 立刻查一次 GET /api/user/device-quota —— 这一步同时完成「登记该槽位」，
-            所以 exe 一启动就占 1 个，哪怕用户从不点「新会话」。
-      两者都 fail-open：取不到 id 就不上报（只查配额），查不到配额只改状态栏文案。
-    */
-    {
-        WCHAR configPath[CX_HOME_EXTENSION_PATH_CAP];
-        WCHAR idError[256];
-        configPath[0] = 0; idError[0] = 0;
-        if (home_device_config_path(state, configPath, CX_HOME_EXTENSION_PATH_CAP)) {
-            (void)cx_device_id_ensure(configPath, options->noDiskWrite, state->deviceId,
-                CX_DEVICE_ID_CAP, idError, 256);
-        }
-        if (!state->deviceId[0] && idError[0]) home_device_notice(state, idError);
-        home_refresh_status(state);
-        home_device_kick(state, HOME_DEVICE_FETCH | (state->deviceId[0] ? HOME_DEVICE_REPORT : 0),
-            home_open_sessions(state));
-    }
+    /* A previously confirmed zero-browser slot is checked read-only on launch. */
+    if (!config->examTestPage) home_initialize_device(state);
 message_loop:
     while ((got = GetMessageW(&message, NULL, 0, 0)) > 0) {
-        if (!IsDialogMessageW(window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+        home_dispatch(window, state->ordinaryLayout && !state->examPage ? &state->view : NULL, &message);
     }
     if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
     /* 退出路径兜底：把 count=0 发出去（R7），再收设备线程与句柄。 */
     if (examRun) home_device_flush_exit(state);
     if (state->deviceWorker) { WaitForSingleObject(state->deviceWorker, INFINITE); CloseHandle(state->deviceWorker); state->deviceWorker = NULL; }
     if (state->deviceJob) { SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob)); HeapFree(GetProcessHeap(), 0, state->deviceJob); state->deviceJob = NULL; }
-    for (i = 0; i < HOME_MAX_SESSIONS; ++i) if (state->sessions[i].session) cx_browser_destroy(state->sessions[i].session);
+    for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
+        home_ordinary_close_channel(&state->sessions[i]);
+        if (state->sessions[i].session) cx_browser_destroy(state->sessions[i].session);
+    }
     if (state->pendingSession) cx_browser_destroy(state->pendingSession);
     if (IsWindow(window)) DestroyWindow(window);
     if (home_default_font) DeleteObject(home_default_font); home_default_font = NULL;
+    ha_free_record(state->agreementMemory);
     SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
     if (examRun) cx_script_lease_stop();
     cx_home_config_clear(config);

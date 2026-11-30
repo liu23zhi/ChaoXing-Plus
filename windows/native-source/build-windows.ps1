@@ -169,6 +169,7 @@ try {
             @{ Name = 'diagnostics-tests'; Entry = 'DiagnosticsTestMain'; Objects = @('memory','json','options','config-store','diagnostics'); Resources = @() },
             @{ Name = 'elevation-tests'; Entry = 'ElevationTestMain'; Objects = @('memory'); Resources = @() },
             @{ Name = 'elevation-host-tests'; Entry = 'ElevationHostTestMain'; Objects = @('memory','json','net','process','discovery','options','assets','selection','session','audit','config-store','diagnostics','elevation','dpi','silent','purge','wipe'); Resources = @($resourceObject) },
+            @{ Name = 'silent-entry-tests'; Entry = 'SilentEntryTestMain'; Objects = @('memory','json','net','process','discovery','options','assets','selection','session','audit','config-store','diagnostics','elevation','dpi','silent','purge','wipe','browser-extension','browser-session','adapter-account','account-window','device-quota','script-lease'); Resources = @($resourceObject) },
             @{ Name = 'dpi-tests'; Entry = 'DpiTestMain'; Objects = @('memory'); Resources = @() },
             @{ Name = 'dpi-child'; Entry = 'DpiChildMain'; Objects = @('memory'); Resources = @(); Manifest = 'tests\dpi-child.manifest' },
             @{ Name = 'dpi-process-tests'; Entry = 'DpiProcessTestMain'; Objects = @('memory','process','dpi'); Resources = @() },
@@ -260,3 +261,15 @@ if ($LASTEXITCODE -ne 0) { throw 'SHA256 output failed.' }
 
 
 
+# Final prompt: only when this script owns an interactive console.
+#
+# Why the guards: build-windows.cmd/.sh call this script with -NonInteractive.
+# A bare `pause` there surfaces PowerShell's Read-Host error ("the host does not
+# support prompting"), exits 1, and the calling wrapper aborts before steps 3/4 --
+# a fully successful compile looks failed. So the prompt must prove it can prompt:
+#   - CX_CI_SKIP_BUILD_PAUSE=1 (CI, and the CMD/SH wrappers) -> never prompt
+#   - no attached interactive console (redirected stdin / service host) -> never prompt
+$canPrompt = ($env:CX_CI_SKIP_BUILD_PAUSE -cne '1') -and [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected)
+if ($canPrompt) {
+    try { $null = Read-Host 'Press Enter to continue...' } catch { }
+}

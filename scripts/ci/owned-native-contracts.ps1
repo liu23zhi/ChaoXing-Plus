@@ -30,12 +30,12 @@ if (-not $vs) { throw 'Visual Studio with the MSVC x86/x64 tools and Windows SDK
 if ($env:VSCMD_ARG_TGT_ARCH -ne 'x86') { throw 'Failed to initialize MSVC for x86.' }
 $cl = (Get-Command cl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 
-function Build-OwnedFixture([string]$Name, [string[]]$Units) {
+function Build-OwnedFixture([string]$Name, [string[]]$Units, [string[]]$ExtraLink = @(), [string[]]$ExtraCompile = @()) {
     $sources = @($Units | ForEach-Object { (Get-Item -LiteralPath (Join-Path $src $_)).FullName })
-    $flags = @('/nologo', '/TC', '/utf-8', '/O1', '/Gy', '/MT', "/Fe:$Name.exe")
-    Invoke-Checked "compile $Name (x86)" $cl ($flags + $sources + @(
+    $flags = @('/nologo', '/TC', '/utf-8', '/DUNICODE', '/D_UNICODE', '/O1', '/Gy', '/MT', "/Fe:$Name.exe")
+    Invoke-Checked "compile $Name (x86)" $cl ($flags + $ExtraCompile + $sources + @(
         '/link', '/INCREMENTAL:NO', '/OPT:REF', '/MACHINE:X86', 'user32.lib', 'gdi32.lib'
-    ))
+    ) + $ExtraLink)
 }
 
 $tempRoot = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName.TrimEnd('\')
@@ -48,11 +48,92 @@ try {
     Build-OwnedFixture 'owned-quota' @('tests/owned-device-quota-tests.c', 'device-quota.c', 'config-store.c', 'json.c')
     Invoke-Checked 'device quota' (Join-Path $scratch.FullName 'owned-quota.exe') @()
 
+    Build-OwnedFixture 'owned-device-admission' @('tests/owned-device-admission-tests.c', 'device-quota.c', 'config-store.c', 'json.c')
+    $admission = Join-Path $scratch.FullName 'owned-device-admission.exe'
+    Invoke-Checked 'ordinary host current candidate consent' $admission @('--consent-gate')
+    Invoke-Checked 'ordinary host admission receipt contract' $admission @()
+    Invoke-Checked 'ordinary host admission lost receipt before exit' $admission @('--stage-exit')
+    Invoke-Checked 'ordinary host admission cold recovery' $admission @('--reopen')
+
+    Build-OwnedFixture 'ordinary-result-only' @('tests/ordinary-channel-tests.c') @('shell32.lib', 'advapi32.lib')
+    Invoke-Checked 'ordinary result-only Win32 runtime' (Join-Path $scratch.FullName 'ordinary-result-only.exe') @()
+
+    Build-OwnedFixture 'ordinary-receipts' @('tests/ordinary-receipts-tests.c', 'memory.c', 'json.c') @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryReceiptsTestMain', 'kernel32.lib', 'advapi32.lib', 'shell32.lib'
+    ) @('/GS-', '/Gs9999999', '/Zl')
+    Invoke-Checked 'ordinary native diagnostic cold replay' (Join-Path $scratch.FullName 'ordinary-receipts.exe') @()
+
+    Build-OwnedFixture 'ordinary-home-layout' @(
+        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
+        'device-quota.c', 'adapter-account.c', 'script-lease.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib',
+        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl')
+    $previousHomeDpi = $env:CXPLUS_NATIVE_UI_DPI
+    try {
+        foreach ($dpi in @(96, 192)) {
+            $env:CXPLUS_NATIVE_UI_DPI = "$dpi"
+            Invoke-Checked "ordinary HWND reflow and legacy settings ($dpi layout DPI)" (Join-Path $scratch.FullName 'ordinary-home-layout.exe') @()
+        }
+    } finally { $env:CXPLUS_NATIVE_UI_DPI = $previousHomeDpi }
+
+    if ($env:GITHUB_ACTIONS -ceq 'true') {
+        if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Real ordinary browser contracts require the disposable hosted Windows runner.'
+        }
+        Push-Location -LiteralPath $repo
+        $oldCwd = [Environment]::CurrentDirectory
+        try {
+            [Environment]::CurrentDirectory = $repo
+            Invoke-Checked 'build the distinct signed-package input variant' $node @('build.mjs', '--ordinary-native')
+        } finally {
+            [Environment]::CurrentDirectory = $oldCwd
+            Pop-Location
+        }
+
+        Build-OwnedFixture 'ordinary-browser' @('tests/ordinary-browser-tests.c', 'browser-extension.c', 'json.c') @(
+            'shell32.lib', 'advapi32.lib'
+        )
+        Build-OwnedFixture 'native-parameter-export' @('tests/native-parameter-export-tests.c', 'options.c', 'config-store.c', 'json.c') @(
+            'shell32.lib', 'advapi32.lib'
+        )
+        Push-Location -LiteralPath $repo
+        try {
+            [Environment]::CurrentDirectory = $repo
+            Invoke-Checked 'real ordinary Chrome and Edge result-only native channel' $node @(
+                'scripts/ci/ordinary-native-browser.mjs', (Join-Path $scratch.FullName 'ordinary-browser.exe')
+            )
+            Invoke-Checked 'real Chrome first device admission and storage' $node @('--test', 'scripts/device-identity-persistence.browser.test.mjs')
+            $oldParameterParser = $env:CX_NATIVE_PARAMETER_PARSER_EXE
+            try {
+                $env:CX_NATIVE_PARAMETER_PARSER_EXE = Join-Path $scratch.FullName 'native-parameter-export.exe'
+                Invoke-Checked 'native-only offline export through the actual Win32 parser' $node @('--test', 'scripts/windows-parameter-generator.test.mjs')
+            } finally { $env:CX_NATIVE_PARAMETER_PARSER_EXE = $oldParameterParser }
+        } finally {
+            [Environment]::CurrentDirectory = $oldCwd
+            Pop-Location
+        }
+    }
+
     Build-OwnedFixture 'owned-authority' @('tests/owned-script-authority-tests.c')
     Invoke-Checked 'authorization callback stub' (Join-Path $scratch.FullName 'owned-authority.exe') @()
 
     Build-OwnedFixture 'owned-receipt' @('tests/owned-exam-log-tests.c', 'adapter-account.c', 'json.c')
     Invoke-Checked 'WinHTTP loopback receiver' $node @($receiver, (Join-Path $scratch.FullName 'owned-receipt.exe'))
+
+    Build-OwnedFixture 'silent-entry-tests' @(
+        'tests/silent-entry-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c', 'assets.c',
+        'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c', 'elevation.c',
+        'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c', 'browser-session.c',
+        'adapter-account.c', 'account-window.c', 'device-quota.c', 'script-lease.c', 'json.c', 'memory.c'
+    ) @('/SUBSYSTEM:WINDOWS', '/ENTRY:SilentEntryTestMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib', 'ws2_32.lib',
+        'advapi32.lib', 'iphlpapi.lib', 'version.lib')
+    $previousSilentEntry = $env:CX_NATIVE_SILENT_ENTRY_EXE
+    try {
+        $env:CX_NATIVE_SILENT_ENTRY_EXE = Join-Path $scratch.FullName 'silent-entry-tests.exe'
+        Push-Location -LiteralPath $repo
+        try { Invoke-Checked 'real silent CMD and actual HWND lifecycle' $node @('--test', 'scripts/windows-native-silent-entry.test.mjs') }
+        finally { Pop-Location }
+    } finally { $env:CX_NATIVE_SILENT_ENTRY_EXE = $previousSilentEntry }
     $passed = $true
 } finally {
     Pop-Location
@@ -76,4 +157,4 @@ try {
         [Console]::Error.WriteLine("Scratch cleanup: $_")
     }
 }
-Write-Host 'PASS: all three owned native contracts ran on Windows x86.'
+Write-Host 'PASS: owned native contracts and real silent-entry lifecycle ran on Windows x86.'

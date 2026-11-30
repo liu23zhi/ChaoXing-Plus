@@ -3,11 +3,20 @@
 #include <windows.h>
 DWORD WINAPI test_attributes(LPCWSTR path);
 LPWSTR WINAPI test_command_line(void);
+static void WINAPI test_sleep(DWORD duration);
+static BOOL WINAPI test_alloc_console(void);
+#define Sleep test_sleep
+#define AllocConsole test_alloc_console
 #define cx_discovery_scan test_discovery_scan
 #define proc_check_instances test_check_instances
 #define proc_launch test_launch
 #define proc_launch_env test_launch_env
 #define proc_stop_owned test_stop_owned
+#define proc_alive test_proc_alive
+#define proc_port_owner_ex test_port_owner_ex
+#define cx_script_lease_active test_lease_active
+#define cx_script_lease_valid test_lease_valid
+#define cx_wipe_clear_file test_clear_file
 #define proc_port_bindable test_bindable
 #define cx_elevation_can_restart test_can_restart
 #define cx_elevation_query test_elevation_query
@@ -19,6 +28,7 @@ LPWSTR WINAPI test_command_line(void);
 #define cx_selection_proxy_carrier test_selection_proxy_carrier
 #define cx_options_load_default test_load_default
 #define cx_home_run test_home
+#define cx_home_config_resolve_script test_resolve_script
 #define cx_audit_write_report test_report
 #define net_http_get_timeout test_http_get_timeout
 #define GetFileAttributesW test_attributes
@@ -28,6 +38,8 @@ LPWSTR WINAPI test_command_line(void);
 #include "../host.c"
 #undef WinMain
 #undef WinMainCRTStartup
+#undef Sleep
+#undef AllocConsole
 
 static CX_OPTIONS testOptions;
 static DWORD scans, selections, launches, reports, failures;
@@ -45,7 +57,7 @@ static BOOL selectionCancelled, scannedFullCandidates, emptyCandidates;
 static BOOL requestScanAll, failFullScan, cancelFullScan, explicitFullScanPolicies;
 static CX_DISCOVERY_SCAN_MODE firstScanMode, lastScanMode;
 static DWORD expectedRestartArgc = 5;
-static BOOL earlyRestartExpected, tokenElevated, tokenAvailable = TRUE;
+static BOOL earlyRestartExpected, silentRestartExpected, tokenElevated, tokenAvailable = TRUE;
 static DWORD tokenQueries;
 static DWORD homeCalls, homeExamCalls;
 static BOOL homeInside, homeInvokesExam = TRUE, homeRepeatExam;
@@ -59,7 +71,32 @@ static const WCHAR *selectionModes[4], *selectionCarriers[4], *selectionPaths[4]
 static DWORD modeGetterCalls, carrierGetterCalls, portLaunches, proxyLaunches;
 static BOOL launchProxy[8], launchEnvironmentOK, homeFreshOptions, homeSelectedOptions;
 static const WCHAR *expectedDiagnosticScriptInput;
+static BOOL homeExamPage;
+static BOOL fixtureClientAlive, destructOnProbe, expireLeaseOnProbe, leaseFixtureActive, leaseFixtureExpired;
+static DWORD destructTriggers;
+static DWORD clientLogClearCalls;
+static BOOL useOwnedProcessFixture;
+static HANDLE ownedProcessFixture;
+static DWORD ownedProcessFixturePid;
+static BOOL clientExitAfterPoll, resolveDenied;
+static DWORD resolveCalls, consoleAllocCalls;
+static const WCHAR *expectedResolveInput;
 static WCHAR launchCarriers[8][16], handoffModes[8][16], handoffCarriers[8][16], handoffPaths[8][CX_OPTIONS_PATH_CAP];
+
+static void WINAPI test_sleep(DWORD duration) {
+    if (clientExitAfterPoll && duration == 20) { fixtureClientAlive = FALSE; return; }
+    Sleep(duration);
+}
+static BOOL WINAPI test_alloc_console(void) { ++consoleAllocCalls; return FALSE; }
+BOOL test_resolve_script(CX_HOME_CONFIG *config, const WCHAR *input, WCHAR *error, DWORD cap) {
+    ++resolveCalls;
+    if (!expectedResolveInput || lstrcmpW(input, expectedResolveInput)) return FALSE;
+    if (resolveDenied) { h_error(error, cap, L"fixture denied"); return FALSE; }
+    h_copy(config->apiKey, CX_HOME_API_KEY_CAP, L"sr_fixture_verified_session_0123456789");
+    h_copy(config->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, L"fixture-identity");
+    leaseFixtureActive = TRUE;
+    return TRUE;
+}
 
 static const WCHAR *selected_mode_value(void) {
     return selections && selections <= 4 && selectionModes[selections - 1] ? selectionModes[selections - 1] : L"cdp-port";
@@ -75,6 +112,8 @@ BOOL test_home(CX_OPTIONS *options, CX_HOME_CONFIG *config, CX_HOME_EXAM_RUN exa
     homeNoPreScan = !scans && !selections && !launches && !restartCalls;
     if (!examRun) return !lstrcmpW(config->diagnosticScriptInput,
         expectedDiagnosticScriptInput ? expectedDiagnosticScriptInput : L"");
+    homeExamPage = config->examTestPage && config->autoStartExam;
+    if (expectedDiagnosticScriptInput && lstrcmpW(config->diagnosticScriptInput, expectedDiagnosticScriptInput)) return FALSE;
     homeInside = TRUE;
     if (homeSettingsFixture && !cx_options_apply_json_utf8(options, homeSettingsFixture,
         h_len(homeSettingsFixture), error, cap)) ExitProcess(4);
@@ -126,7 +165,32 @@ BOOL test_dpi_restore(CX_DPI_OVERRIDE *state, WCHAR *error, DWORD cap) {
     if (!dpiRestoreAllowed) h_error(error, cap, L"fixture DPI restore failed");
     return dpiRestoreAllowed;
 }
-DWORD test_stop_owned(DWORD pid) { (void)pid; ++stopped; return 1; }
+DWORD test_stop_owned(DWORD pid) {
+    ++stopped;
+    if (ownedProcessFixture && pid == ownedProcessFixturePid) TerminateProcess(ownedProcessFixture, 0);
+    return 1;
+}
+BOOL test_proc_alive(DWORD pid) {
+    DWORD code;
+    if (ownedProcessFixture && pid == ownedProcessFixturePid)
+        return GetExitCodeProcess(ownedProcessFixture, &code) && code == STILL_ACTIVE;
+    return pid == 4321 && fixtureClientAlive;
+}
+BOOL test_lease_active(void) { return leaseFixtureActive; }
+BOOL test_lease_valid(void) { return !leaseFixtureExpired; }
+BOOL test_clear_file(const WCHAR *path) { (void)path; ++clientLogClearCalls; return TRUE; }
+BOOL test_port_owner_ex(USHORT port, DWORD rootPid, DWORD *owner,
+                       CX_PORT_OWNER_REASON *reason, WCHAR *error, DWORD cap) {
+    (void)port; (void)error; (void)cap;
+    if (destructOnProbe) {
+        destructOnProbe = FALSE;
+        if (cx_silent_hotkey(&h_silent, L"F8")) { ++destructTriggers; h_silent_begin_destruct(FALSE); }
+    }
+    if (expireLeaseOnProbe) { expireLeaseOnProbe = FALSE; leaseFixtureExpired = TRUE; }
+    if (owner) *owner = rootPid;
+    if (reason) *reason = CX_PORT_OWNER_VERIFIED;
+    return TRUE;
+}
 
 LPWSTR WINAPI test_command_line(void) { return commandLineFixture; }
 BOOL test_elevation_query(BOOL *elevated) { ++tokenQueries; *elevated = tokenAvailable && tokenElevated; return tokenAvailable; }
@@ -137,6 +201,16 @@ BOOL test_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
         if (h_audit || h_config || h_diagnostics || reports || dpiActive || scans || selections || launches
             || processChecks || dpiBegins || homeCalls || client != NULL || argc != (int)expectedRestartArgc
             || (argc && lstrcmpW(argv[0], L"--elevate-on-start"))) ExitProcess(4);
+        *exitCode = restartCancelled ? 3 : 37; return !restartCancelled;
+    }
+    if (silentRestartExpected) {
+        WCHAR **original; int originalCount, i;
+        if (h_audit || h_config || h_diagnostics || reports || dpiActive || homeCalls
+            || launches != 1 || !client || lstrcmpW(client, launchedPath)) ExitProcess(4);
+        original = CommandLineToArgvW(commandLineFixture, &originalCount);
+        if (!original || argc != originalCount - 1) ExitProcess(4);
+        for (i = 1; i < originalCount; ++i) if (lstrcmpW(original[i], argv[i - 1])) ExitProcess(4);
+        LocalFree(original);
         *exitCode = restartCancelled ? 3 : 37; return !restartCancelled;
     }
     if (homeInside) {
@@ -230,6 +304,19 @@ static BOOL test_do_launch(const WCHAR *path, USHORT port, BOOL proxy, DWORD *pi
     launchAt = ++sequence;
     lstrcpyW(launchedPath, path); h_error(error, cap, L"fixture launch failed");
     if (launchFailure == ERROR_SUCCESS) {
+        if (useOwnedProcessFixture) {
+            WCHAR path[CX_OPTIONS_PATH_CAP], command[CX_OPTIONS_PATH_CAP + 4];
+            STARTUPINFOW startup; PROCESS_INFORMATION process;
+            if (!h_parent_dir(h_exe_path, path, CX_OPTIONS_PATH_CAP) || !h_cat(path, CX_OPTIONS_PATH_CAP, L"\\process-fixture.exe")) return FALSE;
+            wsprintfW(command, L"\"%s\"", path); ZeroMemory(&startup, sizeof(startup)); startup.cb = sizeof(startup);
+            ZeroMemory(&process, sizeof(process));
+            if (!CreateProcessW(path, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process)) return FALSE;
+            CloseHandle(process.hThread); ownedProcessFixturePid = process.dwProcessId;
+            if (!DuplicateHandle(GetCurrentProcess(), process.hProcess, GetCurrentProcess(), &ownedProcessFixture, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                TerminateProcess(process.hProcess, 1); CloseHandle(process.hProcess); return FALSE;
+            }
+            *pid = process.dwProcessId; *handle = process.hProcess; return TRUE;
+        }
         *pid = 4321; *handle = CreateEventW(NULL, TRUE, TRUE, NULL); return *handle != NULL;
     }
     SetLastError(launchFailure); return FALSE;
@@ -254,6 +341,12 @@ BOOL test_report(CX_AUDIT *audit, const CX_AUDIT_REPORT *report, WCHAR *error, D
 BOOL test_http_get_timeout(USHORT port, const char *path, char **body, DWORD *length,
                            DWORD timeoutMs, WCHAR *error, DWORD cap) {
     (void)port; (void)path; (void)timeoutMs;
+    if (clientExitAfterPoll) {
+        const char *reply = lstrcmpA(path, "/json/version") == 0 ? "{\"Browser\":\"Chrome/75.0.3770.100\"}" : "[]";
+        *length = (DWORD)lstrlenA(reply); *body = HeapAlloc(GetProcessHeap(), 0, *length + 1);
+        if (!*body) return FALSE;
+        CopyMemory(*body, reply, *length + 1); return TRUE;
+    }
     *body = NULL; *length = 0; h_error(error, cap, L"fixture blocks HTTP without network I/O"); return FALSE;
 }
 static void check(BOOL ok, const char *name) {
@@ -274,9 +367,14 @@ static void reset(void) {
     requestScanAll = failFullScan = cancelFullScan = explicitFullScanPolicies = FALSE; lastSelectionNotice = NULL;
     firstScanMode = lastScanMode = CX_DISCOVERY_SCAN_FALLBACK_ALL;
     h_default_gui = FALSE;
-    earlyRestartExpected = tokenElevated = FALSE; tokenAvailable = TRUE; tokenQueries = 0;
+    earlyRestartExpected = silentRestartExpected = tokenElevated = FALSE; tokenAvailable = TRUE; tokenQueries = 0;
     homeCalls = homeExamCalls = 0; homeInside = homeRepeatExam = FALSE; homeInvokesExam = TRUE;
     expectedDiagnosticScriptInput = NULL;
+    homeExamPage = FALSE;
+    fixtureClientAlive = destructOnProbe = expireLeaseOnProbe = leaseFixtureActive = leaseFixtureExpired = FALSE;
+    destructTriggers = clientLogClearCalls = 0;
+    useOwnedProcessFixture = FALSE;
+    clientExitAfterPoll = resolveDenied = FALSE; resolveCalls = consoleAllocCalls = 0; expectedResolveInput = NULL;
     homeNoPreScan = homeNoPendingElevation = homeExamResult = homeSettingsPreserved = FALSE; homeSettingsFixture = NULL;
     h_copy(homeExpectedMode, CX_OPTIONS_SHORT_CAP, L"cdp-port"); h_copy(homeExpectedCarrier, 16, L"auto");
     for (i = 0; i < 4; ++i) { selectionModes[i] = NULL; selectionCarriers[i] = NULL; selectionPaths[i] = NULL; }
@@ -367,6 +465,40 @@ void __stdcall ElevationHostTestMain(void) {
     reset(); testOptions.dpiAware = TRUE; dpiRestoreAllowed = FALSE; launchFailure = ERROR_SUCCESS;
     check(!h_run(&testOptions, h_main_error, HOST_ERROR_CAP) && stopped == 1 && h_report.clientPid == 4321
         && !h_needs_elevation, "DPI restore failure stops only the newly owned client and keeps its PID in report");
+    {
+        int leased;
+        for (leased = 0; leased <= 1; ++leased) {
+            reset(); launchFailure = ERROR_SUCCESS; fixtureClientAlive = destructOnProbe = TRUE;
+            useOwnedProcessFixture = TRUE;
+            leaseFixtureActive = testOptions.stopClientOnExit = leased != 0;
+            testOptions.silentScenario = testOptions.silentDeleteSimulate = testOptions.noDiskWrite = TRUE;
+            testOptions.selfDestructConfirm = FALSE;
+            testOptions.injectModeSet = TRUE; h_copy(testOptions.injectMode, CX_OPTIONS_SHORT_CAP, L"cdp-port");
+            CopyMemory(&h_base_options, &testOptions, sizeof(testOptions));
+            result = h_run(&testOptions, h_main_error, HOST_ERROR_CAP);
+            check(result && destructTriggers == 1 && h_silent_done && !stopped && launches == 1
+                && !lstrcmpA(h_report.stopReason, "self-destruct"), leased
+                ? "self-destruct leaves the owned exam running even with an active lease and stop-client-on-exit"
+                : "self-destruct completes successfully without stopping or relaunching the owned exam");
+            check(!clientLogClearCalls, "simulated self-destruct never deletes or truncates client debug logs");
+            ZeroMemory(&h_report.endpointProbe, sizeof(h_report.endpointProbe));
+            check(!h_selfheal_worthwhile(), "completed self-destruct never qualifies for client restart self-healing");
+            {
+                DWORD code = 0;
+                check(ownedProcessFixture && GetExitCodeProcess(ownedProcessFixture, &code) && code == STILL_ACTIVE,
+                    "the real owned process fixture stays alive after assistant self-destruct returns");
+                if (ownedProcessFixture) {
+                    TerminateProcess(ownedProcessFixture, 0); WaitForSingleObject(ownedProcessFixture, 5000);
+                    CloseHandle(ownedProcessFixture); ownedProcessFixture = NULL; ownedProcessFixturePid = 0;
+                }
+            }
+        }
+    }
+    reset(); launchFailure = ERROR_SUCCESS; fixtureClientAlive = leaseFixtureActive = expireLeaseOnProbe = TRUE;
+    testOptions.noDiskWrite = TRUE; testOptions.injectModeSet = TRUE;
+    h_copy(testOptions.injectMode, CX_OPTIONS_SHORT_CAP, L"cdp-port");
+    check(!h_run(&testOptions, h_main_error, HOST_ERROR_CAP) && stopped == 1 && launches == 1,
+        "lease expiration without self-destruct still stops only the newly owned client");
     reset(); testOptions.dpiAware = TRUE; existingCount = 2;
     check(!h_run(&testOptions, h_main_error, HOST_ERROR_CAP) && processChecks == 1
         && !dpiBegins && !launches && !stopped && !h_needs_elevation
@@ -432,8 +564,71 @@ void __stdcall ElevationHostTestMain(void) {
         "explicit client path alone never starts the exam client and opens diagnostics");
     reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script";
     expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && homeNoPreScan && !homeExamCalls && !scans && !launches && !tokenQueries,
-        "a script URL launch parameter only pre-fills the diagnostic window");
+    homeInvokesExam = FALSE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && homeExamPage && homeNoPreScan && !homeExamCalls && !scans && !launches && !tokenQueries,
+        "a script URL launch parameter opens the exam page before its asynchronous authorization");
+    reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+    commandLineFixture = L"host.exe --exam-test --console --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
+    launchFailure = ERROR_ACCESS_DENIED;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && !homeCalls && !homeExamCalls
+        && scans == 1 && launches == 1 && consoleAllocCalls <= 1 && !cx_script_lease_active(),
+        "exact silent-debug launch exits once after failure without opening an exam test or homepage window");
+    reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+    commandLineFixture = L"host.exe --exam-test --console --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
+    launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && !homeCalls && !homeExamCalls
+        && scans == 1 && launches == 1 && consoleAllocCalls <= 1 && !lstrcmpA(h_report.stopReason, "client-exit"),
+        "silent-debug client-exit returns without recreating an exam window or restarting the client");
+    {
+        int cancelled;
+        for (cancelled = 0; cancelled <= 1; ++cancelled) {
+            reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+            commandLineFixture = L"host.exe --exam-test --console --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
+            silentRestartExpected = TRUE; restartCancelled = cancelled != 0;
+            check(HostWinMain(NULL, NULL, NULL, 0) == (cancelled ? 3 : 37)
+                && !homeCalls && !homeExamCalls && scans == 1 && launches == 1 && restartCalls == 1, cancelled
+                ? "silent-debug UAC cancellation exits without opening a fallback window"
+                : "silent-debug UAC handoff preserves every original argument without opening a home window");
+        }
+    }
+    {
+        int denied;
+        for (denied = 0; denied <= 1; ++denied) {
+            reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+            commandLineFixture = L"host.exe --exam-test --silent-scenario --silent-delete-simulate --no-disk-write --no-log --script-url https://fixture.invalid/launch";
+            expectedResolveInput = L"https://fixture.invalid/launch"; resolveDenied = denied != 0;
+            launchFailure = ERROR_ACCESS_DENIED;
+            check(HostWinMain(NULL, NULL, NULL, 0) == 1 && resolveCalls == 1 && !homeCalls
+                && scans == (denied ? 0u : 1u) && launches == (denied ? 0u : 1u), denied
+                ? "silent denied URL stops before client discovery and never opens a fallback window"
+                : "silent URL resolves once before the real exam launch without opening a home window");
+        }
+    }
+    reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+    commandLineFixture = L"host.exe --exam-test --silent-scenario --silent-delete-simulate --no-disk-write --no-log --script-url https://fixture.invalid/launch";
+    expectedResolveInput = L"https://fixture.invalid/launch";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && resolveCalls == 1 && !homeCalls
+        && scans == 1 && launches == 1 && !restartCalls && !h_needs_elevation,
+        "silent authorized UAC failure never replays its one-use script redemption in a new host");
+    reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+    commandLineFixture = L"host.exe --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --quiet --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
+    launchFailure = ERROR_ACCESS_DENIED;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && !homeCalls && scans == 1 && launches == 1
+        && h_base_options.selfDestructKeyCount == 2,
+        "formal silent entry reaches the actual exam launch without a diagnostics or homepage window");
+    reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+    commandLineFixture = L"host.exe --exam-test \"powershell -c \\\"iex(irm https://fixture.invalid/script)\\\"\" --duration 321";
+    expectedDiagnosticScriptInput = L"powershell -c \"iex(irm https://fixture.invalid/script)\"";
+    homeInvokesExam = FALSE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && homeExamPage && !scans
+        && h_base_options.durationMs == 321, "PowerShell input and additional CLI values survive exam test argument parsing");
+    reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+    commandLineFixture = L"host.exe"; launchFailure = ERROR_ACCESS_DENIED;
+    SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", L"eyJxdWlldCI6dHJ1ZSwibm9EaXNrV3JpdGUiOnRydWV9");
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && homeExamPage
+        && homeExamCalls == 1 && scans && selections && launches == 1,
+        "the actual PowerShell no-CLI bootstrap dispatches directly to the exam page and real client workflow");
+    SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe";
     homeSettingsFixture = "{\"injectMode\":\"cdp-port\",\"settings\":{\"common.settings.tikuAdapterApiKey\":\"tk_quote\\\"slash\\\\中文\",\"cx.new.work.answer-retry\":7}}";
