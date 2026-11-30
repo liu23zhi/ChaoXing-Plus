@@ -305,41 +305,48 @@ static DWORD WINAPI owned_release_cache_lock(void *file) {
 }
 static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candidate, HA_NATIVE_OWNER *owner) {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP], input[CX_HOME_ADAPTER_URL_CAP + CX_DEVICE_ID_CAP + 2];
-    WCHAR scope[65], path[HA_PATH_CAP];
+    WCHAR scope[65], path[HA_PATH_CAP] = {0}, anchor[HA_PATH_CAP] = {0}, temp[MAX_PATH];
     char hash[65], token[65];
     DWORD len, begin;
     HANDLE file, thread;
     int oldPrompts, oldSubmits;
     options.noDiskWrite = FALSE;
     options.configPathSet = TRUE;
-    GetCurrentDirectoryW(CX_OPTIONS_PATH_CAP, options.configPath);
-    {
-        WCHAR name[80];
-        wsprintfW(name, L"\\a4%08lx.j", GetCurrentProcessId());
-        home_append(options.configPath, ARRAYSIZE(options.configPath), name);
+    /* Attach to a unique short temp file: deep runner working directories plus
+     * two full cache hashes can exceed the Win32 file path limit. */
+    len = GetTempPathW(ARRAYSIZE(temp), temp);
+    if (!len || len >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxA", 0, options.configPath)) {
+        check(FALSE, "owned cache temporary config path"); return;
     }
-    check(home_agreement_admit_for(state, candidate, owner), "owned disk cache seed");
     if (!cx_adapter_agreement_base(state->pendingConfig.adapterBaseUrl, base, ARRAYSIZE(base))) {
-        check(FALSE, "owned disk cache base"); return;
+        check(FALSE, "owned disk cache base"); goto done;
     }
     lstrcpyW(input, base); len = (DWORD)lstrlenW(input) + 1;
     lstrcpyW(input + len, candidate); len += (DWORD)lstrlenW(candidate) + 1;
     if (!ha_hash_text(state->pendingConfig.apiKey, token)
         || !cx_adapter_agreement_sha256((BYTE *)input, len * sizeof(WCHAR), hash)
         || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, hash, -1, scope, ARRAYSIZE(scope))
-        || !ha_path(state, scope, token, path)) {
-        check(FALSE, "owned account cache path"); return;
+        || !ha_path(state, scope, token, path) || !ha_path(state, scope, NULL, anchor)) {
+        check(FALSE, "owned account cache path"); goto done;
     }
+    if (!home_agreement_admit_for(state, candidate, owner)) {
+        check(FALSE, "owned disk cache seed"); goto done;
+    }
+    check(TRUE, "owned disk cache seed");
     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) { check(FALSE, "owned account cache file lock"); return; }
+    if (file == INVALID_HANDLE_VALUE) { check(FALSE, "owned account cache file lock"); goto done; }
     thread = CreateThread(NULL, 0, owned_release_cache_lock, file, 0, NULL);
-    if (!thread) { CloseHandle(file); check(FALSE, "owned cache unlock thread"); return; }
+    if (!thread) { CloseHandle(file); check(FALSE, "owned cache unlock thread"); goto done; }
     oldPrompts = prompts; oldSubmits = submits;
     begin = GetTickCount();
     check(home_agreement_admit_for(state, candidate, owner)
         && GetTickCount() - begin >= 200 && prompts == oldPrompts && submits == oldSubmits,
         "real temporary cache sharing violation is retried without showing or resubmitting consent");
     WaitForSingleObject(thread, 2000); CloseHandle(thread);
+done:
+    if (path[0]) DeleteFileW(path);
+    if (anchor[0]) DeleteFileW(anchor);
+    DeleteFileW(options.configPath);
 }
 
 void HomeOwnedAgreementBackoffMain(void) {
