@@ -17,6 +17,9 @@ typedef struct PROJECT_PROOF {
 static PROJECT_PROOF fixtureProofs[10];
 static int enrolls, submits, receipts, reads, prompts, readonlyViews, rebinds, version = 1;
 static BOOL approve, rebind, offline, badBody, badReceipt, rotateAfterReader;
+static int statusAttempts, bodyAttempts, transientStatus, transientBody;
+static BOOL unknownConsent, cancelOnRead;
+static volatile LONG *cancelFlag;
 static const char *fixtureBody[3] = {"", "owned first exact agreement", "owned second exact agreement"};
 
 static BOOL fixture_reply(CX_ADAPTER_REPLY *r, DWORD status, const char *body, DWORD limit) {
@@ -54,12 +57,20 @@ static BOOL fixture_agreement_request(const WCHAR *base, const WCHAR *method, co
     if (!cx_adapter_agreement_sha256((const BYTE *)fixtureBody[version], (DWORD)lstrlenA(fixtureBody[version]), hash)) return FALSE;
     WideCharToMultiByte(CP_UTF8, 0, p->device, -1, id, ARRAYSIZE(id), NULL, NULL);
     if (!lstrcmpW(path, L"api/agreements/status") && !lstrcmpW(method, L"GET") && !data) {
+        ++statusAttempts;
+        if (transientStatus > 0) {
+            --transientStatus;
+            if (cancelOnRead && cancelFlag) InterlockedExchange(cancelFlag, 1);
+            return FALSE;
+        }
         wsprintfA(json, "{\"deviceId\":\"%s\",\"version\":\"v%d\",\"content_hash\":\"%s\",\"needsAcceptance\":%s}",
             id, version, hash, p->accepted == version ? "false" : "true");
         return fixture_reply(reply, 200, json, limit);
     }
     if (!lstrcmpW(path, version == 1 ? L"api/agreements/current?version=v1" : L"api/agreements/current?version=v2")
         && !lstrcmpW(method, L"GET") && !data) {
+        ++bodyAttempts;
+        if (transientBody > 0) { --transientBody; return fixture_reply(reply, 503, "{}", limit); }
         ++reads;
         wsprintfA(json, "{\"type\":\"user_agreement\",\"version\":\"v%d\",\"summary\":\"fixture\","
             "\"content_hash\":\"%s\",\"needsAcceptance\":%s,\"publishedAt\":\"2026-11-27T00:00:01Z\",\"body\":\"%s\"}",
@@ -69,6 +80,7 @@ static BOOL fixture_agreement_request(const WCHAR *base, const WCHAR *method, co
     if (!lstrcmpW(path, L"api/agreements/consents") && !lstrcmpW(method, L"POST")
         && data && !lstrcmpA(data, version == 1 ? "{\"version\":\"v1\"}" : "{\"version\":\"v2\"}")) {
         ++submits;
+        if (unknownConsent) return FALSE;
         if (!badReceipt) { p->owner = owner; p->accepted = version; ++receipts; }
         wsprintfA(json, "{\"accepted\":true,\"deviceId\":\"%s\",\"version\":\"v%d\",\"acceptedAt\":\"2026-11-27T00:00:02Z\"}",
             id, badReceipt ? 9 : version);
@@ -279,6 +291,123 @@ void HomeOwnedAgreementOnlineFirstMain(void) {
     check(!home_agreement_admit_for(state, candidate, &owner)
         && readonlyViews == priorViews + 1 && submits == 1 && receipts == 1 && !owner.version[0],
         "previously verified fetched text is read-only and cannot replace live authorization");
+    ha_free_record(state->agreementMemory);
+    state->agreementMemory = NULL;
+    free_home(state);
+    ExitProcess(failures ? 1 : 0);
+}
+
+/* Actual native gate with only the first-party fixture provider/reader stubbed. */
+static DWORD WINAPI owned_release_cache_lock(void *file) {
+    Sleep(220);
+    CloseHandle((HANDLE)file);
+    return 0;
+}
+static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candidate, HA_NATIVE_OWNER *owner) {
+    WCHAR base[CX_HOME_ADAPTER_URL_CAP], input[CX_HOME_ADAPTER_URL_CAP + CX_DEVICE_ID_CAP + 2];
+    WCHAR scope[65], path[HA_PATH_CAP] = {0}, anchor[HA_PATH_CAP] = {0}, temp[MAX_PATH];
+    char hash[65], token[65];
+    DWORD len, begin;
+    HANDLE file, thread;
+    int oldPrompts, oldSubmits;
+    options.noDiskWrite = FALSE;
+    options.configPathSet = TRUE;
+    /* Attach to a unique short temp file: deep runner working directories plus
+     * two full cache hashes can exceed the Win32 file path limit. */
+    len = GetTempPathW(ARRAYSIZE(temp), temp);
+    if (!len || len >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxA", 0, options.configPath)) {
+        check(FALSE, "owned cache temporary config path"); return;
+    }
+    if (!cx_adapter_agreement_base(state->pendingConfig.adapterBaseUrl, base, ARRAYSIZE(base))) {
+        check(FALSE, "owned disk cache base"); goto done;
+    }
+    lstrcpyW(input, base); len = (DWORD)lstrlenW(input) + 1;
+    lstrcpyW(input + len, candidate); len += (DWORD)lstrlenW(candidate) + 1;
+    if (!ha_hash_text(state->pendingConfig.apiKey, token)
+        || !cx_adapter_agreement_sha256((BYTE *)input, len * sizeof(WCHAR), hash)
+        || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, hash, -1, scope, ARRAYSIZE(scope))
+        || !ha_path(state, scope, token, path) || !ha_path(state, scope, NULL, anchor)) {
+        check(FALSE, "owned account cache path"); goto done;
+    }
+    if (!home_agreement_admit_for(state, candidate, owner)) {
+        check(FALSE, "owned disk cache seed"); goto done;
+    }
+    check(TRUE, "owned disk cache seed");
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) { check(FALSE, "owned account cache file lock"); goto done; }
+    thread = CreateThread(NULL, 0, owned_release_cache_lock, file, 0, NULL);
+    if (!thread) { CloseHandle(file); check(FALSE, "owned cache unlock thread"); goto done; }
+    oldPrompts = prompts; oldSubmits = submits;
+    begin = GetTickCount();
+    check(home_agreement_admit_for(state, candidate, owner)
+        && GetTickCount() - begin >= 200 && prompts == oldPrompts && submits == oldSubmits,
+        "real temporary cache sharing violation is retried without showing or resubmitting consent");
+    WaitForSingleObject(thread, 2000); CloseHandle(thread);
+done:
+    if (path[0]) DeleteFileW(path);
+    if (anchor[0]) DeleteFileW(anchor);
+    DeleteFileW(options.configPath);
+}
+
+void HomeOwnedAgreementBackoffMain(void) {
+    static const WCHAR candidate[] = L"11111111-2222-4333-8444-555555555550";
+    HA_NATIVE_OWNER owner = {0};
+    HOME_STATE *state;
+    DWORD begin, elapsed;
+    int oldStatus, oldAttempts, oldPrompts, oldViews;
+    BOOL recovered;
+    cx_options_init(&options);
+    cx_home_config_init(&shared);
+    options.noDiskWrite = TRUE;
+    home_instance = GetModuleHandleW(NULL);
+    home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!home_register_class()) ExitProcess(3);
+    state = make_home();
+    state->ordinaryLayout = TRUE;
+    home_copy(state->pendingConfig.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://127.0.0.1:1/");
+    home_copy(state->pendingConfig.apiKey, CX_HOME_API_KEY_CAP, L"owned-a");
+
+    transientStatus = 1; transientBody = 1; approve = TRUE;
+    begin = GetTickCount();
+    recovered = home_agreement_admit_for(state, candidate, &owner);
+    check(recovered
+        && statusAttempts == 4 && bodyAttempts == 2 && prompts == 1 && enrolls == 1 && submits == 1
+        && receipts == 1 && !lstrcmpA(owner.version, "v1"),
+        "status transport and body 503 recover within the same gate; one explicit consent, one enrollment");
+    elapsed = GetTickCount() - begin;
+    check(elapsed >= 200 && elapsed < 4000, "recovered reads use a bounded nonzero delay");
+    if (!recovered) {
+        transientStatus = transientBody = 0;
+        check(home_agreement_admit_for(state, candidate, &owner), "seed old body independently of recovery assertion");
+    }
+
+    version = 2; transientBody = 9;
+    oldAttempts = bodyAttempts; oldPrompts = prompts; oldViews = readonlyViews;
+    ZeroMemory(&owner, sizeof(owner));
+    check(!home_agreement_admit_for(state, candidate, &owner)
+        && bodyAttempts - oldAttempts == 3 && prompts == oldPrompts && readonlyViews == oldViews + 1
+        && submits == 1 && state->agreementMemory && !lstrcmpA(state->agreementMemory->version, "v1"),
+        "body retry exhausts after three attempts; old verified text remains read-only, no new consent");
+
+    transientBody = 0; badBody = TRUE; oldAttempts = bodyAttempts; oldPrompts = prompts;
+    check(!home_agreement_admit_for(state, candidate, &owner)
+        && bodyAttempts - oldAttempts == 1 && prompts == oldPrompts && submits == 1,
+        "permanent digest mismatch is never retried and cannot show a consent prompt");
+
+    badBody = FALSE; unknownConsent = TRUE;
+    check(!home_agreement_admit_for(state, candidate, &owner) && submits == 2 && receipts == 1,
+        "unknown consent POST result is not retried");
+    unknownConsent = FALSE;
+
+    transientStatus = 9; cancelOnRead = TRUE; cancelFlag = &state->agreementCancelled; oldStatus = statusAttempts;
+    begin = GetTickCount();
+    check(!home_agreement_admit_for(state, candidate, &owner)
+        && statusAttempts - oldStatus == 1 && !owner.version[0] && submits == 2
+        && GetTickCount() - begin < 500, "cancelled read never waits out the budget, retries or grants");
+    cancelFlag = NULL;
+    transientStatus = 0;
+    InterlockedExchange(&state->agreementCancelled, 0);
+    owned_agreement_cache_backoff(state, candidate, &owner);
     ha_free_record(state->agreementMemory);
     state->agreementMemory = NULL;
     free_home(state);

@@ -5,6 +5,8 @@
 #define HA_DOC_MAX (256 * 1024)
 #define HA_WIRE_LIMIT (2 * 1024 * 1024)
 #define HA_SMALL_LIMIT (16 * 1024)
+#define HA_RETRY_LIMIT 2
+#define HA_RETRY_DELAY_MS 150
 #define HA_FORMAT 0x43414731UL
 #define HA_READER L"CXPlusNativeAgreement"
 #define HA_ACCEPT 1721
@@ -33,6 +35,15 @@ typedef BOOL (WINAPI *HA_UNPROTECT)(DATA_BLOB *, LPWSTR *, DATA_BLOB *, PVOID,
 
 static BOOL ha_cancelled(HOME_STATE *home) {
     return InterlockedCompareExchange(&home->agreementCancelled, 0, 0) != 0;
+}
+/* Runs on the ordinary launch worker, not on the window/message thread. */
+static BOOL ha_retry_wait(HOME_STATE *home, DWORD attempt) {
+    DWORD start = GetTickCount(), delay = HA_RETRY_DELAY_MS << attempt, elapsed;
+    while (!ha_cancelled(home) && (elapsed = GetTickCount() - start) < delay) {
+        DWORD remaining = delay - elapsed;
+        Sleep(remaining < 25 ? remaining : 25);
+    }
+    return !ha_cancelled(home);
 }
 static void ha_free_record(HA_RECORD *record) {
     if (record) { SecureZeroMemory(record, sizeof(*record)); HeapFree(GetProcessHeap(), 0, record); }
@@ -145,6 +156,25 @@ static void ha_release(CX_ADAPTER_REPLY *r) {
     if (r->body) SecureZeroMemory(r->body, r->length);
     cx_adapter_reply_free(r);
 }
+/* Only an ordinary launch retries read-only requests. Authorization checks
+ * from a running browser keep their original single bounded request. */
+static BOOL ha_get(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *path,
+    const WCHAR *auth, const WCHAR *proof, DWORD limit, CX_ADAPTER_REPLY *reply) {
+    DWORD attempt;
+    BOOL received;
+    for (attempt = 0; ; ++attempt) {
+        if (home && ha_cancelled(home)) return FALSE;
+        received = CX_HOME_AGREEMENT_REQUEST(base, L"GET", path, auth, proof, NULL, limit, reply);
+        if (!budget || !*budget || attempt >= HA_RETRY_LIMIT
+            || !((!received && !reply->status) || reply->status == 500 || reply->status == 502
+                || reply->status == 503 || reply->status == 504)) return received;
+        /* Do not retry rejected credentials, a version conflict, 429 without
+         * Retry-After support, or a response that fails document validation. */
+        ha_release(reply);
+        if (!ha_retry_wait(home, attempt)) return FALSE;
+        --*budget;
+    }
+}
 static BOOL ha_enroll(const WCHAR *base, HA_RECORD *out) {
     CX_ADAPTER_REPLY r = {0}; JT t[32]; BOOL ok;
     ok = CX_HOME_AGREEMENT_REQUEST(base, L"POST", L"api/agreements/devices", NULL, NULL, NULL, HA_SMALL_LIMIT, &r)
@@ -153,10 +183,10 @@ static BOOL ha_enroll(const WCHAR *base, HA_RECORD *out) {
         && ha_copy_w(&r, t, "deviceCredential", out->proof, ARRAYSIZE(out->proof)) && ha_proof(out->proof);
     ha_release(&r); return ok;
 }
-static BOOL ha_status_subject(const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
+static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
     const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus) {
     CX_ADAPTER_REPLY reply = {0}; JT t[64]; WCHAR device[37]; BOOL ok;
-    ok = CX_HOME_AGREEMENT_REQUEST(base, L"GET", L"api/agreements/status", auth, proof, NULL, HA_SMALL_LIMIT, &reply)
+    ok = ha_get(home, budget, base, L"api/agreements/status", auth, proof, HA_SMALL_LIMIT, &reply)
         && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t))
         && ha_copy_w(&reply, t, "deviceId", device, ARRAYSIZE(device)) && !lstrcmpW(device, logicalDevice)
         && ha_copy_s(&reply, t, "version", out->version, ARRAYSIZE(out->version)) && ha_version(out->version)
@@ -165,20 +195,26 @@ static BOOL ha_status_subject(const WCHAR *base, const WCHAR *auth, const WCHAR 
     if (httpStatus) *httpStatus = reply.status;
     ha_release(&reply); return ok;
 }
-static BOOL ha_status(const WCHAR *base, const WCHAR *auth, const HA_RECORD *r, HA_STATUS *out, BOOL *unauthorized) {
+static BOOL ha_status_subject(const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
+    const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus) {
+    return ha_status_request(NULL, NULL, base, auth, proof, logicalDevice, out, httpStatus);
+}
+static BOOL ha_status(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
+    const HA_RECORD *r, HA_STATUS *out, BOOL *unauthorized) {
     DWORD status = 0;
-    BOOL ok = ha_status_subject(base, auth, r->proof, r->device, out, &status);
+    BOOL ok = ha_status_request(home, budget, base, auth, r->proof, r->device, out, &status);
     if (unauthorized) *unauthorized = status == 401;
     return ok;
 }
-static BOOL ha_current(const WCHAR *base, const WCHAR *auth, HA_RECORD *r, const HA_STATUS *status) {
+static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
+    HA_RECORD *r, const HA_STATUS *status) {
     CX_ADAPTER_REPLY reply = {0}; JT t[80]; WCHAR path[120]; char type[32], date[48], *summary;
     char version[49], hash[65], actual[65]; BOOL ok, pending;
     lstrcpyW(path, L"api/agreements/current?version=");
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, status->version, -1, path + lstrlenW(path), 50)) return FALSE;
     summary = (char *)HeapAlloc(GetProcessHeap(), 0, 8193);
     if (!summary) return FALSE;
-    ok = CX_HOME_AGREEMENT_REQUEST(base, L"GET", path, auth, r->proof, NULL, HA_WIRE_LIMIT, &reply)
+    ok = ha_get(home, budget, base, path, auth, r->proof, HA_WIRE_LIMIT, &reply)
         && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t))
         && ha_copy_s(&reply, t, "type", type, ARRAYSIZE(type)) && !lstrcmpA(type, "user_agreement")
         && ha_copy_s(&reply, t, "version", version, ARRAYSIZE(version)) && !lstrcmpA(version, status->version)
@@ -247,20 +283,45 @@ done:
     if (input.pbData) HeapFree(GetProcessHeap(), 0, input.pbData);
     return ok;
 }
-static BOOL ha_store(const WCHAR *path, const WCHAR *scope, HA_RECORD *r) {
+static DWORD ha_cache_replace_error(const WCHAR *path, DWORD failure) {
+    HANDLE probe;
+    if (failure != ERROR_ACCESS_DENIED) return failure;
+    /* Windows may report access denied if a reader did not share deletion.
+     * A non-mutating handle probe distinguishes that from an ACL failure. */
+    probe = CreateFileW(path, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (probe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION)
+        return ERROR_SHARING_VIOLATION;
+    if (probe != INVALID_HANDLE_VALUE) CloseHandle(probe);
+    return failure;
+}
+static BOOL ha_store(HOME_STATE *home, const WCHAR *path, const WCHAR *scope, HA_RECORD *r) {
     HMODULE crypt = LoadLibraryW(L"crypt32.dll"); HA_PROTECT protect;
     WCHAR temp[HA_PATH_CAP]; DATA_BLOB input = {sizeof(*r), (BYTE *)r}, cipher = {0}, entropy = {128, (BYTE *)scope};
-    HANDLE f; DWORD wrote; BOOL ok = FALSE;
+    HANDLE f; DWORD wrote, failure, attempt; BOOL ok = FALSE;
     if (!crypt) return FALSE;
     protect = (HA_PROTECT)GetProcAddress(crypt, "CryptProtectData");
     if (!protect || !protect(&input, NULL, &entropy, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &cipher)) goto done;
     lstrcpyW(temp, path); wsprintfW(temp + lstrlenW(temp), L".%08lx.%08lx.tmp", GetCurrentProcessId(), GetCurrentThreadId());
-    f = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f != INVALID_HANDLE_VALUE) {
-        ok = WriteFile(f, cipher.pbData, cipher.cbData, &wrote, NULL) && wrote == cipher.cbData && FlushFileBuffers(f);
-        CloseHandle(f);
-        ok = ok && MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-        if (!ok) DeleteFileW(temp);
+    for (attempt = 0; !ha_cancelled(home); ++attempt) {
+        f = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f == INVALID_HANDLE_VALUE) failure = GetLastError();
+        else {
+            if (!WriteFile(f, cipher.pbData, cipher.cbData, &wrote, NULL)) failure = GetLastError();
+            else if (wrote != cipher.cbData) failure = ERROR_WRITE_FAULT;
+            else if (!FlushFileBuffers(f)) failure = GetLastError();
+            else failure = ERROR_SUCCESS;
+            CloseHandle(f);
+            if (!failure && !ha_cancelled(home)) {
+                ok = MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                if (!ok) failure = ha_cache_replace_error(path, GetLastError());
+            }
+            if (ok) break;
+            /* Only clean up the temporary file created by this attempt. */
+            if (!DeleteFileW(temp)) break;
+        }
+        if ((failure != ERROR_SHARING_VIOLATION && failure != ERROR_LOCK_VIOLATION)
+            || attempt >= HA_RETRY_LIMIT || !ha_retry_wait(home, attempt)) break;
     }
 done:
     if (cipher.pbData) LocalFree(cipher.pbData);
@@ -376,13 +437,13 @@ typedef struct HA_WORK {
     char hash[65], token[65];
 } HA_WORK;
 static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, HA_NATIVE_OWNER *owner) {
-    HA_RECORD *r = NULL, *stage = NULL;
+    HA_RECORD *r = NULL, *stage = NULL, *current;
     HA_WORK *work = NULL;
     HA_STATUS status = {0};
     HANDLE guard = NULL;
     BOOL ok = FALSE, locked = FALSE, exists = FALSE, denied = FALSE, readyBody = FALSE;
     const WCHAR *error = L"无法在线核对当前用户协议，普通浏览器会话未启动。首次请联网获取当前协议并签署。";
-    DWORD i, length;
+    DWORD i, length, readRetries = 3;
     const CX_HOME_CONFIG *config = &home->pendingConfig;
     if (ha_cancelled(home)) goto done;
     work = (HA_WORK *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*work));
@@ -424,33 +485,37 @@ static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, H
     if (ha_cancelled(home)) goto done;
     if (!exists && !ha_enroll(work->base, r)) goto done;
     if (ha_cancelled(home)) goto done;
-    if (!ha_status(work->base, work->auth, r, &status, &denied)) {
+    if (!ha_status(home, &readRetries, work->base, work->auth, r, &status, &denied)) {
         if (denied && exists && !ha_cancelled(home) && CX_HOME_AGREEMENT_READER(home, L"当前账号无法证明已有协议主体",
             L"可能已切换账号或凭据已失效。重新登记仅创建独立的协议主体，不代表已经同意；原有账号的记录不会作为当前账号的凭据。",
             FALSE, TRUE)) {
             SecureZeroMemory(r, sizeof(*r));
-            if (ha_cancelled(home) || !ha_enroll(work->base, r) || ha_cancelled(home) || !ha_status(work->base, work->auth, r, &status, NULL)) goto done;
+            if (ha_cancelled(home) || !ha_enroll(work->base, r) || ha_cancelled(home)
+                || !ha_status(home, &readRetries, work->base, work->auth, r, &status, NULL)) goto done;
         } else goto done;
     }
     if (ha_cancelled(home)) goto done;
+    current = r;
     if (!ha_same(&status, r) || !ha_cached_body(r)) {
         /* A published version is immutable; neither altered bytes nor a partial fetch replace the cache. */
         if (!lstrcmpA(status.version, r->version) && lstrcmpA(status.hash, r->hash)) goto done;
         CopyMemory(stage, r, sizeof(*stage));
-        if (!ha_current(work->base, work->auth, stage, &status)) goto done;
-        CopyMemory(r, stage, sizeof(*r));
+        if (!ha_current(home, &readRetries, work->base, work->auth, stage, &status)) goto done;
+        current = stage;
     }
-    readyBody = TRUE;
-    r->format = HA_FORMAT; lstrcpyA(r->tokenHash, work->token);
+    if (ha_cancelled(home)) goto done;
+    current->format = HA_FORMAT; lstrcpyA(current->tokenHash, work->token);
     if (!home->options->noDiskWrite) {
-        if (!ha_store(work->account, work->scope, r) || !ha_store(work->anchor, work->scope, r)) {
+        if (!ha_store(home, work->account, work->scope, current) || !ha_store(home, work->anchor, work->scope, current)) {
             error = L"未能原子保存已校验的宿主协议缓存，普通浏览器会话未启动。"; goto done;
         }
     } else {
         if (!home->agreementMemory) home->agreementMemory = (HA_RECORD *)HeapAlloc(GetProcessHeap(), 0, sizeof(*r));
         if (!home->agreementMemory) goto done;
-        CopyMemory(home->agreementMemory, r, sizeof(*r)); lstrcpyW(home->agreementMemoryScope, work->scope);
+        CopyMemory(home->agreementMemory, current, sizeof(*r)); lstrcpyW(home->agreementMemoryScope, work->scope);
     }
+    if (current != r) CopyMemory(r, current, sizeof(*r));
+    readyBody = TRUE;
     if (status.pending) {
         WCHAR banner[CX_HOME_ADAPTER_URL_CAP + 100];
         lstrcpyW(banner, L"请阅读当前用户协议 · 版本 ");
@@ -462,11 +527,11 @@ static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, H
             readyBody = FALSE;
             goto done;
         }
-        if (ha_cancelled(home) || !ha_status(work->base, work->auth, r, &status, NULL) || !ha_same(&status, r)) goto done;
+        if (ha_cancelled(home) || !ha_status(home, &readRetries, work->base, work->auth, r, &status, NULL) || !ha_same(&status, r)) goto done;
         if (status.pending && !ha_submit(work->base, work->auth, r)) goto done;
     }
     /* Fresh proof immediately before admitting a browser; a receipt or cache alone is insufficient. */
-    ok = !ha_cancelled(home) && ha_status(work->base, work->auth, r, &status, NULL)
+    ok = !ha_cancelled(home) && ha_status(home, &readRetries, work->base, work->auth, r, &status, NULL)
         && ha_same(&status, r) && !status.pending && !ha_cancelled(home);
 done:
     if (ok && owner) {
