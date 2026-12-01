@@ -241,7 +241,7 @@ func TestHostedD04Provider(t *testing.T) {
 	server := &http.Server{Handler: p, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 12 * time.Second, WriteTimeout: 12 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 	end := make(chan error, 1)
 	go func() {
-		end <- server.Serve(tls.NewListener(raw, &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}))
+		end <- server.Serve(tls.NewListener(raw, &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12, SessionTicketsDisabled: true}))
 	}()
 	defer server.Close()
 	if err := os.WriteFile(d04Runtime+"/ready", []byte("ready\n"), 0600); err != nil {

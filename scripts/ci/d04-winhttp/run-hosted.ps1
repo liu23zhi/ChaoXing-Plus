@@ -8,9 +8,17 @@ param([Parameter(Mandatory)][string]$Rootfs)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or !$env:RUNNER_TEMP -or !$env:GITHUB_WORKSPACE) {
-    throw 'D04 requires a disposable GitHub-hosted Windows job.'
+    $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:ImageOS -cnotmatch '^win25(?:-[a-z0-9]+)?$' -or
+    $env:GITHUB_RUN_ID -notmatch '^[0-9]+$' -or !$env:RUNNER_TEMP -or !$env:GITHUB_WORKSPACE) {
+    throw 'D04 requires a disposable GitHub-hosted Windows 2025 job.'
 }
+$vm = Get-CimInstance -ClassName Win32_ComputerSystem
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (!$vm.HypervisorPresent -or $vm.Model -cne 'Virtual Machine' -or
+    !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'D04 requires an already elevated disposable Windows VM; do not request elevation.'
+}
+Write-Host 'D04_JOBLOCAL_GUARD=github_hosted_win25_virtual_admin'
 
 $temp = (Get-Item -LiteralPath $env:RUNNER_TEMP).FullName.TrimEnd('\')
 $workspace = (Get-Item -LiteralPath $env:GITHUB_WORKSPACE).FullName.TrimEnd('\')
@@ -69,7 +77,7 @@ for ($d = Get-Item -LiteralPath $guestParent; $null -ne $d; $d = $d.Parent) {
     if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a redirected WSL1 install directory.' }
 }
 $publicCert = Join-Path $dir 'job-ca.cer'
-$caPath = $null
+$caPath = $userCaPath = $null
 $trustAttempted = $false
 $importAttempted = $false
 $server = $null
@@ -180,39 +188,22 @@ function New-JobCertificates {
     }
 }
 
-# Win32 CryptUIWizImport(CRYPTUI_WIZ_NO_UI): request no UI and fail closed if protected
-# root policy denies it. Run in a bounded child, with only our DER cert and expected digest.
-# Never approve OS prompts, change policy, or install in machine trust.
-$importPublicCa = {
-    $ErrorActionPreference = 'Stop'
-    $ca = [Security.Cryptography.X509Certificates.X509Certificate2]::new([IO.File]::ReadAllBytes($args[0]))
-    $root = [Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
-    try {
-        if ($ca.HasPrivateKey -or $args[1] -cnotmatch '^[0-9A-F]{64}$' -or $ca.GetCertHashString('SHA256') -cne $args[1]) { exit 13 }
-        Add-Type -Namespace D04 -Name Import -MemberDefinition @'
-[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
-public struct Source {
-    public uint Size, Choice;
-    public System.IntPtr Context;
-    public uint Flags;
-    public string Password;
-}
-[System.Runtime.InteropServices.DllImport("cryptui.dll", ExactSpelling=true, SetLastError=true)]
-public static extern bool CryptUIWizImport(uint flags, System.IntPtr parent, System.IntPtr title, ref Source source, System.IntPtr store);
-'@
-        $root.Open([Security.Cryptography.X509Certificates.OpenFlags]::OpenExistingOnly -bor
-            [Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-        $src = [D04.Import+Source]::new()
-        $src.Size = [Runtime.InteropServices.Marshal]::SizeOf($src)
-        $src.Choice = 2 # CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_CONTEXT
-        $src.Context = $ca.Handle
-        $src.Password = ''
-        # NO_UI | NO_CHANGE_DEST_STORE | ALLOW_CERT; explicit current-user root handle.
-        if (![D04.Import]::CryptUIWizImport(0x30001, 0, 0, [ref]$src, $root.StoreHandle)) {
-            $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            if ($code -eq 0) { exit 1 }; exit $code
-        }
-    } finally { $root.Dispose(); $ca.Dispose() }
+# Both noninteractive CurrentUser import routes time out on this runner image.
+# The already guarded disposable VM may temporarily trust only this job's
+# freshly generated public CA through supported certutil machine-store actions.
+function Remove-ExactJobCa([hashtable]$Identity) {
+    if (Test-Path -LiteralPath $caPath) {
+        $installed = Get-Item -LiteralPath $caPath
+        try {
+            if ($installed.GetCertHashString('SHA256') -cne $Identity.Sha256) {
+                throw 'Refusing to remove a nonmatching root certificate.'
+            }
+        } finally { $installed.Dispose() }
+        Invoke-Step 'remove exact disposable job machine CA' $certutil @('-f','-delstore','Root',$Identity.Thumb) 30
+    }
+    if ((Test-Path -LiteralPath $caPath) -or (Test-Path -LiteralPath $userCaPath)) {
+        throw 'Job CA still present after exact cleanup.'
+    }
 }
 
 # Unregister can complete before WSL1 finishes deleting rootfs. Attempt ONLY an
@@ -251,8 +242,18 @@ try {
     $stage = 'generate job TLS identity'
     $identity = New-JobCertificates
     $thumb = $identity.Thumb
-    $caPath = "Cert:\CurrentUser\Root\$thumb"
-    if (Test-Path -LiteralPath $caPath) { throw 'Job CA already trusted before control.' }
+    $caPath = "Cert:\LocalMachine\Root\$thumb"
+    $userCaPath = "Cert:\CurrentUser\Root\$thumb"
+    if ($thumb -cnotmatch '^[0-9A-F]{40}$' -or $identity.Sha256 -cnotmatch '^[0-9A-F]{64}$' -or
+        (Test-Path -LiteralPath $caPath) -or (Test-Path -LiteralPath $userCaPath)) {
+        throw 'Job CA already trusted before control.'
+    }
+    $public = [X509Certificate2]::new([IO.File]::ReadAllBytes($publicCert))
+    try {
+        if ($public.HasPrivateKey -or $public.Thumbprint -cne $thumb -or
+            $public.GetCertHashString('SHA256') -cne $identity.Sha256) { throw 'Unexpected job public CA digest.' }
+    } finally { $public.Dispose() }
+    Write-Host 'D04_JOBLOCAL_PRECHECK=exact_root_absent_in_both_stores'
     $stage = 'start Linux provider and wait for readiness'
     $server = Start-Step $wsl ($linux + @('/d04/linux-entry.sh'))
     $ready = Start-Step $wsl ($linux + @('/bin/sh','-ec','until test -f /d04/runtime/ready; do sleep 1; done'))
@@ -274,14 +275,22 @@ try {
     Invoke-Step 'untrusted WinHTTP negative control' $client @('--expect-untrusted') 45
     Write-Host 'D04: WinHTTP rejected untrusted loopback TLS before trust.'
     $trustAttempted = $true
-    Write-Host 'D04_STAGE=current_user_root_import begin'
-    Invoke-Step 'trust public CA for current test user' (Join-Path $PSHOME 'pwsh.exe') @(
-        '-NoProfile','-NonInteractive','-CommandWithArgs',$importPublicCa.ToString(),$publicCert,$identity.Sha256) 30
-    if (!(Test-Path -LiteralPath $caPath)) { Stop-Step 'verify current-user trust' 'CA thumbprint missing' }
-    Write-Host 'D04_STAGE=current_user_root_import verified'
+    Write-Host 'D04_STAGE=job_local_root_import begin'
+    Invoke-Step 'trust exact synthetic CA in disposable job machine store' $certutil @('-f','-addstore','Root',$publicCert) 30
+    $installed = Get-Item -LiteralPath $caPath
+    try {
+        if ($installed.GetCertHashString('SHA256') -cne $identity.Sha256) {
+            Stop-Step 'verify disposable job machine trust' 'CA digest mismatched'
+        }
+    } finally { $installed.Dispose() }
+    Write-Host 'D04_STAGE=job_local_root_import verified'
     Write-Host 'D04_STAGE=trusted_native_probe begin'
     Invoke-Step 'trusted native WinHTTP and provider path' $client @('--probe',$dataDir) 120
     Write-Host 'D04_STAGE=trusted_native_probe passed'
+    Remove-ExactJobCa $identity
+    Write-Host 'D04_JOBLOCAL_CLEANUP=exact_synthetic_ca_absent_in_both_stores'
+    Invoke-Step 'post-removal untrusted WinHTTP negative control' $client @('--expect-untrusted') 45
+    Write-Host 'D04: fresh WinHTTP rejected the same TLS leaf again after exact root removal.'
     Invoke-Guest 'finish provider assertions' @('/usr/bin/touch','/d04/runtime/done') 15
     $stage = 'provider and Linux DB final assertions'
     $providerOutput = Wait-Step $server 'provider and Linux DB final assertions' 60
@@ -304,12 +313,8 @@ try {
 } finally {
     # Every cleanup is independent; failure to remove or verify job state fails this job.
     if ($trustAttempted) {
-        try {
-            if (Test-Path -LiteralPath $caPath) {
-                Invoke-Step 'remove current-user job CA' $certutil @('-f','-user','-delstore','Root',$thumb) 30
-            }
-            if (Test-Path -LiteralPath $caPath) { throw 'Job CA still present after cleanup.' }
-        } catch { $cleanErrors.Add($_.Exception.Message) }
+        try { Remove-ExactJobCa $identity }
+        catch { $cleanErrors.Add($_.Exception.Message) }
     }
     if ($importAttempted) {
         try {
@@ -349,4 +354,4 @@ try {
 }
 if ($primary) { throw "D04 primary failure: $primary" }
 if ($cleanErrors.Count) { throw 'D04 cleanup failed; see the separate cleanup result.' }
-Write-Host 'D04: current-user trust, private distro and clean-room profile removed.'
+Write-Host 'D04: exact job-local CA, private distro and clean-room profile removed.'
