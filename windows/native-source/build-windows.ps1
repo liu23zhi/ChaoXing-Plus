@@ -22,6 +22,8 @@ $root = Split-Path (Split-Path $scriptRoot -Parent) -Parent
 # executables, release contains the two distributable native variants. -OutputDirectory overrides it.
 # Native release packaging adds runtime files and checksums, never docs or ZIP.
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path (Split-Path $scriptRoot -Parent) 'native-build' }
+# Resolve against PowerShell's caller location before passing paths to .NET and native tools.
+$OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $compiler = Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x86\cl.exe' -File |
     Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $compiler) { throw 'MSVC x86 compiler is required.' }

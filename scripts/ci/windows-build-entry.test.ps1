@@ -68,6 +68,12 @@ try {
         $failures += "pause: $_"
     }
 
+    try {
+        & (Join-Path $PSScriptRoot 'windows-native-d04-output-path.test.ps1')
+    } catch {
+        $failures += "relative D04 pin: $_"
+    }
+
     $env:GITHUB_WORKSPACE = $fake
     $env:RUNNER_TEMP = $runs
     $env:GITHUB_STEP_SUMMARY = $null
