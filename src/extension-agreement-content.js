@@ -34,9 +34,9 @@
     if (configKeys.some(key => key in changes)) {
       refreshSerial++;
       render(null);
-      // The first late business ID can keep exactly the same signed view. Chrome does not
-      // notify for an equal value, so request the authoritative response after clearing.
-      if (DEVICE in changes) void refresh();
+      // A saved source or late business ID may leave the worker's view unchanged.
+      // Chrome emits no storage event for equal values; fetch the authoritative view.
+      void refresh();
     } else if (changes[VIEW]) {
       refreshSerial++;
       render(changes[VIEW].newValue);

@@ -24,7 +24,7 @@ typedef struct HA_RECORD {
     WCHAR body[HA_DOC_MAX + 1];
 } HA_RECORD;
 typedef struct HA_STATUS {
-    char version[49], hash[65];
+    char version[49], hash[65], epoch[17]; /* empty only for a legacy read */
     BOOL pending;
 } HA_STATUS;
 
@@ -149,6 +149,33 @@ static BOOL ha_bool(const CX_ADAPTER_REPLY *r, const JT *t, const char *name, BO
     if (jeq(r->body, t, i, "false")) { *out = FALSE; return TRUE; }
     return FALSE;
 }
+/* Stay in the shared browser/host exactly representable integer range,
+ * without CRT-dependent arithmetic on this x86 launcher. */
+static BOOL ha_valid_epoch(const char *value) {
+    int i, n = lstrlenA(value);
+    if (n < 1 || n > 16 || (n > 1 && value[0] == '0')) return FALSE;
+    for (i = 0; i < n; ++i) if (value[i] < '0' || value[i] > '9') return FALSE;
+    return n < 16 || lstrcmpA(value, "9007199254740991") <= 0;
+}
+static BOOL ha_epoch(const CX_ADAPTER_REPLY *r, const JT *t, char out[17]) {
+    int i = ha_field(r->body, t, "epoch"), n;
+    if (i < 0 || t[i].type != 'p' || (n = t[i].end - t[i].start) < 1 || n > 16) return FALSE;
+    CopyMemory(out, r->body + t[i].start, n);
+    out[n] = 0;
+    return ha_valid_epoch(out);
+}
+static BOOL ha_next_epoch(const char *value, char out[17]) {
+    int i, n;
+    if (!ha_valid_epoch(value)) return FALSE;
+    lstrcpyA(out, value); n = lstrlenA(out);
+    for (i = n - 1; i >= 0 && out[i] == '9'; --i) out[i] = '0';
+    if (i >= 0) ++out[i];
+    else {
+        if (n == 16) return FALSE;
+        out[0] = '1'; out[n] = '0'; out[n + 1] = 0;
+    }
+    return ha_valid_epoch(out);
+}
 static BOOL ha_object(const CX_ADAPTER_REPLY *r, JT *t, int cap) {
     return r->body && jparse(r->body, (int)r->length, t, cap) > 0 && t[0].type == '{';
 }
@@ -185,13 +212,26 @@ static BOOL ha_enroll(const WCHAR *base, HA_RECORD *out) {
 }
 static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
     const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus) {
-    CX_ADAPTER_REPLY reply = {0}; JT t[64]; WCHAR device[37]; BOOL ok;
-    ok = ha_get(home, budget, base, L"api/agreements/status", auth, proof, HA_SMALL_LIMIT, &reply)
-        && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t))
+    CX_ADAPTER_REPLY reply = {0}; JT t[64]; WCHAR device[37]; HA_STATUS status = {0};
+    BOOL ok, accepted, legacy = FALSE;
+    ok = ha_get(home, budget, base, L"api/agreements/decisions", auth, proof, HA_SMALL_LIMIT, &reply);
+    if (ok && reply.status == 404) {
+        /* Older servers may still prove existing acceptance. Never fall back
+         * from an invalid response or from any write, nor sign on legacy. */
+        ha_release(&reply);
+        legacy = TRUE;
+        ok = ha_get(home, budget, base, L"api/agreements/status", auth, proof, HA_SMALL_LIMIT, &reply);
+    }
+    ok = ok && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t))
         && ha_copy_w(&reply, t, "deviceId", device, ARRAYSIZE(device)) && !lstrcmpW(device, logicalDevice)
-        && ha_copy_s(&reply, t, "version", out->version, ARRAYSIZE(out->version)) && ha_version(out->version)
-        && ha_copy_s(&reply, t, "content_hash", out->hash, ARRAYSIZE(out->hash)) && ha_digest(out->hash)
-        && ha_bool(&reply, t, "needsAcceptance", &out->pending);
+        && ha_copy_s(&reply, t, "version", status.version, ARRAYSIZE(status.version)) && ha_version(status.version)
+        && ha_copy_s(&reply, t, "content_hash", status.hash, ARRAYSIZE(status.hash)) && ha_digest(status.hash);
+    if (ok && legacy) ok = t[0].count == 8 && ha_bool(&reply, t, "needsAcceptance", &status.pending);
+    else if (ok) {
+        ok = t[0].count == 10 && ha_epoch(&reply, t, status.epoch) && ha_bool(&reply, t, "accepted", &accepted);
+        if (ok) status.pending = !accepted;
+    }
+    if (ok) CopyMemory(out, &status, sizeof(status));
     if (httpStatus) *httpStatus = reply.status;
     ha_release(&reply); return ok;
 }
@@ -227,16 +267,26 @@ static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const
     if (ok) { lstrcpyA(r->version, version); lstrcpyA(r->hash, hash); ok = ha_cached_body(r); }
     ha_release(&reply); HeapFree(GetProcessHeap(), 0, summary); return ok;
 }
-static BOOL ha_submit(const WCHAR *base, const WCHAR *auth, const HA_RECORD *r) {
-    CX_ADAPTER_REPLY reply = {0}; JT t[64]; char payload[72], version[49], date[48]; WCHAR device[37];
-    BOOL ok, accepted;
-    lstrcpyA(payload, "{\"version\":\""); lstrcatA(payload, r->version); lstrcatA(payload, "\"}");
-    ok = CX_HOME_AGREEMENT_REQUEST(base, L"POST", L"api/agreements/consents", auth, r->proof, payload, HA_SMALL_LIMIT, &reply)
-        && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t))
-        && ha_bool(&reply, t, "accepted", &accepted) && accepted
-        && ha_copy_s(&reply, t, "version", version, ARRAYSIZE(version)) && !lstrcmpA(version, r->version)
-        && ha_copy_s(&reply, t, "acceptedAt", date, ARRAYSIZE(date)) && ha_date(date)
-        && ha_copy_w(&reply, t, "deviceId", device, ARRAYSIZE(device)) && !lstrcmpW(device, r->device);
+static BOOL ha_submit_decision(const WCHAR *base, const WCHAR *auth, const WCHAR *proof, const WCHAR *logicalDevice,
+    const HA_STATUS *seen, BOOL wantAccepted, char next[17]) {
+    CX_ADAPTER_REPLY reply = {0}; JT t[80]; BOOL ok, accepted;
+    char payload[240], requestId[37], echoed[37], epoch[17], version[49], hash[65], date[48];
+    WCHAR id[37], requestWide[37];
+    if (!ha_version(seen->version) || !ha_digest(seen->hash) || !ha_next_epoch(seen->epoch, next)
+        || !cx_device_instance_new(requestWide, ARRAYSIZE(requestWide)) || !ha_device(requestWide)
+        || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, requestWide, -1, requestId, ARRAYSIZE(requestId), NULL, NULL)) return FALSE;
+    wsprintfA(payload, "{\"version\":\"%s\",\"content_hash\":\"%s\",\"epoch\":%s,"
+        "\"request_id\":\"%s\",\"action\":\"%s\"}",
+        seen->version, seen->hash, seen->epoch, requestId, wantAccepted ? "accept" : "withdraw");
+    ok = CX_HOME_AGREEMENT_REQUEST(base, L"POST", L"api/agreements/decisions", auth, proof, payload, HA_SMALL_LIMIT, &reply)
+        && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t)) && t[0].count == 14
+        && ha_bool(&reply, t, "accepted", &accepted) && accepted == wantAccepted
+        && ha_copy_s(&reply, t, "version", version, ARRAYSIZE(version)) && !lstrcmpA(version, seen->version)
+        && ha_copy_s(&reply, t, "content_hash", hash, ARRAYSIZE(hash)) && !lstrcmpA(hash, seen->hash)
+        && ha_copy_s(&reply, t, "request_id", echoed, ARRAYSIZE(echoed)) && !lstrcmpA(echoed, requestId)
+        && ha_epoch(&reply, t, epoch) && !lstrcmpA(epoch, next)
+        && ha_copy_s(&reply, t, "decidedAt", date, ARRAYSIZE(date)) && ha_date(date)
+        && ha_copy_w(&reply, t, "deviceId", id, ARRAYSIZE(id)) && !lstrcmpW(id, logicalDevice);
     ha_release(&reply); return ok;
 }
 
@@ -331,7 +381,7 @@ done:
 typedef struct HA_READER_STATE {
     HOME_STATE *home;
     HWND edit, accept, label;
-    BOOL consent, rebind, bottom, confirmed;
+    BOOL consent, rebind, withdraw, bottom, confirmed;
     DWORD reached;
 } HA_READER_STATE;
 static void ha_reader_tick(HWND hwnd, HA_READER_STATE *r) {
@@ -362,14 +412,14 @@ static LRESULT CALLBACK ha_reader_proc(HWND hwnd, UINT message, WPARAM wParam, L
     if (message == WM_COMMAND && LOWORD(wParam) == HA_ACCEPT && HIWORD(wParam) == BN_CLICKED
         && lParam && (HWND)lParam == r->accept) {
         ha_reader_tick(hwnd, r);
-        if (!ha_cancelled(r->home) && (r->rebind || (r->consent && r->bottom && GetTickCount() - r->reached >= 5000))) {
+        if (!ha_cancelled(r->home) && (r->rebind || r->withdraw || (r->consent && r->bottom && GetTickCount() - r->reached >= 5000))) {
             r->confirmed = TRUE; DestroyWindow(hwnd);
         }
         return 0;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
-static BOOL ha_reader(HOME_STATE *home, const WCHAR *banner, const WCHAR *body, BOOL consent, BOOL rebind) {
+static BOOL ha_reader_show(HOME_STATE *home, const WCHAR *banner, const WCHAR *body, BOOL consent, BOOL rebind, BOOL withdraw) {
     WNDCLASSW klass = {0}; HA_READER_STATE r = {0}; HWND hwnd, cancel; MSG msg;
     WCHAR *display; DWORD n, i, at = 0;
     if (ha_cancelled(home)) return FALSE;
@@ -385,7 +435,7 @@ static BOOL ha_reader(HOME_STATE *home, const WCHAR *banner, const WCHAR *body, 
         display[at++] = body[i];
     }
     display[at] = 0;
-    r.home = home; r.consent = consent; r.rebind = rebind;
+    r.home = home; r.consent = consent; r.rebind = rebind; r.withdraw = withdraw;
     hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, HA_READER, L"原生浏览器 · 用户协议",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
         MulDiv(740, home_dpi, 96), MulDiv(535, home_dpi, 96), NULL, NULL, home_instance, &r);
@@ -405,9 +455,10 @@ static BOOL ha_reader(HOME_STATE *home, const WCHAR *banner, const WCHAR *body, 
     r.label = home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 14, 425, 420, 48, hwnd, 0);
     cancel = home_control(0, L"BUTTON", consent ? L"拒绝 / 关闭" : L"关闭", WS_CHILD | WS_VISIBLE | WS_TABSTOP
         | BS_DEFPUSHBUTTON, 470, 439, 106, 30, hwnd, HA_CANCEL);
-    if (consent || rebind) r.accept = home_control(0, L"BUTTON", rebind ? L"重新登记" : L"同意并继续",
+    if (consent || rebind || withdraw) r.accept = home_control(0, L"BUTTON",
+        withdraw ? L"撤回同意" : rebind ? L"重新登记" : L"同意并继续",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (consent ? WS_DISABLED : 0), 586, 439, 118, 30, hwnd, HA_ACCEPT);
-    if (!r.edit || !r.label || !cancel || ((consent || rebind) && !r.accept) || !SetTimer(hwnd, 1, 100, NULL)) {
+    if (!r.edit || !r.label || !cancel || ((consent || rebind || withdraw) && !r.accept) || !SetTimer(hwnd, 1, 100, NULL)) {
         DestroyWindow(hwnd); return FALSE;
     }
     ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); SetFocus(cancel);
@@ -425,6 +476,21 @@ static BOOL ha_reader(HOME_STATE *home, const WCHAR *banner, const WCHAR *body, 
     if (IsWindow(hwnd)) DestroyWindow(hwnd);
     return r.confirmed && !ha_cancelled(home);
 }
+static BOOL ha_reader(HOME_STATE *home, const WCHAR *banner, const WCHAR *body, BOOL consent, BOOL rebind) {
+    return ha_reader_show(home, banner, body, consent, rebind, FALSE);
+}
+#ifndef CX_HOME_AGREEMENT_WITHDRAW_CONFIRM
+static BOOL ha_withdraw_confirm(HOME_STATE *home) {
+    WCHAR banner[128];
+    lstrcpyW(banner, L"撤回本机对当前用户协议的同意 · 版本 ");
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, home->admittedOwner.version,
+        -1, banner + lstrlenW(banner), 49)) return FALSE;
+    return ha_reader_show(home, banner,
+        L"此操作只针对当前账号与本机已确认的协议主体。撤回后停止本机新的受保护操作和诊断回传，不会删除已有日志。以后可以重新阅读并明确同意。",
+        FALSE, FALSE, TRUE);
+}
+#define CX_HOME_AGREEMENT_WITHDRAW_CONFIRM ha_withdraw_confirm
+#endif
 #ifndef CX_HOME_AGREEMENT_READER
 #define CX_HOME_AGREEMENT_READER ha_reader
 #endif
@@ -439,7 +505,8 @@ typedef struct HA_WORK {
 static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, HA_NATIVE_OWNER *owner) {
     HA_RECORD *r = NULL, *stage = NULL, *current;
     HA_WORK *work = NULL;
-    HA_STATUS status = {0};
+    HA_STATUS status = {0}, observed;
+    char expectedEpoch[17];
     HANDLE guard = NULL;
     BOOL ok = FALSE, locked = FALSE, exists = FALSE, denied = FALSE, readyBody = FALSE;
     const WCHAR *error = L"无法在线核对当前用户协议，普通浏览器会话未启动。首次请联网获取当前协议并签署。";
@@ -516,8 +583,18 @@ static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, H
     }
     if (current != r) CopyMemory(r, current, sizeof(*r));
     readyBody = TRUE;
+    lstrcpyA(expectedEpoch, status.epoch);
+    if (!status.pending && home_agreement_withdrawal_held(home)) {
+        error = L"本机已停止授权，但尚未确认服务端撤回。请在 Windows 宿主确认撤回后重试。";
+        goto done;
+    }
     if (status.pending) {
         WCHAR banner[CX_HOME_ADAPTER_URL_CAP + 100];
+        if (!status.epoch[0]) {
+            error = L"当前服务端尚不支持安全确认协议；请先更新服务端。";
+            goto done;
+        }
+        CopyMemory(&observed, &status, sizeof(observed));
         lstrcpyW(banner, L"请阅读当前用户协议 · 版本 ");
         MultiByteToWideChar(CP_UTF8, 0, r->version, -1, banner + lstrlenW(banner), 49);
         home_append(banner, ARRAYSIZE(banner), L"\r\n来源：");
@@ -527,12 +604,14 @@ static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, H
             readyBody = FALSE;
             goto done;
         }
-        if (ha_cancelled(home) || !ha_status(home, &readRetries, work->base, work->auth, r, &status, NULL) || !ha_same(&status, r)) goto done;
-        if (status.pending && !ha_submit(work->base, work->auth, r)) goto done;
+        if (ha_cancelled(home) || !ha_status(home, &readRetries, work->base, work->auth, r, &status, NULL)
+            || !ha_same(&status, r) || lstrcmpA(status.epoch, observed.epoch)) goto done;
+        if (status.pending && !ha_submit_decision(work->base, work->auth, r->proof, r->device, &observed, TRUE, expectedEpoch)) goto done;
     }
     /* Fresh proof immediately before admitting a browser; a receipt or cache alone is insufficient. */
     ok = !ha_cancelled(home) && ha_status(home, &readRetries, work->base, work->auth, r, &status, NULL)
-        && ha_same(&status, r) && !status.pending && !ha_cancelled(home);
+        && ha_same(&status, r) && !lstrcmpA(status.epoch, expectedEpoch) && !status.pending && !ha_cancelled(home);
+    if (ok) InterlockedExchange(&home->agreementWithdrawalHold, 0);
 done:
     if (ok && owner) {
         home_copy(owner->base, ARRAYSIZE(owner->base), work->base);
@@ -540,7 +619,7 @@ done:
         home_copy(owner->device, ARRAYSIZE(owner->device), candidate);
         home_copy(owner->logicalDevice, ARRAYSIZE(owner->logicalDevice), r->device);
         home_copy(owner->proof, ARRAYSIZE(owner->proof), r->proof);
-        lstrcpyA(owner->version, r->version); lstrcpyA(owner->hash, r->hash);
+        lstrcpyA(owner->version, r->version); lstrcpyA(owner->hash, r->hash); lstrcpyA(owner->epoch, status.epoch);
     }
     if (locked) ReleaseMutex(guard);
     if (guard) CloseHandle(guard);

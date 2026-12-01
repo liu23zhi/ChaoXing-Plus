@@ -260,3 +260,50 @@ test('an unknown policy or a network failure cannot admit events, but preserves 
   assert.equal((await d.wake()).state, 'received');
   assert.deepEqual(e.packets().flatMap(packet => packet.entries.map(x => x.event)), ['sync.success']);
 });
+
+test('explicit withdrawal purges queued diagnostics even with unavailable policy then rapid renewed consent', async () => {
+  const mod = await get(), e = environment(mod), session = memory(), d = e.start(session);
+  e.setPolicy(true);
+  await d.record('sync.failed');
+  const fw = 'agreement.diagnostics-withdrawal-fence.v1';
+  const [old] = (await e.store.get(mod.OUTBOX_KEY))[mod.OUTBOX_KEY].streams;
+  e.setPolicyResponse(() => { throw new Error('owned connection broken'); });
+  assert.equal((await d.wake()).state,'unavailable');
+  assert.ok((await e.store.get(mod.OUTBOX_KEY))[mod.OUTBOX_KEY], 'transient failure alone retains the pending entry');
+  const nonce = '7075530c-7398-40eb-b5b1-9f1ce331f762';
+  await e.store.set({[fw]:nonce}); d.changed({[fw]:{newValue:nonce}},'local');
+  await d.wake();
+  assert.equal((await e.store.get(mod.OUTBOX_KEY))[mod.OUTBOX_KEY],undefined,'withdrawal purges without waiting for policy transport');
+  e.setPolicyResponse(() => ({status:200,body:{transport:'receipt-v1',enabled:true}}));
+  await d.wake();
+  assert.equal(e.packets().length,0,'rapid renewed consent cannot replay purged events');
+  await d.record('extension.ready');
+  await d.wake();
+  assert.deepEqual(e.packets()[0].entries.map(x=>x.event),['extension.ready']);
+  assert.notEqual(e.packets()[0].launch_id,old.snapshot.scope.launch_id);
+  assert.ok(!JSON.stringify(e.packets()).includes(nonce),'fence must remain entirely private');
+});
+
+test('withdrawal fence changes only local binding and invalidates old transport before any storage event is handled', async () => {
+  const {createAgreementController,digest} = await import('../src/extension-agreement-core.js');
+  const base = 'https://127.0.0.1:12345', key = 'owned-fence-key', device = 'owned-browser-installation';
+  const [scope,keyHash] = await Promise.all([digest(JSON.stringify([base,device])), digest(key)]);
+  const proofField = 'agreement.device.' + scope, bound = 'agreement.key-base.' + keyHash;
+  const secret = 'agd_' + 'f'.repeat(43), deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
+  const storage = memory({'common.settings.tiku-adapter.baseurl':base,'common.settings.tiku-adapter.key':key,
+    'common.settings.device-id':device,[proofField]:{deviceId,deviceCredential:secret},[bound]:base,
+    'agreement.approved-provider.v1':{base,rawBase:base,key}});
+  const hits = [];
+  const core = createAgreementController({read:storage.get,write:storage.set,remove:storage.remove,defaultBase:base,
+    request:async (url,options)=>{hits.push({url,options});return Response.json({enabled:true,transport:'receipt-v1'});}});
+  const before = await core.diagnosticAuthority();
+  const nonce = '4075530c-7398-40eb-b5b1-9f1ce331f762';
+  await storage.set({'agreement.diagnostics-withdrawal-fence.v1':nonce});
+  assert.deepEqual(await before.send(null,new AbortController().signal),{status:403});
+  assert.equal(hits.length,0,'old transport ended before network dispatch');
+  const after = await core.diagnosticAuthority();
+  assert.notEqual(after.binding,before.binding);
+  assert.deepEqual(Object.keys(after).sort(),['binding','deviceId','send']);
+  assert.equal((await after.send(null,new AbortController().signal)).status,200);
+  assert.ok(!JSON.stringify(hits).includes(nonce),'private nonce does not widen HTTP shape');
+});

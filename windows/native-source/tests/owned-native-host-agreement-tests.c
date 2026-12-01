@@ -6,19 +6,23 @@ struct HOME_STATE;
 static BOOL fixture_agreement_request(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *,
     const WCHAR *, const char *, DWORD, CX_ADAPTER_REPLY *);
 static BOOL fixture_agreement_reader(struct HOME_STATE *, const WCHAR *, const WCHAR *, BOOL, BOOL);
+static BOOL fixture_withdraw_confirm(struct HOME_STATE *);
+#define CX_HOME_AGREEMENT_WITHDRAW_CONFIRM fixture_withdraw_confirm
 #define CX_HOME_AGREEMENT_REQUEST fixture_agreement_request
 #define CX_HOME_AGREEMENT_READER fixture_agreement_reader
 #include "home-tests.c"
 
 typedef struct PROJECT_PROOF {
     WCHAR device[37], proof[48], base[120];
-    int owner, accepted;
+    int owner, accepted, epoch;
 } PROJECT_PROOF;
 static PROJECT_PROOF fixtureProofs[10];
 static int enrolls, submits, receipts, reads, prompts, readonlyViews, rebinds, version = 1;
 static BOOL approve, rebind, offline, badBody, badReceipt, rotateAfterReader;
 static int statusAttempts, bodyAttempts, transientStatus, transientBody;
-static BOOL unknownConsent, cancelOnRead;
+static BOOL unknownConsent, cancelOnRead, advanceEpochAfterReader, badDecisionEpoch, legacyDecisionRead;
+static BOOL withdrawApprove, withdrawEpochChange;
+static int withdrawPrompts;
 static volatile LONG *cancelFlag;
 static const char *fixtureBody[3] = {"", "owned first exact agreement", "owned second exact agreement"};
 
@@ -56,12 +60,22 @@ static BOOL fixture_agreement_request(const WCHAR *base, const WCHAR *method, co
     p = &fixtureProofs[i];
     if (!cx_adapter_agreement_sha256((const BYTE *)fixtureBody[version], (DWORD)lstrlenA(fixtureBody[version]), hash)) return FALSE;
     WideCharToMultiByte(CP_UTF8, 0, p->device, -1, id, ARRAYSIZE(id), NULL, NULL);
-    if (!lstrcmpW(path, L"api/agreements/status") && !lstrcmpW(method, L"GET") && !data) {
+    if ((!lstrcmpW(path, L"api/agreements/status") || !lstrcmpW(path, L"api/agreements/decisions"))
+        && !lstrcmpW(method, L"GET") && !data) {
         ++statusAttempts;
         if (transientStatus > 0) {
             --transientStatus;
             if (cancelOnRead && cancelFlag) InterlockedExchange(cancelFlag, 1);
             return FALSE;
+        }
+        if (!lstrcmpW(path, L"api/agreements/decisions")) {
+            char epoch[17];
+            if (legacyDecisionRead) return fixture_reply(reply, 404, "{}", limit);
+            if (badDecisionEpoch) lstrcpyA(epoch, "null");
+            else wsprintfA(epoch, "%d", p->epoch);
+            wsprintfA(json, "{\"deviceId\":\"%s\",\"version\":\"v%d\",\"content_hash\":\"%s\",\"epoch\":%s,\"accepted\":%s}",
+                id, version, hash, epoch, p->accepted == version ? "true" : "false");
+            return fixture_reply(reply, 200, json, limit);
         }
         wsprintfA(json, "{\"deviceId\":\"%s\",\"version\":\"v%d\",\"content_hash\":\"%s\",\"needsAcceptance\":%s}",
             id, version, hash, p->accepted == version ? "false" : "true");
@@ -77,11 +91,35 @@ static BOOL fixture_agreement_request(const WCHAR *base, const WCHAR *method, co
             version, hash, p->accepted == version ? "false" : "true", badBody ? "wrong bytes" : fixtureBody[version]);
         return fixture_reply(reply, 200, json, limit);
     }
+    if (!lstrcmpW(path, L"api/agreements/decisions") && !lstrcmpW(method, L"POST") && data) {
+        JT t[64]; char action[12], requestId[37], observedHash[65], observedVersion[49], expectedVersion[49];
+        int epoch;
+        wsprintfA(expectedVersion, "v%d", version);
+        if (jparse(data, lstrlenA(data), t, ARRAYSIZE(t)) <= 0
+            || !jstr(data, t, jkey(data, t, 0, "version"), observedVersion, ARRAYSIZE(observedVersion))
+            || !jstr(data, t, jkey(data, t, 0, "content_hash"), observedHash, ARRAYSIZE(observedHash))
+            || !jstr(data, t, jkey(data, t, 0, "request_id"), requestId, ARRAYSIZE(requestId))
+            || !jstr(data, t, jkey(data, t, 0, "action"), action, ARRAYSIZE(action))
+            || lstrcmpA(expectedVersion, observedVersion) || lstrcmpA(hash, observedHash)) return FALSE;
+        epoch = jint(data, t, jkey(data, t, 0, "epoch"), -1);
+        if (lstrcmpA(action, "accept") && lstrcmpA(action, "withdraw")) return FALSE;
+        ++submits;
+        if (unknownConsent) return FALSE;
+        if (epoch != p->epoch) return fixture_reply(reply, 409, "{}", limit);
+        if (!badReceipt) {
+            p->owner = owner; p->accepted = !lstrcmpA(action, "accept") ? version : 0;
+            ++p->epoch; ++receipts;
+        }
+        wsprintfA(json, "{\"accepted\":%s,\"deviceId\":\"%s\",\"version\":\"v%d\",\"content_hash\":\"%s\","
+            "\"epoch\":%d,\"request_id\":\"%s\",\"decidedAt\":\"2026-11-27T00:00:02Z\"}",
+            lstrcmpA(action, "accept") ? "false" : "true", id, badReceipt ? 9 : version, hash, p->epoch, requestId);
+        return fixture_reply(reply, 200, json, limit);
+    }
     if (!lstrcmpW(path, L"api/agreements/consents") && !lstrcmpW(method, L"POST")
         && data && !lstrcmpA(data, version == 1 ? "{\"version\":\"v1\"}" : "{\"version\":\"v2\"}")) {
         ++submits;
         if (unknownConsent) return FALSE;
-        if (!badReceipt) { p->owner = owner; p->accepted = version; ++receipts; }
+        if (!badReceipt) { p->owner = owner; p->accepted = version; ++p->epoch; ++receipts; }
         wsprintfA(json, "{\"accepted\":true,\"deviceId\":\"%s\",\"version\":\"v%d\",\"acceptedAt\":\"2026-11-27T00:00:02Z\"}",
             id, badReceipt ? 9 : version);
         return fixture_reply(reply, 200, json, limit);
@@ -91,8 +129,25 @@ static BOOL fixture_agreement_request(const WCHAR *base, const WCHAR *method, co
 static BOOL fixture_agreement_reader(struct HOME_STATE *home, const WCHAR *header, const WCHAR *body, BOOL consent, BOOL isRebind) {
     (void)home; (void)header; (void)body;
     if (isRebind) { ++rebinds; return rebind; }
-    if (consent) { ++prompts; if (approve && rotateAfterReader) version = 2; return approve; }
+    if (consent) {
+        ++prompts;
+        if (approve && rotateAfterReader) version = 2;
+        if (approve && advanceEpochAfterReader && enrolls > 0) ++fixtureProofs[enrolls - 1].epoch;
+        return approve;
+    }
     ++readonlyViews; return FALSE;
+}
+static PROJECT_PROOF *fixture_current_proof(const HA_NATIVE_OWNER *owner) {
+    int i;
+    for (i = 0; i < enrolls; ++i)
+        if (!lstrcmpW(fixtureProofs[i].proof, owner->proof)) return &fixtureProofs[i];
+    return NULL;
+}
+static BOOL fixture_withdraw_confirm(HOME_STATE *home) {
+    PROJECT_PROOF *p = fixture_current_proof(&home->admittedOwner);
+    ++withdrawPrompts;
+    if (withdrawApprove && withdrawEpochChange && p) ++p->epoch;
+    return withdrawApprove;
 }
 static void ordinary(HOME_STATE *home, DWORD op) {
     DWORD begin = GetTickCount();
@@ -171,6 +226,43 @@ static void owned_real_reader_tests(HOME_STATE *state) {
     (void)GetExitCodeThread(thread, &result);
     check(readerWindow && result == 0, "closing real native reader is not consent");
     CloseHandle(thread);
+}
+
+static DWORD WINAPI owned_withdraw_reader(void *state) {
+    return ha_reader_show((HOME_STATE *)state, L"Owned native decision controls", L"Fixture text", FALSE, FALSE, TRUE);
+}
+
+static void owned_real_withdraw_confirmation(HOME_STATE *state) {
+    DWORD i;
+    for (i = 0; i < 2; ++i) {
+        DWORD id, result = 99, start = GetTickCount();
+        HANDLE thread = CreateThread(NULL, 0, owned_withdraw_reader, state, 0, &id);
+        readerWindow = NULL;
+        if (!thread) { check(FALSE, "owned withdrawal confirmation thread"); return; }
+        while (!readerWindow && GetTickCount() - start < 3000) {
+            EnumThreadWindows(id, owned_reader_window, 0); Sleep(25);
+        }
+        if (!readerWindow) InterlockedExchange(&state->agreementCancelled, 1);
+        else if (!i) SendMessageW(readerWindow, WM_CLOSE, 0, 0);
+        else {
+            HWND accept = GetDlgItem(readerWindow, HA_ACCEPT), cancel = GetDlgItem(readerWindow, HA_CANCEL);
+            WCHAR text[40];
+            check(accept && IsWindowEnabled(accept) && GetWindowTextW(accept, text, ARRAYSIZE(text))
+                && !lstrcmpW(text, L"撤回同意"), "real withdrawal confirmation distinctly names the action");
+            SendMessageW(readerWindow, WM_COMMAND, MAKEWPARAM(HA_ACCEPT, BN_CLICKED), (LPARAM)cancel);
+            check(IsWindow(readerWindow), "wrong native control cannot confirm withdrawal");
+            SendMessageW(readerWindow, WM_COMMAND, MAKEWPARAM(HA_ACCEPT, BN_CLICKED), (LPARAM)accept);
+        }
+        if (WaitForSingleObject(thread, 1500) != WAIT_OBJECT_0) {
+            InterlockedExchange(&state->agreementCancelled, 1);
+            WaitForSingleObject(thread, 1500);
+        }
+        (void)GetExitCodeThread(thread, &result);
+        check(readerWindow && result == i, i ? "explicit real native button confirms withdrawal"
+            : "closing real native withdrawal dialog is cancellation");
+        CloseHandle(thread);
+        InterlockedExchange(&state->agreementCancelled, 0);
+    }
 }
 
 void HomeOwnedAgreementMatrixMain(void) {
@@ -354,7 +446,8 @@ void HomeOwnedAgreementBackoffMain(void) {
     HA_NATIVE_OWNER owner = {0};
     HOME_STATE *state;
     DWORD begin, elapsed;
-    int oldStatus, oldAttempts, oldPrompts, oldViews;
+    int oldStatus, oldAttempts, oldPrompts, oldViews, oldSubmits;
+    PROJECT_PROOF *withdrawProof;
     BOOL recovered;
     cx_options_init(&options);
     cx_home_config_init(&shared);
@@ -408,6 +501,66 @@ void HomeOwnedAgreementBackoffMain(void) {
     transientStatus = 0;
     InterlockedExchange(&state->agreementCancelled, 0);
     owned_agreement_cache_backoff(state, candidate, &owner);
+    fixtureProofs[enrolls - 1].accepted = 0;
+    advanceEpochAfterReader = TRUE;
+    oldAttempts = submits;
+    check(!home_agreement_admit_for(state, candidate, &owner) && submits == oldAttempts,
+        "same version after another decision changed epoch does not rebind the user's old click");
+    advanceEpochAfterReader = FALSE;
+    badDecisionEpoch = TRUE;
+    oldPrompts = prompts;
+    check(!home_agreement_admit_for(state, candidate, &owner) && prompts == oldPrompts,
+        "malformed decision epoch fails closed, not a legacy fallback");
+    badDecisionEpoch = FALSE;
+
+    /* In-memory verified setup gives this harness only the exact synthetic
+       owner; the production operation requires a writable/confirmed host. */
+    options.noDiskWrite = TRUE;
+    check(home_agreement_admit_for(state, candidate, &owner) && owner.epoch[0],
+        "explicit decision establishes the exact native owner and revision");
+    legacyDecisionRead = TRUE;
+    oldSubmits = submits;
+    check(home_agreement_admit_for(state, candidate, &owner) && !owner.epoch[0] && submits == oldSubmits,
+        "legacy 404 fallback revalidates already accepted consent without a write");
+    legacyDecisionRead = FALSE;
+    check(home_agreement_admit_for(state, candidate, &owner) && owner.epoch[0],
+        "modern server revalidation retains a current decision epoch");
+    options.noDiskWrite = FALSE;
+    state->deviceInitialized = TRUE;
+    CopyMemory(&state->admittedOwner, &owner, sizeof(owner));
+    withdrawProof = fixture_current_proof(&owner);
+    check(withdrawProof != NULL, "test found the exact native consent proof");
+    if (!withdrawProof) ExitProcess(1);
+    home_copy(state->deviceId, ARRAYSIZE(state->deviceId), L"11111111-2222-4333-8444-555555555559");
+    check(!home_ordinary_withdraw(state) && submits == oldSubmits && !withdrawPrompts,
+        "withdrawal does not use another or unconfirmed native device");
+    home_copy(state->deviceId, ARRAYSIZE(state->deviceId), candidate);
+    check(!home_ordinary_withdraw(state) && submits == oldSubmits && withdrawPrompts == 1
+        && !home_agreement_withdrawal_held(state), "native cancel sends no decision and preserves current local state");
+
+    withdrawApprove = TRUE;
+    withdrawEpochChange = TRUE;
+    check(!home_ordinary_withdraw(state) && submits == oldSubmits + 1 && withdrawPrompts == 2
+        && home_agreement_withdrawal_held(state) && withdrawProof->accepted == version,
+        "a stale native withdrawal does not retry or stay authorized after an ambiguous decision");
+    options.noDiskWrite = TRUE;
+    check(!home_agreement_admit_for(state, candidate, &owner) && submits == oldSubmits + 1,
+        "stale pending local withdrawal cannot be undone by reading old accepted authorization");
+    options.noDiskWrite = FALSE;
+    withdrawEpochChange = FALSE;
+    check(home_ordinary_withdraw(state) && submits == oldSubmits + 2 && withdrawPrompts == 3
+        && !withdrawProof->accepted && home_agreement_withdrawal_held(state),
+        "confirmed native withdrawal sends once, verifies pending status and holds diagnostics");
+    check(!home_ordinary_withdraw(state) && submits == oldSubmits + 2 && withdrawPrompts == 3,
+        "already withdrawn current device does not send a duplicate decision");
+    options.noDiskWrite = TRUE;
+    approve = FALSE;
+    check(!home_agreement_admit_for(state, candidate, &owner) && submits == oldSubmits + 2,
+        "declining the fresh read after withdrawal still denies");
+    approve = TRUE;
+    check(home_agreement_admit_for(state, candidate, &owner) && submits == oldSubmits + 3
+        && !home_agreement_withdrawal_held(state), "explicit new reading and matching current decision lifts local hold");
+    owned_real_withdraw_confirmation(state);
     ha_free_record(state->agreementMemory);
     state->agreementMemory = NULL;
     free_home(state);

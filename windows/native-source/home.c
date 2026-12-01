@@ -41,6 +41,7 @@
 #define HOME_NATIVE_DIAGNOSTICS 1421
 #define HOME_TITLE 1422
 #define HOME_SESSION_HEADING 1423
+#define HOME_NATIVE_WITHDRAW 1424
 #define HOME_FIXED_STYLE (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
 #define HOME_REFLOW_STYLE (WS_THICKFRAME | WS_VSCROLL | WS_CLIPCHILDREN)
 #define HOME_ORDINARY_EXTENSION_ID L"lcmeenlnjihhjcjoakekikoaldigonac"
@@ -116,7 +117,7 @@ typedef struct HA_NATIVE_OWNER {
     WCHAR key[CX_HOME_API_KEY_CAP];
     WCHAR device[CX_DEVICE_ID_CAP];
     WCHAR logicalDevice[37], proof[48];
-    char version[49], hash[65];
+    char version[49], hash[65], epoch[17];
 } HA_NATIVE_OWNER;
 
 typedef struct HOME_NATIVE_READY {
@@ -135,6 +136,7 @@ typedef struct HOME_STATE {
     WCHAR error[512];
     BOOL closing;
     volatile LONG agreementCancelled;
+    volatile LONG agreementWithdrawalHold;
     volatile LONG diagnosticEpoch;
     HOME_NATIVE_READY diagnosticReady[HOME_MAX_SESSIONS];
     DWORD diagnosticReadyCount;
@@ -195,9 +197,12 @@ typedef struct HOME_RECEIPT_GUARD {
 static LONG home_diagnostic_epoch(HOME_STATE *state) {
     return InterlockedCompareExchange(&state->diagnosticEpoch, 0, 0);
 }
+static BOOL home_agreement_withdrawal_held(HOME_STATE *state) {
+    return InterlockedCompareExchange(&state->agreementWithdrawalHold, 0, 0) != 0;
+}
 static BOOL home_diagnostic_current(void *opaque) {
     const HOME_RECEIPT_GUARD *guard = (const HOME_RECEIPT_GUARD *)opaque;
-    return guard->epoch == home_diagnostic_epoch(guard->home);
+    return !home_agreement_withdrawal_held(guard->home) && guard->epoch == home_diagnostic_epoch(guard->home);
 }
 static void home_diagnostic_revoke(HOME_STATE *state) {
     InterlockedIncrement(&state->diagnosticEpoch);
@@ -600,7 +605,13 @@ static void home_layout_main(HOME_STATE *state) {
     home_place(window, view, HOME_SESSION_LIST, margin, y, width, listHeight);
     y = home_view_grid(window, view, margin, y + listHeight + gap, width, columns, home_px(36), actions, ARRAYSIZE(actions));
     home_place(window, view, HOME_NATIVE_DIAGNOSTICS, margin, y, width, home_px(32));
-    view->height = y + home_px(32) + margin;
+    y += home_px(32);
+    if (GetDlgItem(window, HOME_NATIVE_WITHDRAW)) {
+        y += gap;
+        home_place(window, view, HOME_NATIVE_WITHDRAW, margin, y, width, home_px(34));
+        y += home_px(34);
+    }
+    view->height = y + margin;
     home_scroll_to(window, view, view->offset);
 }
 
@@ -1021,10 +1032,13 @@ static DWORD WINAPI home_device_work(LPVOID context) {
         && cx_ordinary_receipts_local_enabled(state->options->dataDir)) {
         HOME_NATIVE_DECISION decision = home_ordinary_owner_decision(&job->owner);
         if (decision == HOME_NATIVE_DENIED && home_diagnostic_current(&job->diagnosticGuard)) home_diagnostic_revoke(state);
-        else if (decision == HOME_NATIVE_CURRENT && home_diagnostic_current(&job->diagnosticGuard))
-            (void)cx_ordinary_receipts_pump_guarded(state->options->dataDir, job->owner.base, job->owner.key,
-                job->owner.proof, job->owner.device, job->ready.instance, job->ready.version,
+        else if (decision == HOME_NATIVE_CURRENT && job->owner.epoch[0] && home_diagnostic_current(&job->diagnosticGuard)) {
+            WCHAR generation[82];
+            wsprintfW(generation, L"%S:%S", job->owner.hash, job->owner.epoch);
+            (void)cx_ordinary_receipts_pump_scoped(state->options->dataDir, job->owner.base, job->owner.key,
+                job->owner.proof, job->owner.device, generation, job->ready.instance, job->ready.version,
                 job->ready.instance[0] != 0, home_diagnostic_current, &job->diagnosticGuard);
+        }
     }
     PostMessageW(state->window, HOME_DEVICE_DONE, 0, 0);
     return 0;
@@ -1466,6 +1480,10 @@ static DWORD WINAPI home_work(LPVOID context) {
         }
         goto done;
     }
+    if (state->operation == HOME_NATIVE_WITHDRAW) {
+        state->operationOK = home_ordinary_withdraw(state);
+        goto done;
+    }
     if (state->operation == HOME_ORDINARY_ADMIT) {
         if (!home_ordinary_device_admit(state)) goto done;
         state->operationOK = TRUE;
@@ -1557,6 +1575,8 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     static const int ids[] = { HOME_EDGE, HOME_CHROME, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE, HOME_SCRIPT_URL, HOME_SCRIPT_CHECK, HOME_EXAM_START, HOME_EXAM_BACK };
     DWORD i;
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) EnableWindow(GetDlgItem(state->window, ids[i]), enabled);
+    EnableWindow(GetDlgItem(state->window, HOME_NATIVE_WITHDRAW),
+        enabled && !state->examPage && !state->options->noDiskWrite && state->admittedOwner.key[0] && state->admittedOwner.epoch[0]);
 }
 
 static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser, const CX_HOME_CONFIG *config) {
@@ -1592,7 +1612,8 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     if (config) CopyMemory(&state->pendingConfig, config, sizeof(*config));
     home_copy(state->pendingBrowser, 16, browser); state->operation = operation;
     home_buttons(state, FALSE);
-    home_status(state, operation == HOME_ORDINARY_ADMIT ? L"正在确认普通宿主协议与设备登记…"
+    home_status(state, operation == HOME_NATIVE_WITHDRAW ? L"正在核对本机协议同意…"
+        : operation == HOME_ORDINARY_ADMIT ? L"正在确认普通宿主协议与设备登记…"
         : state->ordinaryLayout && !state->examPage && operation == HOME_UPDATE ? L"正在检查扩展更新…"
         : operation == HOME_SCRIPT_CHECK ? L"正在获取脚本授权…"
         : operation == HOME_EXIT || operation == HOME_CLOSE_SESSION ? L"正在关闭并清理临时会话..." : L"正在从 tikuAdapter 获取扩展，请稍候...");
@@ -2176,6 +2197,10 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
                 home_device_kick(state, HOME_DEVICE_REPORT | HOME_DEVICE_RECEIPTS, home_open_sessions(state));
             } else home_device_report(state);
         }
+        if (state->operation == HOME_NATIVE_WITHDRAW && home_agreement_withdrawal_held(state)) {
+            state->diagnosticReadyCount = 0;
+            state->deviceOperation &= ~HOME_DEVICE_RECEIPTS;
+        }
         cx_home_config_clear(&state->pendingConfig); home_buttons(state, TRUE); home_refresh_list(state);
         if (!state->operationOK) {
             home_status(state, state->ordinaryLayout && !state->examPage && state->operation == HOME_UPDATE
@@ -2193,7 +2218,8 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (state->operation == HOME_UPDATE) {
             home_copy(state->error, 512, L"已校验在线扩展 "); home_append(state->error, 512, state->extensionVersion);
             home_append(state->error, 512, L"；新会话将获取当前发布版本。"); home_status(state, state->error);
-        } else home_status(state, state->operation == HOME_CLOSE_SESSION ? L"已关闭并清理临时会话"
+        } else home_status(state, state->operation == HOME_NATIVE_WITHDRAW ? L"已撤回本机同意；普通功能与诊断回传已停止。"
+            : state->operation == HOME_CLOSE_SESSION ? L"已关闭并清理临时会话"
             : state->operation == HOME_ORDINARY_ADMIT ? L"普通宿主协议与设备登记已确认"
             : L"临时会话已启动；关闭浏览器窗口后资料会自动清理");
         home_refresh_status(state);
@@ -2224,6 +2250,10 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             cx_home_config_clear(separate); HeapFree(GetProcessHeap(), 0, separate);
             return 0;
         case HOME_CLOSE_SESSION: home_begin(state, HOME_CLOSE_SESSION, NULL, NULL); return 0;
+        case HOME_NATIVE_WITHDRAW:
+            if (!lParam || (HWND)lParam != GetDlgItem(window, HOME_NATIVE_WITHDRAW)
+                || !state->examRun || state->examPage || state->options->noDiskWrite || state->closing) return 0;
+            home_begin(state, HOME_NATIVE_WITHDRAW, NULL, state->config); return 0;
         case HOME_NATIVE_DIAGNOSTICS: {
             BOOL enabled;
             if (!state->examRun || state->examPage || state->options->noDiskWrite || state->closing) return 0;
@@ -2257,6 +2287,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
                 if (state->admittedOwner.key[0] && !home_ordinary_config_matches(&state->admittedOwner, state->config)) {
                     state->diagnosticReadyCount = 0;
                     home_diagnostic_revoke(state);
+                    InterlockedExchange(&state->agreementWithdrawalHold, 0);
                     SecureZeroMemory(&state->admittedOwner, sizeof(state->admittedOwner));
                     SecureZeroMemory(state->deviceId, sizeof(state->deviceId));
                     ZeroMemory(&state->quota, sizeof(state->quota));
@@ -2444,6 +2475,8 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     CheckDlgButton(window, HOME_NATIVE_DIAGNOSTICS,
         !options->noDiskWrite && cx_ordinary_receipts_local_enabled(options->dataDir) ? BST_CHECKED : BST_UNCHECKED);
     EnableWindow(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS), !options->noDiskWrite);
+    if (state->ordinaryLayout) home_control(0, L"BUTTON", L"撤回本机协议同意",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_NATIVE_WITHDRAW);
     if (config->examTestPage) home_show_exam(state);
     home_layout_main(state);
     ShowWindow(window, SW_SHOW); ShowWindow(window, SW_SHOW); UpdateWindow(window); SetTimer(window, HOME_TIMER, 500, NULL);

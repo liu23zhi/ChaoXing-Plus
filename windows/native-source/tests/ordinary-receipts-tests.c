@@ -152,6 +152,14 @@ static BOOL test_run(const WCHAR *dir, BOOL capture) {
     return cx_ordinary_receipts_pump(dir, TEST_BASE, TEST_KEY, TEST_PROOF, TEST_DEVICE,
         capture ? TEST_BROWSER : NULL, capture ? TEST_VERSION : NULL, capture);
 }
+static const WCHAR testConsent4[] = L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:4";
+static const WCHAR testConsent6[] = L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:6";
+
+static BOOL test_consent_queue(const WCHAR *dir, const WCHAR *consent, BOOL capture) {
+    return cx_ordinary_receipts_pump_scoped(dir, TEST_BASE, TEST_KEY, TEST_PROOF, TEST_DEVICE, consent,
+        capture ? TEST_BROWSER : NULL, capture ? TEST_VERSION : NULL, capture, NULL, NULL);
+}
+
 static BOOL test_read(const WCHAR *dir) {
     WCHAR path[MAX_PATH];
     HANDLE file;
@@ -292,6 +300,15 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
         LocalFree(argv);
         ExitProcess(0);
     }
+    if (argc == 3 && !lstrcmpW(argv[1], L"--new-consent")) {
+        CHECK(test_read(argv[2]));
+        testPolicy = TEST_MATCH;
+        testReceipt = TEST_MATCH;
+        CHECK(!test_consent_queue(argv[2], testConsent6, FALSE) && testPosts == 0 && testGets == 0 && !test_read(argv[2]));
+        test_text("cold new consent discards an old pending packet without contacting transport\r\n");
+        LocalFree(argv);
+        ExitProcess(0);
+    }
     if (argc == 3 && !lstrcmpW(argv[1], L"--off")) {
         CHECK(!cx_ordinary_receipts_local_enabled(argv[2]) && !test_run(argv[2], TRUE));
         CHECK(testGets == 0 && testPosts == 0 && !test_read(argv[2]));
@@ -381,6 +398,19 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
     testPolicy = TEST_DENIED;
     CHECK(!test_run(dir, FALSE) && !test_read(dir));
     test_local_controls(dir);
+    testPolicy = TEST_MATCH; testReceipt = TEST_LOST;
+    CHECK(!test_consent_queue(dir, testConsent4, TRUE) && test_read(dir));
+    {
+        WCHAR path[MAX_PATH];
+        HANDLE noDeleteShare;
+        wsprintfW(path, L"%s\\%s", dir, TEST_OUTBOX);
+        noDeleteShare = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(noDeleteShare != INVALID_HANDLE_VALUE);
+        CHECK(!cx_ordinary_receipts_discard(dir)); /* disk purge failed during withdrawal */
+        CHECK(CloseHandle(noDeleteShare));
+    }
+    test_cold_process(dir, L"--new-consent");
     CHECK(RemoveDirectoryW(dir));
     test_text("ordinary native receipts: policy, fixed safe data, exact receipts, cold retry, denial, scope, 24h and cap passed\r\n");
     ExitProcess(0);

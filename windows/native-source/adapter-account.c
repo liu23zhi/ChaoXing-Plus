@@ -472,7 +472,10 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
         if (lstrcmpW(method, L"POST") || authorization || proof || json) return FALSE;
     } else {
         if (!authorization || !proof) return FALSE;
-        if (!lstrcmpW(path, L"api/agreements/consents") || !lstrcmpW(path, L"api/extension-logs/batches")) {
+        if (!lstrcmpW(path, L"api/agreements/decisions")) {
+            if ((!lstrcmpW(method, L"GET") && json) || (!lstrcmpW(method, L"POST") && (!json || !json[0]))
+                || (lstrcmpW(method, L"GET") && lstrcmpW(method, L"POST"))) return FALSE;
+        } else if (!lstrcmpW(path, L"api/agreements/consents") || !lstrcmpW(path, L"api/extension-logs/batches")) {
             if (lstrcmpW(method, L"POST") || !json) return FALSE;
         } else {
             if (lstrcmpW(method, L"GET") || json) return FALSE;

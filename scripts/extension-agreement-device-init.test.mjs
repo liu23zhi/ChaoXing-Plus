@@ -61,6 +61,7 @@ function fixture(initial = {}) {
         const current = { version: 'v1', deviceId: state.deviceId, needsAcceptance: !state.owner,
           content_hash: hash(body), type: 'user_agreement', summary: 'Owned fixture', body, publishedAt };
         if (endpoint === 'agreements/status' || endpoint === 'agreements/current') return response(current);
+        if (endpoint === 'agreements/decisions') return new Response('', { status: 404 });
         assert.equal(endpoint, 'agreements/consents');
         state.owner = token;
         return response({ accepted: true, version: 'v1', deviceId: state.deviceId, acceptedAt: publishedAt });
