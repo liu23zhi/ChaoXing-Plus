@@ -1,6 +1,8 @@
 /* Ordinary native host agreement. Included only by home.c, not by Node or browser code.
  * Provider responses decide admission; the encrypted cache is never an authorization. */
 #include <wincrypt.h>
+#include "native-d04.h"
+#define HA_D04_METADATA_CHECK 1
 
 #define HA_DOC_MAX (256 * 1024)
 #define HA_WIRE_LIMIT (2 * 1024 * 1024)
@@ -247,9 +249,10 @@ static BOOL ha_status(HOME_STATE *home, DWORD *budget, const WCHAR *base, const 
     return ok;
 }
 static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
-    HA_RECORD *r, const HA_STATUS *status) {
+    HA_RECORD *r, const HA_STATUS *status, BOOL *reviewed) {
     CX_ADAPTER_REPLY reply = {0}; JT t[80]; WCHAR path[120]; char type[32], date[48], *summary;
     char version[49], hash[65], actual[65]; BOOL ok, pending;
+    if (reviewed) *reviewed = FALSE;
     lstrcpyW(path, L"api/agreements/current?version=");
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, status->version, -1, path + lstrlenW(path), 50)) return FALSE;
     summary = (char *)HeapAlloc(GetProcessHeap(), 0, 8193);
@@ -265,6 +268,10 @@ static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const
         && ha_copy_w(&reply, t, "body", r->body, ARRAYSIZE(r->body))
         && ha_hash_text(r->body, actual) && !lstrcmpA(actual, hash);
     if (ok) { lstrcpyA(r->version, version); lstrcpyA(r->hash, hash); ok = ha_cached_body(r); }
+    if (ok && reviewed && lstrlenA(summary) == sizeof(CX_D04_SUMMARY) - 1) {
+        DWORD n = 0; while (summary[n] && summary[n] == CX_D04_SUMMARY[n]) ++n;
+        *reviewed = n == sizeof(CX_D04_SUMMARY) - 1;
+    }
     ha_release(&reply); HeapFree(GetProcessHeap(), 0, summary); return ok;
 }
 static BOOL ha_submit_decision(const WCHAR *base, const WCHAR *auth, const WCHAR *proof, const WCHAR *logicalDevice,
@@ -502,7 +509,8 @@ typedef struct HA_WORK {
     WCHAR auth[CX_HOME_API_KEY_CAP + 8], scope[65], guardName[96], anchor[HA_PATH_CAP], account[HA_PATH_CAP];
     char hash[65], token[65];
 } HA_WORK;
-static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, HA_NATIVE_OWNER *owner) {
+static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candidate, HA_NATIVE_OWNER *owner,
+    BOOL *explicitAccept) {
     HA_RECORD *r = NULL, *stage = NULL, *current;
     HA_WORK *work = NULL;
     HA_STATUS status = {0}, observed;
@@ -512,6 +520,10 @@ static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, H
     const WCHAR *error = L"无法在线核对当前用户协议，普通浏览器会话未启动。首次请联网获取当前协议并签署。";
     DWORD i, length, readRetries = 3;
     const CX_HOME_CONFIG *config = &home->pendingConfig;
+    BOOL signedHere = FALSE, reviewed = FALSE;
+    int d04Notice = -1;
+    if (explicitAccept) *explicitAccept = FALSE;
+    if (owner) owner->d04Bound = FALSE;
     if (ha_cancelled(home)) goto done;
     work = (HA_WORK *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*work));
     if (!work) goto done;
@@ -567,8 +579,16 @@ static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, H
         /* A published version is immutable; neither altered bytes nor a partial fetch replace the cache. */
         if (!lstrcmpA(status.version, r->version) && lstrcmpA(status.hash, r->hash)) goto done;
         CopyMemory(stage, r, sizeof(*stage));
-        if (!ha_current(home, &readRetries, work->base, work->auth, stage, &status)) goto done;
+        if (!ha_current(home, &readRetries, work->base, work->auth, stage, &status, &reviewed)) goto done;
+        d04Notice = reviewed ? 1 : 0;
         current = stage;
+    } else if (cx_d04_provider_matches(work->base) && !lstrcmpA(status.version,CX_D04_VERSION)
+        && !lstrcmpA(status.hash,CX_D04_HASH) && cx_ordinary_receipts_local_enabled(home->options->dataDir)) {
+        /* The protected historical record contains the body, not live metadata.
+           A failed optional D04 refresh never authorizes a status or changes
+           the cache/ordinary agreement. */
+        CopyMemory(stage,r,sizeof(*stage));
+        if (ha_current(home,NULL,work->base,work->auth,stage,&status,&reviewed)) d04Notice = reviewed ? 1 : 0;
     }
     if (ha_cancelled(home)) goto done;
     current->format = HA_FORMAT; lstrcpyA(current->tokenHash, work->token);
@@ -606,14 +626,21 @@ static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, H
         }
         if (ha_cancelled(home) || !ha_status(home, &readRetries, work->base, work->auth, r, &status, NULL)
             || !ha_same(&status, r) || lstrcmpA(status.epoch, observed.epoch)) goto done;
-        if (status.pending && !ha_submit_decision(work->base, work->auth, r->proof, r->device, &observed, TRUE, expectedEpoch)) goto done;
+        if (status.pending) {
+            if (!ha_submit_decision(work->base, work->auth, r->proof, r->device, &observed, TRUE, expectedEpoch)) goto done;
+            signedHere = TRUE;
+        }
     }
     /* Fresh proof immediately before admitting a browser; a receipt or cache alone is insufficient. */
     ok = !ha_cancelled(home) && ha_status(home, &readRetries, work->base, work->auth, r, &status, NULL)
         && ha_same(&status, r) && !lstrcmpA(status.epoch, expectedEpoch) && !status.pending && !ha_cancelled(home);
-    if (ok) InterlockedExchange(&home->agreementWithdrawalHold, 0);
+    if (ok) {
+        InterlockedExchange(&home->agreementWithdrawalHold, 0);
+        if (explicitAccept) *explicitAccept = signedHere;
+    }
 done:
     if (ok && owner) {
+        owner->d04Notice = d04Notice;
         home_copy(owner->base, ARRAYSIZE(owner->base), work->base);
         home_copy(owner->key, ARRAYSIZE(owner->key), config->apiKey);
         home_copy(owner->device, ARRAYSIZE(owner->device), candidate);
@@ -631,4 +658,7 @@ done:
     }
     if (work) { SecureZeroMemory(work, sizeof(*work)); HeapFree(GetProcessHeap(), 0, work); }
     ha_free_record(stage); ha_free_record(r); return ok;
+}
+static BOOL home_agreement_admit_for(HOME_STATE *home, const WCHAR *candidate, HA_NATIVE_OWNER *owner) {
+    return home_agreement_admit_decision(home,candidate,owner,NULL);
 }

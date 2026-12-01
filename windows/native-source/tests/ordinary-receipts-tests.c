@@ -1,4 +1,4 @@
-/* Exactly two synthetic transport operations; no network, registry or real credentials. */
+/* Synthetic receipt policy/batch/status transport: no network, registry or real credentials. */
 #include "../adapter-account.h"
 #include "../json.h"
 #include "../ordinary-receipts.h"
@@ -21,8 +21,10 @@ static void test_fail(int line) {
 #define TEST_AUTH L"Bearer synthetic-ordinary-api-key"
 #define TEST_PROOF L"agd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 #define TEST_BASE L"https://ordinary-fixture.invalid/tenant"
+#define CX_D04_PROVIDER_ORIGIN L"https://ordinary-fixture.invalid"
 #define TEST_BROWSER L"test.browser:1"
 #define TEST_DEVICE L"test.device-1"
+#define TEST_D04_DEVICE L"9358f426-14f0-48ae-8ef3-242fec29f12b"
 #define TEST_VERSION L"6.3.0"
 #define TEST_DAY (24ULL * 60 * 60 * 10000000)
 static const WCHAR *testBase = TEST_BASE;
@@ -30,6 +32,11 @@ static const WCHAR *testAuth = TEST_AUTH;
 static const WCHAR *testProof = TEST_PROOF;
 static ULONGLONG testAdvance;
 static int testGets, testPosts, testUUID;
+static int testStatuses;
+static char testStatusLast[64];
+static BOOL testStatusUnavailable, testInvalidateWitness, testWitness;
+static DWORD testStatusReply = 200;
+static BOOL testActor = TRUE, testStopActorOnPolicy, testStopActorOnBatch;
 static char testOriginal[768], testLast[768];
 static char testDisk[65536];
 static const WCHAR *testToggleDuringPolicy;
@@ -53,7 +60,7 @@ static void test_system_time(FILETIME *dst) {
 typedef enum TEST_RESULT {
     TEST_MATCH, TEST_LOST, TEST_OTHER_SCOPE, TEST_COUNT_ONLY, TEST_EXTRA_ID,
     TEST_WRONG_BATCH, TEST_WRONG_EVENT, TEST_DENIED, TEST_DISABLED,
-    TEST_UNKNOWN, TEST_BAD_POLICY
+    TEST_UNKNOWN, TEST_BAD_POLICY, TEST_UNAVAILABLE, TEST_THROTTLED
 } TEST_RESULT;
 static TEST_RESULT testPolicy = TEST_MATCH, testReceipt = TEST_LOST;
 
@@ -97,6 +104,8 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
     if (!lstrcmpW(method, L"GET")) {
         CHECK(!lstrcmpW(path, L"api/extension-logs/receipt-policy?mode=native_browser") && !json);
         ++testGets;
+        if (testInvalidateWitness) testWitness = FALSE;
+        if (testStopActorOnPolicy) testActor = FALSE;
         if (testToggleDuringPolicy) {
             HANDLE off = CreateThread(NULL, 0, test_switch_off_while_pump_owns_queue,
                 (void *)testToggleDuringPolicy, 0, NULL);
@@ -111,6 +120,12 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
         case TEST_BAD_POLICY: return test_response(reply, 200, "{\"enabled\":\"true\",\"transport\":\"receipt-v1\"}", limit);
         default: return test_response(reply, 200, "{\"enabled\":true,\"transport\":\"receipt-v1\"}", limit);
         }
+    }
+    if (!lstrcmpW(method, L"POST") && !lstrcmpW(path, L"api/extension-logs/status?mode=native_browser&device_id=" TEST_D04_DEVICE)) {
+        CHECK(cx_d04_transport_allowed(base, method, path, json) && lstrlenA(json) < ARRAYSIZE(testStatusLast));
+        lstrcpyA(testStatusLast, json);
+        ++testStatuses;
+        return !testStatusUnavailable && test_response(reply, testStatusReply, "{\"accepted\":true}", limit);
     }
     CHECK(!lstrcmpW(method, L"POST") && !lstrcmpW(path, L"api/extension-logs/batches") && json);
     CHECK(++testPosts <= testGets && lstrlenA(json) < (int)sizeof(testLast));
@@ -132,8 +147,11 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
     CHECK(jeq(json, tok, jkey(json, tok, entry, "event"), "extension.ready"));
     CHECK(jeq(json, tok, jkey(json, tok, entry, "level"), "info"));
     if (InterlockedCompareExchange(&testRevokeAfterPost, 0, 0)) InterlockedExchange(&testKeep, 0);
+    if (testStopActorOnBatch) testActor = FALSE;
     switch (testReceipt) {
     case TEST_LOST: return FALSE;
+    case TEST_UNAVAILABLE: return test_response(reply, 503, "private service detail", limit);
+    case TEST_THROTTLED: return test_response(reply, 429, "private retry detail", limit);
     case TEST_DENIED: return test_response(reply, 403, NULL, limit);
     case TEST_COUNT_ONLY: return test_response(reply, 200, "{\"accepted\":1}", limit);
     case TEST_OTHER_SCOPE: lstrcpyA(browser, "other.browser"); break;
@@ -287,6 +305,133 @@ static void test_local_controls(const WCHAR *dir) {
     test_text("guard stopped a new save, cleared pending packets and never replayed an in-flight POST\r\n");
 }
 
+
+static BOOL test_actor(void *context) {
+    (void)context;
+    return testActor;
+}
+static BOOL test_no_event(void *context) {
+    (void)context;
+    return testWitness;
+}
+static BOOL test_d04(const WCHAR *dir, BOOL capture, BOOL bound, BOOL witness) {
+    return cx_ordinary_receipts_pump_d04(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
+        capture ? TEST_BROWSER : NULL, capture ? TEST_VERSION : NULL, capture, test_keep, NULL, bound, test_actor,
+        witness ? test_no_event : NULL);
+}
+
+/* The host has only one eligible event per real launch, one batch per durable
+   packet. Observe counts on disk, not the number of send attempts. */
+static void test_d04_status(const WCHAR *dir) {
+    DWORD attrs;
+    HANDLE file;
+    WCHAR debris[MAX_PATH];
+    int start = testStatuses, gets;
+    testBase = CX_D04_PROVIDER_ORIGIN;
+    testOriginal[0] = 0;
+    testPolicy = TEST_MATCH; testReceipt = TEST_MATCH; testWitness = TRUE;
+    InterlockedExchange(&testKeep, 1);
+
+    CHECK(test_d04(dir, TRUE, TRUE, FALSE));
+    CHECK(testStatuses == start + 1 && !lstrcmpA(testStatusLast, "{\"queued_batches\":1}") && !test_read(dir));
+    start = testStatuses; gets = testGets;
+    CHECK(!test_d04(dir, FALSE, TRUE, FALSE) && testGets == gets && testStatuses == start); /* idle/retry != zero */
+    CHECK(!test_d04(dir, FALSE, TRUE, TRUE) && testStatuses == ++start && !lstrcmpA(testStatusLast, "{\"queued_batches\":0}"));
+    testInvalidateWitness = TRUE;
+    CHECK(!test_d04(dir, FALSE, TRUE, TRUE) && testStatuses == start);
+    testInvalidateWitness = FALSE; testWitness = TRUE;
+
+    /* An expired outbox, binding cleanup, or orphan temp isn't no-event evidence. */
+    testReceipt = TEST_LOST;
+    CHECK(!test_d04(dir, TRUE, TRUE, FALSE) && test_read(dir) && testStatuses == ++start);
+    CHECK(!test_contains(testDisk, "queued_batches") && !test_contains(testDisk, "last_error"));
+    testAdvance = TEST_DAY;
+    CHECK(!test_d04(dir, FALSE, TRUE, TRUE) && !test_read(dir) && testStatuses == start);
+    testAdvance = 0;
+    wsprintfW(debris, L"%s\\%s.tmp", dir, TEST_OUTBOX);
+    file = CreateFileW(debris, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE && CloseHandle(file));
+    CHECK(!test_d04(dir, FALSE, TRUE, TRUE) && testStatuses == start);
+    attrs = GetFileAttributesW(debris);
+    CHECK(attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    /* A binding cleanup is not a producer witness. */
+    CHECK(!cx_ordinary_receipts_pump_scoped(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent6,
+        TEST_BROWSER, TEST_VERSION, TRUE, test_keep, NULL) && test_read(dir));
+    CHECK(!test_d04(dir, FALSE, TRUE, TRUE) && !test_read(dir) && testStatuses == start);
+    /* Unknown transport/malformed replies are not classified as offline/timeouts.
+       A new verified HTTP failure is current evidence, even on an event retry. */
+    CHECK(!test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == ++start);
+    wsprintfW(debris, L"%s\\%s", dir, TEST_OUTBOX);
+    file = CreateFileW(debris, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    CHECK(!test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == start); /* failed save cannot inflate pending */
+    CHECK(CloseHandle(file));
+    CHECK(!test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == ++start && !lstrcmpA(testStatusLast, "{\"queued_batches\":2}"));
+    testReceipt = TEST_UNAVAILABLE;
+    CHECK(!test_d04(dir, FALSE, TRUE, FALSE) && testStatuses == ++start && !lstrcmpA(testStatusLast, "{\"queued_batches\":2,\"last_error\":\"sync.failed\"}"));
+    testReceipt = TEST_THROTTLED;
+    CHECK(!test_d04(dir, FALSE, TRUE, FALSE) && testStatuses == ++start && !lstrcmpA(testStatusLast, "{\"queued_batches\":2,\"last_error\":\"sync.failed\"}"));
+    testReceipt = TEST_COUNT_ONLY;
+    CHECK(!test_d04(dir, FALSE, TRUE, FALSE) && testStatuses == start);
+    testReceipt = TEST_LOST;
+    CHECK(!test_d04(dir, FALSE, TRUE, FALSE) && testStatuses == start && test_read(dir));
+    CHECK(!test_contains(testDisk, "queued_batches") && !test_contains(testDisk, "last_error"));
+    testStatusUnavailable = TRUE; testReceipt = TEST_MATCH;
+    CHECK(test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == ++start && !lstrcmpA(testStatusLast, "{\"queued_batches\":3}"));
+    testStatusUnavailable = FALSE;
+    CHECK(test_d04(dir, FALSE, TRUE, FALSE) && test_d04(dir, FALSE, TRUE, FALSE) && !test_read(dir));
+    CHECK(testStatuses == start); /* lost status is never retransmitted */
+    testStatusUnavailable = TRUE; testReceipt = TEST_LOST;
+    CHECK(!test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == ++start && test_read(dir));
+    test_cold_process(dir, L"--d04-restart");
+    testReceipt = TEST_MATCH; testStatusUnavailable = FALSE;
+    testStatusReply = 403;
+    CHECK(test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == ++start && !test_read(dir));
+    testStatusReply = 200;
+    /* An exit/mode-switch may end the D04 actor during network I/O.
+       It does not withdraw consent, purge an event, or change its receipt. */
+    testStopActorOnPolicy = TRUE;
+    CHECK(test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == start && !test_read(dir));
+    testStopActorOnPolicy = FALSE;
+    CHECK(!testActor);
+    testReceipt = TEST_LOST;
+    CHECK(!test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == start && test_read(dir));
+    lstrcpyA(testOriginal, testLast);
+    testActor = TRUE; testStopActorOnBatch = TRUE; testReceipt = TEST_UNAVAILABLE;
+    CHECK(!test_d04(dir, FALSE, TRUE, FALSE) && testStatuses == start && !testActor);
+    test_pending(dir);
+    testStopActorOnBatch = FALSE; testReceipt = TEST_MATCH;
+    CHECK(test_d04(dir, FALSE, TRUE, FALSE) && !test_read(dir) && testStatuses == start);
+    testOriginal[0] = 0;
+    testActor = TRUE;
+    CHECK(cx_ordinary_receipts_pump_d04(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
+        TEST_BROWSER, TEST_VERSION, TRUE, test_keep, NULL, TRUE, NULL, test_no_event) && testStatuses == start);
+    test_text("D04 actor cancellation during policy/batch: no status; lost event retried unchanged\r\n");
+    /* Legacy, missing live guard, off-pin, policy/local denial or revocation cannot send D04. */
+    CHECK(test_d04(dir, TRUE, FALSE, FALSE) && testStatuses == start);
+    CHECK(cx_ordinary_receipts_pump_scoped(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
+        TEST_BROWSER, TEST_VERSION, TRUE, test_keep, NULL) && testStatuses == start);
+    CHECK(cx_ordinary_receipts_pump_d04(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
+        TEST_BROWSER, TEST_VERSION, TRUE, NULL, NULL, TRUE, test_actor, test_no_event) && testStatuses == start);
+    testBase = TEST_BASE;
+    CHECK(test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == start);
+    testBase = CX_D04_PROVIDER_ORIGIN;
+    testPolicy = TEST_UNKNOWN;
+    CHECK(!test_d04(dir, TRUE, TRUE, TRUE) && testStatuses == start);
+    testPolicy = TEST_DISABLED;
+    CHECK(!test_d04(dir, FALSE, TRUE, TRUE) && testStatuses == start);
+    testPolicy = TEST_MATCH;
+    CHECK(cx_ordinary_receipts_set_local_enabled(dir, FALSE));
+    CHECK(!test_d04(dir, TRUE, TRUE, TRUE) && testStatuses == start);
+    CHECK(cx_ordinary_receipts_set_local_enabled(dir, TRUE));
+    InterlockedExchange(&testKeep, 0);
+    CHECK(!test_d04(dir, FALSE, TRUE, TRUE) && testStatuses == start);
+    InterlockedExchange(&testKeep, 1);
+    testBase = TEST_BASE;
+    test_text("D04: exact pending counts, bounded no-event, classified 429/503, offline drop, separate receipt and guards passed\r\n");
+}
+
 void WINAPI OrdinaryReceiptsTestMain(void) {
     WCHAR temp[MAX_PATH], dir[MAX_PATH];
     WCHAR **argv;
@@ -299,6 +444,13 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
         test_cold(argv[2]);
         LocalFree(argv);
         ExitProcess(0);
+    }
+    if (argc == 3 && !lstrcmpW(argv[1], L"--d04-restart")) {
+        testBase = CX_D04_PROVIDER_ORIGIN; testReceipt = TEST_MATCH;
+        CHECK(test_read(argv[2]) && test_d04(argv[2], FALSE, TRUE, FALSE));
+        CHECK(!test_read(argv[2]) && !testStatuses && testPosts == 1 && !testUUID);
+        test_text("D04 cold restart: restored exact event, no status replay\r\n");
+        LocalFree(argv); ExitProcess(0);
     }
     if (argc == 3 && !lstrcmpW(argv[1], L"--new-consent")) {
         CHECK(test_read(argv[2]));
@@ -411,6 +563,7 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
         CHECK(CloseHandle(noDeleteShare));
     }
     test_cold_process(dir, L"--new-consent");
+    test_d04_status(dir);
     CHECK(RemoveDirectoryW(dir));
     test_text("ordinary native receipts: policy, fixed safe data, exact receipts, cold retry, denial, scope, 24h and cap passed\r\n");
     ExitProcess(0);

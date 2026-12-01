@@ -54,6 +54,10 @@ try {
     Invoke-Checked 'ordinary host admission receipt contract' $admission @()
     Invoke-Checked 'ordinary host admission lost receipt before exit' $admission @('--stage-exit')
     Invoke-Checked 'ordinary host admission cold recovery' $admission @('--reopen')
+    Invoke-Checked 'D04 admission lost receipt' $admission @('--d04-stage-exit')
+    Invoke-Checked 'D04 admission same pair after restart' $admission @('--d04-reopen')
+    Invoke-Checked 'D04 explicit conflicts durably stop rotation' $admission @('--d04-stage-stop')
+    Invoke-Checked 'D04 stopped marker never posts after restart' $admission @('--d04-reopen-stop')
 
     Build-OwnedFixture 'ordinary-result-only' @('tests/ordinary-channel-tests.c') @('shell32.lib', 'advapi32.lib')
     Invoke-Checked 'ordinary result-only Win32 runtime' (Join-Path $scratch.FullName 'ordinary-result-only.exe') @()
@@ -69,6 +73,35 @@ try {
         '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryReceiptsTestMain', 'kernel32.lib', 'advapi32.lib', 'shell32.lib'
     ) @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary native diagnostic cold replay' (Join-Path $scratch.FullName 'ordinary-receipts.exe') @()
+
+    $pinWriter = Join-Path $src 'write-native-d04-pin.ps1'
+    $pinHeader = Join-Path $scratch.FullName 'ordinary-d04.generated.h'
+    $oldPin = [Environment]::GetEnvironmentVariable('D04_PROVIDER_ORIGIN')
+    try {
+        foreach ($badPin in @('http://fixture.invalid', 'https://fixture.invalid/path', 'https://fixture.invalid:443', 'https://*.invalid')) {
+            $env:D04_PROVIDER_ORIGIN = $badPin
+            $rejected = $false
+            try { & $pinWriter -OutputPath $pinHeader } catch { $rejected = $true }
+            if (-not $rejected) { throw 'Noncanonical D04 origin accepted by the build.' }
+        }
+        foreach ($value in @('https://fixture.invalid:8443', '')) {
+            $env:D04_PROVIDER_ORIGIN = $value
+            & $pinWriter -OutputPath $pinHeader
+            if ([IO.File]::ReadAllText($pinHeader).Trim() -cne ('#define CX_D04_PROVIDER_ORIGIN L"' + $value + '"')) {
+                throw 'Native D04 pin was not freshly generated.'
+            }
+            Build-OwnedFixture 'ordinary-d04-transport' @('tests/owned-native-d04-transport.c', 'memory.c', 'json.c') @(
+                '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedD04TransportMain', 'kernel32.lib'
+            ) @('/GS-', '/Gs9999999', '/Zl', ('/FI' + $pinHeader))
+            Invoke-Checked 'ordinary D04 origin and exact WinHTTP routes' (Join-Path $scratch.FullName 'ordinary-d04-transport.exe') @()
+        }
+    } finally { $env:D04_PROVIDER_ORIGIN = $oldPin }
+    Build-OwnedFixture 'ordinary-d04-inspection' @(
+        'tests/owned-native-d04-inspection.c', 'memory.c', 'json.c', 'options.c',
+        'config-store.c', 'device-quota.c', 'adapter-account.c', 'script-lease.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedD04InspectionMain', 'kernel32.lib', 'shell32.lib',
+        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+    Invoke-Checked 'ordinary D04 bounded observation and actor fence' (Join-Path $scratch.FullName 'ordinary-d04-inspection.exe') @()
 
     Build-OwnedFixture 'ordinary-home-layout' @(
         'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
