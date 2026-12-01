@@ -93,12 +93,15 @@ function hook() {
     emit(...args){for(const f of listeners)f(...args);},listeners};
 }
 const origin='chrome-extension://fixture';
-const ownedTab={id:8,status:'complete',url:origin+'/extension-agreement.html'};
+const ownedTab={id:8,status:'complete',incognito:false,url:origin+'/extension-agreement.html'};
+const ownContext={contextType:'TAB',tabId:8,frameId:0,incognito:false,documentUrl:ownedTab.url,
+  documentOrigin:origin,documentId:'c3199341-d6d6-4d6e-aa55-024673541e09'};
 const lifecycle=['onCreated','onUpdated','onRemoved','onReplaced','onAttached','onDetached'];
 function browser(t) {
   const f=setup(),runtime={getURL:p=>origin+'/'+p,id:'fixture',getManifest:()=>({version:'6.3.0'}),
     onMessage:hook(),onInstalled:hook(),onStartup:hook()};
-  let input=[ownedTab], queries=0;
+  let input=[ownedTab], contexts=[ownContext], queries=0;
+  runtime.getContexts=async filter=>{assert.deepEqual(filter,{contextTypes:['TAB']}); return structuredClone(contexts);};
   let observation=()=>{};
   const tabs={...Object.fromEntries(lifecycle.map(k=>[k,hook()])),async query(filter){
     assert.deepEqual(filter,{}); await observation(++queries); return structuredClone(input);
@@ -113,7 +116,7 @@ function browser(t) {
     for(const fn of runtime.onMessage.listeners)if(fn({kind,op,...extra},sender,resolve))return;
     resolve(false);
   });
-  return {...f,api,tabs,runtime,popup,content,message,queries:()=>queries,observe:fn=>{observation=fn;},setTabs:a=>{input=a;}};
+  return {...f,api,tabs,runtime,popup,content,message,queries:()=>queries,observe:fn=>{observation=fn;},setTabs:a=>{input=a;},setContexts:a=>{contexts=a;}};
 }
 test('a trusted popup can prove a new, bounded no-source interval; no tab metadata or status is stored',async t=>{
   const b=browser(t);
@@ -126,7 +129,7 @@ test('a trusted popup can prove a new, bounded no-source interval; no tab metada
 });
 test('redacted, incomplete, navigating, foreign or producer tab or unstable enumeration does not prove zero',async t=>{
   const b=browser(t); await b.message('online',b.content);
-  for (const tab of [{id:8,status:'complete'}, {...ownedTab,status:'loading'}, {...ownedTab,pendingUrl:'https://school.chaoxing.com/'},
+  for (const tab of [{id:9,status:'complete',incognito:false}, {...ownedTab,status:'loading'}, {...ownedTab,pendingUrl:'https://school.chaoxing.com/'},
     {...ownedTab,url:'https://school.chaoxing.com/'}, {...ownedTab,url:'chrome-extension://other/extension-agreement.html'}]) {
     b.setTabs([tab]); await b.message('inspect');
   }
@@ -172,4 +175,26 @@ test('owned online signal during a pending wake evaluates again and does not rep
   const fresh=b.message('online',b.content); resume(); await Promise.all([old,fresh]);
   assert.equal(b.entries.length,2,'reconnect must not share an earlier offline observation');
   assert.deepEqual(b.reports,[{queued_batches:1},{queued_batches:1,last_error:'sync.failed'}]);
+});
+test('redacted tab URLs are provable only by matching distinct active owned top documents for EVERY enumerated tab',async t=>{
+  const b=browser(t); await b.message('online',b.content);
+  const {url,...redacted}=ownedTab;
+  const second={...redacted,id:9};
+  const secondContext={...ownContext,tabId:9,documentUrl:origin+'/popup.html',documentId:'dbc488fc-ef58-4452-8bb2-5657dbdcc902'};
+  b.setTabs([redacted,second]); b.setContexts([secondContext,ownContext]);
+  await b.message('inspect'); assert.deepEqual(b.reports,[{queued_batches:0}]);
+  b.setTabs([redacted,{...second,url:'https://school.chaoxing.com/'}]); await b.message('inspect');
+  b.setTabs([redacted,second]);
+  for(const contexts of [[ownContext], [ownContext,ownContext], [ownContext,{...secondContext,documentId:ownContext.documentId}],
+    [ownContext,{...secondContext,frameId:1}], [ownContext,{...secondContext,contextType:'POPUP'}],
+    [ownContext,{...secondContext,incognito:true}], [ownContext,{...secondContext,documentOrigin:'chrome-extension://other'}],
+    [ownContext,{...secondContext,documentUrl:origin+'/unexpected.html'}], [ownContext,{...secondContext,documentId:''}],
+    [ownContext,{...secondContext,documentLifecycle:'prerender'}], [ownContext,{...secondContext,documentLifecycle:'cached'}]]) {
+    b.setContexts(contexts); await b.message('inspect');
+  }
+  b.setContexts([ownContext,secondContext]); b.setTabs([redacted,second,{...redacted,id:12}]); await b.message('inspect');
+  b.setTabs([redacted,second]); let round=0;
+  b.observe(()=>{if(++round===2)b.setContexts([ownContext,{...secondContext,documentId:crypto.randomUUID()}]);});
+  await b.message('inspect');
+  assert.deepEqual(b.reports,[{queued_batches:0}]);
 });

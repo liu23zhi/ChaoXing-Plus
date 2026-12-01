@@ -15,13 +15,14 @@ const LEVELS = new Map([
 // Ordinary receipts have exactly one producer class: top-level site content
 // scripts. A popup can sometimes prove that there was no such producer for a
 // short interval. Inspect no page data; use only exact extension-owned URLs.
-// Redacted tabs, unseen incognito contexts and any lifecycle ambiguity abstain.
+// Redacted tabs need independent primary-document proof. Any ambiguity abstains.
 function noProducerObservation(api) {
+  const ownOrigin = api.runtime.getURL('').replace(/\/$/, '');
   const owned = new Set(['extension-agreement.html','extension-deep-thinking-settings.html','popup.html']
     .map(file => api.runtime.getURL(file)));
   return async (valid, publish) => {
     const tabs = api.tabs, hooks = ['onCreated','onReplaced','onUpdated','onRemoved','onAttached','onDetached'];
-    if (!tabs?.query || !api.extension?.isAllowedIncognitoAccess ||
+    if (!tabs?.query || !api.runtime.getContexts || !api.extension?.isAllowedIncognitoAccess ||
       !hooks.every(k => tabs[k]?.addListener && tabs[k]?.removeListener)) return;
     let stable = true, timer;
     const listeners = [];
@@ -29,11 +30,30 @@ function noProducerObservation(api) {
     const expires = performance.now() + 1500;
     const current = () => stable && valid() && performance.now() <= expires;
     const sample = async () => {
-      const all = await tabs.query({});
-      if (!current() || !Array.isArray(all) || all.length > 64 || !all.every(t => Number.isSafeInteger(t.id) && t.id >= 0 &&
-        t.status === 'complete' && owned.has(t.url) && !t.pendingUrl && !t.incognito)) return;
-      const ids = all.map(t => t.id).sort((a,b) => a-b);
-      if (new Set(ids).size === ids.length) return JSON.stringify(ids);
+      const [all, contexts] = await Promise.all([tabs.query({}), api.runtime.getContexts({contextTypes:['TAB']})]);
+      if (!current() || !Array.isArray(all) || all.length > 64 || !Array.isArray(contexts) ||
+        all.length !== contexts.length) return;
+      // Chrome can hide even our own tab URLs without the tabs permission.
+      // getContexts binds the document UUID to its tab; Chrome assigns frame
+      // ID 0 only to the primary main frame, not a cached/prerendered page.
+      const documents = new Map(), unique = new Set();
+      for (const c of contexts) {
+        if (c.contextType !== 'TAB' || c.frameId !== 0 || c.incognito !== false || c.documentOrigin !== ownOrigin ||
+          !owned.has(c.documentUrl) || typeof c.documentId !== 'string' || !c.documentId || c.documentId.length > 128 ||
+          (c.documentLifecycle !== undefined && c.documentLifecycle !== 'active') ||
+          documents.has(c.tabId) || unique.has(c.documentId)) return;
+        documents.set(c.tabId, c);
+        unique.add(c.documentId);
+      }
+      const observed = [];
+      for (const t of all) {
+        const c = documents.get(t.id);
+        if (!c || !Number.isSafeInteger(t.id) || t.id < 0 || t.incognito !== false || t.status !== 'complete' ||
+          t.pendingUrl || (t.url !== undefined && t.url !== c.documentUrl)) return;
+        documents.delete(t.id); // duplicate or unmatched IDs cannot prove full coverage
+        observed.push([t.id, c.documentId]);
+      }
+      return JSON.stringify(observed.sort((a,b) => a[0]-b[0]));
     };
     try {
       for (const k of hooks) { tabs[k].addListener(invalidate); listeners.push(tabs[k]); }
