@@ -110,9 +110,24 @@ function Stop-Step([string]$Name,[string]$Result) {
     $failure.Data['D04Safe'] = $true
     throw $failure
 }
+function Write-CaProgress($Step) {
+    # Best-effort drain only after terminating the isolated child at its original
+    # deadline. Replay each exact stdout marker once, never stderr or raw text.
+    try {
+        if ($Step.Out.Wait(2000)) {
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($line in $Step.Out.Result -split '\r?\n') {
+                if ($line -cmatch '^D04_CA_PROGRESS=(cert_digest|add_type|store_open|cryptui_import)_(begin|end)$' -and $seen.Add($line)) {
+                    Write-Host $line
+                }
+            }
+        }
+    } catch {}
+}
 function Wait-Step($Step, [string]$Name, [int]$Seconds) {
     if (!$Step.Process.WaitForExit(1000 * $Seconds)) {
         try { $Step.Process.Kill($true) } catch {}
+        if ($Name -ceq 'trust public CA for current test user') { Write-CaProgress $Step }
         Stop-Step $Name "timed out after ${Seconds}s"
     }
     if (!$Step.Out.Wait(5000) -or !$Step.Err.Wait(5000)) { Stop-Step $Name 'output pipes did not close' }
@@ -185,10 +200,17 @@ function New-JobCertificates {
 # Never approve OS prompts, change policy, or install in machine trust.
 $importPublicCa = {
     $ErrorActionPreference = 'Stop'
-    $ca = [Security.Cryptography.X509Certificates.X509Certificate2]::new([IO.File]::ReadAllBytes($args[0]))
-    $root = [Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
+    $ca = $root = $null
+    function Write-ImportMarker([string]$Marker) {
+        [Console]::Out.WriteLine("D04_CA_PROGRESS=$Marker")
+        [Console]::Out.Flush()
+    }
     try {
+        Write-ImportMarker cert_digest_begin
+        $ca = [Security.Cryptography.X509Certificates.X509Certificate2]::new([IO.File]::ReadAllBytes($args[0]))
         if ($ca.HasPrivateKey -or $args[1] -cnotmatch '^[0-9A-F]{64}$' -or $ca.GetCertHashString('SHA256') -cne $args[1]) { exit 13 }
+        Write-ImportMarker cert_digest_end
+        Write-ImportMarker add_type_begin
         Add-Type -Namespace D04 -Name Import -MemberDefinition @'
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
 public struct Source {
@@ -200,19 +222,29 @@ public struct Source {
 [System.Runtime.InteropServices.DllImport("cryptui.dll", ExactSpelling=true, SetLastError=true)]
 public static extern bool CryptUIWizImport(uint flags, System.IntPtr parent, System.IntPtr title, ref Source source, System.IntPtr store);
 '@
+        Write-ImportMarker add_type_end
+        Write-ImportMarker store_open_begin
+        $root = [Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
         $root.Open([Security.Cryptography.X509Certificates.OpenFlags]::OpenExistingOnly -bor
             [Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+        Write-ImportMarker store_open_end
         $src = [D04.Import+Source]::new()
         $src.Size = [Runtime.InteropServices.Marshal]::SizeOf($src)
         $src.Choice = 2 # CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_CONTEXT
         $src.Context = $ca.Handle
         $src.Password = ''
         # NO_UI | NO_CHANGE_DEST_STORE | ALLOW_CERT; explicit current-user root handle.
-        if (![D04.Import]::CryptUIWizImport(0x30001, 0, 0, [ref]$src, $root.StoreHandle)) {
-            $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        Write-ImportMarker cryptui_import_begin
+        $imported = [D04.Import]::CryptUIWizImport(0x30001, 0, 0, [ref]$src, $root.StoreHandle)
+        $code = if (!$imported) { [Runtime.InteropServices.Marshal]::GetLastWin32Error() } else { 0 }
+        Write-ImportMarker cryptui_import_end
+        if (!$imported) {
             if ($code -eq 0) { exit 1 }; exit $code
         }
-    } finally { $root.Dispose(); $ca.Dispose() }
+    } finally {
+        if ($root) { $root.Dispose() }
+        if ($ca) { $ca.Dispose() }
+    }
 }
 
 # Unregister can complete before WSL1 finishes deleting rootfs. Attempt ONLY an

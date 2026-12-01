@@ -1,0 +1,27 @@
+name: T06 D04 ephemeral CurrentUser CA phase diagnostic
+
+# Only the diagnostic topic may trigger this focused run. It is not a replacement
+# joint gate, cannot reach production, and starts neither WSL nor a TLS endpoint.
+'on':
+  push:
+    branches: [fix/t06-d04-ca-progress-261201]
+    paths:
+      - .github/workflows/t06-d04-ca-progress.yml
+      - scripts/ci/d04-winhttp/run-hosted.ps1
+      - scripts/ci/d04-winhttp/test-ca-progress.ps1
+
+permissions:
+  contents: read
+
+jobs:
+  current-user-ca-progress:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci/d04-winhttp
+      - name: Observe the original bounded synthetic CurrentUser import
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-ca-progress.ps1 -HostedImport
