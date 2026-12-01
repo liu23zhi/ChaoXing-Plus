@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {createReceiptDiagnostics, registerReceiptDiagnostics, OUTBOX_KEY, DIAGNOSTICS_OPT_OUT} from '../src/extension-diagnostic-receipt.js';
+
+const sessionKey = 'extension.diagnostics.launch.receipt-v1', kind = 'chaoxing-plus:extension-diagnostics';
+function area() {
+  const values = {};
+  return {values, async get(key) { return structuredClone({[key]:values[key]}); },
+    async set(patch) { Object.assign(values,structuredClone(patch)); }, async remove(key) { delete values[key]; }};
+}
+const ttl = 86_400_000;
+function setup() {
+  const store=area(), session=area(), reports=[], entries=[], env={online:true,allowed:true,capable:true,policy:true,now:Date.now()};
+  const authority=async () => !env.allowed ? {} : {binding:'first',deviceId:'owned-device',
+    async send(packet) {
+      if (!packet) return {status:200,body:{transport:'receipt-v1',enabled:env.policy}};
+      entries.push(packet);
+      if (env.response) return env.response(packet);
+      const {batch_id,entries:items,...scope}=packet;
+      return {status:201,body:{batch_id,scope,accepted_event_ids:items.map(i=>i.event_id)}};
+    },
+    ...(env.capable ? {async sendStatus(report,signal,canDispatch) {
+      await env.beforeSend?.();
+      if (!signal.aborted && canDispatch()) reports.push(structuredClone(report));
+      if (env.rejectStatus) throw Error('fixture status unavailable');
+      return {status:200,body:{accepted:true}};
+    }} : {})
+  };
+  const opts={storage:store,session,version:'6.3.0',authority,now:()=>env.now,online:()=>env.online,
+    schedule:()=>Symbol('manual'), cancel(){}};
+  const start=()=>createReceiptDiagnostics(opts);
+  return {env,store,session,reports,entries,authority,start};
+}
+
+test('actual batches count staged immutable prefix, unstaged suffix and independent launches; event names are not upload errors', async () => {
+  const {env,session,reports,start}=setup(), d=start();
+  await d.record('runtime.error'); assert.deepEqual(reports.at(-1),{queued_batches:1});
+  env.response=()=>({status:200,body:{}}); await d.wake();
+  for(let i=0;i<24;i++) await d.record('sync.failed');
+  assert.deepEqual(reports.at(-1),{queued_batches:2}); // staged one + 24
+  await d.record('network.offline');
+  assert.deepEqual(reports.at(-1),{queued_batches:3}); // staged one + 25
+  await session.remove(sessionKey);
+  await start().record('extension.ready');
+  assert.deepEqual(reports.at(-1),{queued_batches:4});
+});
+test('only actual classified upload failures carry an error; no exception or response text, unknown is omitted',async()=>{
+  const {env,reports,start}=setup(), d=start(); await d.record('sync.success');
+  env.response=()=>{throw new DOMException('sensitive message','TimeoutError');}; await d.wake();
+  assert.deepEqual(reports.at(-1),{queued_batches:1,last_error:'network.timeout'});
+  env.response=()=>({status:503}); await d.wake();
+  assert.deepEqual(reports.at(-1),{queued_batches:1,last_error:'sync.failed'});
+  env.response=()=>{throw Error('network.timeout sensitive message');}; await d.wake();
+  assert.deepEqual(reports.at(-1),{queued_batches:1});
+  env.response=()=>({status:200,body:{sensitive:'not a receipt'}}); await d.wake();
+  assert.deepEqual(reports.at(-1),{queued_batches:1});
+});
+test('offline status and failed POST have no replay or durable queue, reconnect evaluates current receipts; no zero from drain/expiry/restart',async()=>{
+  const {env,store,session,reports,start}=setup(),d=start();
+  env.rejectStatus=true; await d.record('sync.success');
+  assert.deepEqual(reports,[{queued_batches:1}]);
+  env.online=false; await d.record('extension.ready'); await d.wake();
+  assert.equal(reports.length,1);
+  assert.doesNotMatch(JSON.stringify([store.values,session.values]),/queued_batches|last_error/);
+  env.online=true; env.rejectStatus=false;
+  await d.wake(); await start().wake(); assert.equal(reports.length,1);
+  await d.record('runtime.error'); env.now+=ttl; await d.wake();
+  assert.deepEqual(reports,[{queued_batches:1},{queued_batches:1}]);
+});
+test('missing status capability, no policy, opt-out and a changed generation before dispatch cannot post',async()=>{
+  const {env,store,reports,start}=setup(),d=start();
+  env.capable=false; await d.record('extension.ready'); await d.wake();
+  env.capable=true; env.policy=false; await d.record('extension.ready');
+  env.policy=true; env.allowed=false; await d.record('extension.ready');
+  env.allowed=true; await store.set({[DIAGNOSTICS_OPT_OUT]:false}); await d.record('extension.ready');
+  await store.set({[DIAGNOSTICS_OPT_OUT]:true});
+  env.beforeSend=async()=>{await store.set({[DIAGNOSTICS_OPT_OUT]:false});d.changed({[DIAGNOSTICS_OPT_OUT]:{}},'local');};
+  await d.record('runtime.error'); await d.wake(); assert.deepEqual(reports,[]);
+});
+test('malformed or foreign stored stream is not evidence for a count',async()=>{
+  const {env,store,reports,start}=setup(),d=start();
+  await d.record('extension.ready');
+  const data=structuredClone(store.values[OUTBOX_KEY]), bogus=structuredClone(data.streams[0]);
+  bogus.snapshot.scope.launch_id=crypto.randomUUID(); bogus.snapshot.scope.device_id='other-device';
+  data.streams.push(bogus); await store.set({[OUTBOX_KEY]:data});
+  env.response=()=>({status:503}); await d.wake();
+  assert.deepEqual(reports,[{queued_batches:1}]);
+});
+
+function hook() {
+  const listeners=new Set();
+  return {addListener:f=>listeners.add(f),removeListener:f=>listeners.delete(f),
+    emit(...args){for(const f of listeners)f(...args);},listeners};
+}
+const origin='chrome-extension://fixture';
+const ownedTab={id:8,status:'complete',url:origin+'/extension-agreement.html'};
+const lifecycle=['onCreated','onUpdated','onRemoved','onReplaced','onAttached','onDetached'];
+function browser(t) {
+  const f=setup(),runtime={getURL:p=>origin+'/'+p,id:'fixture',getManifest:()=>({version:'6.3.0'}),
+    onMessage:hook(),onInstalled:hook(),onStartup:hook()};
+  let input=[ownedTab], queries=0;
+  let observation=()=>{};
+  const tabs={...Object.fromEntries(lifecycle.map(k=>[k,hook()])),async query(filter){
+    assert.deepEqual(filter,{}); await observation(++queries); return structuredClone(input);
+  }};
+  const api={tabs,extension:{isAllowedIncognitoAccess:async()=>false},storage:{local:f.store,session:f.session,onChanged:hook()},runtime};
+  const previous=Object.getOwnPropertyDescriptor(navigator,'onLine');
+  Object.defineProperty(navigator,'onLine',{configurable:true,get:()=>f.env.online});
+  t.after(()=>{if(previous)Object.defineProperty(navigator,'onLine',previous);else delete navigator.onLine;});
+  registerReceiptDiagnostics(api,f.authority);
+  const popup={id:'fixture',url:runtime.getURL('popup.html')},content={id:'fixture',tab:{id:8},frameId:0,url:'https://school.chaoxing.com/'};
+  const message=(op,sender=popup,extra={})=>new Promise(resolve=>{
+    for(const fn of runtime.onMessage.listeners)if(fn({kind,op,...extra},sender,resolve))return;
+    resolve(false);
+  });
+  return {...f,api,tabs,runtime,popup,content,message,queries:()=>queries,observe:fn=>{observation=fn;},setTabs:a=>{input=a;}};
+}
+test('a trusted popup can prove a new, bounded no-source interval; no tab metadata or status is stored',async t=>{
+  const b=browser(t);
+  // Do not turn the registration wake or a content online wake into an observation.
+  await b.message('online',b.content); b.runtime.onStartup.emit(); await b.message('online',b.content);
+  assert.equal(b.queries(),0); assert.deepEqual(b.reports,[]);
+  await b.message('inspect'); assert.equal(b.queries(),2); assert.deepEqual(b.reports,[{queued_batches:0}]);
+  assert.doesNotMatch(JSON.stringify([b.store.values,b.session.values]),/queued_batches|last_error|extension-agreement\.html/);
+  for(const e of lifecycle)assert.equal(b.tabs[e].listeners.size,0,'observation listeners must be removed');
+});
+test('redacted, incomplete, navigating, foreign or producer tab or unstable enumeration does not prove zero',async t=>{
+  const b=browser(t); await b.message('online',b.content);
+  for (const tab of [{id:8,status:'complete'}, {...ownedTab,status:'loading'}, {...ownedTab,pendingUrl:'https://school.chaoxing.com/'},
+    {...ownedTab,url:'https://school.chaoxing.com/'}, {...ownedTab,url:'chrome-extension://other/extension-agreement.html'}]) {
+    b.setTabs([tab]); await b.message('inspect');
+  }
+  b.setTabs([ownedTab]); b.observe(()=>b.tabs.onReplaced.emit()); await b.message('inspect');
+  assert.deepEqual(b.reports,[]);
+  // Even if two individually safe samples disagree, evidence is incomplete.
+  let i=0;b.observe(()=>b.setTabs([{...ownedTab,id:++i}]));await b.message('inspect');
+  assert.deepEqual(b.reports,[]);
+});
+test('a producer arriving during observation or tab change at final dispatch invalidates zero',async t=>{
+  const b=browser(t); await b.message('online',b.content);
+  b.env.beforeSend=()=>b.tabs.onCreated.emit(); await b.message('inspect');
+  assert.deepEqual(b.reports,[]); delete b.env.beforeSend;
+  let work; b.observe(()=>{if(!work)work=b.message('record',b.content,{event:'extension.ready'});});
+  await b.message('inspect'); await work;
+  assert.deepEqual(b.reports,[{queued_batches:1}]);
+  b.observe(()=>{}); await b.message('inspect'); await b.message('inspect');
+  assert.deepEqual(b.reports,[{queued_batches:1}],'cannot turn a drained stream into an inactivity report');
+});
+test('no policy, no capability, offline or page-originated commands cannot initiate a zero inspection',async t=>{
+  const b=browser(t); await b.message('online',b.content);
+  assert.equal(await b.message('inspect',b.content),false);
+  assert.equal(await b.message('status',b.content,{queued_batches:0}),false);
+  b.env.online=false; await b.message('inspect'); b.env.online=true; b.env.capable=false; await b.message('inspect');
+  b.env.capable=true; b.env.policy=false; await b.message('inspect');
+  assert.equal(b.queries(),0); assert.deepEqual(b.reports,[]);
+});
+test('a record begun offline cannot replay its status when the link returns before eligibility completes',async()=>{
+  const {env,reports,start}=setup(),d=start();
+  env.online=false;
+  const work=d.record('extension.ready'); env.online=true; await work;
+  assert.deepEqual(reports,[]);
+  env.response=()=>({status:503}); await d.wake();
+  assert.deepEqual(reports,[{queued_batches:1,last_error:'sync.failed'}], 'a new upload failure is fresh evidence');
+});
+test('owned online signal during a pending wake evaluates again and does not replay the earlier status',async t=>{
+  const b=browser(t);await b.message('online',b.content); await b.message('record',b.content,{event:'sync.success'});
+  t.after(async()=>{b.env.policy=false; await b.message('online',b.content);});
+  let enter,resume; const started=new Promise(r=>enter=r),block=new Promise(r=>resume=r);
+  b.env.response=async()=>{enter();await block;return {status:503};};
+  b.env.online=false; const old=b.message('online',b.content);
+  await started; b.env.online=true;
+  const fresh=b.message('online',b.content); resume(); await Promise.all([old,fresh]);
+  assert.equal(b.entries.length,2,'reconnect must not share an earlier offline observation');
+  assert.deepEqual(b.reports,[{queued_batches:1},{queued_batches:1,last_error:'sync.failed'}]);
+});

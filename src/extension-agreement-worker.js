@@ -9,10 +9,11 @@ function isOrdinaryDeviceContent(sender) {
     && typeof sender.origin === 'string' && isNativeContent({ ...sender, url: sender.origin + '/' });
 }
 
-export function registerAgreement(chrome, defaultBase, { ordinaryNative = false, timeoutMs } = {}) {
+export function registerAgreement(chrome, defaultBase, { ordinaryNative = false, timeoutMs, d04ProviderOrigin = '' } = {}) {
   const writes = chrome.storage.local;
   const controller = createAgreementController({
-    read: keys => writes.get(keys), write: data => writes.set(data), remove: keys => writes.remove(keys), defaultBase
+    read: keys => writes.get(keys), write: data => writes.set(data), remove: keys => writes.remove(keys), defaultBase,
+    d04ProviderOrigin: ordinaryNative ? '' : d04ProviderOrigin
   });
   const internalPage = chrome.runtime.getURL('extension-agreement.html');
   const internalOrigin = internalPage.slice(0, internalPage.lastIndexOf('/'));

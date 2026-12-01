@@ -3,6 +3,8 @@ import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { copyFileSync, mkdirSync, existsSync, writeFileSync } from 'fs';
 
+import { extensionStatusOrigin } from './scripts/build/d04-origin.mjs';
+
 process.env.VITE_CJS_IGNORE_WARNING = '1';
 const _require = createRequire(import.meta.url);
 const { build } = _require('vite');
@@ -10,6 +12,7 @@ const { build } = _require('vite');
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const watchMode = process.argv.includes('--watch');
 const ordinaryNative = process.argv.includes('--ordinary-native');
+const d04ProviderOrigin = extensionStatusOrigin(process.env.D04_PROVIDER_ORIGIN, ordinaryNative);
 const outDir = ordinaryNative ? 'dist-native-ordinary' : 'dist';
 const output = path => resolve(__dirname, outDir, path);
 const defaultTikuBaseUrl = process.env.DEFAULT_TIKU_BASE_URL ?? 'https://tiku.zelly.cn/';
@@ -73,7 +76,7 @@ function copyStaticFiles() {
     copyFileSync('src/' + file, output(file));
   }
 
-  writeFileSync(output('extension-agreement-config.js'), 'export const defaultBase = ' + JSON.stringify(defaultTikuBaseUrl) + ';\nexport const ordinaryNative = ' + ordinaryNative + ';\n');
+  writeFileSync(output('extension-agreement-config.js'), 'export const defaultBase = ' + JSON.stringify(defaultTikuBaseUrl) + ';\nexport const ordinaryNative = ' + ordinaryNative + ';\nexport const d04ProviderOrigin = ' + JSON.stringify(d04ProviderOrigin) + ';\n');
 
   copyFileSync('src/extension-diagnostic-receipt.js', output('extension-diagnostic-receipt.js'));
   mkdirSync(output('runtime'), { recursive: true });
