@@ -34,6 +34,7 @@ $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('d04-cleanup-regression-' +
 [void][IO.Directory]::CreateDirectory($tmp)
 $junction = Join-Path $tmp 'guest-link'
 $dangling = Join-Path $tmp 'missing-target-link'
+$rootfsLink = $null
 try {
     Test-OwnedCase 'absent and proven empty owned directory' {
         $path = Join-Path $tmp 'empty'
@@ -41,6 +42,12 @@ try {
         [void][IO.Directory]::CreateDirectory($path)
         Wait-GuestRemoval $path 0
         if (Test-Path -LiteralPath $path) { throw 'Empty path was not removed.' }
+    }
+    Test-OwnedCase 'discard an ordinary empty retained rootfs stub then its install directory' {
+        $path = Join-Path $tmp 'empty-install'
+        [void][IO.Directory]::CreateDirectory((Join-Path $path 'rootfs'))
+        Wait-GuestRemoval $path 0
+        if (Test-Path -LiteralPath $path) { throw 'Empty retained rootfs or install path was not removed.' }
     }
     Test-OwnedCase 'nonempty rootfs retained and reported without recursion' {
         $path = Join-Path $tmp 'guest'
@@ -71,6 +78,18 @@ try {
         Assert-Refusal $dangling 'install=reparse'
         if (!([IO.File]::GetAttributes($dangling) -band [IO.FileAttributes]::ReparsePoint)) { throw 'Junction was removed.' }
     }
+    Test-OwnedCase 'direct rootfs junction and its target are not followed' {
+        $path = [IO.Directory]::CreateDirectory((Join-Path $tmp 'linked-install')).FullName
+        $target = [IO.Directory]::CreateDirectory((Join-Path $tmp 'linked-target')).FullName
+        $script:rootfsLink = Join-Path $path 'rootfs'
+        [void](New-Item -ItemType Junction -Path $rootfsLink -Target $target)
+        $entry = Join-Path $target 'protected'
+        [IO.File]::WriteAllText($entry, 'owned test fixture')
+        Assert-Refusal $path 'rootfs=reparse'
+        if ((Get-GuestPathState $rootfsLink) -cne 'reparse' -or ![IO.File]::Exists($entry)) {
+            throw 'Direct rootfs junction or its target was removed.'
+        }
+    }
     Test-OwnedCase 'live owned provider child is reaped' {
         $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
         $start.UseShellExecute = $false
@@ -94,11 +113,12 @@ try {
         }
     }
 } finally {
-    # Delete only the two fixture junctions themselves before cleaning our ordinary scratch.
-    foreach ($link in @($junction,$dangling)) {
+    # Delete only fixture junctions themselves before cleaning our ordinary scratch.
+    foreach ($link in @($junction,$dangling,$rootfsLink)) {
+        if (!$link) { continue }
         try { [IO.Directory]::Delete($link,$false) } catch [IO.DirectoryNotFoundException] {}
     }
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
 if ($failed.Count) { throw "$($failed.Count) owned WSL cleanup checks failed." }
-Write-Host '7 owned cleanup checks passed; WSL, trust, and system policy were not touched.'
+Write-Host '9 owned cleanup checks passed; WSL, trust, and system policy were not touched.'

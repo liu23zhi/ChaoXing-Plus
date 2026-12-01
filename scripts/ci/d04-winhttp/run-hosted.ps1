@@ -234,22 +234,30 @@ function Get-GuestPathState([string]$Path) {
     return 'file'
 }
 
-# Unregister can finish before WSL1 finishes deleting rootfs. Remove only an empty,
-# ordinary install directory. Never enumerate, follow reparse points, or recurse.
+# Unregister can leave an empty rootfs stub. Remove only that exact ordinary
+# child and its empty install directory. Never enumerate, follow links, or recurse.
 function Wait-GuestRemoval([string]$InstallPath,[int]$Seconds) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $rootfsPath = Join-Path $InstallPath 'rootfs'
     $state = Get-GuestPathState $InstallPath
     for (;;) {
         if ($state -ceq 'absent') { return }
         if ($state -cne 'directory') { Stop-Step 'verify WSL1 install cleanup' "install=$state" }
+        $rootfsWin32 = 'not_attempted'
+        if ((Get-GuestPathState $rootfsPath) -ceq 'directory') {
+            $rootfsRemoved = [CxD04.Wsl]::RemoveDirectoryW($rootfsPath)
+            $rootfsWin32 = if ($rootfsRemoved) { 0 } else { [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+        }
         $removed = [CxD04.Wsl]::RemoveDirectoryW($InstallPath)
         $win32 = if ($removed) { 0 } else { [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
         $state = Get-GuestPathState $InstallPath
         if ($state -ceq 'absent') { return }
         if ($state -cne 'directory') { Stop-Step 'verify WSL1 install cleanup' "install=$state delete_win32=$win32" }
-        if ($win32 -notin @(0,2,3,32,145) -or $timer.Elapsed.TotalSeconds -ge $Seconds) {
-            $rootfs = Get-GuestPathState (Join-Path $InstallPath 'rootfs')
-            Stop-Step 'verify WSL1 install cleanup' "install=$state delete_win32=$win32 rootfs=$rootfs"
+        if ($win32 -notin @(0,2,3,32,145) -or
+            ($rootfsWin32 -is [int] -and $rootfsWin32 -notin @(0,2,3,32,145)) -or
+            $timer.Elapsed.TotalSeconds -ge $Seconds) {
+            $rootfs = Get-GuestPathState $rootfsPath
+            Stop-Step 'verify WSL1 install cleanup' "install=$state delete_win32=$win32 rootfs=$rootfs rootfs_delete_win32=$rootfsWin32"
         }
         Start-Sleep -Milliseconds 250
         $state = Get-GuestPathState $InstallPath
