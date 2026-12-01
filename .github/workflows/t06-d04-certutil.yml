@@ -1,0 +1,24 @@
+name: T06 D04 focused CurrentUser certutil and WinHTTP
+
+'on':
+  push:
+    branches: [fix/t06-d04-certutil-trust-261201]
+    paths:
+      - .github/workflows/t06-d04-certutil.yml
+      - scripts/ci/d04-winhttp/test-ca-certutil.ps1
+      - scripts/ci/d04-winhttp/certutil-*.c*
+permissions:
+  contents: read
+
+jobs:
+  strict-winhttp-loopback:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci/d04-winhttp
+      - name: Strict WinHTTP before trust, with trust, and after exact removal
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-ca-certutil.ps1
