@@ -82,12 +82,15 @@ def validate(workflow):
                        and step.get("run") in WINDOWS_BUILD_RUNS]
         evidence_steps = [step for step in steps if name == "windows-contract"
                           and step.get("uses", "").startswith("actions/upload-artifact@")]
+        d04 = [step for step in steps if name == "windows-contract" and
+               step.get("run") == "./scripts/ci/d04-winhttp/test-hosted.ps1"]
         require(all("if" not in step and "continue-on-error" not in step
-                    for step in steps if step not in build_steps and step not in evidence_steps),
+                    for step in steps if step not in build_steps and step not in evidence_steps and step not in d04),
                 f"{name}: core steps must not be skipped or soft-fail")
         if name == "windows-contract":
-            d04 = [s for s in steps if s.get("run") == "./scripts/ci/d04-winhttp/test-hosted.ps1"]
-            require(len(d04) == 1 and d04[0].get("shell") == "pwsh", "windows-contract: missing real D04 WinHTTP integration")
+            require(len(d04) == 1 and d04[0].get("shell") == "pwsh" and
+                    d04[0].get("if") == WINDOWS_BUILD_CONDITION and "continue-on-error" not in d04[0],
+                    "windows-contract: real D04 WinHTTP integration must run even after other failures")
             require(any(s.get("with", {}).get("path") == ".d04-owned-provider" and
                         s["with"].get("repository") == "liu23zhi/TiKuHelper" and
                         s["with"].get("ref") == "00332913f478e5ce491b3346e8c438c2b3ab2320"

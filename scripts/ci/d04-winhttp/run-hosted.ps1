@@ -1,4 +1,4 @@
-#requires -Version 7.2
+#requires -Version 7.4
 using namespace System.Security.Cryptography
 using namespace System.Security.Cryptography.X509Certificates
 
@@ -73,6 +73,8 @@ $caPath = $null
 $trustAttempted = $false
 $importAttempted = $false
 $server = $null
+$primary = $null
+$stage = 'initialize disposable scratch'
 $cleanErrors = [Collections.Generic.List[string]]::new()
 # Only exact messages already present as literal assertion labels in the first-party source.
 $nativeLabels = @([regex]::Matches([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'native-client.c')),
@@ -103,12 +105,17 @@ function Start-Step([string]$Program, [string[]]$Argv, [string]$Stdin = '') {
         throw
     }
 }
+function Stop-Step([string]$Name,[string]$Result) {
+    $failure = [InvalidOperationException]::new("$Name $Result.")
+    $failure.Data['D04Safe'] = $true
+    throw $failure
+}
 function Wait-Step($Step, [string]$Name, [int]$Seconds) {
     if (!$Step.Process.WaitForExit(1000 * $Seconds)) {
         try { $Step.Process.Kill($true) } catch {}
-        throw "$Name timed out after ${Seconds}s."
+        Stop-Step $Name "timed out after ${Seconds}s"
     }
-    if (!$Step.Out.Wait(5000) -or !$Step.Err.Wait(5000)) { throw "$Name output pipes did not close." }
+    if (!$Step.Out.Wait(5000) -or !$Step.Err.Wait(5000)) { Stop-Step $Name 'output pipes did not close' }
     if ($Step.Process.ExitCode -ne 0) {
         $diagnostic = ($Step.Err.Result + "`n" + $Step.Out.Result).Replace("`0",'')
         if ($Name -like '*WinHTTP*') {
@@ -123,11 +130,12 @@ function Wait-Step($Step, [string]$Name, [int]$Seconds) {
         } elseif ($Name -like '*WSL1*' -and $diagnostic -match '0x[0-9a-f]{8}\b') {
             Write-Warning ("WSL import HRESULT: " + $Matches[0])
         }
-        throw "$Name exited $($Step.Process.ExitCode)."
+        Stop-Step $Name "exited $($Step.Process.ExitCode)"
     }
     return $Step.Out.Result
 }
 function Invoke-Step([string]$Name, [string]$Program, [string[]]$Argv, [int]$Seconds, [string]$Stdin = '') {
+    $script:stage = $Name
     $step = Start-Step $Program $Argv $Stdin
     try { [void](Wait-Step $step $Name $Seconds) } finally { $step.Process.Dispose() }
 }
@@ -165,10 +173,63 @@ function New-JobCertificates {
         [IO.File]::WriteAllBytes($publicCert, $issuer.RawData)
         Invoke-Guest 'write job leaf certificate' @('/bin/sh','-ec','umask 077; cat > /d04/runtime/cert.pem') 20 $leaf.ExportCertificatePem()
         Invoke-Guest 'write job leaf key' @('/bin/sh','-ec','umask 077; cat > /d04/runtime/key.pem') 20 $leafKey.ExportPkcs8PrivateKeyPem()
-        return $issuer.Thumbprint
+        return @{ Thumb = $issuer.Thumbprint; Sha256 = $issuer.GetCertHashString([HashAlgorithmName]::SHA256) }
     } finally {
         if ($leaf) { $leaf.Dispose() }; if ($issuer) { $issuer.Dispose() }
         $leafKey.Dispose(); $issuerKey.Dispose()
+    }
+}
+
+# Win32 CryptUIWizImport(CRYPTUI_WIZ_NO_UI): request no UI and fail closed if protected
+# root policy denies it. Run in a bounded child, with only our DER cert and expected digest.
+# Never approve OS prompts, change policy, or install in machine trust.
+$importPublicCa = {
+    $ErrorActionPreference = 'Stop'
+    $ca = [Security.Cryptography.X509Certificates.X509Certificate2]::new([IO.File]::ReadAllBytes($args[0]))
+    $root = [Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
+    try {
+        if ($ca.HasPrivateKey -or $args[1] -cnotmatch '^[0-9A-F]{64}$' -or $ca.GetCertHashString('SHA256') -cne $args[1]) { exit 13 }
+        Add-Type -Namespace D04 -Name Import -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+public struct Source {
+    public uint Size, Choice;
+    public System.IntPtr Context;
+    public uint Flags;
+    public string Password;
+}
+[System.Runtime.InteropServices.DllImport("cryptui.dll", ExactSpelling=true, SetLastError=true)]
+public static extern bool CryptUIWizImport(uint flags, System.IntPtr parent, System.IntPtr title, ref Source source, System.IntPtr store);
+'@
+        $root.Open([Security.Cryptography.X509Certificates.OpenFlags]::OpenExistingOnly -bor
+            [Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+        $src = [D04.Import+Source]::new()
+        $src.Size = [Runtime.InteropServices.Marshal]::SizeOf($src)
+        $src.Choice = 2 # CRYPTUI_WIZ_IMPORT_SUBJECT_CERT_CONTEXT
+        $src.Context = $ca.Handle
+        $src.Password = ''
+        # NO_UI | NO_CHANGE_DEST_STORE | ALLOW_CERT; explicit current-user root handle.
+        if (![D04.Import]::CryptUIWizImport(0x30001, 0, 0, [ref]$src, $root.StoreHandle)) {
+            $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            if ($code -eq 0) { exit 1 }; exit $code
+        }
+    } finally { $root.Dispose(); $ca.Dispose() }
+}
+
+# Unregister can complete before WSL1 finishes deleting rootfs. Attempt ONLY an
+# empty-directory delete of the owned install path. Never enumerate / recurse into it.
+function Wait-GuestRemoval([string]$InstallPath,[int]$Seconds) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    for (;;) {
+        if (!(Test-Path -LiteralPath $InstallPath)) { return }
+        try { [IO.Directory]::Delete($InstallPath,$false) }
+        catch [IO.DirectoryNotFoundException] {}
+        catch [IO.IOException] {
+            $win32 = $_.Exception.GetBaseException().HResult -band 65535
+            if ($win32 -notin @(2,3,32,145)) { throw }
+        }
+        if (!(Test-Path -LiteralPath $InstallPath)) { return }
+        if ($timer.Elapsed.TotalSeconds -ge $Seconds) { throw 'WSL1 install directory not removed by unregister before deadline.' }
+        Start-Sleep -Milliseconds 250
     }
 }
 
@@ -187,9 +248,12 @@ try {
     Invoke-Step 'import disposable WSL1 rootfs' $wsl @('--import',$distro,$guest,$archive.FullName,'--version','1') 240
     Invoke-Guest 'prepare fresh private Linux runtime' @('/bin/sh','-ec',
         'umask 077; mkdir -m 700 /d04/runtime; chmod 700 /d04/provider.test /d04/linux-entry.sh') 30
-    $thumb = New-JobCertificates
+    $stage = 'generate job TLS identity'
+    $identity = New-JobCertificates
+    $thumb = $identity.Thumb
     $caPath = "Cert:\CurrentUser\Root\$thumb"
     if (Test-Path -LiteralPath $caPath) { throw 'Job CA already trusted before control.' }
+    $stage = 'start Linux provider and wait for readiness'
     $server = Start-Step $wsl ($linux + @('/d04/linux-entry.sh'))
     $ready = Start-Step $wsl ($linux + @('/bin/sh','-ec','until test -f /d04/runtime/ready; do sleep 1; done'))
     try {
@@ -210,19 +274,33 @@ try {
     Invoke-Step 'untrusted WinHTTP negative control' $client @('--expect-untrusted') 45
     Write-Host 'D04: WinHTTP rejected untrusted loopback TLS before trust.'
     $trustAttempted = $true
-    Invoke-Step 'trust public CA for current test user' $certutil @('-f','-user','-addstore','Root',$publicCert) 30
-    if (!(Test-Path -LiteralPath $caPath)) { throw 'Job CA missing from CurrentUser Root.' }
+    Write-Host 'D04_STAGE=current_user_root_import begin'
+    Invoke-Step 'trust public CA for current test user' (Join-Path $PSHOME 'pwsh.exe') @(
+        '-NoProfile','-NonInteractive','-CommandWithArgs',$importPublicCa.ToString(),$publicCert,$identity.Sha256) 30
+    if (!(Test-Path -LiteralPath $caPath)) { Stop-Step 'verify current-user trust' 'CA thumbprint missing' }
+    Write-Host 'D04_STAGE=current_user_root_import verified'
+    Write-Host 'D04_STAGE=trusted_native_probe begin'
     Invoke-Step 'trusted native WinHTTP and provider path' $client @('--probe',$dataDir) 120
+    Write-Host 'D04_STAGE=trusted_native_probe passed'
     Invoke-Guest 'finish provider assertions' @('/usr/bin/touch','/d04/runtime/done') 15
+    $stage = 'provider and Linux DB final assertions'
     $providerOutput = Wait-Step $server 'provider and Linux DB final assertions' 60
     if ($providerOutput -cnotmatch '(?m)^D04_PROVIDER_ASSERTIONS=PASS\r?$') {
-        throw 'Provider exited without the final assertions marker.'
+        Stop-Step $stage 'exited without the final assertions marker'
     }
     if ($providerOutput -cnotmatch '(?m)^(D04_EVIDENCE enroll=1 accept=1 binding=1 status_zero=[01] status_queued=1 batch_posts=2 durable_receipts=1 withdraw=1 after_withdraw_diagnostics=0)\r?$') {
-        throw 'Provider did not emit the expected bounded aggregate evidence.'
+        Stop-Step $stage 'missing expected bounded aggregate evidence'
     }
     Write-Host $Matches[1]
     Write-Host 'D04: trusted native WinHTTP probe and Linux provider assertions passed.'
+} catch {
+    # Record the primary result before ANY cleanup. Only our own stage/result or the
+    # exception type/HRESULT reaches logs; no arbitrary stdout, stderr or exception text.
+    $cause = $_.Exception
+    $primary = if ($cause.Data['D04Safe']) { $cause.Message } else {
+        "$stage failed ($($cause.GetType().Name), HRESULT $($cause.HResult))."
+    }
+    [Console]::Error.WriteLine("D04_PRIMARY_FAILURE=$primary")
 } finally {
     # Every cleanup is independent; failure to remove or verify job state fails this job.
     if ($trustAttempted) {
@@ -253,20 +331,22 @@ try {
         } catch { $cleanErrors.Add('Could not stop job provider client process.') }
         finally { $server.Process.Dispose() }
     }
-    $ownedPaths = @()
-    if ($separateGuest -and $guestOwned) { $ownedPaths += $guest }
-    if ($dirOwned) { $ownedPaths += $dir }
-    foreach ($path in $ownedPaths) {
+    if ($guestOwned) {
         try {
-            # Do not traverse a still-registered Linux rootfs, including its symlinks.
-            if (($path -eq $guest -or !$separateGuest) -and $importAttempted -and
-                [CxD04.Wsl]::WslIsDistributionRegistered($distro)) {
-                throw 'Refusing directory removal while the distro remains registered.'
-            }
-            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
-            if (Test-Path -LiteralPath $path) { throw 'Owned scratch still present.' }
-        } catch { $cleanErrors.Add($_.Exception.Message) }
+            if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) { throw 'Job distro still registered.' }
+            Wait-GuestRemoval $guest 90
+        } catch { $cleanErrors.Add('Owned WSL1 install directory did not finish unregister/removal.') }
     }
-    if ($cleanErrors.Count) { throw ('D04 cleanup failed: ' + ($cleanErrors -join '; ')) }
+    if ($dirOwned) {
+        try {
+            if (!$separateGuest -and (Test-Path -LiteralPath $guest)) { throw 'Guest removal incomplete.' }
+            # Only our Windows scratch can be recursed into, after guest absence is established.
+            if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+            if (Test-Path -LiteralPath $dir) { throw 'Owned Windows scratch still present.' }
+        } catch { $cleanErrors.Add('Owned Windows scratch not fully removed.') }
+    }
+    if ($cleanErrors.Count) { [Console]::Error.WriteLine('D04_CLEANUP_FAILURE=' + ($cleanErrors -join '; ')) }
 }
+if ($primary) { throw "D04 primary failure: $primary" }
+if ($cleanErrors.Count) { throw 'D04 cleanup failed; see the separate cleanup result.' }
 Write-Host 'D04: current-user trust, private distro and clean-room profile removed.'
