@@ -1,13 +1,22 @@
 #requires -Version 7.4
 using namespace System.Security.Cryptography
 using namespace System.Security.Cryptography.X509Certificates
-# This is a diagnostic of the alternate CurrentUser import, not a joint gate.
+# Only this one fresh hosted VM. Never add machine trust on a persistent host.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or
-    $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or !$env:RUNNER_TEMP) {
-    throw 'Requires a disposable GitHub-hosted Windows job.'
+    $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:ImageOS -cnotmatch '^win25(?:-[a-z0-9]+)?$' -or
+    !$env:RUNNER_TEMP -or $env:GITHUB_RUN_ID -notmatch '^[0-9]+$' -or
+    $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF_NAME -cne 'fix/t06-d04-job-local-trust-261201') {
+    throw 'Requires this diagnostic topic in a fresh GitHub-hosted Windows 2025 job.'
 }
+$vm = Get-CimInstance -ClassName Win32_ComputerSystem
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (!$vm.HypervisorPresent -or $vm.Model -cne 'Virtual Machine' -or
+    !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Expected an already elevated, disposable Windows VM; no elevation is requested.'
+}
+Write-Host 'D04_JOBLOCAL_GUARD=github_hosted_win25_virtual_admin'
 $runner = Join-Path $PSScriptRoot 'run-hosted.ps1'
 $tokens = $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors)
@@ -42,11 +51,11 @@ function Assert-StrictWinHttp([string]$Stage, [string]$Mode) {
         'WinHTTP rejected untrusted CA (12175/INVALID_CA) with default TLS.'
     }
     if ($result.Trim() -cne $expected) { throw 'WinHTTP returned an unexpected witness result.' }
-    Write-Host "D04_CERTUTIL_WINHTTP=${Stage}: $expected"
+    Write-Host "D04_JOBLOCAL_WINHTTP=${Stage}: $expected"
 }
 $nativeLabels = @()
 $server = $null
-$root = $null
+$root = $userRoot = $null
 $primary = $cleanup = $null
 $ownedAttempt = $false
 $stage = 'prepare'
@@ -62,9 +71,11 @@ try {
     if (!(Test-Path -LiteralPath $client -PathType Leaf)) { throw 'WinHTTP control missing.' }
     $stage = 'generate synthetic identity'
     $identity = New-JobCertificates
-    $root = "Cert:\CurrentUser\Root\$($identity.Thumb)"
+    $root = "Cert:\LocalMachine\Root\$($identity.Thumb)"
+    $userRoot = "Cert:\CurrentUser\Root\$($identity.Thumb)"
     if ($identity.Thumb -cnotmatch '^[0-9A-F]{40}$' -or $identity.Sha256 -cnotmatch '^[0-9A-F]{64}$' -or
-        (Test-Path -LiteralPath $root)) { throw 'Synthetic CA not uniquely fresh.' }
+        (Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $userRoot)) { throw 'Synthetic CA not uniquely fresh.' }
+    Write-Host 'D04_JOBLOCAL_PRECHECK=exact_root_absent_in_both_stores'
     $certificate = [X509Certificate2]::new([IO.File]::ReadAllBytes($publicCert))
     try {
         if ($certificate.HasPrivateKey -or $certificate.Thumbprint -cne $identity.Thumb -or
@@ -81,19 +92,22 @@ try {
     }
     $stage = 'before import'
     Assert-StrictWinHttp before_import negative
-    $stage = 'current-user certutil import'
+    $stage = 'ephemeral VM certutil import'
     $ownedAttempt = $true
     $certutil = Join-Path $env:SystemRoot 'System32/certutil.exe'
-    Write-Host 'D04_CERTUTIL_STAGE=current_user_addstore_begin'
-    [void](Invoke-ProbeStep 'certutil current-user root import' $certutil @('-f','-user','-addstore','Root',$publicCert) 30)
-    Write-Host 'D04_CERTUTIL_STAGE=current_user_addstore_end'
-    if (!(Test-Path -LiteralPath $root)) { throw 'Exact CA not present after successful certutil.' }
+    Write-Host 'D04_JOBLOCAL_STAGE=machine_addstore_begin'
+    [void](Invoke-ProbeStep 'certutil job-local machine root import' $certutil @('-f','-addstore','Root',$publicCert) 30)
+    Write-Host 'D04_JOBLOCAL_STAGE=machine_addstore_end'
+    $installed = Get-Item -LiteralPath $root
+    try {
+        if ($installed.GetCertHashString('SHA256') -cne $identity.Sha256) { throw 'Refusing a nonmatching installed root.' }
+    } finally { $installed.Dispose() }
     $stage = 'trusted TLS'
     Assert-StrictWinHttp trusted positive
 } catch {
     $cause = $_.Exception
     $primary = if ($cause.Data['D04Safe']) { $cause.Message } else { "$stage failed ($($cause.GetType().Name))." }
-    [Console]::Error.WriteLine("D04_CERTUTIL_PRIMARY_FAILURE=$primary")
+    [Console]::Error.WriteLine("D04_JOBLOCAL_PRIMARY_FAILURE=$primary")
 } finally {
     if ($ownedAttempt) {
         try {
@@ -102,14 +116,14 @@ try {
                 try {
                     if ($installed.GetCertHashString('SHA256') -cne $identity.Sha256) { throw 'Refusing a nonmatching root.' }
                 } finally { $installed.Dispose() }
-                [void](Invoke-ProbeStep 'remove exact current-user synthetic root' $certutil @('-f','-user','-delstore','Root',$identity.Thumb) 30)
+                [void](Invoke-ProbeStep 'remove exact synthetic root from disposable machine store' $certutil @('-f','-delstore','Root',$identity.Thumb) 30)
             }
-            if (Test-Path -LiteralPath $root) { throw 'Exact current-user synthetic CA remains trusted.' }
-            Write-Host 'D04_CERTUTIL_CLEANUP=exact_synthetic_ca_absent'
+            if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $userRoot)) { throw 'Exact synthetic CA remains trusted.' }
+            Write-Host 'D04_JOBLOCAL_CLEANUP=exact_synthetic_ca_absent_in_both_stores'
             Assert-StrictWinHttp after_removal negative
         } catch {
-            $cleanup = 'Exact current-user root cleanup and strict post-removal negative could not both be verified.'
-            [Console]::Error.WriteLine("D04_CERTUTIL_CLEANUP_FAILURE=$cleanup")
+            $cleanup = 'Exact disposable-VM root cleanup and strict post-removal negative could not both be verified.'
+            [Console]::Error.WriteLine("D04_JOBLOCAL_CLEANUP_FAILURE=$cleanup")
         }
     }
     if ($server) {
@@ -120,4 +134,4 @@ try {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }
 if ($primary -or $cleanup) { throw 'Focused certutil and strict WinHTTP trust probe failed.' }
-Write-Host 'D04_CERTUTIL_RESULT=strict_negative_positive_negative'
+Write-Host 'D04_JOBLOCAL_RESULT=strict_negative_positive_negative'
