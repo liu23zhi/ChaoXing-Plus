@@ -12,7 +12,7 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).ProviderPath
 if ($repo -ine (Resolve-Path $env:GITHUB_WORKSPACE).ProviderPath) { throw 'Expected first-party workspace.' }
 $provider = (Resolve-Path (Join-Path $repo '.d04-owned-provider')).ProviderPath
 $revision = & git -C $provider rev-parse HEAD
-if ($LASTEXITCODE -ne 0 -or "$revision".Trim() -cne '00332913f478e5ce491b3346e8c438c2b3ab2320') {
+if ($LASTEXITCODE -ne 0 -or "$revision".Trim() -cne '82a8017e48d9051a13f878691bd188b70ab254d8') {
     throw 'Unexpected D04 provider checkout.'
 }
 $review = Join-Path $provider 'internal/service/testdata/d04-v1.1-review.txt'

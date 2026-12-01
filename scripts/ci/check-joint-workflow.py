@@ -93,7 +93,7 @@ def validate(workflow):
                     "windows-contract: real D04 WinHTTP integration must run even after other failures")
             require(any(s.get("with", {}).get("path") == ".d04-owned-provider" and
                         s["with"].get("repository") == "liu23zhi/TiKuHelper" and
-                        s["with"].get("ref") == "00332913f478e5ce491b3346e8c438c2b3ab2320"
+                        s["with"].get("ref") == "82a8017e48d9051a13f878691bd188b70ab254d8"
                         for s in steps), "windows-contract: missing pinned D04 provider")
             require(len(evidence_steps) == 1, "windows-contract: expected one Windows build evidence upload")
             for run, entry in WINDOWS_BUILD_RUNS.items():
