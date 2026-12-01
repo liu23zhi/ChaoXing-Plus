@@ -35,6 +35,11 @@ Add-Type -Namespace CxD04 -Name Wsl -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("wslapi.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling=true)]
 [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
 public static extern bool WslIsDistributionRegistered(string distributionName);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+public static extern uint GetFileAttributesW(string path);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+[return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+public static extern bool RemoveDirectoryW(string path);
 '@
 $id = [guid]::NewGuid().ToString('N')
 $distro = "cx-d04-$id"
@@ -206,21 +211,48 @@ function Remove-ExactJobCa([hashtable]$Identity) {
     }
 }
 
-# Unregister can complete before WSL1 finishes deleting rootfs. Attempt ONLY an
-# empty-directory delete of the owned install path. Never enumerate / recurse into it.
+function Stop-ProviderClient([Diagnostics.Process]$Process) {
+    # wsl --terminate stops the guest, but our Windows launcher may still be exiting.
+    if (!$Process.WaitForExit(5000)) {
+        try { $Process.Kill($true) }
+        catch [InvalidOperationException] { if (!$Process.HasExited) { throw } }
+        if (!$Process.WaitForExit(5000)) { Stop-Step 'reap job provider client' 'did not exit' }
+    }
+}
+
+# Exact final-component metadata: a junction/symlink is itself present, even if dangling.
+# Only Win32 FILE_NOT_FOUND and PATH_NOT_FOUND count as absence; other errors fail closed.
+function Get-GuestPathState([string]$Path) {
+    $attrs = [CxD04.Wsl]::GetFileAttributesW($Path)
+    if ($attrs -eq [uint32]::MaxValue) {
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($code -in @(2,3)) { return 'absent' }
+        return "unreadable_$code"
+    }
+    if ($attrs -band [IO.FileAttributes]::ReparsePoint) { return 'reparse' }
+    if ($attrs -band [IO.FileAttributes]::Directory) { return 'directory' }
+    return 'file'
+}
+
+# Unregister can finish before WSL1 finishes deleting rootfs. Remove only an empty,
+# ordinary install directory. Never enumerate, follow reparse points, or recurse.
 function Wait-GuestRemoval([string]$InstallPath,[int]$Seconds) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $state = Get-GuestPathState $InstallPath
     for (;;) {
-        if (!(Test-Path -LiteralPath $InstallPath)) { return }
-        try { [IO.Directory]::Delete($InstallPath,$false) }
-        catch [IO.DirectoryNotFoundException] {}
-        catch [IO.IOException] {
-            $win32 = $_.Exception.GetBaseException().HResult -band 65535
-            if ($win32 -notin @(2,3,32,145)) { throw }
+        if ($state -ceq 'absent') { return }
+        if ($state -cne 'directory') { Stop-Step 'verify WSL1 install cleanup' "install=$state" }
+        $removed = [CxD04.Wsl]::RemoveDirectoryW($InstallPath)
+        $win32 = if ($removed) { 0 } else { [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+        $state = Get-GuestPathState $InstallPath
+        if ($state -ceq 'absent') { return }
+        if ($state -cne 'directory') { Stop-Step 'verify WSL1 install cleanup' "install=$state delete_win32=$win32" }
+        if ($win32 -notin @(0,2,3,32,145) -or $timer.Elapsed.TotalSeconds -ge $Seconds) {
+            $rootfs = Get-GuestPathState (Join-Path $InstallPath 'rootfs')
+            Stop-Step 'verify WSL1 install cleanup' "install=$state delete_win32=$win32 rootfs=$rootfs"
         }
-        if (!(Test-Path -LiteralPath $InstallPath)) { return }
-        if ($timer.Elapsed.TotalSeconds -ge $Seconds) { throw 'WSL1 install directory not removed by unregister before deadline.' }
         Start-Sleep -Milliseconds 250
+        $state = Get-GuestPathState $InstallPath
     }
 }
 
@@ -322,29 +354,41 @@ try {
                 # Delete the leaf separately even when entry startup failed or the DB was stuck.
                 try { Invoke-Guest 'unlink job leaf key' @('/bin/rm','-f','--','/d04/runtime/key.pem') 15 }
                 catch { Write-Warning 'Leaf unlink failed; removing its entire disposable distro.' }
-                # Unregister only our GUID. Termination also stops a stuck Linux DB/entry.
+                # Termination stops a stuck Linux DB/entry; reap its launcher before unregister.
                 try { Invoke-Step 'terminate job distro' $wsl @('--terminate',$distro) 30 }
                 catch { Write-Warning 'Terminate failed; attempting independent unregister.' }
+            }
+        } catch { $cleanErrors.Add($_.Exception.Message) }
+    }
+    if ($server) {
+        try { Stop-ProviderClient $server.Process }
+        catch { $cleanErrors.Add('Could not reap job provider client process.') }
+        finally { $server.Process.Dispose() }
+    }
+    if ($importAttempted) {
+        try {
+            if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) {
                 Invoke-Step 'unregister job distro' $wsl @('--unregister',$distro) 60
             }
             if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) { throw 'Job distro still registered.' }
         } catch { $cleanErrors.Add($_.Exception.Message) }
     }
-    if ($server) {
-        try {
-            if (!$server.Process.HasExited) { $server.Process.Kill($true) }
-        } catch { $cleanErrors.Add('Could not stop job provider client process.') }
-        finally { $server.Process.Dispose() }
-    }
+    $guestRemoved = !$guestOwned
     if ($guestOwned) {
         try {
             if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) { throw 'Job distro still registered.' }
             Wait-GuestRemoval $guest 90
-        } catch { $cleanErrors.Add('Owned WSL1 install directory did not finish unregister/removal.') }
+            $guestRemoved = $true
+        } catch {
+            $cause = $_.Exception
+            $cleanErrors.Add($(if ($cause.Data['D04Safe']) { $cause.Message } else { 'Owned WSL1 install cleanup not verified.' }))
+        }
     }
     if ($dirOwned) {
         try {
-            if (!$separateGuest -and (Test-Path -LiteralPath $guest)) { throw 'Guest removal incomplete.' }
+            if (!$separateGuest -and (!$guestRemoved -or (Get-GuestPathState $guest) -cne 'absent')) {
+                throw 'Guest removal incomplete.'
+            }
             # Only our Windows scratch can be recursed into, after guest absence is established.
             if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
             if (Test-Path -LiteralPath $dir) { throw 'Owned Windows scratch still present.' }
