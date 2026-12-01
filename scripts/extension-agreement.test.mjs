@@ -9,9 +9,10 @@ const deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 const secret = 'agd_' + 'a'.repeat(43);
 const proof = hash(key);
 function hash(value) { return createHash('sha256').update(value).digest('hex'); }
-function fixture() {
+function fixture({ decisions = false } = {}) {
   let published = 'v1', acknowledged = '', bodyMode = '', disconnected = false, time = 1000;
   let publishDuringRead, stageFailure = false, statusMode = '', browserOffline = false;
+  let epoch = 0, decisionError = 0, badReceipt = false;
   const reads = [], writes = [];
   const memory = {
     'common.settings.tiku-adapter.baseurl': base,
@@ -46,6 +47,23 @@ function fixture() {
         return { accepted: true, version: data.version, deviceId, acceptedAt: '2026-01-01T00:00:01.123Z' };
       }
     };
+    if (endpoint === 'decisions') {
+      if (!decisions) return Response.json({}, { status: 404 });
+      if (decisionError) return Response.json({}, { status: decisionError });
+      const state = () => ({ version: published, content_hash: hash(body(published)), deviceId, epoch, accepted: acknowledged === published });
+      if (init.method === 'GET') return Response.json(state());
+      if (init.method !== 'POST') throw new Error('unexpected fixture method');
+      const intent = JSON.parse(init.body);
+      assert.deepEqual(Object.keys(intent).sort(), ['action', 'content_hash', 'epoch', 'request_id', 'version']);
+      assert.match(intent.request_id, /^[a-f0-9-]{36}$/);
+      if (intent.version !== published || intent.content_hash !== state().content_hash || intent.epoch !== epoch) {
+        return Response.json({ code: 'decision_conflict' }, { status: 409 });
+      }
+      assert.ok(['accept', 'withdraw'].includes(intent.action));
+      acknowledged = intent.action === 'accept' ? published : '';
+      epoch++;
+      return Response.json({ ...state(), request_id: badReceipt ? 'wrong' : intent.request_id, decidedAt: '2026-01-01T00:00:00Z' });
+    }
     if (endpoint === 'current') {
       if (publishDuringRead) await publishDuringRead();
       if (u.searchParams.get('version') !== published) return new Response('{"code":"version_conflict"}', { status: 409 });
@@ -73,7 +91,9 @@ function fixture() {
     offline: () => { disconnected = true; }, online: () => { disconnected = false; browserOffline = false; },
     setBrowserOffline: () => { browserOffline = true; },
     failStage: enabled => { stageFailure = enabled; }, omitHash: () => { statusMode = 'no-hash'; },
-    corruptBody: mode => { bodyMode = mode; }, duringCurrent: fn => { publishDuringRead = fn; } };
+    corruptBody: mode => { bodyMode = mode; }, duringCurrent: fn => { publishDuringRead = fn; },
+    reviseDecision: accepted => { acknowledged = accepted ? published : ''; epoch++; },
+    failDecision: status => { decisionError = status; }, badDecisionReceipt: yes => { badReceipt = yes; } };
 }
 const grip = state => ({ version: state.document.version, hash: state.document.hash });
 
@@ -275,4 +295,95 @@ test('changing the source cannot forward the device proof or a key already tied 
   assert.equal(state.phase, 'configuration');
   assert.equal(state.document, null);
   assert.equal(f.reads.length, originalContacts);
+});
+
+const decisionPosts = f => f.reads.filter(call => call.endpoint === 'decisions' && call.method === 'POST').map(x => JSON.parse(x.body));
+const legacyPosts = f => f.reads.filter(call => call.endpoint === 'consents' && call.method === 'POST');
+
+test('consent and deliberate same-device withdrawal use the pre-click epoch and fresh authority', async () => {
+  const f = fixture({ decisions:true });
+  const pending = await f.run('refresh');
+  await f.run('prepare', grip(pending));
+  assert.equal(f.reads.at(-1).endpoint,'decisions','reader captures decision before click');
+  f.advance(5000);
+  const signed = await f.run('accept', grip(pending));
+  assert.equal(signed.phase,'accepted');
+  assert.equal(signed.canWithdraw,true);
+  assert.equal(decisionPosts(f)[0].epoch,0);
+  assert.equal(legacyPosts(f).length,0);
+  let out = await f.run('withdraw', grip(signed));
+  assert.equal(out.phase,'accepted');
+  assert.equal(decisionPosts(f).length,1,'withdraw requires the pre-confirmation snapshot');
+  out = await f.run('prepare-withdraw', grip(signed));
+  assert.equal(out.withdrawReady,true);
+  out = await f.run('withdraw', grip(signed));
+  assert.equal(out.phase,'pending');
+  assert.equal(out.withdrawResult,'withdrawn');
+  assert.equal(decisionPosts(f)[1].epoch,1);
+  assert.equal(decisionPosts(f)[1].action,'withdraw');
+  assert.match(f.memory['agreement.diagnostics-withdrawal-fence.v1'], /^[a-f0-9-]{36}$/);
+  assert.notEqual(decisionPosts(f)[1].request_id,decisionPosts(f)[0].request_id);
+  assert.equal((await f.run('authorize', {base,keyHash:proof})).allowed,false);
+});
+
+test('stale read and a replayed click cannot accept after a device withdrawal', async () => {
+  const f = fixture({ decisions:true });
+  const pending = await f.run('refresh');
+  await f.run('prepare', grip(pending), 'older');
+  f.advance(5000);
+  // Another client accepted then withdrew the same release before click.
+  f.reviseDecision(true); f.reviseDecision(false);
+  const stale = await f.run('accept', grip(pending), 'older');
+  assert.equal(stale.phase,'pending');
+  assert.equal(stale.resetReading,true);
+  assert.equal(decisionPosts(f)[0].epoch,0,'do not upgrade old intent to the new epoch after human click');
+  assert.equal((await f.run('authorize', {base,keyHash:proof})).allowed,false);
+  await f.run('accept', grip(pending),'older');
+  assert.equal(decisionPosts(f).length,1,'stale reader was discarded instead of retrying');
+  await f.run('prepare', grip(pending), 'older');
+  f.advance(5000);
+  assert.equal((await f.run('accept', grip(pending),'older')).phase,'accepted');
+  assert.equal(decisionPosts(f)[1].epoch,2);
+  assert.equal(legacyPosts(f).length,0);
+});
+
+test('decision transport or receipt faults never silently downgrade to a legacy accept', async () => {
+  const f = fixture({ decisions:true });
+  const pending = await f.run('refresh');
+  await f.run('prepare', grip(pending));
+  f.advance(5000);
+  f.failDecision(404); // Available at pre-click GET; POST route becomes unavailable.
+  assert.notEqual((await f.run('accept', grip(pending))).phase,'accepted');
+  assert.equal(legacyPosts(f).length,0);
+  f.failDecision(0);
+  await f.run('refresh');
+  await f.run('prepare', grip(pending));
+  f.advance(5000);
+  f.badDecisionReceipt(true);
+  assert.notEqual((await f.run('accept', grip(pending))).phase,'accepted');
+  assert.equal(legacyPosts(f).length,0);
+});
+
+test('worker does not accept withdrawal messages from content, framed or wrong-origin contexts', async () => {
+  const { registerAgreement } = await import('../src/extension-agreement-worker.js');
+  let listener;
+  const id = 'owned-fixture', origin = 'chrome-extension://' + id;
+  const page = origin + '/extension-agreement.html';
+  registerAgreement({
+    storage: { local: {}, onChanged: { addListener() {} } },
+    tabs: { onRemoved: { addListener() {} } },
+    runtime: { id, getURL: () => page, onMessage: { addListener(fn) { listener = fn; } }, onInstalled: { addListener() {} } }
+  }, base);
+  const key = { kind:'chaoxing-plus:agreement', operation:'withdraw', version:'v1', hash:hash('owned') };
+  const trustedShape = { id, url:page, origin, frameId:0, tab:{id:2}, documentId:'owned-doc' };
+  for (const sender of [
+    {...trustedShape,url:'https://owned.chaoxing.com/',origin:'https://owned.chaoxing.com'},
+    {...trustedShape,frameId:1},
+    {...trustedShape,origin:'null'},
+    {...trustedShape,documentId:undefined},
+    {...trustedShape,id:'different-extension'}
+  ]) {
+    assert.equal(listener(key,sender,()=>assert.fail('untrusted caller got a result')),false);
+  }
+  assert.equal(listener({...key,epoch:2},trustedShape,()=>assert.fail('caller-supplied epoch accepted')),false);
 });

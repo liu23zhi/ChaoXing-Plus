@@ -27,6 +27,13 @@ BOOL cx_ordinary_receipts_pump_guarded(const WCHAR *dir, const WCHAR *base, cons
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *browser,
     const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context);
 
+/* The confirmed consent generation (body digest and decision epoch) is an
+   additional local binding. It never enters a queued or uploaded JSON packet.
+   An old-generation file can never be replayed from a fresh authorization. */
+BOOL cx_ordinary_receipts_pump_scoped(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
+    const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration,
+    const WCHAR *browser, const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context);
+
 /* Host-only directory; missing opt-out means enabled, read errors mean off.
    Disabling atomically publishes opt-out without waiting for the network.
    Re-enabling first purges pending work and returns FALSE if the queue is busy

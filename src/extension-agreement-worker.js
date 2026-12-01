@@ -15,6 +15,7 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     read: keys => writes.get(keys), write: data => writes.set(data), remove: keys => writes.remove(keys), defaultBase
   });
   const internalPage = chrome.runtime.getURL('extension-agreement.html');
+  const internalOrigin = internalPage.slice(0, internalPage.lastIndexOf('/'));
   const id = sender => [sender.tab?.id ?? -1, sender.frameId ?? 0, sender.documentId ?? sender.url].join(':');
   let refreshInProgress;
   function refresh(online) {
@@ -76,7 +77,10 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
         result = controller.run(op, { base: message.base, key: message.key });
       } else if (op === 'refresh') {
         result = refresh(message.online === true);
-      } else if (op === 'prepare' || op === 'accept') {
+      } else if (op === 'prepare' || op === 'accept' || op === 'prepare-withdraw' || op === 'withdraw') {
+        const isWithdrawal = op === 'prepare-withdraw' || op === 'withdraw';
+        if (isWithdrawal && (!internal || sender.frameId !== 0 || sender.origin !== internalOrigin
+          || typeof sender.documentId !== 'string' || !sender.documentId || Object.keys(message).length !== 4)) return false;
         if (typeof message.version !== 'string' || message.version.length > 48
           || typeof message.hash !== 'string' || !/^[a-f0-9]{64}$/.test(message.hash)) return false;
         result = controller.run(op, message, reader);

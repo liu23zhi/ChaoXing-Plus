@@ -70,6 +70,7 @@ function fixture(storage = {}) {
         taskId: 'owned', statusUrl: '/api/search/status?taskId=owned',
         deviceAccess: { allowed: true, reason: 'already-registered', limit: 2, used: 3 } });
       if (operation === 'devices') return Response.json({ deviceId: proofId, deviceCredential: 'agd_' + 'x'.repeat(43) }, { status: 201 });
+      if (operation === 'decisions') return new Response('', { status: 404 });
       if (operation === 'consents') storage.accepted = true;
       const status = { version: 'v1', deviceId: proofId, needsAcceptance: !storage.accepted, content_hash: hash(body) };
       return Response.json(operation === 'status' ? status : operation === 'consents'

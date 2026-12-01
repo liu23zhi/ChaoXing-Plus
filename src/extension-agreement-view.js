@@ -50,6 +50,17 @@ const mountCxAgreement = ({ internal, send }) => {
   for (const node of [accept, settings, retry, dismiss, reopen]) node.type = 'button';
   settings.hidden = internal;
   dismiss.hidden = internal;
+  // Optional controls exist only on the private extension reader; a website
+  // or the content overlay must never be able to confirm a withdrawal.
+  const withdrawPanel = internal ? create('section', 'withdraw-controls', '', card) : undefined;
+  const withdrawStart = withdrawPanel ? create('button', 'withdraw-start', '撤回本设备协议同意', withdrawPanel) : undefined;
+  const withdrawPrompt = withdrawPanel ? create('p', 'withdraw-prompt',
+    '撤回后，本设备将停止诊断回传，受限功能需重新同意后才能使用。其他设备和历史同意记录不受影响。', withdrawPanel) : undefined;
+  const withdrawConfirm = withdrawPanel ? create('button', 'withdraw-confirm', '确认撤回本设备', withdrawPanel) : undefined;
+  const withdrawCancel = withdrawPanel ? create('button', 'withdraw-cancel', '取消', withdrawPanel) : undefined;
+  for (const button of [withdrawStart, withdrawConfirm, withdrawCancel]) if (button) button.type = 'button';
+  const withdrawalStatus = internal ? create('p', 'withdraw-status', '', card) : undefined;
+  withdrawalStatus?.setAttribute('role', 'status');
   const source = internal ? create('form', 'source-settings', '', card) : undefined;
   const sourceMessage = source ? create('p', 'source-status', '', source) : undefined;
   sourceMessage?.setAttribute('role', 'status');
@@ -64,6 +75,68 @@ const mountCxAgreement = ({ internal, send }) => {
     sourceKey.type = 'password'; sourceKey.autocomplete = 'off';
   }
   let state, identity, readAt, timer, preparing = false, destroyed = false, collapsed = false, sending = false, serial = 0;
+
+  let withdrawStep = 'idle', withdrawRevision = 0;
+  const withdrawalContext = value => Boolean(value?.canWithdraw && value.phase === 'accepted' && value.document && navigator.onLine);
+  const currentWithdrawal = () => ({ version: state.document.version, hash: state.document.hash });
+  function paintWithdrawal() {
+    if (!withdrawPanel) return;
+    withdrawPanel.hidden = !withdrawalContext(state);
+    withdrawStart.hidden = withdrawStep !== 'idle';
+    withdrawPrompt.hidden = withdrawStep !== 'confirm' && withdrawStep !== 'sending';
+    withdrawConfirm.hidden = withdrawPrompt.hidden;
+    withdrawConfirm.disabled = withdrawStep !== 'confirm';
+    withdrawCancel.hidden = withdrawStep !== 'confirm';
+  }
+  function resetWithdrawal(notify, clearStatus = true) {
+    withdrawRevision++;
+    withdrawStep = 'idle';
+    if (clearStatus && withdrawalStatus) withdrawalStatus.textContent = '';
+    if (notify) void send('abandon');
+    paintWithdrawal();
+  }
+  function withdrawalMessage(result) {
+    return ({
+      withdrawn: '已撤回本设备对当前协议的同意。受限功能已停用，可重新阅读并主动同意。',
+      unsupported: '当前题库尚不支持撤回协议同意。',
+      changed: '当前协议或设备状态已更改。请重新获取后再次确认。',
+      unconfirmed: '未能确认撤回结果。请联网重新获取当前协议状态。'
+    })[result?.withdrawResult] ?? '未能确认撤回结果。请联网重新获取当前协议状态。';
+  }
+  async function startWithdrawal(event) {
+    if (!event.isTrusted || destroyed || withdrawStep !== 'idle' || !withdrawalContext(state)) return;
+    const started = ++withdrawRevision;
+    withdrawStep = 'prepare';
+    withdrawalStatus.textContent = '正在向服务端核对本设备当前的同意状态…';
+    paintWithdrawal();
+    const result = await send('prepare-withdraw', currentWithdrawal());
+    if (destroyed || started !== withdrawRevision) return;
+    if (result?.withdrawReady === true && withdrawalContext(state)) {
+      withdrawStep = 'confirm';
+      withdrawalStatus.textContent = '';
+      paintWithdrawal();
+      withdrawConfirm.focus();
+      return;
+    }
+    withdrawStep = 'idle';
+    render(result ?? state);
+    withdrawalStatus.textContent = withdrawalMessage(result);
+  }
+  async function confirmWithdrawal(event) {
+    if (!event.isTrusted || destroyed || withdrawStep !== 'confirm' || !withdrawalContext(state)) return;
+    const submitted = ++withdrawRevision;
+    withdrawStep = 'sending';
+    withdrawalStatus.textContent = '正在等待服务端确认撤回…';
+    paintWithdrawal();
+    const result = await send('withdraw', currentWithdrawal());
+    if (destroyed || submitted !== withdrawRevision) return;
+    withdrawStep = 'idle';
+    render(result ?? state);
+    withdrawalStatus.textContent = withdrawalMessage(result);
+  }
+  function cancelWithdrawal(event) {
+    if (event.isTrusted && withdrawStep === 'confirm') { resetWithdrawal(true); withdrawStart.focus(); }
+  }
 
   function clearReading(notify) {
     serial++;
@@ -124,6 +197,9 @@ const mountCxAgreement = ({ internal, send }) => {
       collapsed = false;
     }
     state = next;
+    if (identity !== previousIdentity) resetWithdrawal(false);
+    else if (!withdrawalContext(state) && (withdrawStep === 'prepare' || withdrawStep === 'confirm')) resetWithdrawal(true);
+    paintWithdrawal();
     const phase = state?.phase;
     const signed = phase === 'accepted' && navigator.onLine;
     host.hidden = !internal && (signed || phase === 'host' || phase === 'disabled');
@@ -247,6 +323,9 @@ const mountCxAgreement = ({ internal, send }) => {
   dismiss.addEventListener('click', onDismiss);
   reopen.addEventListener('click', onReopen);
   retry.addEventListener('click', onRetry);
+  withdrawStart?.addEventListener('click', startWithdrawal);
+  withdrawConfirm?.addEventListener('click', confirmWithdrawal);
+  withdrawCancel?.addEventListener('click', cancelWithdrawal);
   document.body.append(host);
   render(null);
   return {
@@ -263,6 +342,9 @@ const mountCxAgreement = ({ internal, send }) => {
       dismiss.removeEventListener('click', onDismiss);
       reopen.removeEventListener('click', onReopen);
       retry.removeEventListener('click', onRetry);
+      withdrawStart?.removeEventListener('click', startWithdrawal);
+      withdrawConfirm?.removeEventListener('click', confirmWithdrawal);
+      withdrawCancel?.removeEventListener('click', cancelWithdrawal);
       host.remove();
     }
   };

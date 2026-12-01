@@ -1,4 +1,4 @@
-import {AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, DIAGNOSTICS_OPT_OUT} from './extension-agreement-core.js';
+import {AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE} from './extension-agreement-core.js';
 import { createDiagnosticOutbox, DIAGNOSTIC_OUTBOX_PENDING_LIMIT } from './runtime/diagnostic-outbox.js';
 
 export { DIAGNOSTICS_OPT_OUT };
@@ -216,7 +216,7 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
   }
   function changed(changes, area) {
     if (area !== 'local') return;
-    if ([...AGREEMENT_CONFIG_KEYS, 'agreement.approved-provider.v1', 'agreement.last-device-replacement.v1', DIAGNOSTICS_OPT_OUT]
+    if ([...AGREEMENT_CONFIG_KEYS, 'agreement.approved-provider.v1', 'agreement.last-device-replacement.v1', DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]
       .some(key => Object.hasOwn(changes, key))) {
       epoch++; failures = 0; inFlight?.abort(); stopTimer();
       void ordered(async live => { if (live()) await discard(); });

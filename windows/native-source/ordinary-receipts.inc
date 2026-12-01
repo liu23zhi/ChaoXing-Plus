@@ -433,13 +433,14 @@ static BOOL cx_or_running(const CX_OR_LOCATION *location, BOOL (*keep)(void *), 
     return (!keep || keep(context)) && cx_or_local_mode(location) == CX_OR_MODE_ON;
 }
 
-BOOL cx_ordinary_receipts_pump_guarded(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
-    const WCHAR *agreementProof, const WCHAR *device, const WCHAR *browser, const WCHAR *version,
-    BOOL recordReady, BOOL (*keep)(void *), void *context) {
+BOOL cx_ordinary_receipts_pump_scoped(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
+    const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration, const WCHAR *browser,
+    const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context) {
     CX_OR_LOCATION location;
     WCHAR *auth = NULL;
     char deviceId[129], browserId[129], release[28], binding[65];
-    const WCHAR *scopeParts[] = {L"cx-ordinary-diagnostic-binding-v1", base, ordinaryKey, agreementProof, device};
+    const WCHAR *scopeParts[] = {consentGeneration ? L"cx-ordinary-diagnostic-binding-v2" : L"cx-ordinary-diagnostic-binding-v1",
+        base, ordinaryKey, agreementProof, device, consentGeneration};
     FILETIME observed;
     DWORD authSize = 0;
     CX_ADAPTER_REPLY reply = {0};
@@ -450,10 +451,11 @@ BOOL cx_ordinary_receipts_pump_guarded(const WCHAR *dir, const WCHAR *base, cons
     if (!base || lstrlenW(base) < 9 || lstrlenW(base) >= CX_ADAPTER_TOKEN_CAP
         || CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL || !cx_or_key(ordinaryKey, agreementProof)
         || !cx_or_ascii(device, deviceId, sizeof(deviceId)) || !cx_or_identifier(deviceId)
+        || (consentGeneration && (!consentGeneration[0] || lstrlenW(consentGeneration) > 81))
         || (recordReady && (!cx_or_ascii(browser, browserId, sizeof(browserId)) || !cx_or_identifier(browserId)
             || !cx_or_ascii(version, release, sizeof(release)) || !cx_or_version(release)))) return FALSE;
     GetSystemTimeAsFileTime(&observed);
-    if (!cx_or_locate(dir, &location) || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts), binding)
+    if (!cx_or_locate(dir, &location) || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts) - (consentGeneration ? 0 : 1), binding)
         || !cx_or_lock(&location, 1500)) return FALSE;
     if (!cx_or_running(&location, keep, context)) goto cancelled;
     if (!cx_or_drop(location.temp)) goto done;
@@ -512,6 +514,13 @@ release:
         received = FALSE;
     }
     return received;
+}
+
+BOOL cx_ordinary_receipts_pump_guarded(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
+    const WCHAR *agreementProof, const WCHAR *device, const WCHAR *browser, const WCHAR *version,
+    BOOL recordReady, BOOL (*keep)(void *), void *context) {
+    return cx_ordinary_receipts_pump_scoped(dir, base, ordinaryKey, agreementProof, device, NULL, browser,
+        version, recordReady, keep, context);
 }
 
 BOOL cx_ordinary_receipts_pump(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,

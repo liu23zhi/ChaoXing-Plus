@@ -38,6 +38,7 @@ static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *
     if (!cx_adapter_ordinary_device_probe(owner->base, bearer, owner->device, FALSE, &reply) || reply.status != 200) goto done;
     if (ha_status_subject(owner->base, bearer, owner->proof, owner->logicalDevice, &status, &httpStatus)) {
         decision = !status.pending && !lstrcmpA(status.version, owner->version) && !lstrcmpA(status.hash, owner->hash)
+            && (!owner->epoch[0] || !lstrcmpA(status.epoch, owner->epoch))
             ? HOME_NATIVE_CURRENT : HOME_NATIVE_DENIED;
     }
 done:
@@ -53,16 +54,71 @@ static BOOL home_ordinary_owner_current(const HA_NATIVE_OWNER *owner) {
     return home_ordinary_owner_decision(owner) == HOME_NATIVE_CURRENT;
 }
 
+/* Read the exact confirmed subject before presenting the native confirmation.
+ * A stale revision, offline request, wrong receipt or cancelled dialog never
+ * becomes authorization or a different device's decision. */
+static BOOL home_ordinary_withdraw(HOME_STATE *home) {
+    const HA_NATIVE_OWNER *owner = &home->admittedOwner;
+    WCHAR auth[CX_HOME_API_KEY_CAP + 8];
+    HA_STATUS seen = {0}, confirmed = {0};
+    char epoch[17];
+    DWORD i;
+    BOOL success = FALSE;
+    home_copy(home->error, ARRAYSIZE(home->error), L"当前没有可在本机撤回的已确认协议同意。");
+    if (home->examPage || home->options->noDiskWrite || ha_cancelled(home) || !home->deviceInitialized
+        || !owner->key[0] || !ha_device(owner->device) || !ha_device(owner->logicalDevice) || !ha_proof(owner->proof)
+        || !ha_version(owner->version) || !ha_digest(owner->hash)
+        || lstrcmpW(owner->device, home->deviceId) || !home_ordinary_config_matches(owner, &home->pendingConfig)) return FALSE;
+    lstrcpyW(auth, L"Bearer "); lstrcatW(auth, owner->key);
+    if (!ha_status_subject(owner->base, auth, owner->proof, owner->logicalDevice, &seen, NULL)
+        || !seen.epoch[0] || lstrcmpA(seen.version, owner->version) || lstrcmpA(seen.hash, owner->hash)) {
+        home_copy(home->error, ARRAYSIZE(home->error), L"无法在线核对本机当前协议与撤回状态，未提交。");
+        goto done;
+    }
+    if (seen.pending) {
+        home_copy(home->error, ARRAYSIZE(home->error), L"服务端已没有本机当前有效同意，无需再次提交撤回。");
+        goto done;
+    }
+    if (ha_cancelled(home) || !CX_HOME_AGREEMENT_WITHDRAW_CONFIRM(home) || ha_cancelled(home)) {
+        home_copy(home->error, ARRAYSIZE(home->error), L"已取消，未提交撤回。");
+        goto done;
+    }
+
+    /* Stop current authorization and queued diagnostics before dispatch. Do
+     * not resume because of a timeout or a stale/mismatched receipt. */
+    InterlockedExchange(&home->agreementWithdrawalHold, 1);
+    for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
+        HOME_NATIVE_SCOPE *scope = home->sessions[i].native;
+        if (scope && home_ordinary_same_owner(&scope->owner, owner)
+            && !lstrcmpW(scope->owner.device, owner->device)
+            && !lstrcmpW(scope->owner.logicalDevice, owner->logicalDevice)) InterlockedExchange(&scope->revoked, 1);
+    }
+    home_diagnostic_revoke(home);
+    success = !ha_cancelled(home)
+        && ha_submit_decision(owner->base, auth, owner->proof, owner->logicalDevice, &seen, FALSE, epoch)
+        && !ha_cancelled(home)
+        && ha_status_subject(owner->base, auth, owner->proof, owner->logicalDevice, &confirmed, NULL)
+        && confirmed.pending && !lstrcmpA(confirmed.epoch, epoch)
+        && !lstrcmpA(confirmed.version, seen.version) && !lstrcmpA(confirmed.hash, seen.hash);
+    if (!success) home_copy(home->error, ARRAYSIZE(home->error),
+        L"本机已停止授权，但未确认服务端撤回。请重新联网核实；程序不会自动重试。");
+done:
+    SecureZeroMemory(auth, sizeof(auth));
+    return success;
+}
+
 static BOOL home_ordinary_verify_channel(void *context) {
     HOME_NATIVE_SCOPE *scope = (HOME_NATIVE_SCOPE *)context;
     HOME_NATIVE_DECISION decision;
-    if (InterlockedCompareExchange(&scope->revoked, 0, 0) || ha_cancelled(scope->home)) return FALSE;
+    if (InterlockedCompareExchange(&scope->revoked, 0, 0) || ha_cancelled(scope->home)
+        || home_agreement_withdrawal_held(scope->home)) return FALSE;
     decision = home_ordinary_owner_decision(&scope->owner);
     if (decision == HOME_NATIVE_DENIED) {
         if (!InterlockedExchange(&scope->revoked, 1)) home_diagnostic_revoke(scope->home);
     }
     return decision == HOME_NATIVE_CURRENT
-        && !InterlockedCompareExchange(&scope->revoked, 0, 0) && !ha_cancelled(scope->home);
+        && !InterlockedCompareExchange(&scope->revoked, 0, 0) && !ha_cancelled(scope->home)
+        && !home_agreement_withdrawal_held(scope->home);
 }
 
 static BOOL home_ordinary_attach_channel(void *context, HANDLE job) {
