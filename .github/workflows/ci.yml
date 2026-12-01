@@ -83,7 +83,7 @@ jobs:
   windows-contract:
     name: 打包扩展实跑与自有 Windows EXE 边界
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
@@ -102,10 +102,19 @@ jobs:
           ref: 323227b75fa8ae2151a5f0cb361d1006a6c1aa2a
           path: .t04-owned-provider
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: liu23zhi/TiKuHelper
+          ref: 00332913f478e5ce491b3346e8c438c2b3ab2320
+          path: .d04-owned-provider
+          persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: .joint-service/go.mod
           cache-dependency-path: .joint-service/go.sum
+      - name: 普通 Windows WinHTTP 对隔离 Linux 供方与 MariaDB 的可信登记、回执和撤回
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted.ps1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'

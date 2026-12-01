@@ -58,6 +58,24 @@ class WindowsBuildWorkflowTest(unittest.TestCase):
                         else:
                             entry_steps[0][key] = original
 
+    def test_d04_requires_immutable_separate_provider_without_replacing_previous_checkouts(self):
+        steps = self.workflow["jobs"]["windows-contract"]["steps"]
+        pins = {s.get("with", {}).get("path"): s.get("with", {}).get("ref") for s in steps}
+        self.assertEqual("00332913f478e5ce491b3346e8c438c2b3ab2320", pins.get(".d04-owned-provider"))
+        self.assertEqual("323227b75fa8ae2151a5f0cb361d1006a6c1aa2a", pins.get(".t04-owned-provider"))
+        self.assertEqual("724b497a03ad6b8d27377cd437e440007de70341", pins.get(".joint-service"))
+
+    def test_d04_is_one_real_nonconditional_hosted_step(self):
+        runs = self.workflow["jobs"]["windows-contract"]["steps"]
+        entry = "./scripts/ci/d04-winhttp/test-hosted.ps1"
+        matching = [step for step in runs if step.get("run") == entry]
+        self.assertEqual(1, len(matching))
+        self.assertEqual("pwsh", matching[0].get("shell"))
+        self.assertNotIn("if", matching[0])
+        self.assertNotIn("continue-on-error", matching[0])
+        matching[0]["run"] = "Write-Output 'test-hosted.ps1'"
+        self.assertTrue(any("D04" in err for err in guard.validate(self.workflow)))
+
 
 if __name__ == "__main__":
     unittest.main()
