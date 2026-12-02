@@ -2271,33 +2271,6 @@ static BOOL home_settings_dialog(HOME_STATE *home, BOOL persist, const WCHAR *br
     return accepted;
 }
 
-typedef struct HOME_DIAGNOSTIC_JOB {
-    CX_OWNED_RUN_GRANT grant; WCHAR device[CX_DEVICE_ID_CAP], launch[CX_DEVICE_ID_CAP];
-} HOME_DIAGNOSTIC_JOB;
-static volatile LONG home_diag_running;
-static DWORD WINAPI home_run_owned_diagnostic(void *arg) {
-    HOME_DIAGNOSTIC_JOB *j=(HOME_DIAGNOSTIC_JOB*)arg;
-    (void)cx_adapter_report_owned_exam_ready(&j->grant,j->device,j->launch);
-    SecureZeroMemory(j,sizeof(*j));HeapFree(GetProcessHeap(),0,j);InterlockedExchange(&home_diag_running,0);return 0;
-}
-static void home_owned_launcher_ready(HOME_STATE *state) {
-    HOME_DIAGNOSTIC_JOB *j;
-    HANDLE thread;
-    if (InterlockedCompareExchange(&home_diag_running, 1, 0)) return;
-    j = (HOME_DIAGNOSTIC_JOB *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*j));
-    if (!j) goto failed;
-    /* This authorized run is not a managed browser. These IDs are diagnostic-only
-       and remain identical across the HTTP adapter's bounded retry. */
-    if (cx_device_uuid_v4(j->device, ARRAYSIZE(j->device)) && cx_device_uuid_v4(j->launch, ARRAYSIZE(j->launch))) {
-        CopyMemory(&j->grant, &state->config->verifiedExam, sizeof(j->grant));
-        thread = CreateThread(NULL, 0, home_run_owned_diagnostic, j, 0, NULL);
-        if (thread) { CloseHandle(thread); return; }
-    }
-    SecureZeroMemory(j, sizeof(*j));
-    HeapFree(GetProcessHeap(), 0, j);
-failed:
-    InterlockedExchange(&home_diag_running, 0);
-}
 static void home_authorized_exam(void *context) {
     HOME_STATE *state=(HOME_STATE *)context;
     CX_OPTIONS *options; char *settings; DWORD length = 0;
@@ -2316,7 +2289,8 @@ static void home_authorized_exam(void *context) {
             state->error, 512)) { home_status(state, state->error); goto done; }
     }
     ShowWindow(state->window, SW_HIDE);
-    if (cx_script_lease_active()) home_owned_launcher_ready(state); /* only an actual script session reports readiness */
+    /* A live lease is not an exam diagnostic decision. Do not send or enroll
+       consent from the launch path. */
     state->examRun(options, state->error, 512);
     if (options->selfDestructCompleted) {
         /* The assistant is leaving; the exam process remains independent. */

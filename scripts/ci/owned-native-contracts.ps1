@@ -157,8 +157,8 @@ try {
     Build-OwnedFixture 'owned-authority' @('tests/owned-script-authority-tests.c')
     Invoke-Checked 'authorization callback stub' (Join-Path $scratch.FullName 'owned-authority.exe') @()
 
-    Build-OwnedFixture 'owned-receipt' @('tests/owned-exam-log-tests.c', 'adapter-account.c', 'json.c')
-    Invoke-Checked 'WinHTTP loopback receiver' $node @($receiver, (Join-Path $scratch.FullName 'owned-receipt.exe'))
+    Build-OwnedFixture 'owned-receipt' @('tests/owned-exam-log-tests.c', 'json.c')
+    Invoke-Checked 'Win32 exam receipt protocol and secure HTTP flags (no network)' $node @($receiver, (Join-Path $scratch.FullName 'owned-receipt.exe'))
 
     Build-OwnedFixture 'silent-entry-tests' @(
         'tests/silent-entry-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c', 'assets.c',

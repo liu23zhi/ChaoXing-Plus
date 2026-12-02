@@ -64,8 +64,16 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply);
 BOOL cx_adapter_agreement_sha256(const BYTE *data, DWORD length, char out[65]);
 
-/* Only our own launcher's ready event. No caller-supplied method/path/headers/content. */
-BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant,const WCHAR *device,const WCHAR *launch);
+/* One fixed, first-party launcher event. The caller must have an explicit
+   exam installation receipt for the configured HTTPS platform, separately
+   scoped in memory to this live lease. Do not source proof from ordinary
+   agreement state, settings or the script command. IDs and time are immutable
+   across attempts; no URLs, text, or credentials can enter the event body. */
+typedef struct CX_OWNED_EXAM_READY {
+    const WCHAR *platform, *proof, *consentedIdentity, *device, *launch, *batch, *event;
+    FILETIME observed;
+} CX_OWNED_EXAM_READY;
+BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant, const CX_OWNED_EXAM_READY *ready);
 BOOL cx_adapter_request_identity(const WCHAR *baseUrl, const WCHAR *method,
     const WCHAR *path, const WCHAR *authorization, const WCHAR *identity, const char *json,
     DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap);

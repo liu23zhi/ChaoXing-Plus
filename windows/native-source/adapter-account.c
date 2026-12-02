@@ -464,6 +464,13 @@ BOOL cx_adapter_agreement_base(const WCHAR *input, WCHAR *out, DWORD cap) {
     if (n) CopyMemory(out + used, parts.lpszUrlPath, n * sizeof(WCHAR));
     out[used + n] = 0; return TRUE;
 }
+static BOOL cx_agreement_proof_valid(const WCHAR *proof) {
+    DWORD i;
+    if (cx_wlen(proof) != 47 || proof[0] != L'a' || proof[1] != L'g' || proof[2] != L'd' || proof[3] != L'_') return FALSE;
+    for (i = 4; proof[i]; ++i) if (!((proof[i] >= L'a' && proof[i] <= L'z') || (proof[i] >= L'A' && proof[i] <= L'Z')
+        || (proof[i] >= L'0' && proof[i] <= L'9') || proof[i] == L'_' || proof[i] == L'-')) return FALSE;
+    return TRUE;
+}
 BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply) {
     static const WCHAR pinned[] = L"api/agreements/current?version=";
@@ -499,11 +506,7 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
             }
         }
     }
-    if (proof) {
-        if (cx_wlen(proof) != 47 || proof[0] != L'a' || proof[1] != L'g' || proof[2] != L'd' || proof[3] != L'_') return FALSE;
-        for (i = 4; proof[i]; ++i) if (!((proof[i] >= L'a' && proof[i] <= L'z') || (proof[i] >= L'A' && proof[i] <= L'Z')
-            || (proof[i] >= L'0' && proof[i] <= L'9') || proof[i] == L'_' || proof[i] == L'-')) return FALSE;
-    }
+    if (proof && !cx_agreement_proof_valid(proof)) return FALSE;
     if (authorization) for (i = 0; authorization[i]; ++i) if (authorization[i] < 32 || authorization[i] > 126) return FALSE;
     return cx_http_url_internal(base, path, method, authorization, NULL, json, 8500, limit, reply, NULL, 0,
         FALSE, TRUE, proof, NULL);
@@ -948,48 +951,112 @@ done:
     return bitmap;
 }
 
-/* Narrow first-party reporter. The three fixed routes are independent of exam execution and never
+/* Narrow first-party reporter. The two fixed routes are independent of exam execution and never
    register a device or activate/renew a script. Do not add arbitrary headers, paths, or event text. */
-static BOOL cx_log_identifier(const WCHAR *value,DWORD cap) {
-    DWORD i=0; WCHAR c;
-    if(!value||!value[0])return FALSE;
-    for(;value[i];++i) {
-        c=value[i];
-        if(i>=cap || !((c>=L'0'&&c<=L'9')||(c>=L'A'&&c<=L'Z')||(c>=L'a'&&c<=L'z')||c==L'_'||c==L'-'||c==L'.'||c==L':'))return FALSE;
-        if(c==L'.'&&value[i+1]==L'.')return FALSE;
+static BOOL cx_exam_hex(WCHAR c) {
+    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+}
+static BOOL cx_exam_uuid(const WCHAR *value, char out[37]) {
+    DWORD i;
+    if (cx_wlen(value) != 36 || value[14] != L'4' ||
+        (value[19] != L'8' && value[19] != L'9' && value[19] != L'a' && value[19] != L'b')) return FALSE;
+    for (i = 0; i < 36; ++i) {
+        WCHAR c = value[i];
+        if (i==8 || i==13 || i==18 || i==23) { if (c != L'-') return FALSE; }
+        else if (!cx_exam_hex(c)) return FALSE;
+        out[i] = (char)c;
     }
+    out[36] = 0;
     return TRUE;
 }
-static BOOL cx_log_flag(const CX_ADAPTER_REPLY *reply,const char *key) {
-    JT t[24];int v;
-    if(!reply->body||jparse(reply->body,(int)reply->length,t,24)<1)return FALSE;
-    v=jkey(reply->body,t,0,key);return v>=0&&t[v].type=='p'&&jeq(reply->body,t,v,"true");
+static BOOL cx_exam_field(const char *json, const JT *t, int node, const char *key, const char *value) {
+    int n = jkey(json, t, node, key);
+    return n >= 0 && t[n].type == 's' && jeq(json, t, n, value);
 }
-BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *g,const WCHAR *device,const WCHAR *launch) {
-    WCHAR *auth;char d[129],id[65],start[384],events[768],at[32]; DWORD i;SYSTEMTIME st;FILETIME now;BOOL ok=FALSE;
-    CX_ADAPTER_REPLY reply={0};int attempt; const char *version="6.3.0";
-    if(!g||lstrlenW(g->token)<19||!cx_log_identifier(g->token,256)||g->token[0]!=L's'||g->token[1]!=L'r'||g->token[2]!=L'_'
-        ||!cx_log_identifier(g->identity,127)||!cx_log_identifier(device,128)||!cx_log_identifier(launch,64))return FALSE;
-    for(i=0;g->service[i];++i)if(g->service[i]<=32||g->service[i]==L'?'||g->service[i]==L'#'||g->service[i]==L'@'||g->service[i]==L'\\')return FALSE;
-    GetSystemTimeAsFileTime(&now);if(CompareFileTime(&g->expires,&now)<=0)return FALSE;
-    for(i=0;device[i];++i)d[i]=(char)device[i];d[i]=0;for(i=0;launch[i];++i)id[i]=(char)launch[i];id[i]=0;
-    auth=(WCHAR*)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,272*sizeof(WCHAR));if(!auth)return FALSE;
-    lstrcpyW(auth,L"Bearer ");lstrcatW(auth,g->token);
-    wsprintfA(start,"{\"version\":\"%s\",\"mode\":\"native_exam\",\"device_id\":\"%s\",\"launch_id\":\"%s\"}",version,d,id);
-    GetSystemTime(&st);wsprintfA(at,"%04u-%02u-%02uT%02u:%02u:%02uZ",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);
-    wsprintfA(events,"{\"version\":\"%s\",\"mode\":\"native_exam\",\"device_id\":\"%s\",\"launch_id\":\"%s\",\"entries\":[{\"event\":\"sync.success\",\"level\":\"info\",\"time\":\"%s\"}]}",version,d,id,at);
-    // Reuse the exact same launch ID if the bounded retry has to repeat the start signal.
-    for(attempt=0;attempt<2;++attempt) {
-        GetSystemTimeAsFileTime(&now);if(CompareFileTime(&g->expires,&now)<=0)break;
-        if(!cx_http_url(g->service,L"/api/extension-logs/policy?mode=native_exam",L"GET",auth,g->identity,NULL,1500,2048,&reply,NULL,0))continue;
-        if(reply.status!=200||!cx_log_flag(&reply,"enabled"))break;
-        cx_adapter_reply_free(&reply);
-        if(!cx_http_url(g->service,L"/api/extension-logs/start",L"POST",auth,g->identity,start,1500,2048,&reply,NULL,0))continue;
-        if(reply.status!=200&&reply.status!=201&&reply.status!=204)break;
-        cx_adapter_reply_free(&reply);
-        if(!cx_http_url(g->service,L"/api/extension-logs",L"POST",auth,g->identity,events,1500,2048,&reply,NULL,0))break;
-        if(attempt==0&&reply.status==409&&cx_log_flag(&reply,"need_start")){cx_adapter_reply_free(&reply);continue;}
-        ok=reply.status>=200&&reply.status<300;break;
+static BOOL cx_exam_policy(const CX_ADAPTER_REPLY *reply) {
+    JT t[12]; int flag;
+    const char *json = reply->body;
+    if (reply->status != 200 || !json || jparse(json, (int)reply->length, t, ARRAYSIZE(t)) < 1
+        || t[0].type != '{' || t[0].count != 4) return FALSE;
+    flag = jkey(json, t, 0, "enabled");
+    return flag >= 0 && t[flag].type == 'p' && jeq(json,t,flag,"true")
+        && cx_exam_field(json,t,0,"transport","receipt-v1");
+}
+static const char cx_exam_version[] = "6.3.0";
+static BOOL cx_exam_receipt(const CX_ADAPTER_REPLY *reply, const char *device, const char *launch,
+    const char *batch, const char *event) {
+    JT t[24]; int scope, ids;
+    const char *json = reply->body;
+    if (reply->status != 200 || !json || jparse(json,(int)reply->length,t,ARRAYSIZE(t)) < 1
+        || t[0].type != '{' || t[0].count != 6) return FALSE;
+    scope = jkey(json,t,0,"scope"); ids = jkey(json,t,0,"accepted_event_ids");
+    return scope >= 0 && t[scope].type == '{' && t[scope].count == 8
+        && cx_exam_field(json,t,scope,"mode","native_exam") && cx_exam_field(json,t,scope,"version",cx_exam_version)
+        && cx_exam_field(json,t,scope,"device_id",device) && cx_exam_field(json,t,scope,"launch_id",launch)
+        && cx_exam_field(json,t,0,"batch_id",batch)
+        && ids >= 0 && t[ids].type == '[' && t[ids].count == 1 && t[ids + 1].type == 's'
+        && jeq(json,t,ids+1,event);
+}
+static BOOL cx_exam_event_live(const CX_OWNED_RUN_GRANT *g, const FILETIME *observed) {
+    FILETIME now;
+    ULARGE_INTEGER a, b;
+    GetSystemTimeAsFileTime(&now);
+    if (CompareFileTime(&g->expires,&now)<=0 || CompareFileTime(observed,&g->expires)>=0) return FALSE;
+    a.LowPart=observed->dwLowDateTime; a.HighPart=observed->dwHighDateTime;
+    b.LowPart=now.dwLowDateTime; b.HighPart=now.dwHighDateTime;
+    return a.QuadPart <= b.QuadPart && b.QuadPart - a.QuadPart < 24ULL * 60 * 60 * 10000000;
+}
+
+BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *g, const CX_OWNED_EXAM_READY *a) {
+    const DWORD words = 1024 + 1024 + 272;
+    WCHAR *buffer, *platform, *grantOrigin, *auth;
+    char device[37],launch[37],batch[37],event[37],time[25],packet[640];
+    SYSTEMTIME utc;
+    CX_ADAPTER_REPLY reply = {0};
+    DWORD n, i, attempt;
+    BOOL sent, ok = FALSE;
+    if (!g || !a || !a->consentedIdentity || !cx_agreement_proof_valid(a->proof)
+        || cx_wlen(g->identity) != 64 || lstrcmpW(g->identity, a->consentedIdentity)
+        || !cx_exam_event_live(g,&a->observed)
+        || !cx_exam_uuid(a->device,device) || !cx_exam_uuid(a->launch,launch)
+        || !cx_exam_uuid(a->batch,batch) || !cx_exam_uuid(a->event,event)
+        || !FileTimeToSystemTime(&a->observed,&utc) || utc.wYear < 2000 || utc.wYear > 9999) return FALSE;
+    for (i=0; i<64; ++i) if (!cx_exam_hex(g->identity[i])) return FALSE;
+    n=cx_wlen(g->token);
+    if (n<19 || n>256 || g->token[0]!=L's' || g->token[1]!=L'r' || g->token[2]!=L'_') return FALSE;
+    for (i=3; i<n; ++i) {
+        WCHAR c=g->token[i];
+        if (!((c>=L'0'&&c<=L'9') || (c>=L'a'&&c<=L'z') || (c>=L'A'&&c<=L'Z') || c==L'-' || c==L'_')) return FALSE;
     }
-    cx_adapter_reply_free(&reply);SecureZeroMemory(auth,272*sizeof(WCHAR));HeapFree(GetProcessHeap(),0,auth);return ok;
+    buffer=(WCHAR*)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,words*sizeof(WCHAR));
+    if (!buffer) return FALSE;
+    platform=buffer; grantOrigin=platform+1024; auth=grantOrigin+1024;
+    if (!cx_adapter_agreement_base(a->platform,platform,1024) ||
+        !cx_adapter_agreement_base(g->service,grantOrigin,1024) || lstrcmpW(platform,grantOrigin)) goto done;
+    for (i=8; platform[i]; ++i) if (platform[i]==L'/') goto done; /* origin only */
+    lstrcpyW(auth,L"Bearer "); lstrcpyW(auth+7,g->token);
+    wsprintfA(time,"%04u-%02u-%02uT%02u:%02u:%02u.%03uZ",(UINT)utc.wYear,(UINT)utc.wMonth,
+        (UINT)utc.wDay,(UINT)utc.wHour,(UINT)utc.wMinute,(UINT)utc.wSecond,(UINT)utc.wMilliseconds);
+    /* Bounded fixed JSON: every interpolated value has an exact ASCII alphabet. */
+    wsprintfA(packet,"{\"mode\":\"native_exam\",\"version\":\"%s\",\"device_id\":\"%s\",\"launch_id\":\"%s\",\"batch_id\":\"%s\","
+        "\"entries\":[{\"event_id\":\"%s\",\"event_seq\":1,\"time\":\"%s\",\"event\":\"sync.success\",\"level\":\"info\"}]}",
+        cx_exam_version,device,launch,batch,event,time);
+    for (attempt=0; attempt<2; ++attempt) {
+        if (!cx_exam_event_live(g,&a->observed) ||
+            !cx_http_url_internal(platform,L"/api/extension-logs/receipt-policy?mode=native_exam",L"GET",
+                auth,g->identity,NULL,1500,2048,&reply,NULL,0,FALSE,TRUE,a->proof,NULL) ||
+            !cx_exam_policy(&reply)) break;
+        cx_adapter_reply_free(&reply);
+        if (!cx_exam_event_live(g,&a->observed)) break;
+        sent = cx_http_url_internal(platform,L"/api/extension-logs/batches",L"POST",
+            auth,g->identity,packet,1500,2048,&reply,NULL,0,FALSE,TRUE,a->proof,NULL);
+        if (sent && cx_exam_receipt(&reply,device,launch,batch,event)) { ok=TRUE; break; }
+        if (sent && (reply.status<200 || (reply.status>=300 && reply.status<500))) break;
+        /* Only an ambiguous outcome can retry, with fresh policy and identical bytes. */
+        cx_adapter_reply_free(&reply);
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    SecureZeroMemory(buffer,words*sizeof(WCHAR)); HeapFree(GetProcessHeap(),0,buffer);
+    return ok;
 }
