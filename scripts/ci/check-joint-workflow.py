@@ -1,36 +1,30 @@
 #!/usr/bin/env python3
-"""Check the shape of the joint PR gate. Does not execute any workflow step."""
-import re
-import sys
+"""Check the shape of the joint Ubuntu CI. Does not execute any workflow step."""
 import json
 from pathlib import Path
+import re
+import sys
 
 import yaml
 
-STACK = {"source-checks", "service-contract", "windows-contract", "joint-gate"}
 REQUIRED_RUN = {
-    "source-checks": ("npm run typecheck", "npm run build", "owned-unit", "check-joint-workflow.py"),
+    "source-checks": (
+        "npm run typecheck", "npm run build", "owned-unit", "check-coverage.mjs",
+        "check-joint-workflow.py", "check-joint-workflow.test.py",
+    ),
     "service-contract": ("three-mode-contract.test.mjs",),
-    "windows-contract": ("npm run build", "extension-diagnostics.browser.test.mjs", "owned-profiles.browser.test.mjs", "owned-native-contracts.ps1", "tiku-launcher-native-contract.ps1", "ordinary-win-agreement.ps1", "windows-build-entry.test.ps1"),
 }
-WINDOWS_BUILD_ENTRIES = (
-    "windows/native-source/build-windows.cmd",
-    "windows/native-source/build-windows.ps1",
-    "windows/native-source/build-windows.sh",
-    "windows/hook-source/build-proxy.ps1",
-)
-WINDOWS_BUILD_RUNS = {f"./scripts/ci/windows-build-entry.ps1 -Entry '{entry}'": entry for entry in WINDOWS_BUILD_ENTRIES}
-WINDOWS_BUILD_CONDITION = "$" + "{{ !cancelled() }}"
-WINDOWS_BUILD_LOG_PATHS = (
-    "$" + "{{ runner.temp }}/windows-build-logs/*/build.log",
-    "$" + "{{ runner.temp }}/windows-build-logs/*/result.txt",
-)
+STACK = set(REQUIRED_RUN) | {"joint-gate"}
+MANUAL_STATUS = "Windows 真机测试：待验收（未在 Actions 执行）"
+
 
 def validate(workflow):
     errors = []
+
     def require(condition, message):
         if not condition:
             errors.append(message)
+
     events = workflow.get("on", {})
     require(isinstance(events, dict) and set(events) == {"push", "pull_request", "workflow_dispatch"},
             "expected only main push, main PR and input-free manual dispatch")
@@ -42,23 +36,17 @@ def validate(workflow):
     jobs = workflow.get("jobs", {})
     if not isinstance(jobs, dict):
         return errors + ["missing jobs"]
-    require(set(jobs) == STACK, "expected three first-party checks and one shared merge gate")
+    require(set(jobs) == STACK, "expected two Ubuntu first-party checks and one shared gate")
     for job_id, job in jobs.items():
+        require(job.get("runs-on") == "ubuntu-24.04", f"{job_id}: must use the fixed Ubuntu runner")
         require("uses" not in job and "permissions" not in job and "secrets" not in job,
                 f"{job_id}: no delegated workflow or privilege override")
+        require("continue-on-error" not in job, f"{job_id}: cannot mask a job failure")
         for step in job.get("steps", []):
+            require("if" not in step and "continue-on-error" not in step,
+                    f"{job_id}: required steps must not be skipped or soft-fail")
             action = step.get("uses")
-            if action and action.startswith("actions/upload-artifact@"):
-                opts = step.get("with", {})
-                require(job_id == "windows-contract"
-                        and bool(re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", action))
-                        and opts.get("name") == "windows-build-logs"
-                        and tuple(opts.get("path", "").splitlines()) == WINDOWS_BUILD_LOG_PATHS
-                        and opts.get("if-no-files-found") == "error"
-                        and step.get("if") == WINDOWS_BUILD_CONDITION
-                        and "continue-on-error" not in step,
-                        "Windows evidence upload must be pinned and limited to build logs and exit records")
-            elif action:
+            if action:
                 require(bool(re.fullmatch(r"actions/(checkout|setup-node|setup-go)@[0-9a-f]{40}", action)),
                         f"{job_id}: only pinned official setup/checkout actions")
             if action and action.startswith("actions/checkout@"):
@@ -66,56 +54,34 @@ def validate(workflow):
                 require(opts.get("persist-credentials") == "false" and not ({"lfs", "submodules"} & set(opts)),
                         f"{job_id}: checkout source only, without credentials or external assets")
                 if "repository" in opts:
-                    require(job_id in {"service-contract", "windows-contract"} and opts["repository"] == "liu23zhi/TiKuHelper"
+                    require(job_id == "service-contract" and opts["repository"] == "liu23zhi/TiKuHelper"
                             and bool(re.fullmatch(r"[0-9a-f]{40}", opts.get("ref", ""))),
                             "service fixture must use a pinned first-party checkout")
     require("secrets." not in json.dumps(workflow).lower(), "joint CI does not require repository secrets")
     final = jobs.get("joint-gate", {})
-    require(set(final.get("needs", [])) == STACK - {"joint-gate"}, "gate must wait for all three checks")
+    require(set(final.get("needs", [])) == set(REQUIRED_RUN), "gate must wait for both Ubuntu checks")
     require(final.get("if") in ("always()", "$" + "{{ always() }}"), "gate must run even on failed/skipped needs")
-    require("continue-on-error" not in final, "gate cannot mask a failure")
-    for name in sorted(STACK - {"joint-gate"}):
+    require(any(MANUAL_STATUS in step.get("run", "") for step in final.get("steps", [])),
+            "gate summary must mark Windows physical-device testing as pending")
+    for name, commands in REQUIRED_RUN.items():
         job = jobs.get(name, {})
-        require("if" not in job and "continue-on-error" not in job, f"{name}: conditional gate/ignored error")
-        steps = job.get("steps", [])
-        build_steps = [step for step in steps if name == "windows-contract"
-                       and step.get("run") in WINDOWS_BUILD_RUNS]
-        evidence_steps = [step for step in steps if name == "windows-contract"
-                          and step.get("uses", "").startswith("actions/upload-artifact@")]
-        d04 = [step for step in steps if name == "windows-contract" and
-               step.get("run") == "./scripts/ci/d04-winhttp/test-hosted.ps1"]
-        require(all("if" not in step and "continue-on-error" not in step
-                    for step in steps if step not in build_steps and step not in evidence_steps and step not in d04),
-                f"{name}: core steps must not be skipped or soft-fail")
-        if name == "windows-contract":
-            require(len(d04) == 1 and d04[0].get("shell") == "pwsh" and
-                    d04[0].get("if") == WINDOWS_BUILD_CONDITION and "continue-on-error" not in d04[0],
-                    "windows-contract: real D04 WinHTTP integration must run even after other failures")
-            require(any(s.get("with", {}).get("path") == ".d04-owned-provider" and
-                        s["with"].get("repository") == "liu23zhi/TiKuHelper" and
-                        s["with"].get("ref") == "82a8017e48d9051a13f878691bd188b70ab254d8"
-                        for s in steps), "windows-contract: missing pinned D04 provider")
-            require(len(evidence_steps) == 1, "windows-contract: expected one Windows build evidence upload")
-            for run, entry in WINDOWS_BUILD_RUNS.items():
-                matching = [step for step in build_steps if step["run"] == run]
-                require(len(matching) == 1, f"windows-contract: missing required Windows build {entry}")
-                for step in matching:
-                    require(step.get("shell") == "pwsh"
-                            and step.get("if") == WINDOWS_BUILD_CONDITION
-                            and "continue-on-error" not in step,
-                            f"windows-contract: Windows build must not be skipped or soft-fail: {entry}")
-        runs = "\n".join(str(step.get("run", "")) for step in steps)
-        for command in REQUIRED_RUN[name]:
+        require("if" not in job, f"{name}: conditional gate")
+        runs = "\n".join(str(step.get("run", "")) for step in job.get("steps", []))
+        for command in commands:
             require(command in runs, f"{name}: missing required check {command}")
     return errors
+
+
 def main():
-    path = Path(sys.argv[1]) if len(sys.argv) == 2 else Path(".github/workflows/ci.yml")
+    path = Path(sys.argv[1]) if len(sys.argv) == 2 else Path(".github/workflows/ci-linux.yml")
     # BaseLoader keeps YAML 1.1's 'on' as a string, as GitHub Actions does.
-    check = validate(yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
-    if check:
-        print("Not a joint first-party workflow:\n- " + "\n- ".join(check), file=sys.stderr)
+    errors = validate(yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
+    if errors:
+        print("Not a joint first-party workflow:\n- " + "\n- ".join(errors), file=sys.stderr)
         return 1
-    print("OK: source, three-mode service, and Windows browser/native checks are required together")
+    print("OK: joint Ubuntu checks stay mandatory; Windows awaits physical-device acceptance")
     return 0
+
+
 if __name__ == "__main__":
     sys.exit(main())
