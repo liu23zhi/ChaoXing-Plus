@@ -3846,7 +3846,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             if (!h_base_options.silentScenario && (h_default_gui || h_exam_test)
                 && !h_base_options.attachPortSet && !h_base_options.listClients)
                 ok = cx_home_run(&h_base_options, homeConfig, h_home_exam, h_main_error, HOST_ERROR_CAP);
-            else ok = h_run(&h_base_options, h_main_error, HOST_ERROR_CAP);
+            else {
+                ok = h_run(&h_base_options, h_main_error, HOST_ERROR_CAP);
+                if (ok && h_report.success && h_report.stopReason && !lstrcmpA(h_report.stopReason, "client-exit"))
+                    (void)cx_script_lease_end(&homeConfig->verifiedExam);
+            }
         } else if (!h_base_options.quiet) h_print(h_main_error);
         if (cx_script_lease_active() && h_needs_elevation) {
             h_needs_elevation = FALSE; ok = FALSE;

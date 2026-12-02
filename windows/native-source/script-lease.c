@@ -14,6 +14,7 @@ typedef struct CX_SCRIPT_LEASE {
 } CX_SCRIPT_LEASE;
 
 static CX_SCRIPT_LEASE lease_current;
+static SRWLOCK lease_lifecycle = SRWLOCK_INIT;
 static HANDLE lease_thread, lease_stop;
 static volatile LONG lease_active, lease_invalid;
 
@@ -129,31 +130,108 @@ static DWORD WINAPI lease_work(LPVOID unused) {
     return 0;
 }
 
-void cx_script_lease_stop(void) {
+/* Caller holds lease_lifecycle. The worker does NOT acquire this lock. */
+static void lease_join(void) {
     if (lease_stop) SetEvent(lease_stop);
     if (lease_thread) { WaitForSingleObject(lease_thread, INFINITE); CloseHandle(lease_thread); lease_thread = NULL; }
     if (lease_stop) { CloseHandle(lease_stop); lease_stop = NULL; }
+}
+static void lease_forget(void) {
     InterlockedExchange(&lease_active, FALSE); InterlockedExchange(&lease_invalid, FALSE);
     SecureZeroMemory(&lease_current, sizeof(lease_current));
 }
 
+static void lease_stop_locked(void) { lease_join(); lease_forget(); }
+void cx_script_lease_stop(void) {
+    AcquireSRWLockExclusive(&lease_lifecycle);
+    lease_stop_locked();
+    ReleaseSRWLockExclusive(&lease_lifecycle);
+}
+
 void cx_script_lease_cancel(void) {
+    AcquireSRWLockExclusive(&lease_lifecycle);
     if (cx_script_lease_active()) InterlockedExchange(&lease_invalid, TRUE);
     if (lease_stop) SetEvent(lease_stop);
+    ReleaseSRWLockExclusive(&lease_lifecycle);
 }
 
 BOOL cx_script_lease_start(const WCHAR *origin, const WCHAR *heartbeatUrl,
     const WCHAR *token, const WCHAR *identity, const WCHAR *expiresAt, WCHAR *error, DWORD errorCap) {
-    cx_script_lease_stop();
-    if (!lease_configure(&lease_current, origin, heartbeatUrl, token, identity, expiresAt, lease_now(), error, errorCap)) return FALSE;
+    BOOL ok = FALSE;
+    AcquireSRWLockExclusive(&lease_lifecycle);
+    lease_stop_locked();
+    if (!lease_configure(&lease_current, origin, heartbeatUrl, token, identity, expiresAt, lease_now(), error, errorCap)) goto done;
     lease_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (lease_stop) lease_thread = CreateThread(NULL, 0, lease_work, NULL, 0, NULL);
-    if (!lease_thread) { cx_script_lease_stop(); return FALSE; }
-    InterlockedExchange(&lease_active, TRUE); return TRUE;
+    if (!lease_thread) { lease_stop_locked(); goto done; }
+    InterlockedExchange(&lease_active, TRUE); ok = TRUE;
+done:
+    ReleaseSRWLockExclusive(&lease_lifecycle);
+    return ok;
 }
 
 BOOL cx_script_lease_active(void) { return InterlockedCompareExchange(&lease_active, 0, 0) != 0; }
+static BOOL lease_live_locked(void) {
+    return !InterlockedCompareExchange(&lease_invalid, 0, 0)
+        && lease_effective_now(&lease_current, lease_now(), GetTickCount()) < lease_current.deadline;
+}
 BOOL cx_script_lease_valid(void) {
-    return !cx_script_lease_active() || (!InterlockedCompareExchange(&lease_invalid, 0, 0)
-        && lease_effective_now(&lease_current, lease_now(), GetTickCount()) < lease_current.deadline);
+    BOOL ok;
+    AcquireSRWLockShared(&lease_lifecycle);
+    ok = !cx_script_lease_active() || lease_live_locked();
+    ReleaseSRWLockShared(&lease_lifecycle);
+    return ok;
+}
+
+typedef struct LEASE_END {
+    WCHAR origin[LEASE_URL_CAP], path[64], authorization[LEASE_TOKEN_CAP + 8], identity[65];
+} LEASE_END;
+
+static BOOL lease_prepare_end(LEASE_END *end, const CX_SCRIPT_LEASE *lease) {
+    static const WCHAR prefix[] = L"/api/script-command/";
+    DWORD i, code = ARRAYSIZE(prefix)-1, len = (DWORD)lstrlenW(lease->path);
+    if (!cx_adapter_agreement_base(lease->origin, end->origin, ARRAYSIZE(end->origin))) return FALSE;
+    for (i=8; end->origin[i]; ++i) if (end->origin[i]==L'/') return FALSE;
+    /* Compatibility heartbeat paths continue working but cannot select any end
+       URL. Only the exact server-issued short-code route has a sibling end. */
+    if (len <= code || CompareStringOrdinal(lease->path, code, prefix, code, FALSE) != CSTR_EQUAL) return FALSE;
+    for (i=code; lease->path[i] && lease->path[i]!=L'/'; ++i) {
+        WCHAR c=lease->path[i];
+        if (i-code >= 16 || !((c>=L'0' && c<=L'9') || (c>=L'a' && c<=L'z') || (c>=L'A' && c<=L'Z'))) return FALSE;
+    }
+    if (i==code || lstrcmpW(lease->path+i,L"/heartbeat")) return FALSE;
+    CopyMemory(end->path,lease->path,i*sizeof(WCHAR)); lstrcpyW(end->path+i,L"/end");
+    len=(DWORD)lstrlenW(lease->token);
+    if (len<19 || lease->token[0]!=L's' || lease->token[1]!=L'r' || lease->token[2]!=L'_') return FALSE;
+    for (i=3;i<len;++i) {
+        WCHAR c=lease->token[i];
+        if (!((c>=L'0'&&c<=L'9') || (c>=L'a'&&c<=L'z') || (c>=L'A'&&c<=L'Z') || c==L'-' || c==L'_')) return FALSE;
+    }
+    lstrcpyW(end->authorization,L"Bearer "); lstrcpyW(end->authorization+7,lease->token);
+    lstrcpyW(end->identity,lease->identity);
+    return TRUE;
+}
+
+BOOL cx_script_lease_end(const CX_OWNED_RUN_GRANT *grant) {
+    LEASE_END *end=NULL; CX_ADAPTER_REPLY reply={0}; BOOL send=FALSE, confirmed=FALSE;
+    AcquireSRWLockExclusive(&lease_lifecycle);
+    if (grant && cx_script_lease_active()
+        && (((ULONGLONG)grant->expires.dwHighDateTime << 32) | grant->expires.dwLowDateTime) == lease_current.deadline
+        && !lstrcmpW(grant->service,lease_current.origin)
+        && !lstrcmpW(grant->token,lease_current.token) && !lstrcmpW(grant->identity,lease_current.identity)) {
+        lease_join();
+        if (lease_live_locked()) {
+            end=(LEASE_END *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*end));
+            send=end && lease_prepare_end(end,&lease_current);
+        }
+        lease_forget();
+    }
+    ReleaseSRWLockExclusive(&lease_lifecycle);
+    /* A replacement may now exist; the request owns a snapshot of the old
+       credential only. Network failure cannot delay or undo local invalidation. */
+    if (send) confirmed=cx_adapter_request_identity(end->origin,L"POST",end->path,
+        end->authorization,end->identity,NULL,1500,1024,&reply,NULL,0) && reply.status==204 && !reply.length;
+    cx_adapter_reply_free(&reply);
+    if (end) { SecureZeroMemory(end,sizeof(*end)); HeapFree(GetProcessHeap(),0,end); }
+    return confirmed;
 }

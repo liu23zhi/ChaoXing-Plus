@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "owned-script-authority.h"
 
 /* Every credential is process memory only. Stop joins the bounded HTTP worker
    before clearing memory; the activation deadline is never renewed. */
@@ -14,5 +15,8 @@ BOOL cx_script_lease_start(const WCHAR *origin, const WCHAR *heartbeatUrl,
 BOOL cx_script_lease_valid(void);
 BOOL cx_script_lease_active(void);
 void cx_script_lease_cancel(void);
+/* Normal exit only. A matching grant is stopped locally even if its one
+   best-effort end request fails. A different active grant is never touched. */
+BOOL cx_script_lease_end(const CX_OWNED_RUN_GRANT *grant);
 void cx_script_lease_stop(void);
 #endif

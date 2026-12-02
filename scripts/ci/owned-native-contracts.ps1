@@ -69,6 +69,13 @@ try {
         'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary agreement read and disk backoff' (Join-Path $scratch.FullName 'ordinary-agreement-backoff.exe') @()
 
+    Build-OwnedFixture 'owned-lease-end' @(
+        'tests/owned-native-lease-end.c', 'memory.c', 'json.c', 'options.c',
+        'config-store.c', 'device-quota.c', 'adapter-account.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedLeaseEndMain', 'kernel32.lib', 'shell32.lib',
+        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+    Invoke-Checked 'owned lease end, visible normal exit and timeout fallback' (Join-Path $scratch.FullName 'owned-lease-end.exe') @()
+
     Build-OwnedFixture 'ordinary-receipts' @('tests/ordinary-receipts-tests.c', 'memory.c', 'json.c') @(
         '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryReceiptsTestMain', 'kernel32.lib', 'advapi32.lib', 'shell32.lib'
     ) @('/GS-', '/Gs9999999', '/Zl')

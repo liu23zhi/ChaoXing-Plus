@@ -139,6 +139,7 @@ typedef struct HOME_STATE {
     HOME_SESSION_SLOT sessions[HOME_MAX_SESSIONS];
     WCHAR error[512];
     BOOL closing;
+    BOOL endLeaseOnClose;
     volatile LONG agreementCancelled;
     volatile LONG agreementWithdrawalHold;
     volatile LONG diagnosticEpoch;
@@ -2520,7 +2521,11 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             else DestroyWindow(window);
             return 0;
         }
-        cx_script_lease_cancel();
+        if (!state->closing) {
+            state->endLeaseOnClose = !state->worker && state->config->verifiedExam.token[0] && IsWindowVisible(window)
+                && cx_script_lease_active() && cx_script_lease_valid();
+            if (!state->endLeaseOnClose) cx_script_lease_cancel();
+        }
         state->closing = TRUE;
         if (state->worker) home_status(state, L"正在等待当前操作结束，随后关闭并清理所有临时会话...");
         else home_begin(state, HOME_EXIT, NULL, NULL);
@@ -2702,9 +2707,12 @@ message_loop:
     if (state->pendingSession) cx_browser_destroy(state->pendingSession);
     if (IsWindow(window)) DestroyWindow(window);
     if (home_default_font) DeleteObject(home_default_font); home_default_font = NULL;
+    if (examRun) {
+        if (got == 0 && state->endLeaseOnClose) (void)cx_script_lease_end(&config->verifiedExam);
+        else cx_script_lease_stop();
+    }
     ha_free_record(state->agreementMemory);
     SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
-    if (examRun) cx_script_lease_stop();
     cx_home_config_clear(config);
     if (got < 0) { if (error && errorCap) lstrcpynW(error, L"主页消息循环失败", (int)errorCap); return FALSE; }
     return TRUE;
