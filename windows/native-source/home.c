@@ -324,15 +324,26 @@ static BOOL home_response_string(const CX_ADAPTER_REPLY *reply, const char *key,
     return ok;
 }
 
+static BOOL home_script_escrow_denied(const CX_ADAPTER_REPLY *reply) {
+    JT tokens[128];
+    int code;
+    if (reply->status != 402 || !reply->body) return FALSE;
+    if (jparse(reply->body, (int)reply->length, tokens, ARRAYSIZE(tokens)) < 1) return FALSE;
+    code = jkey(reply->body, tokens, 0, "code");
+    return code >= 0 && tokens[code].type == 's'
+        && jeq(reply->body, tokens, code, "SCRIPT_ESCROW_INSUFFICIENT");
+}
+
 static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activationToken,
-                                 const WCHAR *sessionUrl, WCHAR *error, DWORD errorCap) {
+                                 const WCHAR *sessionUrl, BOOL *escrowDenied,
+                                 WCHAR *error, DWORD errorCap) {
     WCHAR path[CX_OPTIONS_PATH_CAP], identity[CX_HOME_SCRIPT_IDENTITY_CAP];
     WCHAR sessionToken[CX_HOME_API_KEY_CAP], message[512];
     WCHAR expiresAt[64], heartbeatUrl[CX_OPTIONS_PATH_CAP];
     char *json = NULL;
     DWORD jsonLength = 0, used = 0, i;
     BOOL ok = FALSE;
-    CX_ADAPTER_REPLY reply;
+    CX_ADAPTER_REPLY reply = {0};
     if (!config || !activationToken || !activationToken[0] || !sessionUrl || !sessionUrl[0]) return TRUE;
     if (!cx_adapter_same_origin_path(config->adapterBaseUrl, sessionUrl, path, CX_OPTIONS_PATH_CAP)) {
         home_copy(error, errorCap, L"脚本会话地址无效，无法激活。"); return FALSE;
@@ -359,11 +370,11 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
         || !home_json_append_char(json, 65536, &used, '"')
         || !home_json_append_char(json, 65536, &used, '}')) goto done;
     json[used] = 0; jsonLength = used;
-    ZeroMemory(&reply, sizeof(reply));
     ok = cx_adapter_request(config->adapterBaseUrl, L"POST", path, NULL, json,
         10000, 65536, &reply, error, errorCap);
     if (!ok || reply.status < 200 || reply.status >= 300) {
-        if (ok && home_response_string(&reply, "message", message, 512) && message[0])
+        if (ok && home_script_escrow_denied(&reply)) *escrowDenied = TRUE;
+        else if (ok && home_response_string(&reply, "message", message, 512) && message[0])
             home_copy(error, errorCap, message);
         ok = FALSE; goto done;
     }
@@ -409,7 +420,8 @@ void cx_home_config_clear(CX_HOME_CONFIG *config) {
 
 BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options,
     WCHAR *error, DWORD errorCap) {
-    char *json; JT *tokens; DWORD length; int count, base, key, activation, sessionUrl; BOOL ok = FALSE;
+    char *json; JT *tokens; DWORD length; int count, base, key, activation, sessionUrl, notify;
+    BOOL ok = FALSE, escrowDenied = FALSE, notifyOnDenied = FALSE;
     WCHAR activationText[CX_HOME_API_KEY_CAP], sessionUrlText[CX_OPTIONS_PATH_CAP];
     CX_HOME_CONFIG *copy;
     if (!config || !options) return FALSE;
@@ -428,6 +440,8 @@ BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *opti
     key = jkey(json, tokens, 0, "common.settings.tiku-adapter.key");
     activation = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-activation-token");
     sessionUrl = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-session-url");
+    notify = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-notify-on-denied");
+    notifyOnDenied = notify >= 0 && tokens[notify].type == 'p' && jeq(json, tokens, notify, "true");
     if (base >= 0 && !jwstr(json, tokens, base, copy->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP)) goto done;
     if (key >= 0 && !jwstr(json, tokens, key, copy->apiKey, CX_HOME_API_KEY_CAP)) goto done;
     activationText[0] = 0; sessionUrlText[0] = 0;
@@ -435,7 +449,7 @@ BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *opti
         || (sessionUrl >= 0 && !jwstr(json, tokens, sessionUrl, sessionUrlText, CX_OPTIONS_PATH_CAP))) goto done;
     if (activationText[0] || sessionUrlText[0]) {
         if (!activationText[0] || !sessionUrlText[0]
-            || !home_activate_script(copy, activationText, sessionUrlText, error, errorCap)) goto done;
+            || !home_activate_script(copy, activationText, sessionUrlText, &escrowDenied, error, errorCap)) goto done;
     }
     CopyMemory(config, copy, sizeof(*copy)); ok = TRUE;
 done:
@@ -444,7 +458,16 @@ done:
     if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
     SecureZeroMemory(activationText, sizeof(activationText));
     SecureZeroMemory(sessionUrlText, sizeof(sessionUrlText));
-    if (!ok && error && errorCap && !error[0]) home_copy(error, errorCap, L"已有题库服务设置无效，无法初始化首页。");
+    if (!ok && escrowDenied) {
+        /* Startup has no owner window. Show only a fixed notice after cleaning up secrets,
+           and never interrupt a quiet or silent startup. */
+        if (error && errorCap) error[0] = 0;
+        if (notifyOnDenied && !options->quiet && !options->silentScenario)
+            MessageBoxW(NULL, L"脚本冻结金不足，未启动。请联系脚本所有者补足冻结金额后重试。",
+                L"超星学习助手", MB_OK | MB_ICONWARNING);
+    } else if (!ok && error && errorCap && !error[0]) {
+        home_copy(error, errorCap, L"已有题库服务设置无效，无法初始化首页。");
+    }
     return ok;
 }
 

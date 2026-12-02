@@ -42,11 +42,22 @@ static BOOL edgeInstalled = TRUE, chromeInstalled = TRUE, mockCachePackage, reje
 static BOOL lastCacheNoDiskWrite, lastCachePathMatched;
 static DWORD cachedFetches, forcedFetches, verifyCalls;
 static DWORD resolveCalls, resolveExamCalls;
+static DWORD activationCalls, activationStatus, escrowNoticeCalls;
+static BOOL escrowNoticeFixed;
+static const char *activationReply;
 static DWORD windowCreateCalls;
 static int resolveMode;
 static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
     CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap);
+
+static int WINAPI test_escrow_notice(HWND owner, LPCWSTR text, LPCWSTR title, UINT type) {
+    ++escrowNoticeCalls;
+    escrowNoticeFixed = !owner && type == (MB_OK | MB_ICONWARNING)
+        && !lstrcmpW(title, L"超星学习助手")
+        && !lstrcmpW(text, L"脚本冻结金不足，未启动。请联系脚本所有者补足冻结金额后重试。");
+    return IDOK;
+}
 
 static BOOL test_show_window(HWND window, int command) {
     return ShowWindow(window, showWindows ? command : SW_HIDE);
@@ -179,7 +190,9 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 /* 设备槽位：网络一律不真的发出去，只记录「该发的都发了」。 */
 #define cx_device_quota_fetch test_device_quota_fetch
 #define cx_device_sessions_report test_device_sessions_report
+#define MessageBoxW test_escrow_notice
 #include "../home.c"
+#undef MessageBoxW
 #undef GetMonitorInfoW
 #undef ShowWindow
 #undef CreateWindowExW
@@ -189,6 +202,18 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
     CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap) {
     JT tokens[32]; WCHAR identity[128]; char ascii[128], body[2048]; int count, value;
+    if (activationReply) {
+        ++activationCalls;
+        ZeroMemory(reply, sizeof(*reply));
+        if (lstrcmpW(base, L"https://activation.example.invalid/") || lstrcmpW(method, L"POST") ||
+            lstrcmpW(path, L"/api/script-command/fixture/activate") || authorization) return FALSE;
+        reply->status = activationStatus;
+        reply->length = lstrlenA(activationReply);
+        reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
+        if (!reply->body) return FALSE;
+        CopyMemory(reply->body, activationReply, reply->length + 1);
+        return TRUE;
+    }
     if (lstrcmpW(path, L"/api/script-launch/resolve"))
         return cx_adapter_request(base, method, path, authorization, json, timeout, limit, reply, error, cap);
     ++resolveCalls; ZeroMemory(reply, sizeof(*reply));
@@ -322,6 +347,51 @@ static void free_home(HOME_STATE *state) {
     }
     if (IsWindow(state->window)) DestroyWindow(state->window);
     clear_messages(); SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
+}
+
+static void script_escrow_notice_tests(void) {
+    static const char bootstrap[] =
+        "\"common.settings.tiku-adapter.baseurl\":\"https://activation.example.invalid/\","
+        "\"common.settings.tiku-adapter.script-activation-token\":\"fixture-once\","
+        "\"common.settings.tiku-adapter.script-session-url\":\"https://activation.example.invalid/api/script-command/fixture/activate\"";
+    static const char setting[] = ",\"common.settings.tiku-adapter.script-notify-on-denied\":";
+    static const char denied[] = "{\"code\":\"SCRIPT_ESCROW_INSUFFICIENT\",\"message\":\"fixture-never-shown\"}";
+    static const struct {
+        const char *preference;
+        const char *response;
+        DWORD status;
+        BOOL quiet, silent, recognized;
+        DWORD expectedNotices;
+        const char *label;
+    } cases[] = {
+        { "true", denied, 402, FALSE, FALSE, TRUE, 1, "explicit Boolean true shows only one fixed escrow warning" },
+        { "false", denied, 402, FALSE, FALSE, TRUE, 0, "Boolean false refuses silently" },
+        { NULL, denied, 402, FALSE, FALSE, TRUE, 0, "missing reminder preference refuses silently" },
+        { "\"true\"", denied, 402, FALSE, FALSE, TRUE, 0, "string true cannot opt into a warning" },
+        { "true", denied, 402, TRUE, FALSE, TRUE, 0, "quiet mode takes precedence over escrow warning preference" },
+        { "true", denied, 402, FALSE, TRUE, TRUE, 0, "silent startup never opens an escrow warning" },
+        { "true", denied, 403, FALSE, FALSE, FALSE, 0, "wrong HTTP status retains the existing error" },
+        { "true", "{\"code\":\"OTHER_PAYMENT_ERROR\"}", 402, FALSE, FALSE, FALSE, 0, "other payment errors never open an escrow warning" },
+        { "true", "{\"code\":\"SCRIPT_ESCROW_INSUFFICIENT\\u0000tail\"}", 402, FALSE, FALSE, FALSE, 0, "escrow error code must match completely" }
+    };
+    DWORD i;
+    for (i = 0; i < ARRAYSIZE(cases); ++i) {
+        cx_options_init(&options); cx_home_config_init(&shared);
+        options.quiet = cases[i].quiet; options.silentScenario = cases[i].silent;
+        wsprintfA(options.sharedSettingsJson, "%s%s%s", bootstrap,
+            cases[i].preference ? setting : "", cases[i].preference ? cases[i].preference : "");
+        options.sharedSettingsLength = (DWORD)lstrlenA(options.sharedSettingsJson);
+        options.sharedSettingsSet = TRUE;
+        activationReply = cases[i].response; activationStatus = cases[i].status;
+        activationCalls = escrowNoticeCalls = 0; escrowNoticeFixed = FALSE; errorText[0] = 0;
+        check(!cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText))
+            && activationCalls == 1 && escrowNoticeCalls == cases[i].expectedNotices
+            && (!escrowNoticeCalls || escrowNoticeFixed)
+            && ((errorText[0] == 0) == cases[i].recognized)
+            && !shared.apiKey[0] && !shared.scriptIdentity[0] && !cx_script_lease_active(), cases[i].label);
+    }
+    activationReply = NULL; errorText[0] = 0;
+    cx_options_init(&options); cx_home_config_init(&shared);
 }
 
 static void settings_tests(void) {
@@ -1192,6 +1262,7 @@ void HomeTestMain(void) {
     settings_tests(); dialog_tests(); browser_selection_tests(); worker_tests();
     device_key_tests(); device_injection_tests(); device_report_tests();
     device_status_tests(); device_over_limit_tests(); device_config_path_tests(); device_id_tests();
+    script_escrow_notice_tests();
     script_session_tests();
     no_window_script_resolve_tests();
     script_resolve_tests();
