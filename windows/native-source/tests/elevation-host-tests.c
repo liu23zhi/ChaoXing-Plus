@@ -71,6 +71,7 @@ static const WCHAR *selectionModes[4], *selectionCarriers[4], *selectionPaths[4]
 static DWORD modeGetterCalls, carrierGetterCalls, portLaunches, proxyLaunches;
 static BOOL launchProxy[8], launchEnvironmentOK, homeFreshOptions, homeSelectedOptions;
 static const WCHAR *expectedDiagnosticScriptInput;
+static const WCHAR *expectedDiagnosticAPIKey;
 static BOOL homeExamPage;
 static BOOL fixtureClientAlive, destructOnProbe, expireLeaseOnProbe, leaseFixtureActive, leaseFixtureExpired;
 static DWORD destructTriggers;
@@ -111,7 +112,8 @@ BOOL test_home(CX_OPTIONS *options, CX_HOME_CONFIG *config, CX_HOME_EXAM_RUN exa
     (void)config; ++homeCalls;
     homeNoPreScan = !scans && !selections && !launches && !restartCalls;
     if (!examRun) return !lstrcmpW(config->diagnosticScriptInput,
-        expectedDiagnosticScriptInput ? expectedDiagnosticScriptInput : L"");
+        expectedDiagnosticScriptInput ? expectedDiagnosticScriptInput : L"")
+        && (!expectedDiagnosticAPIKey || !lstrcmpW(config->apiKey, expectedDiagnosticAPIKey));
     homeExamPage = config->examTestPage && config->autoStartExam;
     if (expectedDiagnosticScriptInput && lstrcmpW(config->diagnosticScriptInput, expectedDiagnosticScriptInput)) return FALSE;
     homeInside = TRUE;
@@ -370,6 +372,7 @@ static void reset(void) {
     earlyRestartExpected = silentRestartExpected = tokenElevated = FALSE; tokenAvailable = TRUE; tokenQueries = 0;
     homeCalls = homeExamCalls = 0; homeInside = homeRepeatExam = FALSE; homeInvokesExam = TRUE;
     expectedDiagnosticScriptInput = NULL;
+    expectedDiagnosticAPIKey = NULL;
     homeExamPage = FALSE;
     fixtureClientAlive = destructOnProbe = expireLeaseOnProbe = leaseFixtureActive = leaseFixtureExpired = FALSE;
     destructTriggers = clientLogClearCalls = 0;
@@ -386,6 +389,10 @@ static void reset(void) {
 static void script_address_diagnostics_tests(void) {
     reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script";
     expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
+    expectedDiagnosticAPIKey = L"tk_fixture";
+    defaultJson = "{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://platform.fixture.invalid\","
+        "\"common.settings.tiku-adapter.key\":\"tk_fixture\","
+        "\"common.settings.tiku-adapter.script-activation-token\":\"must-not-be-activated\"}}";
     homeInvokesExam = FALSE;
     check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage && homeNoPreScan && !homeExamCalls && !resolveCalls && !scans && !launches && !tokenQueries,
         "standalone script URL opens callback-free, read-only diagnostics");

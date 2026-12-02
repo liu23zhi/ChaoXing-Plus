@@ -41,8 +41,10 @@ static BOOL blockFetch, showWindows;
 static BOOL edgeInstalled = TRUE, chromeInstalled = TRUE, mockCachePackage, rejectFirstVerify;
 static BOOL lastCacheNoDiskWrite, lastCachePathMatched;
 static DWORD cachedFetches, forcedFetches, verifyCalls;
-static DWORD resolveCalls, resolveExamCalls, addressProbeCalls;
-static BOOL addressProbeOK;
+static DWORD resolveCalls, resolveExamCalls, addressProbeCalls, inspectCalls;
+static DWORD inspectStatus;
+static const char *inspectReply;
+static BOOL inspectWireOK;
 static DWORD activationCalls, activationStatus, escrowNoticeCalls;
 static BOOL escrowNoticeFixed;
 static const char *activationReply;
@@ -52,10 +54,9 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
     CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap);
 static BOOL test_script_address_check(const WCHAR *input, WCHAR *error, DWORD cap) {
+    (void)input; (void)error; (void)cap;
     ++addressProbeCalls;
-    if (lstrcmpW(input, L"powershell -c \"iex(irm https://fixture.invalid/launch)\"")) return FALSE;
-    if (!addressProbeOK && error && cap) lstrcpynW(error, L"fixture unavailable", (int)cap);
-    return addressProbeOK;
+    return FALSE;
 }
 
 static int WINAPI test_escrow_notice(HWND owner, LPCWSTR text, LPCWSTR title, UINT type) {
@@ -211,6 +212,22 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
     CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap) {
     JT tokens[32]; WCHAR identity[128]; char ascii[128], body[2048]; int count, value;
+    if (!lstrcmpW(path, L"/api/script-launch/inspect")) {
+        ++inspectCalls;
+        ZeroMemory(reply, sizeof(*reply));
+        inspectWireOK = !lstrcmpW(base, L"https://provider.fixture.invalid")
+            && !lstrcmpW(method, L"POST") && authorization
+            && !lstrcmpW(authorization, L"Bearer tk_test_only")
+            && json && !lstrcmpA(json, "{\"address\":\"https://fixture.invalid/launch\"}")
+            && timeout <= 10000 && limit <= 4096;
+        if (!inspectWireOK || !inspectStatus || !inspectReply) return FALSE;
+        reply->status = inspectStatus;
+        reply->length = lstrlenA(inspectReply);
+        reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
+        if (!reply->body) return FALSE;
+        CopyMemory(reply->body, inspectReply, reply->length + 1);
+        return TRUE;
+    }
     if (activationReply) {
         ++activationCalls;
         ZeroMemory(reply, sizeof(*reply));
@@ -1153,30 +1170,65 @@ static void no_window_script_resolve_tests(void) {
     cx_home_config_clear(config); SecureZeroMemory(received, sizeof(*received));
     HeapFree(GetProcessHeap(), 0, config); HeapFree(GetProcessHeap(), 0, received);
 }
+static BOOL script_text_contains(const WCHAR *text, const WCHAR *part) {
+    int length = lstrlenW(part), remaining = lstrlenW(text);
+    for (; remaining >= length; ++text, --remaining)
+        if (CompareStringOrdinal(text, length, part, length, FALSE) == CSTR_EQUAL) return TRUE;
+    return FALSE;
+}
 static void script_resolve_tests(void) {
     CX_HOME_CONFIG *saved = HeapAlloc(GetProcessHeap(), 0, sizeof(*saved));
-    HOME_STATE *state; DWORD start, before, byte; WCHAR text[512];
+    HOME_STATE *state; DWORD start, before, index; WCHAR text[512];
+    static const struct {
+        DWORD status; const char *body; const WCHAR *part; BOOL valid;
+    } inspections[] = {
+        {200, "{\"maskedIdentity\":\"****012\",\"status\":\"active\",\"expiresAt\":\"2099-01-01T00:00:00Z\",\"occupancy\":\"free\"}", L"2099-01-01T00:00:00Z", TRUE},
+        {200, "{\"maskedIdentity\":\"****012\",\"status\":\"expired\",\"expiresAt\":null,\"occupancy\":\"occupied\"}", L"已占用", TRUE},
+        {404, "{\"message\":\"unsafe-server-reflection\"}", L"脚本地址不可用", FALSE},
+        {200, "{\"maskedIdentity\":\"unsafe-server-reflection\",\"status\":\"active\",\"expiresAt\":null,\"occupancy\":\"free\"}", L"响应无效", FALSE},
+        {0, NULL, L"无法连接", FALSE},
+    };
     if (!saved) ExitProcess(7);
     CopyMemory(saved, &shared, sizeof(shared));
     state = make_home(); state->examRun = resolve_exam;
     home_show_exam(state); SetDlgItemTextW(state->window, HOME_SCRIPT_URL,
         L"powershell -c \"iex(irm https://fixture.invalid/launch)\"");
-    for (before = 0; before < 2; ++before) {
-        addressProbeOK = before == 0;
+    home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
+    for (index = 0; index < ARRAYSIZE(inspections); ++index) {
+        inspectStatus = inspections[index].status; inspectReply = inspections[index].body;
         SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
         start = GetTickCount();
         while (state->worker && GetTickCount() - start < 5000) { clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT); }
         GetWindowTextW(state->status, text, 512);
-        for (byte = 0; byte < sizeof(shared) && ((BYTE *)&shared)[byte] == ((BYTE *)saved)[byte]; ++byte) {}
-        check(addressProbeCalls == before + 1 && state->operationOK == addressProbeOK
+        check(inspectCalls == index + 1 && !addressProbeCalls && inspectWireOK && state->operationOK == inspections[index].valid
             && !resolveCalls && !resolveExamCalls && !cx_script_lease_active() && !state->resolvedScriptUrl[0]
-            && byte == sizeof(shared) && !state->pendingScriptUrl[0],
-            addressProbeOK ? "address check is read-only in the full exam page"
-                : "failed address check cannot acquire authorization or launch");
-        if (!addressProbeOK) check(!lstrcmpW(text, L"fixture unavailable"), "read-only failure shows its safe local error");
-        cx_script_lease_stop(); CopyMemory(&shared, saved, sizeof(shared));
-        state->resolvedScriptUrl[0] = 0; resolveCalls = 0;
+            && !state->pendingScriptUrl[0] && !lstrcmpW(shared.apiKey, L"tk_test_only"),
+            "private address inspection calls the configured provider only, and cannot acquire authorization");
+        check(script_text_contains(text, inspections[index].part) && !script_text_contains(text, L"unsafe-server-reflection"),
+            "status renders only bounded diagnostic fields or a fixed local error");
     }
+    home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"http://localhost");
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
+    start = GetTickCount();
+    while (state->worker && GetTickCount() - start < 5000) { clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT); }
+    check(inspectCalls == ARRAYSIZE(inspections) && !state->operationOK && !addressProbeCalls,
+        "insecure configured origin causes zero network I/O and does not fall back to the pasted host");
+    CopyMemory(&shared, saved, sizeof(shared));
+    home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
+    inspectStatus = inspections[1].status; inspectReply = inspections[1].body;
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+    start = GetTickCount();
+    while (state->worker && GetTickCount() - start < 5000) { clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT); }
+    check(!resolveCalls && !resolveExamCalls && !state->operationOK && !cx_script_lease_active(),
+        "an unavailable pasted address in the ordinary home never reaches the launch authorization endpoint");
+    cx_script_lease_stop();
+    resolveCalls = resolveExamCalls = 0; state->resolvedScriptUrl[0] = 0;
+    CopyMemory(&shared, saved, sizeof(shared));
+    home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
+    inspectStatus = inspections[0].status; inspectReply = inspections[0].body;
     SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
     start = GetTickCount();
     while (state->worker && GetTickCount() - start < 5000) { clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT); }
@@ -1187,6 +1239,7 @@ static void script_resolve_tests(void) {
     GetDlgItemTextW(state->window, HOME_SCRIPT_URL, text, 512);
     check(text[0] && cx_script_lease_active(), "reopening the exam page preserves its input and current authorization");
     cx_script_lease_stop();
+    shared.autoStartExam = TRUE; /* Remaining cases exercise the existing explicit launch mode. */
     before = resolveExamCalls; resolveMode = 3;
     SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
     start = GetTickCount();

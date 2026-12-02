@@ -3492,6 +3492,15 @@ static int h_script_address_diagnostics(const WCHAR *input) {
     config = (CX_HOME_CONFIG *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*config));
     if (!config) return 1;
     cx_home_config_init(config);
+    if (input) {
+        /* Read only the saved ordinary provider settings. Do not inherit
+           profile operations, run bootstrap, or consume an activation ticket. */
+        cx_options_init(&h_config_options);
+        if (cx_options_load_default(&h_config_options, h_exe_path, h_main_error, HOST_ERROR_CAP))
+            (void)cx_home_config_apply_diagnostic_options(config, &h_config_options);
+        SecureZeroMemory(&h_config_options, sizeof(h_config_options));
+        SecureZeroMemory(h_main_error, sizeof(h_main_error));
+    }
     if (input) lstrcpyW(config->diagnosticScriptInput, input);
     ok = cx_home_run(&h_base_options, config, NULL, h_main_error, HOST_ERROR_CAP);
     cx_home_config_clear(config);

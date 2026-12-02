@@ -28,6 +28,7 @@ typedef BOOL (*CX_HOME_EXAM_RUN)(CX_OPTIONS *options, WCHAR *error, DWORD errorC
 void cx_home_config_init(CX_HOME_CONFIG *config);
 BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options,
     WCHAR *error, DWORD errorCap);
+BOOL cx_home_config_apply_diagnostic_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options);
 void cx_home_config_clear(CX_HOME_CONFIG *config);
 BOOL cx_home_config_apply_session(const CX_HOME_CONFIG *config, CX_OPTIONS *options,
     WCHAR *error, DWORD errorCap);

@@ -418,8 +418,8 @@ void cx_home_config_clear(CX_HOME_CONFIG *config) {
     if (config) SecureZeroMemory(config, sizeof(*config));
 }
 
-BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options,
-    WCHAR *error, DWORD errorCap) {
+static BOOL home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options,
+    WCHAR *error, DWORD errorCap, BOOL inspectOnly) {
     char *json; JT *tokens; DWORD length; int count, base, key, activation, sessionUrl, notify;
     BOOL ok = FALSE, escrowDenied = FALSE, notifyOnDenied = FALSE;
     WCHAR activationText[CX_HOME_API_KEY_CAP], sessionUrlText[CX_OPTIONS_PATH_CAP];
@@ -438,18 +438,20 @@ BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *opti
     if (count < 1 || tokens[0].type != '{') goto done;
     base = jkey(json, tokens, 0, "common.settings.tiku-adapter.baseurl");
     key = jkey(json, tokens, 0, "common.settings.tiku-adapter.key");
-    activation = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-activation-token");
-    sessionUrl = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-session-url");
-    notify = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-notify-on-denied");
-    notifyOnDenied = notify >= 0 && tokens[notify].type == 'p' && jeq(json, tokens, notify, "true");
     if (base >= 0 && !jwstr(json, tokens, base, copy->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP)) goto done;
     if (key >= 0 && !jwstr(json, tokens, key, copy->apiKey, CX_HOME_API_KEY_CAP)) goto done;
-    activationText[0] = 0; sessionUrlText[0] = 0;
-    if ((activation >= 0 && !jwstr(json, tokens, activation, activationText, CX_HOME_API_KEY_CAP))
-        || (sessionUrl >= 0 && !jwstr(json, tokens, sessionUrl, sessionUrlText, CX_OPTIONS_PATH_CAP))) goto done;
-    if (activationText[0] || sessionUrlText[0]) {
-        if (!activationText[0] || !sessionUrlText[0]
-            || !home_activate_script(copy, activationText, sessionUrlText, &escrowDenied, error, errorCap)) goto done;
+    if (!inspectOnly) {
+        activation = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-activation-token");
+        sessionUrl = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-session-url");
+        notify = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-notify-on-denied");
+        notifyOnDenied = notify >= 0 && tokens[notify].type == 'p' && jeq(json, tokens, notify, "true");
+        activationText[0] = 0; sessionUrlText[0] = 0;
+        if ((activation >= 0 && !jwstr(json, tokens, activation, activationText, CX_HOME_API_KEY_CAP))
+            || (sessionUrl >= 0 && !jwstr(json, tokens, sessionUrl, sessionUrlText, CX_OPTIONS_PATH_CAP))) goto done;
+        if (activationText[0] || sessionUrlText[0]) {
+            if (!activationText[0] || !sessionUrlText[0]
+                || !home_activate_script(copy, activationText, sessionUrlText, &escrowDenied, error, errorCap)) goto done;
+        }
     }
     CopyMemory(config, copy, sizeof(*copy)); ok = TRUE;
 done:
@@ -469,6 +471,15 @@ done:
         home_copy(error, errorCap, L"已有题库服务设置无效，无法初始化首页。");
     }
     return ok;
+}
+
+BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options,
+    WCHAR *error, DWORD errorCap) {
+    return home_config_apply_options(config, options, error, errorCap, FALSE);
+}
+
+BOOL cx_home_config_apply_diagnostic_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options) {
+    return home_config_apply_options(config, options, NULL, 0, TRUE);
 }
 
 static HICON home_icon(void) {
@@ -813,6 +824,119 @@ static BOOL home_adapter_patch(const CX_HOME_CONFIG *config, char *patch, DWORD 
     if (config->scriptIdentity[0]
         && !home_json_append_pair(patch, cap, &n, "common.settings.tiku-adapter.script-identity", config->scriptIdentity, &first)) return FALSE;
     return home_json_append_char(patch, cap, &n, '}');
+}
+
+typedef struct { const char *wire; const WCHAR *label; } HOME_INSPECT_LABEL;
+
+static const WCHAR *home_inspect_label(const char *json, const JT *tokens, int index,
+    const HOME_INSPECT_LABEL *labels, DWORD count) {
+    DWORD i;
+    if (index < 0 || tokens[index].type != 's') return NULL;
+    for (i = 0; i < count; ++i)
+        if (jeq(json, tokens, index, labels[i].wire)) return labels[i].label;
+    return NULL;
+}
+
+static BOOL home_inspect_render(const CX_ADAPTER_REPLY *reply, WCHAR *text, DWORD cap, BOOL *ready) {
+    static const HOME_INSPECT_LABEL statuses[] = {
+        {"active", L"有效"}, {"scheduled", L"未到开始时间"}, {"paused", L"已暂停"},
+        {"expired", L"已过期"}, {"exhausted", L"次数已用完"}, {"disabled", L"已停用"},
+        {"unavailable", L"不可用"}
+    };
+    static const HOME_INSPECT_LABEL occupancies[] = {
+        {"free", L"未占用"}, {"pending", L"授权待领取"}, {"occupied", L"已占用"}
+    };
+    const WCHAR *status, *occupancy;
+    WCHAR mask[8], expiry[21];
+    JT tokens[16]; int field, i, n;
+    if (!reply->body || jparse(reply->body, (int)reply->length, tokens, ARRAYSIZE(tokens)) < 1
+        || tokens[0].type != '{' || tokens[0].count != 8) return FALSE; /* four key/value pairs */
+    field = jkey(reply->body, tokens, 0, "maskedIdentity");
+    if (field < 0 || tokens[field].type != 's' || !jwstr(reply->body, tokens, field, mask, ARRAYSIZE(mask))) return FALSE;
+    n = lstrlenW(mask);
+    if (n != 7) return FALSE;
+    for (i = 0; i < n; ++i)
+        if (i < 4 ? mask[i] != L'*' : (mask[i] < L'0' || mask[i] > L'9')) return FALSE;
+    status = home_inspect_label(reply->body, tokens, jkey(reply->body, tokens, 0, "status"),
+        statuses, ARRAYSIZE(statuses));
+    occupancy = home_inspect_label(reply->body, tokens, jkey(reply->body, tokens, 0, "occupancy"),
+        occupancies, ARRAYSIZE(occupancies));
+    field = jkey(reply->body, tokens, 0, "expiresAt");
+    if (!status || !occupancy || field < 0) return FALSE;
+    expiry[0] = 0;
+    if (tokens[field].type == 's') {
+        static const WCHAR format[] = L"0000-00-00T00:00:00Z";
+        if (!jwstr(reply->body, tokens, field, expiry, ARRAYSIZE(expiry)) || lstrlenW(expiry) != 20) return FALSE;
+        for (i = 0; i < 20; ++i)
+            if (format[i] == L'0' ? (expiry[i] < L'0' || expiry[i] > L'9') : expiry[i] != format[i]) return FALSE;
+    } else if (tokens[field].type != 'p' || !jeq(reply->body, tokens, field, "null")) return FALSE;
+    home_copy(text, cap, L"脚本 "); home_append(text, cap, mask);
+    home_append(text, cap, L"："); home_append(text, cap, status);
+    home_append(text, cap, L"；"); home_append(text, cap, occupancy);
+    if (expiry[0]) { home_append(text, cap, L"；到期 UTC "); home_append(text, cap, expiry); }
+    home_append(text, cap, L"。此检查不授予启动权限。");
+    if (ready) *ready = status == statuses[0].label && occupancy == occupancies[0].label;
+    return TRUE;
+}
+
+static BOOL home_inspect_script(const CX_HOME_CONFIG *config, const WCHAR *input,
+    WCHAR *text, DWORD cap, BOOL *ready) {
+    WCHAR *buffers = NULL, *base, *address, *discardOrigin, *authorization;
+    const DWORD count = 3 * CX_HOME_ADAPTER_URL_CAP + CX_HOME_API_KEY_CAP + 8;
+    DWORD i, keyLength, at = 0;
+    char *json = NULL;
+    BOOL first = TRUE, ok = FALSE;
+    CX_ADAPTER_REPLY reply = {0};
+    if (ready) *ready = FALSE;
+    if (!config || config->scriptIdentity[0] || lstrlenW(config->apiKey) <= 3
+        || CompareStringOrdinal(config->apiKey, 3, L"tk_", 3, FALSE) != CSTR_EQUAL) {
+        home_copy(text, cap, L"请先在普通题库账户设置中配置 API Key，再检查脚本地址。"); return FALSE;
+    }
+    keyLength = (DWORD)lstrlenW(config->apiKey);
+    for (i = 3; i < keyLength; ++i) {
+        WCHAR c = config->apiKey[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z')
+            || c == L'_' || c == L'-')) {
+            home_copy(text, cap, L"普通题库 API Key 无效。"); return FALSE;
+        }
+    }
+    buffers = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, count * sizeof(WCHAR));
+    json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 8192);
+    home_copy(text, cap, L"无法完成脚本地址检查。");
+    if (!buffers || !json) goto done;
+    base = buffers; address = base + CX_HOME_ADAPTER_URL_CAP; discardOrigin = address + CX_HOME_ADAPTER_URL_CAP;
+    authorization = discardOrigin + CX_HOME_ADAPTER_URL_CAP;
+    if (!cx_adapter_agreement_base(config->adapterBaseUrl, base, CX_HOME_ADAPTER_URL_CAP)) {
+        home_copy(text, cap, L"请配置可信的 HTTPS 题库服务地址。"); goto done;
+    }
+    if (!cx_adapter_script_address_parts(input, address, CX_HOME_ADAPTER_URL_CAP,
+        discardOrigin, CX_HOME_ADAPTER_URL_CAP, NULL, 0)
+        || CompareStringOrdinal(address, 8, L"https://", 8, TRUE) != CSTR_EQUAL) {
+        home_copy(text, cap, L"请填写有效的 HTTPS 脚本 URL 或题库生成的指令。"); goto done;
+    }
+    lstrcpyW(authorization, L"Bearer "); lstrcpyW(authorization + 7, config->apiKey);
+    if (!home_json_append_char(json, 8192, &at, '{')
+        || !home_json_append_pair(json, 8192, &at, "address", address, &first)
+        || !home_json_append_char(json, 8192, &at, '}')) goto done;
+    /* The pasted input is a JSON parameter, never the network destination.
+       No cookies, redirects, script identity headers, or launch credentials. */
+    if (!cx_adapter_request(base, L"POST", L"/api/script-launch/inspect", authorization, json,
+        5000, 2048, &reply, NULL, 0)) {
+        home_copy(text, cap, L"无法连接题库服务或请求超时。"); goto done;
+    }
+    if (reply.status == 200) {
+        ok = home_inspect_render(&reply, text, cap, ready);
+        if (!ok) home_copy(text, cap, L"题库服务的检查响应无效。");
+    } else if (reply.status == 401 || reply.status == 403) {
+        home_copy(text, cap, L"普通题库账户无法进行检查，请检查 API Key。");
+    } else if (reply.status == 400 || reply.status == 404) {
+        home_copy(text, cap, L"脚本地址不可用或服务未启用检查。");
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    if (json) { SecureZeroMemory(json, 8192); HeapFree(GetProcessHeap(), 0, json); }
+    if (buffers) { SecureZeroMemory(buffers, count * sizeof(WCHAR)); HeapFree(GetProcessHeap(), 0, buffers); }
+    return ok;
 }
 
 BOOL cx_home_config_resolve_script(CX_HOME_CONFIG *config, const WCHAR *input,
@@ -1527,11 +1651,18 @@ static DWORD WINAPI home_work(LPVOID context) {
     state->operationOK = FALSE; state->error[0] = 0;
     if (state->operation == HOME_SCRIPT_CHECK || state->operation == HOME_SCRIPT_RESOLVE) {
         if (state->operation == HOME_SCRIPT_CHECK) {
-            state->operationOK = cx_adapter_script_address_check(state->pendingScriptUrl, state->error, 512);
+            state->operationOK = home_inspect_script(state->config, state->pendingScriptUrl, state->error, 512, NULL);
         } else if (state->examRun) {
-            CopyMemory(&state->pendingConfig, state->config, sizeof(state->pendingConfig));
-            state->operationOK = cx_home_config_resolve_script(&state->pendingConfig,
-                state->pendingScriptUrl, state->error, 512);
+            BOOL ready = FALSE;
+            /* Pasted URLs in the ordinary home need a fresh owner-scoped
+               policy response, not a prior UI status. Explicit formal launch
+               entries keep their original grant and lease checks. */
+            if (state->config->autoStartExam
+                || (home_inspect_script(state->config, state->pendingScriptUrl, state->error, 512, &ready) && ready)) {
+                CopyMemory(&state->pendingConfig, state->config, sizeof(state->pendingConfig));
+                state->operationOK = cx_home_config_resolve_script(&state->pendingConfig,
+                    state->pendingScriptUrl, state->error, 512);
+            }
         }
         PostMessageW(state->window, HOME_OPERATION_DONE, 0, 0);
         return 0;
@@ -2231,7 +2362,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
                 if (state->closing) {
                     if (state->examRun) home_begin(state, HOME_EXIT, NULL, NULL);
                     else DestroyWindow(window);
-                } else home_status(state, state->operationOK ? L"脚本地址可用。只读检查未取得启动授权。" : state->error);
+                } else home_status(state, state->error);
                 return 0;
             }
             if (state->operationOK && !state->closing) {
