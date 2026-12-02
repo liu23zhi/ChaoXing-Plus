@@ -83,7 +83,7 @@ jobs:
   windows-contract:
     name: 打包扩展实跑与自有 Windows EXE 边界
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
@@ -101,6 +101,12 @@ jobs:
           repository: liu23zhi/TiKuHelper
           ref: 323227b75fa8ae2151a5f0cb361d1006a6c1aa2a
           path: .t04-owned-provider
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: liu23zhi/TiKuHelper
+          ref: 82a8017e48d9051a13f878691bd188b70ab254d8
+          path: .d04-owned-provider
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
@@ -159,6 +165,10 @@ jobs:
             ${{ runner.temp }}/windows-build-logs/*/result.txt
           if-no-files-found: error
           retention-days: 7
+      - name: 普通 Windows WinHTTP 对隔离 Linux 供方与 MariaDB 的可信登记、回执和撤回
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted.ps1
 
   joint-gate:
     name: 三模式联合门禁

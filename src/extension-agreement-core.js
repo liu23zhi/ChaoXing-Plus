@@ -11,8 +11,15 @@ const BOOTSTRAP_DEVICE = 'agreement.local-device.v1'; // Agreement-owned; never 
 const CONFIRMED_ADMISSION = 'agreement.device-admission.v1';
 const PENDING_ADMISSION = 'agreement.pending-device-admission.v1';
 const REPLACED_DEVICE = 'agreement.last-device-replacement.v1'; // Atomic with the ordinary device recovery write.
+const D04_DOCUMENT = { version: 'v1.1', hash: 'e9c967cd8432aa719b6f3055548dbd7ec16055b54180ce7198813ba98dfd35d9' };
+const D04_SUMMARY = '用户协议与必要运行日志告知';
+const D04_ADMISSION = '/api/extension-logs/status/admission?mode=extension';
+const D04_ERRORS = new Set(['network.timeout', 'network.offline', 'runtime.error', 'sync.failed']);
 const HOST_MODE_KEYS = ['common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
 export const AGREEMENT_CONFIG_KEYS = [BASE, KEY, LOCAL_DEVICE, ...HOST_MODE_KEYS, 'common.settings.extension-enabled'];
+
+const CONFIG_SNAPSHOT = [...AGREEMENT_CONFIG_KEYS, BOOTSTRAP_DEVICE, REPLACED_DEVICE,
+  PENDING_ADMISSION, CONFIRMED_ADMISSION, APPROVED_SOURCE];
 
 const text = value => typeof value === 'string' ? value.trim() : '';
 const bytes = value => new TextEncoder().encode(value);
@@ -23,7 +30,7 @@ const hashOK = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value
 const uuidOK = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const businessDeviceOK = value => typeof value === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value);
 const samePending = (a, b) => Boolean(a && b && a.base === b.base && a.keyHash === b.keyHash
-  && a.previous === b.previous && a.device === b.device && a.rotated === b.rotated && a.stopped === b.stopped);
+  && a.d04 === b.d04 && a.previous === b.previous && a.device === b.device && a.rotated === b.rotated && a.stopped === b.stopped);
 const dateOK = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
 export const digest = async value => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(value))),
   b => b.toString(16).padStart(2, '0')).join('');
@@ -63,9 +70,16 @@ function validDocument(doc) {
 }
 
 export function createAgreementController({
-  read, write, remove, request = fetch, defaultBase,
+  read, write, remove, request = fetch, defaultBase, d04ProviderOrigin = '',
   now = Date.now, offline = () => globalThis.navigator?.onLine === false
 }) {
+  // Only the ordinary build can name this origin. A user-selected provider,
+  // host permission, default URL or agreement-page message cannot grant D04.
+  let statusOrigin = '';
+  try {
+    const u = new URL(d04ProviderOrigin);
+    if (u.protocol === 'https:' && u.origin === d04ProviderOrigin) statusOrigin = u.origin;
+  } catch { /* disabled by default */ }
   const readers = new Map();
   let queue = Promise.resolve();
   let lastView;
@@ -101,8 +115,8 @@ export function createAgreementController({
     }
     return view;
   }
-  async function configuration() {
-    const config = await read([...AGREEMENT_CONFIG_KEYS, BOOTSTRAP_DEVICE, REPLACED_DEVICE, PENDING_ADMISSION, CONFIRMED_ADMISSION, APPROVED_SOURCE]);
+  async function configuration(snapshot) {
+    const config = snapshot ?? await read(CONFIG_SNAPSHOT);
     const rawBase = typeof config[BASE] === 'string' ? config[BASE] : '';
     const key = text(config[KEY]);
     const base = normalizeAgreementBase(text(rawBase) || defaultBase);
@@ -155,14 +169,15 @@ export function createAgreementController({
     return { ...initial, keyHash: await digest(initial.key), scope: await digest(JSON.stringify([initial.base, initial.scopeDevice])),
       revision: configRevision };
   }
-  async function ensureCurrent(cfg) {
-    const actual = await configuration();
+  async function ensureCurrent(cfg, snapshot) {
+    const actual = await configuration(snapshot);
     if (cfg.revision !== configRevision || actual.mode !== 'extension'
       || actual.base !== cfg.base || actual.key !== cfg.key || actual.sharedDevice !== cfg.sharedDevice
       || actual.scopeDevice !== cfg.scopeDevice) throw new Error('configuration');
   }
-  async function api(cfg, endpoint, { method = 'GET', headers = {}, body, max = 16384 } = {}) {
-    const signal = AbortSignal.timeout(8500);
+  async function api(cfg, endpoint, { method = 'GET', headers = {}, body, max = 16384, signal: cancel } = {}) {
+    const timeout = AbortSignal.timeout(8500);
+    const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout;
     const response = await request(cfg.base + '/api/agreements/' + endpoint, {
       method, headers, body, signal, redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
     });
@@ -189,34 +204,63 @@ export function createAgreementController({
       && businessDeviceOK(value.deviceId) && value.deviceId === cfg.sharedDevice
       ? { deviceId: value.deviceId, clientInstance: admissionInstance } : null;
   }
+  function postAdmission(cfg, device, proof) {
+    return request(cfg.base + (proof ? D04_ADMISSION : '/api/user/device-admission'), {
+      method: 'POST', headers: { Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json',
+        ...(proof ? { 'X-Agreement-Device': proof.deviceCredential } : {}) },
+      body: JSON.stringify({deviceId: device, clientInstance: admissionInstance}),
+      signal: AbortSignal.timeout(8000), redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
+    });
+  }
+  const matchedAdmission = (r, id) => r?.admitted === true && r.deviceId === id && Object.keys(r).length === 2;
   async function admitDevice(data) {
     let cfg = data.readOnly === true ? await configuration() : await context();
     if (!(await admissionSourceMatches(cfg, data))) return null;
     const recorded = recordedDevice(cfg, data.keyHash);
-    if (data.readOnly === true || recorded && (!data.rejectedId || data.rejectedId !== recorded.deviceId)) return recorded;
+    if (data.readOnly === true) return recorded;
+    // A status renewal is not business conflict recovery. Only the matching
+    // rejected business ID enters the ordinary registration path below.
+    if (recorded && !data.rejectedId && cfg.confirmed.d04RenewEpoch) {
+      // Renew only this previously proven link, after a confirmed explicit
+      // re-accept. A missing or ambiguous reply never touches ordinary quota.
+      await renewD04(cfg).catch(() => {});
+      const stored = await configuration();
+      return await admissionSourceMatches(stored, data) ? recordedDevice(stored, data.keyHash) : null;
+    }
+    if (recorded && (!data.rejectedId || data.rejectedId !== recorded.deviceId)) return recorded;
     if (!cfg.scope || offline() || cfg.pending?.stopped ||
       (data.rejectedId && !recorded && !cfg.pending) || (cfg.sharedDevice && !businessDeviceOK(cfg.sharedDevice))) return null;
     let stage = cfg.pending;
     for (let attempt = 0; attempt < 2; attempt++) {
       // The live agreement path establishes the approved source and current
       // subject. A browser message or persisted presentation cannot grant it.
-      if ((await refresh(cfg)).phase !== 'accepted' || offline()) return null;
+      const view = await refresh(cfg);
+      if (view.phase !== 'accepted' || offline()) return null;
       await ensureCurrent(cfg);
+      // Only a fresh ordinary registration may establish the D04 link. Do not
+      // adopt an existing ID, create a second slot for it, or switch routes
+      // after a denial/lost receipt (including across service-worker restarts).
+      const useD04 = Boolean(statusOrigin && cfg.base === statusOrigin && view.document?.version === D04_DOCUMENT.version
+        && view.document.hash === D04_DOCUMENT.hash && view.document.summary === D04_SUMMARY
+        && (stage ? stage.d04 === true : !cfg.sharedDevice)
+        && (await read([DIAGNOSTICS_OPT_OUT]))[DIAGNOSTICS_OPT_OUT] !== false);
+      if (stage?.d04 && !useD04) return null;
+      const proposed = stage ?? { base: cfg.base, keyHash: data.keyHash, previous: cfg.sharedDevice,
+        device: cfg.sharedDevice || crypto.randomUUID(), rotated: false, stopped: false, ...(useD04 ? { d04: true } : {}) };
+      const saved = useD04 ? await readDiagnosticScope(cfg) : null;
+      const grant = useD04 ? await liveD04Grant(cfg, saved, proposed.device) : null;
+      if (useD04 && !grant) return null;
       if (!stage) {
-        stage = { base: cfg.base, keyHash: data.keyHash, previous: cfg.sharedDevice,
-          device: cfg.sharedDevice || crypto.randomUUID(), rotated: false, stopped: false };
+        stage = proposed;
         await write({ [PENDING_ADMISSION]: stage });
       }
       const current = async () => {
         await ensureCurrent(cfg);
-        if (!samePending((await configuration()).pending, stage)) throw new Error('configuration');
+        if (!samePending((await configuration()).pending, stage)
+          || (useD04 && (offline() || !sameDiagnosticProof(saved, await readDiagnosticScope(cfg))))) throw new Error('configuration');
       };
       await current();
-      const reply = await request(cfg.base + '/api/user/device-admission', {
-        method: 'POST', headers: { Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceId: stage.device, clientInstance: admissionInstance }),
-        signal: AbortSignal.timeout(8000), redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
-      });
+      const reply = await postAdmission(cfg, stage.device, saved);
       if (reply.status !== 200 && reply.status !== 409) {
         void reply.body?.cancel().catch(() => {});
         return null;
@@ -241,10 +285,11 @@ export function createAgreementController({
         }
         continue;
       }
-      if (!receipt || Object.keys(receipt).length !== 2 || receipt.admitted !== true || receipt.deviceId !== stage.device) return null;
+      if (!matchedAdmission(receipt, stage.device)) return null;
       const update = {
         [LOCAL_DEVICE]: stage.device,
-        [CONFIRMED_ADMISSION]: { base: cfg.base, keyHash: data.keyHash, deviceId: stage.device },
+        [CONFIRMED_ADMISSION]: { base: cfg.base, keyHash: data.keyHash, deviceId: stage.device,
+          ...(useD04 ? { d04Grant: grant } : {}) },
         [PENDING_ADMISSION]: null
       };
       if (stage.rotated && stage.previous) update[REPLACED_DEVICE] = stage.device;
@@ -339,6 +384,67 @@ export function createAgreementController({
       ...(cfg.key ? { Authorization: 'Bearer ' + cfg.key } : {})
     } };
   }
+  async function readDiagnosticScope(cfg) {
+    const { credentialsKey } = names(cfg);
+    const bound = 'agreement.key-base.' + cfg.keyHash;
+    // Read mode, source, identity, private grant, opt-out and fence together:
+    // a second storage read must not combine an old scope with a new proof.
+    const values = await read([...CONFIG_SNAPSHOT, credentialsKey, bound, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]);
+    try { await ensureCurrent(cfg, values); } catch { return null; }
+    const saved = values[credentialsKey], choice = values[APPROVED_SOURCE], fence = values[DIAGNOSTICS_WITHDRAWAL_FENCE];
+    if (values[DIAGNOSTICS_OPT_OUT] === false || values[bound] !== cfg.base
+      || choice?.base !== cfg.base || choice?.rawBase !== cfg.rawBase || choice?.key !== cfg.key
+      || !uuidOK(saved?.deviceId) || !/^agd_[A-Za-z0-9_-]{43}$/.test(text(saved?.deviceCredential))
+      || (fence !== undefined && !uuidOK(fence))) return null;
+    const admission = values[CONFIRMED_ADMISSION];
+    const d04Grant = !values[PENDING_ADMISSION] && admission?.base === cfg.base
+      && admission.keyHash === cfg.keyHash && admission.deviceId === cfg.sharedDevice
+      && hashOK(admission.d04Grant?.subject) && Number.isSafeInteger(admission.d04Grant.epoch) && admission.d04Grant.epoch > 0
+      && (admission.d04Grant.fence === null || uuidOK(admission.d04Grant.fence)) ? admission.d04Grant : null;
+    return { deviceId: saved.deviceId, deviceCredential: saved.deviceCredential, fence, d04Grant };
+  }
+  function sameDiagnosticProof(a, b) {
+    return Boolean(a && b && a.deviceId === b.deviceId && a.deviceCredential === b.deviceCredential && a.fence === b.fence);
+  }
+  const d04Subject = (cfg, proof, device) => digest(JSON.stringify([cfg.base, cfg.scope, cfg.keyHash, device,
+    proof.deviceId, proof.deviceCredential]));
+  const sameGrant = (a, b) => Boolean(a && b && a.subject === b.subject && a.epoch === b.epoch && a.fence === b.fence);
+  async function liveD04Grant(cfg, proof, device, signal) {
+    if (!statusOrigin || cfg.base !== statusOrigin || !proof || offline() || signal?.aborted) return null;
+    const decision = await api(cfg, 'decisions', { headers: {
+      Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': proof.deviceCredential
+    }, signal });
+    if (!decisionMatches(decision, D04_DOCUMENT, proof.deviceId) || !decision.accepted || decision.epoch < 1) return null;
+    return { subject: await d04Subject(cfg, proof, device), epoch: decision.epoch, fence: proof.fence ?? null };
+  }
+  async function noteD04Reaccept(cfg, doc, prior) {
+    if (cfg.base !== statusOrigin || prior.legacy || doc.version !== D04_DOCUMENT.version
+      || doc.hash !== D04_DOCUMENT.hash || doc.summary !== D04_SUMMARY || !recordedDevice(cfg, cfg.keyHash)) return;
+    const proof = await readDiagnosticScope(cfg), epoch = prior.epoch + 1;
+    if (!proof?.d04Grant || proof.d04Grant.epoch >= epoch || prior.deviceId !== proof.deviceId
+      || proof.d04Grant.subject !== await d04Subject(cfg, proof, cfg.sharedDevice)) return;
+    await ensureCurrent(cfg);
+    // Only a matched decision receipt can request renewal. This local hint
+    // cannot authorize status or issue an admission on a read/policy wake.
+    await write({[CONFIRMED_ADMISSION]: {...cfg.confirmed, d04RenewEpoch: epoch}});
+  }
+  async function renewD04(cfg) {
+    const proof = await readDiagnosticScope(cfg);
+    if (!proof?.d04Grant || cfg.base !== statusOrigin ||
+      proof.d04Grant.subject !== await d04Subject(cfg, proof, cfg.sharedDevice)) return;
+    const grant = await liveD04Grant(cfg, proof, cfg.sharedDevice);
+    if (!grant || grant.epoch !== cfg.confirmed.d04RenewEpoch || grant.epoch <= proof.d04Grant.epoch
+      || grant.subject !== proof.d04Grant.subject) return;
+    const current = async () => {
+      const latest = await readDiagnosticScope(cfg);
+      return !offline() && sameDiagnosticProof(proof, latest) && sameGrant(proof.d04Grant, latest.d04Grant);
+    };
+    if (!await current()) return;
+    const res = await postAdmission(cfg, cfg.sharedDevice, proof);
+    if (res.status !== 200) { void res.body?.cancel().catch(() => {}); return; }
+    if (!matchedAdmission(await readAgreementJSON(res, 4096), cfg.sharedDevice) || !await current()) return;
+    await write({[CONFIRMED_ADMISSION]: {base: cfg.base, keyHash: cfg.keyHash, deviceId: cfg.sharedDevice, d04Grant: grant}});
+  }
   // Internal service-worker capability only. Unlike the agreement UI flow, a
   // diagnostic check never enrolls a device or trusts a persisted display phase.
   async function diagnosticAuthority() {
@@ -349,18 +455,7 @@ export function createAgreementController({
     cfg.revision = configRevision;
     cfg.keyHash = await digest(cfg.key);
     cfg.scope = await digest(JSON.stringify([cfg.base, cfg.scopeDevice]));
-    const { credentialsKey } = names(cfg);
-    const bound = 'agreement.key-base.' + cfg.keyHash;
-    const readScope = async () => {
-      try { await ensureCurrent(cfg); } catch { return null; }
-      const values = await read([credentialsKey, bound, APPROVED_SOURCE, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]);
-      const saved = values[credentialsKey], choice = values[APPROVED_SOURCE], fence = values[DIAGNOSTICS_WITHDRAWAL_FENCE];
-      if (values[DIAGNOSTICS_OPT_OUT] === false || values[bound] !== cfg.base
-        || choice?.base !== cfg.base || choice?.rawBase !== cfg.rawBase || choice?.key !== cfg.key
-        || !uuidOK(saved?.deviceId) || !/^agd_[A-Za-z0-9_-]{43}$/.test(text(saved?.deviceCredential))
-        || (fence !== undefined && !uuidOK(fence))) return null;
-      return { ...saved, fence };
-    };
+    const readScope = () => readDiagnosticScope(cfg);
     const saved = await readScope();
     if (!saved) return { state: 'waiting-agreement' };
     const bindingParts = [cfg.base, cfg.keyHash, cfg.scope, cfg.sharedDevice, saved.deviceId, saved.deviceCredential];
@@ -368,7 +463,45 @@ export function createAgreementController({
     // fence only affects local binding, never the diagnostic wire format.
     if (saved.fence !== undefined) bindingParts.push(saved.fence);
     const binding = await digest(JSON.stringify(bindingParts));
-    return {binding, deviceId: cfg.sharedDevice, async send(packet, signal, canDispatch = () => true) {
+    const activeStatusGrant = async signal => {
+      if (!saved.d04Grant || saved.d04Grant.fence !== (saved.fence ?? null) || offline() || cfg.base !== statusOrigin) return false;
+      try {
+        const before = await readScope();
+        if (!sameDiagnosticProof(before, saved) || !sameGrant(before.d04Grant, saved.d04Grant)) return false;
+        if (!sameGrant(await liveD04Grant(cfg, before, cfg.sharedDevice, signal), saved.d04Grant)) return false;
+        const after = await readScope();
+        return sameDiagnosticProof(after, saved) && sameGrant(after.d04Grant, saved.d04Grant) && !offline() && !signal?.aborted;
+      } catch { return false; }
+    };
+    let policyGeneration = 0, policyAt;
+    const policyReady = () => policyAt !== undefined && now() >= policyAt && now() - policyAt < 30000;
+    const statusCapability = await activeStatusGrant() ? { async sendStatus(report, signal, canDispatch = () => true) {
+      const keys = report && typeof report === 'object' ? Object.keys(report) : [];
+      const count = report?.queued_batches, error = keys.includes('last_error') ? report.last_error : undefined;
+      if (!keys.includes('queued_batches') || !Number.isSafeInteger(count) || count < 0 || count > 64 ||
+        keys.some(k => k !== 'queued_batches' && k !== 'last_error') ||
+        (keys.includes('last_error') && (!D04_ERRORS.has(error) || count === 0))) return { status: 400 };
+      if (signal?.aborted || !canDispatch()) return { status: 410 };
+      if (!policyReady() || !await activeStatusGrant(signal) || !policyReady()) return { status: 403 };
+      if (signal?.aborted || !canDispatch()) return { status: 410 };
+      policyAt = undefined; // one observation per successful policy check; never persisted or retried
+      const timeout = AbortSignal.timeout(5000);
+      const response = await request(statusOrigin + '/api/extension-logs/status?mode=extension&device_id=' + encodeURIComponent(cfg.sharedDevice), {
+        method: 'POST', headers: { Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': saved.deviceCredential,
+          'Content-Type': 'application/json' }, body: JSON.stringify({ queued_batches: count, ...(error ? { last_error: error } : {}) }),
+        credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+      });
+      if (response.status === 200) {
+        const value = await readAgreementJSON(response, 1024).catch(() => null);
+        return {status: 200, body: typeof value?.accepted === 'boolean' && Object.keys(value).length === 1 ? {accepted: value.accepted} : null};
+      }
+      void response.body?.cancel().catch(() => {});
+      return {status: response.status};
+    }} : {};
+    return {binding, deviceId: cfg.sharedDevice, ...statusCapability, async send(packet, signal, canDispatch = () => true) {
+      const generation = packet === null ? ++policyGeneration : undefined;
+      if (packet === null) policyAt = undefined;
       const current = await readScope();
       if (signal.aborted || !current || current.deviceId !== saved.deviceId
         || current.deviceCredential !== saved.deviceCredential || current.fence !== saved.fence) return {status: 403};
@@ -381,7 +514,10 @@ export function createAgreementController({
         cache: 'no-store', referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)])
       });
       if (response.status === 200 || response.status === 201) {
-        return {status: response.status, body: await readAgreementJSON(response, 16384).catch(() => null)};
+        const body = await readAgreementJSON(response, 16384).catch(() => null);
+        if (generation === policyGeneration && response.status === 200 && body?.enabled === true
+          && body.transport === 'receipt-v1') policyAt = now();
+        return {status: response.status, body};
       }
       void response.body?.cancel().catch(() => {});
       return {status: response.status};
@@ -658,7 +794,10 @@ export function createAgreementController({
       await sendDecision(cfg, doc, prior);
       // Receipt alone is never authority; re-read status after the commit.
       const confirmed = await refresh(cfg, true);
-      if (confirmed.phase === 'accepted') readers.clear();
+      if (confirmed.phase === 'accepted') {
+        readers.clear();
+        await noteD04Reaccept(cfg, doc, prior).catch(() => {});
+      }
       return confirmed.phase === 'pending' ? { ...confirmed, resetReading: true } : confirmed;
     } catch (error) {
       await ensureCurrent(cfg);

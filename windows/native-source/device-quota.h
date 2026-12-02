@@ -67,6 +67,21 @@ typedef enum CX_DEVICE_HOST_MODE {
 #define CX_DEVICE_HOST_CONSENT_REQUIRED 1
 typedef BOOL (*CX_DEVICE_HOST_CONSENT)(const WCHAR *candidate, void *context);
 
+/* The admission engine stores a subject digest, never the private proof or bearer.
+   Only the native host can supply the live verifier/first-party transport. */
+#define CX_DEVICE_HOST_D04 1
+#define CX_DEVICE_D04_INSTANCE_PIN 1
+typedef enum CX_D04_ROUTE { CX_D04_NONE, CX_D04_REQUIRED, CX_D04_DENY } CX_D04_ROUTE;
+typedef struct CX_DEVICE_D04_PIN { WCHAR subject[65], epoch[17]; } CX_DEVICE_D04_PIN;
+struct CX_ADAPTER_REPLY;
+typedef struct CX_DEVICE_D04_OPS {
+    CX_D04_ROUTE (*select)(const WCHAR *device, const WCHAR *instance, void *context, CX_DEVICE_D04_PIN *pin);
+    BOOL (*post)(const WCHAR *device, const WCHAR *instance, const CX_DEVICE_D04_PIN *pin, const char *json,
+        void *context, struct CX_ADAPTER_REPLY *reply);
+} CX_DEVICE_D04_OPS;
+BOOL cx_device_host_d04_restore(const WCHAR *configPath, const WCHAR *base, const WCHAR *key,
+    const WCHAR *device, const CX_DEVICE_D04_OPS *ops, void *context, BOOL explicitlyReaccepted, BOOL allowPost);
+
 /* Read the private local marker for this scope. Not an authorization: callers
    must revalidate the current binding and agreement and never auto-register on failure. */
 BOOL cx_device_host_confirmed(const WCHAR *configPath, const WCHAR *baseUrl, const WCHAR *ordinaryApiKey,
@@ -79,7 +94,7 @@ BOOL cx_device_host_confirmed(const WCHAR *configPath, const WCHAR *baseUrl, con
    No verifier, diskless or script mode exits before file or HTTP activity. */
 BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     const WCHAR *ordinaryApiKey, CX_DEVICE_HOST_MODE mode, BOOL noDiskWrite,
-    DWORD timeoutMs, CX_DEVICE_HOST_CONSENT verifyConsent, void *consentContext,
+    DWORD timeoutMs, CX_DEVICE_HOST_CONSENT verifyConsent, void *consentContext, const CX_DEVICE_D04_OPS *d04,
     WCHAR *publishedId, DWORD cap, WCHAR *error, DWORD errorCap);
 
 /* 每个浏览器会话一个新的实例标识（141 §4.3：不持久化，用于区分「同 id 不同实例」）。 */

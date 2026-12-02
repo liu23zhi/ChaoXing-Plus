@@ -22,6 +22,8 @@ $root = Split-Path (Split-Path $scriptRoot -Parent) -Parent
 # executables, release contains the two distributable native variants. -OutputDirectory overrides it.
 # Native release packaging adds runtime files and checksums, never docs or ZIP.
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path (Split-Path $scriptRoot -Parent) 'native-build' }
+# Resolve against PowerShell's caller location before passing paths to .NET and native tools.
+$OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $compiler = Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x86\cl.exe' -File |
     Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $compiler) { throw 'MSVC x86 compiler is required.' }
@@ -76,7 +78,9 @@ $multiResourceSource = (Get-Content -LiteralPath (Join-Path $sourceRoot 'multi-a
 $multiResourceSource | Set-Content -LiteralPath $multiResourceFile -Encoding Unicode
 & $resourceCompiler /nologo ('/i' + $sourceRoot) ('/fo' + $multiResourceObject) $multiResourceFile
 if ($LASTEXITCODE -ne 0) { throw 'Multi-file icon compilation failed.' }
-$common = @('/nologo','/c','/TC','/W4','/O1','/GS-','/Gs9999999','/Zl','/utf-8','/DUNICODE','/D_UNICODE','/D_WIN32_WINNT=0x0601','/DWINVER=0x0601',('/I' + (Join-Path $toolRoot 'include')),('/I' + (Join-Path $include 'shared')),('/I' + (Join-Path $include 'um')),('/I' + (Join-Path $include 'ucrt')),('/I' + $sourceRoot))
+$d04Header = Join-Path $build 'ordinary-d04-provider.generated.h'
+& (Join-Path $sourceRoot 'write-native-d04-pin.ps1') -OutputPath $d04Header
+$common = @('/nologo','/c','/TC','/W4','/O1','/GS-','/Gs9999999','/Zl','/utf-8','/DUNICODE','/D_UNICODE','/D_WIN32_WINNT=0x0601','/DWINVER=0x0601',('/I' + (Join-Path $toolRoot 'include')),('/I' + (Join-Path $include 'shared')),('/I' + (Join-Path $include 'um')),('/I' + (Join-Path $include 'ucrt')),('/I' + $sourceRoot)) + @(('/FI' + $d04Header))
 $sources = @('memory','json','net','process','discovery','options','assets','selection','session','audit','config-store','device-quota','diagnostics','elevation','dpi','silent','purge','wipe','browser-extension','browser-session','adapter-account','account-window','script-lease','home','host')
 foreach ($source in $sources) {
     & $compiler.FullName @common ('/Fo' + (Join-Path $build ($source + '.obj'))) (Join-Path $sourceRoot ($source + '.c'))

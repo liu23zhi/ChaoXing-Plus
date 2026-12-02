@@ -1,3 +1,5 @@
+#include "native-d04.h"
+
 /* Ordinary parent only. This is the real producer of verified host state. */
 static BOOL home_ordinary_same_owner(const HA_NATIVE_OWNER *a, const HA_NATIVE_OWNER *b) {
     return a && b && a->key[0] && b->key[0] && !lstrcmpW(a->base, b->base) && !lstrcmpW(a->key, b->key);
@@ -135,9 +137,91 @@ static BOOL home_ordinary_candidate(const WCHAR *device, void *context) {
     return home_agreement_admit_for(home, device, &home->pendingOwner);
 }
 
+/* The subject fingerprint commits to the precise origin/account/runtime ID and
+ * private installation. NUL-separated UTF-16 fields are never exported. */
+static BOOL home_d04_subject(const HA_NATIVE_OWNER *o, const WCHAR *instance, WCHAR out[65]) {
+    WCHAR version[49], digest[65];
+    const WCHAR *parts[] = {o->base,o->key,o->device,instance,o->logicalDevice,o->proof,version,digest};
+    DWORD i, used = 0, total = 0;
+    WCHAR *joined;
+    char hash[65];
+    BOOL ok;
+    if (!instance || !ha_device(instance)
+        || !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,o->version,-1,version,ARRAYSIZE(version))
+        || !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,o->hash,-1,digest,ARRAYSIZE(digest))) return FALSE;
+    for (i = 0; i < ARRAYSIZE(parts); ++i) total += lstrlenW(parts[i]) + 1;
+    joined = (WCHAR *)HeapAlloc(GetProcessHeap(),0,total*sizeof(WCHAR));
+    if (!joined) return FALSE;
+    for (i = 0; i < ARRAYSIZE(parts); ++i) {
+        lstrcpyW(joined+used,parts[i]); used += lstrlenW(parts[i]) + 1;
+    }
+    ok = cx_adapter_agreement_sha256((const BYTE *)joined,total*sizeof(WCHAR),hash)
+        && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,hash,-1,out,65) == 65;
+    SecureZeroMemory(joined,total*sizeof(WCHAR)); HeapFree(GetProcessHeap(),0,joined);
+    return ok;
+}
+/* Independently re-read verified current metadata at D04 dispatch. A mismatch
+   disables only status, never an existing ordinary event or browser grant. */
+static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *o) {
+    HA_RECORD *r;
+    HA_STATUS status = {0};
+    WCHAR auth[CX_HOME_API_KEY_CAP + 8];
+    BOOL reviewed = FALSE, ok;
+    if (!o || !cx_d04_provider_matches(o->base) || !o->key[0] || !ha_proof(o->proof) || !ha_device(o->logicalDevice)
+        || lstrcmpA(o->version,CX_D04_VERSION) || lstrcmpA(o->hash,CX_D04_HASH) || !ha_valid_epoch(o->epoch)
+        || o->epoch[0] == '0') return FALSE;
+    r = (HA_RECORD *)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*r));
+    if (!r) return FALSE;
+    lstrcpyW(r->device,o->logicalDevice); lstrcpyW(r->proof,o->proof);
+    lstrcpyW(auth,L"Bearer "); lstrcatW(auth,o->key);
+    lstrcpyA(status.version,o->version); lstrcpyA(status.hash,o->hash);
+    ok = ha_current(NULL,NULL,o->base,auth,r,&status,&reviewed) && reviewed;
+    SecureZeroMemory(auth,sizeof(auth)); ha_free_record(r);
+    return ok;
+}
+static CX_D04_ROUTE home_d04_select(const WCHAR *device, const WCHAR *instance, void *ctx, CX_DEVICE_D04_PIN *pin) {
+    HOME_STATE *home = (HOME_STATE *)ctx;
+    const HA_NATIVE_OWNER *o = &home->pendingOwner;
+    if (!cx_d04_provider_matches(o->base) || lstrcmpA(o->version,CX_D04_VERSION) || lstrcmpA(o->hash,CX_D04_HASH)
+        || !o->d04Notice || !cx_ordinary_receipts_local_enabled(home->options->dataDir)) return CX_D04_NONE;
+    if (o->d04Notice < 0 || ha_cancelled(home) || home_agreement_withdrawal_held(home) || home->examPage || home->options->noDiskWrite
+        || home->pendingConfig.examTestPage || home->pendingConfig.scriptIdentity[0] || cx_script_lease_active()
+        || !home_ordinary_config_matches(o,&home->pendingConfig) || !home_ordinary_config_matches(o,home->config)
+        || lstrcmpW(device,o->device) || !ha_device(device) || !ha_device(o->logicalDevice) || !ha_proof(o->proof)
+        || !ha_valid_epoch(o->epoch) || o->epoch[0] == '0'
+        || !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,o->epoch,-1,pin->epoch,ARRAYSIZE(pin->epoch))
+        || !home_d04_subject(o,instance,pin->subject)) return CX_D04_DENY;
+    return CX_D04_REQUIRED;
+}
+static BOOL home_d04_post(const WCHAR *device, const WCHAR *instance, const CX_DEVICE_D04_PIN *expected, const char *body, void *ctx,
+    CX_ADAPTER_REPLY *reply) {
+    HOME_STATE *home = (HOME_STATE *)ctx;
+    const HA_NATIVE_OWNER *o = &home->pendingOwner;
+    HA_STATUS status = {0};
+    CX_DEVICE_D04_PIN current = {0};
+    WCHAR auth[CX_HOME_API_KEY_CAP + 8];
+    BOOL ok;
+    LONG fence = home_diagnostic_epoch(home);
+    if (home_d04_select(device,instance,ctx,&current) != CX_D04_REQUIRED
+        || lstrcmpW(current.subject,expected->subject) || lstrcmpW(current.epoch,expected->epoch)) return FALSE;
+    lstrcpyW(auth,L"Bearer "); lstrcatW(auth,o->key);
+    ok = ha_status_subject(o->base,auth,o->proof,o->logicalDevice,&status,NULL) && !status.pending
+        && !lstrcmpA(status.version,CX_D04_VERSION) && !lstrcmpA(status.hash,CX_D04_HASH) && !lstrcmpA(status.epoch,o->epoch)
+        && home_ordinary_d04_notice_current(o)
+        && !ha_cancelled(home) && !home_agreement_withdrawal_held(home) && fence == home_diagnostic_epoch(home)
+        && cx_ordinary_receipts_local_enabled(home->options->dataDir)
+        && CX_HOME_AGREEMENT_REQUEST(o->base,L"POST",CX_D04_ADMISSION_PATH,auth,o->proof,body,4096,reply)
+        && !ha_cancelled(home) && !home_agreement_withdrawal_held(home) && fence == home_diagnostic_epoch(home)
+        && cx_ordinary_receipts_local_enabled(home->options->dataDir);
+    SecureZeroMemory(auth,sizeof(auth));
+    return ok;
+}
+static const CX_DEVICE_D04_OPS home_d04_ops = {home_d04_select,home_d04_post};
+
 static BOOL home_ordinary_device_admit(HOME_STATE *home) {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP], path[CX_HOME_EXTENSION_PATH_CAP], id[CX_DEVICE_ID_CAP], error[256];
     const CX_HOME_CONFIG *cfg = &home->pendingConfig;
+    BOOL justAccepted = FALSE;
     if (home->examPage || cfg->examTestPage || cfg->scriptIdentity[0] || cx_script_lease_active()
         || home->options->noDiskWrite || !cfg->apiKey[0] || !cx_adapter_agreement_base(cfg->adapterBaseUrl, base, ARRAYSIZE(base))
         || !home_device_config_path(home, path, ARRAYSIZE(path))) {
@@ -156,12 +240,14 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
     if (id[0]) {
         /* A recorded device may have been revoked. Revalidate rather than POST
            on startup/launch: reopening the EXE must not restore a removed slot. */
-        if (!home_agreement_admit_for(home, id, &home->pendingOwner)
+        if (!home_agreement_admit_decision(home, id, &home->pendingOwner, &justAccepted)
             || !home_ordinary_owner_current(&home->pendingOwner)) {
             if (!home->error[0]) home_copy(home->error, ARRAYSIZE(home->error), L"当前设备没有有效绑定或授权。");
             SecureZeroMemory(&home->pendingOwner, sizeof(home->pendingOwner));
             return FALSE;
         }
+        home->pendingOwner.d04Bound = cx_d04_provider_matches(base)
+            && cx_device_host_d04_restore(path,base,cfg->apiKey,id,&home_d04_ops,home,justAccepted,home->operation != HOME_ORDINARY_ADMIT);
         home->pendingAdmitted = TRUE;
         return TRUE;
     }
@@ -170,13 +256,15 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
         return FALSE;
     }
     if (!cx_device_host_admit(path, base, cfg->apiKey, CX_DEVICE_HOST_ORDINARY, FALSE, 8000,
-        home_ordinary_candidate, home, id, ARRAYSIZE(id), error, ARRAYSIZE(error))
+        home_ordinary_candidate, home, &home_d04_ops, id, ARRAYSIZE(id), error, ARRAYSIZE(error))
         || lstrcmpW(id, home->pendingOwner.device) || ha_cancelled(home)) {
         if (!home->error[0]) home_copy(home->error, ARRAYSIZE(home->error),
             error[0] ? error : L"普通设备登记未确认，未启动浏览器。");
         SecureZeroMemory(&home->pendingOwner, sizeof(home->pendingOwner));
         return FALSE;
     }
+    home->pendingOwner.d04Bound = cx_d04_provider_matches(base)
+            && cx_device_host_d04_restore(path,base,cfg->apiKey,id,&home_d04_ops,home,FALSE,FALSE);
     home->pendingAdmitted = TRUE;
     return TRUE;
 }

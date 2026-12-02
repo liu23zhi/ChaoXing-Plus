@@ -58,6 +58,27 @@ class WindowsBuildWorkflowTest(unittest.TestCase):
                         else:
                             entry_steps[0][key] = original
 
+    def test_d04_requires_immutable_separate_provider_without_replacing_previous_checkouts(self):
+        steps = self.workflow["jobs"]["windows-contract"]["steps"]
+        pins = {s.get("with", {}).get("path"): s.get("with", {}).get("ref") for s in steps}
+        self.assertEqual("82a8017e48d9051a13f878691bd188b70ab254d8", pins.get(".d04-owned-provider"))
+        self.assertEqual("323227b75fa8ae2151a5f0cb361d1006a6c1aa2a", pins.get(".t04-owned-provider"))
+        self.assertEqual("724b497a03ad6b8d27377cd437e440007de70341", pins.get(".joint-service"))
+
+    def test_d04_is_one_real_hosted_step_even_after_other_failures(self):
+        runs = self.workflow["jobs"]["windows-contract"]["steps"]
+        entry = "./scripts/ci/d04-winhttp/test-hosted.ps1"
+        matching = [step for step in runs if step.get("run") == entry]
+        self.assertEqual(1, len(matching))
+        self.assertEqual("pwsh", matching[0].get("shell"))
+        self.assertEqual(guard.WINDOWS_BUILD_CONDITION, matching[0].get("if"))
+        self.assertNotIn("continue-on-error", matching[0])
+        old_build = next(i for i, step in enumerate(runs)
+                         if step.get("run") == "./scripts/ci/owned-native-contracts.ps1")
+        self.assertGreater(runs.index(matching[0]), old_build, "D04 must not starve the previous Windows test prerequisites")
+        matching[0]["run"] = "Write-Output 'test-hosted.ps1'"
+        self.assertTrue(any("D04" in err for err in guard.validate(self.workflow)))
+
 
 if __name__ == "__main__":
     unittest.main()

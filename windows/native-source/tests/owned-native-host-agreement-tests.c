@@ -24,6 +24,7 @@ static BOOL unknownConsent, cancelOnRead, advanceEpochAfterReader, badDecisionEp
 static BOOL withdrawApprove, withdrawEpochChange;
 static int withdrawPrompts;
 static volatile LONG *cancelFlag;
+static const char *fixtureSummary = "fixture";
 static const char *fixtureBody[3] = {"", "owned first exact agreement", "owned second exact agreement"};
 
 static BOOL fixture_reply(CX_ADAPTER_REPLY *r, DWORD status, const char *body, DWORD limit) {
@@ -86,9 +87,9 @@ static BOOL fixture_agreement_request(const WCHAR *base, const WCHAR *method, co
         ++bodyAttempts;
         if (transientBody > 0) { --transientBody; return fixture_reply(reply, 503, "{}", limit); }
         ++reads;
-        wsprintfA(json, "{\"type\":\"user_agreement\",\"version\":\"v%d\",\"summary\":\"fixture\","
+        wsprintfA(json, "{\"type\":\"user_agreement\",\"version\":\"v%d\",\"summary\":\"%s\","
             "\"content_hash\":\"%s\",\"needsAcceptance\":%s,\"publishedAt\":\"2026-11-27T00:00:01Z\",\"body\":\"%s\"}",
-            version, hash, p->accepted == version ? "false" : "true", badBody ? "wrong bytes" : fixtureBody[version]);
+            version, fixtureSummary, hash, p->accepted == version ? "false" : "true", badBody ? "wrong bytes" : fixtureBody[version]);
         return fixture_reply(reply, 200, json, limit);
     }
     if (!lstrcmpW(path, L"api/agreements/decisions") && !lstrcmpW(method, L"POST") && data) {
@@ -474,6 +475,43 @@ void HomeOwnedAgreementBackoffMain(void) {
         check(home_agreement_admit_for(state, candidate, &owner), "seed old body independently of recovery assertion");
     }
 
+    /* Summary is metadata, not covered by the agreement body hash. The
+       identical release bytes must not make an altered summary reviewed. */
+    {
+        HA_RECORD *record = state->agreementMemory;
+        HA_STATUS accepted = {0}; BOOL reviewed = FALSE; int i;
+        lstrcpyA(accepted.version,owner.version); lstrcpyA(accepted.hash,owner.hash);
+        for (i = 0; i < 2 && record; ++i) {
+            fixtureSummary = i ? CX_D04_SUMMARY " " : CX_D04_SUMMARY;
+            reviewed = FALSE;
+#ifdef HA_D04_METADATA_CHECK
+            check(ha_current(state,NULL,owner.base,L"Bearer owned-a",record,&accepted,&reviewed)
+#else
+            check(ha_current(state,NULL,owner.base,L"Bearer owned-a",record,&accepted)
+#endif
+                && reviewed == !i,i ? "altering only the summary keeps ordinary notice valid but never authorizes status"
+                    : "reviewed UTF-8 summary is verified on the online document, independently of cached bytes");
+        }
+        fixtureSummary = "fixture";
+    }
+    /* Equal epochs on different releases, or a different registration instance,
+       cannot satisfy a previously recorded grant. */
+    {
+        WCHAR first[65], next[65], other[65];
+        HA_NATIVE_OWNER *alternate = (HA_NATIVE_OWNER *)HeapAlloc(GetProcessHeap(),0,sizeof(owner));
+        if (!alternate) ExitProcess(3);
+        CopyMemory(alternate,&owner,sizeof(owner));
+        alternate->hash[0] = owner.hash[0] == 'a' ? 'b' : 'a';
+#ifdef CX_DEVICE_D04_INSTANCE_PIN
+        check(home_d04_subject(&owner,candidate,first) && home_d04_subject(alternate,candidate,next)
+            && home_d04_subject(&owner,L"11111111-2222-4333-8444-555555555559",other)
+#else
+        check(home_d04_subject(&owner,first) && home_d04_subject(alternate,next) && home_d04_subject(&owner,other)
+#endif
+            && lstrcmpW(first,next) && lstrcmpW(first,other),
+            "prior D04 subject cannot cross reviewed release bytes or admission instance");
+        SecureZeroMemory(alternate,sizeof(owner)); HeapFree(GetProcessHeap(),0,alternate);
+    }
     version = 2; transientBody = 9;
     oldAttempts = bodyAttempts; oldPrompts = prompts; oldViews = readonlyViews;
     ZeroMemory(&owner, sizeof(owner));

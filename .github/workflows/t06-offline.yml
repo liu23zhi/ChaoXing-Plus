@@ -1,0 +1,33 @@
+name: T06 普通 Windows 登记配置兼容（离线）
+
+# Supplemental compatibility evidence only, not the joint merge gate.
+'on':
+  push:
+    branches: [feat/t06-extension-status-261201]
+    paths: ['.github/workflows/t06-offline.yml', 'scripts/ci/t06-offline/**']
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  ordinary-profile-upgrade:
+    name: 旧版生成配置 → 新版复用同一设备
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci/t06-offline
+            windows/native-source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: be11a38bf1db3f62d8d15442eaba9053d9d6d416
+          path: .t06-old-client
+          persist-credentials: false
+          sparse-checkout: windows/native-source
+      - name: 仅编译并执行普通设备配置兼容用例
+        shell: pwsh
+        run: ./scripts/ci/t06-offline/run.ps1

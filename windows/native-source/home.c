@@ -42,6 +42,7 @@
 #define HOME_TITLE 1422
 #define HOME_SESSION_HEADING 1423
 #define HOME_NATIVE_WITHDRAW 1424
+#define HOME_D04_INSPECT 1425
 #define HOME_FIXED_STYLE (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
 #define HOME_REFLOW_STYLE (WS_THICKFRAME | WS_VSCROLL | WS_CLIPCHILDREN)
 #define HOME_ORDINARY_EXTENSION_ID L"lcmeenlnjihhjcjoakekikoaldigonac"
@@ -118,6 +119,8 @@ typedef struct HA_NATIVE_OWNER {
     WCHAR device[CX_DEVICE_ID_CAP];
     WCHAR logicalDevice[37], proof[48];
     char version[49], hash[65], epoch[17];
+    int d04Notice; /* -1 unavailable, 0 not reviewed, 1 freshly verified; never cached */
+    BOOL d04Bound; /* host-private: never part of the child authorization result */
 } HA_NATIVE_OWNER;
 
 typedef struct HOME_NATIVE_READY {
@@ -138,6 +141,8 @@ typedef struct HOME_STATE {
     volatile LONG agreementCancelled;
     volatile LONG agreementWithdrawalHold;
     volatile LONG diagnosticEpoch;
+    volatile LONG statusGeneration; /* D04 only; cancelling a status must not purge the receipt queue */
+    volatile LONG readyGeneration; /* invalidates a bounded local no-event observation */
     HOME_NATIVE_READY diagnosticReady[HOME_MAX_SESSIONS];
     DWORD diagnosticReadyCount;
     struct HA_RECORD *agreementMemory;
@@ -190,9 +195,13 @@ struct HOME_NATIVE_SCOPE {
     volatile LONG revoked;
 };
 static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner);
+static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *owner);
 typedef struct HOME_RECEIPT_GUARD {
     HOME_STATE *home;
-    LONG epoch;
+    LONG epoch, readyGeneration, statusGeneration;
+    BOOL ordinaryStatus;
+    DWORD startedAt;
+    BOOL observing;
 } HOME_RECEIPT_GUARD;
 static LONG home_diagnostic_epoch(HOME_STATE *state) {
     return InterlockedCompareExchange(&state->diagnosticEpoch, 0, 0);
@@ -203,6 +212,19 @@ static BOOL home_agreement_withdrawal_held(HOME_STATE *state) {
 static BOOL home_diagnostic_current(void *opaque) {
     const HOME_RECEIPT_GUARD *guard = (const HOME_RECEIPT_GUARD *)opaque;
     return !home_agreement_withdrawal_held(guard->home) && guard->epoch == home_diagnostic_epoch(guard->home);
+}
+static BOOL home_diagnostic_status_current(void *opaque) {
+    const HOME_RECEIPT_GUARD *g = (const HOME_RECEIPT_GUARD *)opaque;
+    return g->ordinaryStatus && home_diagnostic_current(opaque)
+        && g->statusGeneration == InterlockedCompareExchange(&g->home->statusGeneration, 0, 0);
+}
+/* Counts transitions even when a ready event cannot be admitted to the queue.
+ * The observation is scoped to this host, not other processes or past runs. */
+static BOOL home_diagnostic_no_event_current(void *opaque) {
+    const HOME_RECEIPT_GUARD *guard = (const HOME_RECEIPT_GUARD *)opaque;
+    DWORD age = GetTickCount() - guard->startedAt;
+    return guard->observing && age >= 50 && age <= 5000 && home_diagnostic_status_current(opaque)
+        && guard->readyGeneration == InterlockedCompareExchange(&guard->home->readyGeneration, 0, 0);
 }
 static void home_diagnostic_revoke(HOME_STATE *state) {
     InterlockedIncrement(&state->diagnosticEpoch);
@@ -606,6 +628,11 @@ static void home_layout_main(HOME_STATE *state) {
     y = home_view_grid(window, view, margin, y + listHeight + gap, width, columns, home_px(36), actions, ARRAYSIZE(actions));
     home_place(window, view, HOME_NATIVE_DIAGNOSTICS, margin, y, width, home_px(32));
     y += home_px(32);
+    if (GetDlgItem(window, HOME_D04_INSPECT)) {
+        y += gap;
+        home_place(window, view, HOME_D04_INSPECT, margin, y, width, home_px(34));
+        y += home_px(34);
+    }
     if (GetDlgItem(window, HOME_NATIVE_WITHDRAW)) {
         y += gap;
         home_place(window, view, HOME_NATIVE_WITHDRAW, margin, y, width, home_px(34));
@@ -951,6 +978,7 @@ static void home_status(HOME_STATE *state, const WCHAR *text) {
 #define HOME_DEVICE_FETCH  0x1u
 #define HOME_DEVICE_REPORT 0x2u
 #define HOME_DEVICE_RECEIPTS 0x4u
+#define HOME_DEVICE_INSPECT 0x8u
 
 typedef struct HOME_DEVICE_JOB {
     HA_NATIVE_OWNER owner;
@@ -1030,14 +1058,19 @@ static DWORD WINAPI home_device_work(LPVOID context) {
     }
     if ((job->operation & HOME_DEVICE_RECEIPTS) && home_diagnostic_current(&job->diagnosticGuard)
         && cx_ordinary_receipts_local_enabled(state->options->dataDir)) {
-        HOME_NATIVE_DECISION decision = home_ordinary_owner_decision(&job->owner);
+        HOME_NATIVE_DECISION decision;
+        if (job->diagnosticGuard.observing) Sleep(50); /* worker only, before any outbox or DB lock */
+        decision = home_ordinary_owner_decision(&job->owner);
         if (decision == HOME_NATIVE_DENIED && home_diagnostic_current(&job->diagnosticGuard)) home_diagnostic_revoke(state);
         else if (decision == HOME_NATIVE_CURRENT && job->owner.epoch[0] && home_diagnostic_current(&job->diagnosticGuard)) {
             WCHAR generation[82];
             wsprintfW(generation, L"%S:%S", job->owner.hash, job->owner.epoch);
-            (void)cx_ordinary_receipts_pump_scoped(state->options->dataDir, job->owner.base, job->owner.key,
+            (void)cx_ordinary_receipts_pump_d04(state->options->dataDir, job->owner.base, job->owner.key,
                 job->owner.proof, job->owner.device, generation, job->ready.instance, job->ready.version,
-                job->ready.instance[0] != 0, home_diagnostic_current, &job->diagnosticGuard);
+                job->ready.instance[0] != 0, home_diagnostic_current, &job->diagnosticGuard,
+                job->owner.d04Bound && home_diagnostic_status_current(&job->diagnosticGuard)
+                    && home_ordinary_d04_notice_current(&job->owner),
+                home_diagnostic_status_current, job->diagnosticGuard.observing ? home_diagnostic_no_event_current : NULL);
         }
     }
     PostMessageW(state->window, HOME_DEVICE_DONE, 0, 0);
@@ -1057,6 +1090,9 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
         else state->deviceReportCount = cx_device_sessions_clamp(count);
     }
     if (!operation) return;
+    /* Never defer/replay a zero observation after a busy worker or old ready event. */
+    if ((operation & HOME_DEVICE_INSPECT) && (state->worker || state->devicePending || state->deviceOperation ||
+        state->diagnosticReadyCount || state->closing || state->examPage || home_open_sessions(state))) return;
     state->deviceOperation |= operation;
     if (state->devicePending) return;
     if (!state->deviceJob) {
@@ -1069,6 +1105,13 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     state->deviceJob->count = state->deviceReportCount;
     state->deviceJob->diagnosticGuard.home = state;
     state->deviceJob->diagnosticGuard.epoch = home_diagnostic_epoch(state);
+    state->deviceJob->diagnosticGuard.ordinaryStatus = state->ordinaryLayout && !state->examPage && !state->closing;
+    state->deviceJob->diagnosticGuard.statusGeneration = InterlockedCompareExchange(&state->statusGeneration, 0, 0);
+    if ((operation & HOME_DEVICE_INSPECT) && state->admittedOwner.d04Bound) {
+        state->deviceJob->diagnosticGuard.observing = TRUE;
+        state->deviceJob->diagnosticGuard.startedAt = GetTickCount();
+        state->deviceJob->diagnosticGuard.readyGeneration = InterlockedCompareExchange(&state->readyGeneration, 0, 0);
+    }
     state->deviceOperation = 0;
     if ((state->deviceJob->operation & HOME_DEVICE_RECEIPTS) && state->diagnosticReadyCount) {
         DWORD i;
@@ -1138,6 +1181,8 @@ static void home_device_settle(HOME_STATE *state) {
     state->devicePending = FALSE;
     state->deviceOperation = 0;
     if (!job) { home_refresh_status(state); return; }
+    if ((operation & HOME_DEVICE_INSPECT) && !state->worker && home_diagnostic_status_current(&job->diagnosticGuard))
+        home_status(state, L"本次检查已结束；未确认的状态不视为已接收。");
     if (operation & HOME_DEVICE_FETCH) {
         if (job->quotaOk) {
             state->quota = job->quota;
@@ -1575,6 +1620,8 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     static const int ids[] = { HOME_EDGE, HOME_CHROME, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE, HOME_SCRIPT_URL, HOME_SCRIPT_CHECK, HOME_EXAM_START, HOME_EXAM_BACK };
     DWORD i;
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) EnableWindow(GetDlgItem(state->window, ids[i]), enabled);
+    EnableWindow(GetDlgItem(state->window, HOME_D04_INSPECT),
+        enabled && !state->examPage && !state->options->noDiskWrite && state->admittedOwner.d04Bound);
     EnableWindow(GetDlgItem(state->window, HOME_NATIVE_WITHDRAW),
         enabled && !state->examPage && !state->options->noDiskWrite && state->admittedOwner.key[0] && state->admittedOwner.epoch[0]);
 }
@@ -1583,6 +1630,7 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     DWORD i; LRESULT selected;
     BOOL isNewSession;
     if (state->worker) return;
+    InterlockedIncrement(&state->readyGeneration);
     isNewSession = operation == HOME_EDGE || operation == HOME_CHROME;
     if (isNewSession && !cx_script_lease_valid()) { SendMessageW(state->window, WM_CLOSE, 0, 0); return; }
     if (isNewSession || operation == HOME_ORDINARY_ADMIT) {
@@ -2182,6 +2230,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (state->operation == HOME_ORDINARY_ADMIT && state->operationOK && !state->closing)
             home_device_kick(state, HOME_DEVICE_FETCH | HOME_DEVICE_RECEIPTS, 0);
         if (state->pendingSession) {
+            InterlockedIncrement(&state->readyGeneration);
             state->sessions[state->pendingSlot].session = state->pendingSession;
             home_copy(state->sessions[state->pendingSlot].browser, 16, state->pendingBrowser); state->pendingSession = NULL;
             home_copy(state->sessions[state->pendingSlot].version, 64, state->extensionVersion);
@@ -2231,6 +2280,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
     if (message == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) {
         CX_HOME_CONFIG *separate; WCHAR browser[16];
         if (state->worker && LOWORD(wParam) != HOME_EXIT && LOWORD(wParam) != HOME_NATIVE_DIAGNOSTICS) return 0;
+        if (LOWORD(wParam) != HOME_D04_INSPECT) InterlockedIncrement(&state->readyGeneration);
         switch (LOWORD(wParam)) {
         case HOME_SCRIPT_CHECK:
             GetDlgItemTextW(window, HOME_SCRIPT_URL, state->pendingScriptUrl, CX_HOME_ADAPTER_URL_CAP);
@@ -2250,6 +2300,16 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             cx_home_config_clear(separate); HeapFree(GetProcessHeap(), 0, separate);
             return 0;
         case HOME_CLOSE_SESSION: home_begin(state, HOME_CLOSE_SESSION, NULL, NULL); return 0;
+        case HOME_D04_INSPECT:
+            if (!lParam || (HWND)lParam != GetDlgItem(window, HOME_D04_INSPECT) || HIWORD(wParam) != BN_CLICKED ||
+                !state->ordinaryLayout || state->examPage || state->closing || state->options->noDiskWrite ||
+                !state->deviceInitialized || !state->admittedOwner.d04Bound || home_agreement_withdrawal_held(state) ||
+                !cx_ordinary_receipts_local_enabled(state->options->dataDir)) return 0;
+            if (state->worker || state->devicePending || state->deviceOperation || state->diagnosticReadyCount || home_open_sessions(state)) {
+                home_status(state, L"宿主正在使用中，本次不判断未产生。"); return 0;
+            }
+            home_status(state, L"正在检查本宿主的诊断状态；证据不足时不报零。");
+            home_device_kick(state, HOME_DEVICE_INSPECT | HOME_DEVICE_RECEIPTS, 0); return 0;
         case HOME_NATIVE_WITHDRAW:
             if (!lParam || (HWND)lParam != GetDlgItem(window, HOME_NATIVE_WITHDRAW)
                 || !state->examRun || state->examPage || state->options->noDiskWrite || state->closing) return 0;
@@ -2314,6 +2374,8 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         }
     }
     if (message == WM_CLOSE) {
+        InterlockedIncrement(&state->statusGeneration);
+        InterlockedIncrement(&state->readyGeneration);
         InterlockedExchange(&state->agreementCancelled, 1);
         if (!state->examRun) {
             state->closing = TRUE;
@@ -2365,6 +2427,7 @@ static void home_initialize_device(HOME_STATE *state) {
 
 static void home_show_exam(HOME_STATE *state) {
     if (!state || state->examPage) return;
+    InterlockedIncrement(&state->statusGeneration);
     state->mainStatus = state->status;
     EnumChildWindows(state->window, home_hide_main_control, 0); state->examPage = TRUE;
     /* Keep the pre-existing fixed frame for the separate exam page. */
@@ -2475,6 +2538,8 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     CheckDlgButton(window, HOME_NATIVE_DIAGNOSTICS,
         !options->noDiskWrite && cx_ordinary_receipts_local_enabled(options->dataDir) ? BST_CHECKED : BST_UNCHECKED);
     EnableWindow(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS), !options->noDiskWrite);
+    if (state->ordinaryLayout && CX_D04_PROVIDER_ORIGIN[0]) home_control(0, L"BUTTON", L"检查本宿主诊断状态",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_D04_INSPECT);
     if (state->ordinaryLayout) home_control(0, L"BUTTON", L"撤回本机协议同意",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_NATIVE_WITHDRAW);
     if (config->examTestPage) home_show_exam(state);

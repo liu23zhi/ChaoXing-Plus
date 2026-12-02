@@ -316,7 +316,9 @@ static WCHAR *cx_device_auth(const WCHAR *apiKey) {
 typedef struct CX_ADMISSION_PENDING {
     WCHAR id[CX_DEVICE_ID_CAP];
     WCHAR instance[CX_DEVICE_INSTANCE_CAP];
-    BOOL retried;
+    BOOL retried, stopped;
+    CX_DEVICE_D04_PIN pin;
+    WCHAR renewEpoch[17]; /* confirmed object only: a local explicit reaccept, not a grant */
 } CX_ADMISSION_PENDING;
 
 typedef BOOL (WINAPI *CX_ADMISSION_HASH)(LPCWSTR, DWORD, void *,
@@ -527,13 +529,51 @@ static HANDLE cx_admission_lock(const WCHAR *configPath) {
     return lock;
 }
 
+static BOOL cx_d04_uuid4(const WCHAR *id) {
+    int i;
+    if (lstrlenW(id) != 36 || id[14] != L'4' || !(id[19] == L'8' || id[19] == L'9' ||
+        id[19] == L'a' || id[19] == L'b')) return FALSE;
+    for (i = 0; i < 36; ++i) {
+        WCHAR c = id[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (c != L'-') return FALSE; }
+        else if (!(c >= L'0' && c <= L'9') && !(c >= L'a' && c <= L'f')) return FALSE;
+    }
+    return TRUE;
+}
+static BOOL cx_d04_epoch_valid(const WCHAR *value) {
+    int i, n = lstrlenW(value);
+    if (n < 1 || n > 16 || value[0] == L'0' || (n == 16 && lstrcmpW(value,L"9007199254740991") > 0)) return FALSE;
+    for (i = 0; i < n; ++i) if (value[i] < L'0' || value[i] > L'9') return FALSE;
+    return TRUE;
+}
+static BOOL cx_d04_epoch_after(const WCHAR *later, const WCHAR *earlier) {
+    int a = lstrlenW(later), b = lstrlenW(earlier);
+    return a > b || (a == b && lstrcmpW(later,earlier) > 0);
+}
+static BOOL cx_d04_pin_valid(const CX_DEVICE_D04_PIN *pin) {
+    DWORD i;
+    if (!cx_d04_epoch_valid(pin->epoch) || lstrlenW(pin->subject) != 64) return FALSE;
+    for (i = 0; i < 64; ++i) if (!((pin->subject[i] >= L'a' && pin->subject[i] <= L'f') ||
+        (pin->subject[i] >= L'0' && pin->subject[i] <= L'9'))) return FALSE;
+    return TRUE;
+}
+/* Return an optional nested pin; malformed/ambiguous must not mean legacy. */
+static BOOL cx_admission_pin(const char *text, const JT *t, int state, CX_DEVICE_D04_PIN *pin) {
+    int d = cx_admission_member(text,t,state,L"d04");
+    ZeroMemory(pin,sizeof(*pin));
+    return d == -1 || (d >= 0 && t[d].type == '{' && t[d].count == 4
+        && cx_admission_read_id(text,t,cx_admission_member(text,t,d,L"subject"),pin->subject,ARRAYSIZE(pin->subject))
+        && cx_admission_read_id(text,t,cx_admission_member(text,t,d,L"epoch"),pin->epoch,ARRAYSIZE(pin->epoch))
+        && cx_d04_pin_valid(pin));
+}
+
 static BOOL cx_admission_load(const WCHAR *path, const WCHAR *scope,
     CX_ADMISSION_PENDING *pending, BOOL *resume) {
     char *text = NULL;
     JT *t = NULL;
     DWORD length = 0;
     BOOL missing = FALSE, ok = FALSE;
-    int settings, id, state, retried, count;
+    int settings, id = -1, state, retried, stopped, count;
     *resume = FALSE;
     if (!cx_config_read_file(path, &text, &length, &missing)) return missing;
     if (!length || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)length, NULL, 0)) goto done;
@@ -547,18 +587,29 @@ static BOOL cx_admission_load(const WCHAR *path, const WCHAR *scope,
         id = cx_admission_member(text, t, settings, L"common.settings.device-id");
         if (id < -1 || (id >= 0 && !cx_admission_read_id(text, t, id, pending->id, ARRAYSIZE(pending->id)))) goto done;
     }
+    /* This entry is registration, never renewal. A damaged or foreign proven
+       marker must not fall through to a legacy POST or a second slot. */
+    state = cx_admission_member(text,t,0,L"nativeDeviceAdmissionConfirmed");
+    if (state != -1 && (state < 0 || t[state].type != '{' || t[state].count != 4 ||
+        cx_admission_member(text,t,state,L"d04") != -1 || !pending->id[0])) goto done;
     state = cx_admission_member(text, t, 0, L"nativeDeviceAdmissionPending");
     if (state == -1 || (state >= 0 && t[state].type == 'p' && jeq(text, t, state, "null"))) {
         ok = TRUE; goto done;
     }
-    if (state < 0 || t[state].type != '{' || t[state].count != 8 ||
+    stopped = cx_admission_member(text,t,state,L"stopped");
+    if (stopped != -1 && (stopped < 0 || t[stopped].type != 'p' || !jeq(text,t,stopped,"true"))) goto done;
+    pending->stopped = stopped >= 0;
+    if (state < 0 || t[state].type != '{' || !cx_admission_pin(text,t,state,&pending->pin)
+        || t[state].count != (pending->pin.subject[0] ? (pending->stopped ? 12 : 10) : 8) || (pending->pin.subject[0] && id != -1) ||
         !cx_admission_token_eq(text, t, cx_admission_member(text, t, state, L"scope"), scope) ||
         !cx_admission_read_id(text, t, cx_admission_member(text, t, state, L"deviceId"), pending->id, ARRAYSIZE(pending->id)) ||
         !cx_admission_read_id(text, t, cx_admission_member(text, t, state, L"clientInstance"), pending->instance, ARRAYSIZE(pending->instance)))
         goto done;
+    if (pending->pin.subject[0] && (!cx_d04_uuid4(pending->id) || !cx_d04_uuid4(pending->instance))) goto done;
     retried = cx_admission_member(text, t, state, L"retried");
     if (retried < 0 || t[retried].type != 'p' || (!jeq(text, t, retried, "true") && !jeq(text, t, retried, "false"))) goto done;
     pending->retried = jeq(text, t, retried, "true");
+    if (pending->stopped && (!pending->retried || !pending->pin.subject[0])) goto done;
     *resume = TRUE; ok = TRUE;
 done:
     if (t) HeapFree(GetProcessHeap(), 0, t);
@@ -566,14 +617,14 @@ done:
     return ok;
 }
 
-BOOL cx_device_host_confirmed(const WCHAR *path, const WCHAR *base, const WCHAR *key, WCHAR *id, DWORD cap) {
+static BOOL cx_admission_confirmed(const WCHAR *path, const WCHAR *base, const WCHAR *key, CX_ADMISSION_PENDING *out) {
     char *text = NULL;
     JT *t = NULL;
     WCHAR scope[CX_ADMISSION_SCOPE_CAP], recorded[CX_DEVICE_ID_CAP];
     DWORD length = 0;
     BOOL missing = FALSE, ok = FALSE;
-    int state, settings, pending;
-    if (!path || !id || cap < CX_DEVICE_ID_CAP || !cx_admission_base_allowed(base)
+    int state, settings, pending, renew;
+    if (!path || !out || !cx_admission_base_allowed(base)
         || !cx_admission_scope(base, key, scope) || !cx_config_read_file(path, &text, &length, &missing)) return FALSE;
     if (!length || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)length, NULL, 0)) goto done;
     t = (JT *)HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)length + 1) * sizeof(JT));
@@ -582,16 +633,31 @@ BOOL cx_device_host_confirmed(const WCHAR *path, const WCHAR *base, const WCHAR 
     if (pending != -1 && (pending < 0 || t[pending].type != 'p' || !jeq(text, t, pending, "null"))) goto done;
     state = cx_admission_member(text, t, 0, L"nativeDeviceAdmissionConfirmed");
     settings = cx_admission_member(text, t, 0, L"settings");
-    if (state < 0 || t[state].type != '{' || t[state].count != 4 || settings < 0
+    renew = cx_admission_member(text,t,state,L"renewEpoch");
+    if (renew != -1 && (renew < 0 || !cx_admission_read_id(text,t,renew,out->renewEpoch,ARRAYSIZE(out->renewEpoch))
+        || !cx_d04_epoch_valid(out->renewEpoch))) goto done;
+    if (state < 0 || t[state].type != '{' || settings < 0 || !cx_admission_pin(text,t,state,&out->pin)
+        || t[state].count != (out->pin.subject[0] ? (renew >= 0 ? 10 : 8) : 4)
+        || (renew >= 0 && (!out->pin.subject[0] || !cx_d04_epoch_after(out->renewEpoch,out->pin.epoch)))
+        || (out->pin.subject[0] && !cx_admission_read_id(text,t,cx_admission_member(text,t,state,L"clientInstance"),
+            out->instance,ARRAYSIZE(out->instance)))
         || !cx_admission_token_eq(text, t, cx_admission_member(text, t, state, L"scope"), scope)
         || !cx_admission_read_id(text, t, cx_admission_member(text, t, state, L"deviceId"), recorded, ARRAYSIZE(recorded))
         || !cx_admission_token_eq(text, t, cx_admission_member(text, t, settings, L"common.settings.device-id"), recorded)) goto done;
-    lstrcpynW(id, recorded, (int)cap);
+    if (out->pin.subject[0] && (!cx_d04_uuid4(recorded) || !cx_d04_uuid4(out->instance))) goto done;
+    lstrcpyW(out->id,recorded);
     ok = TRUE;
 done:
     if (t) HeapFree(GetProcessHeap(), 0, t);
     if (text) HeapFree(GetProcessHeap(), 0, text);
     return ok;
+}
+
+BOOL cx_device_host_confirmed(const WCHAR *path, const WCHAR *base, const WCHAR *key, WCHAR *id, DWORD cap) {
+    CX_ADMISSION_PENDING stored = {0};
+    if (!id || cap < CX_DEVICE_ID_CAP || !cx_admission_confirmed(path,base,key,&stored)) return FALSE;
+    lstrcpyW(id,stored.id);
+    return TRUE;
 }
 
 /* All wide fields here are already bounded, validated ASCII, and cannot
@@ -604,7 +670,7 @@ static void cx_admission_field(char *out, DWORD *used, const WCHAR *text) {
 }
 static BOOL cx_admission_save(const WCHAR *path, const WCHAR *scope, const CX_ADMISSION_PENDING *pending,
     BOOL publish, WCHAR *error, DWORD errorCap) {
-    char patch[CX_DEVICE_ID_CAP + CX_DEVICE_INSTANCE_CAP + CX_ADMISSION_SCOPE_CAP + 192];
+    char patch[CX_DEVICE_ID_CAP + CX_DEVICE_INSTANCE_CAP + CX_ADMISSION_SCOPE_CAP + CX_DEVICE_ID_CAP + 400];
     DWORD n = 0;
     if (publish) {
         cx_admission_literal(patch, &n, "{\"settings\":{\"" CX_DEVICE_ID_KEY "\":\"");
@@ -614,7 +680,11 @@ static BOOL cx_admission_save(const WCHAR *path, const WCHAR *scope, const CX_AD
         cx_admission_field(patch, &n, scope);
         cx_admission_literal(patch, &n, "\",\"deviceId\":\"");
         cx_admission_field(patch, &n, pending->id);
-        cx_admission_literal(patch, &n, "\"}}");
+        if (pending->pin.subject[0]) {
+            cx_admission_literal(patch,&n,"\",\"clientInstance\":\"");
+            cx_admission_field(patch,&n,pending->instance);
+        }
+        cx_admission_literal(patch,&n,"\"");
     } else {
         cx_admission_literal(patch, &n, "{\"" CX_DEVICE_ADMISSION_PENDING_KEY "\":{\"scope\":\"");
         cx_admission_field(patch, &n, scope);
@@ -622,14 +692,28 @@ static BOOL cx_admission_save(const WCHAR *path, const WCHAR *scope, const CX_AD
         cx_admission_field(patch, &n, pending->id);
         cx_admission_literal(patch, &n, "\",\"clientInstance\":\"");
         cx_admission_field(patch, &n, pending->instance);
-        cx_admission_literal(patch, &n, pending->retried ? "\",\"retried\":true}}" : "\",\"retried\":false}}");
+        cx_admission_literal(patch, &n, pending->retried ? "\",\"retried\":true" : "\",\"retried\":false");
     }
+    if (publish && pending->renewEpoch[0]) {
+        cx_admission_literal(patch,&n,",\"renewEpoch\":\"");
+        cx_admission_field(patch,&n,pending->renewEpoch);
+        cx_admission_literal(patch,&n,"\"");
+    }
+    if (!publish && pending->stopped) cx_admission_literal(patch,&n,",\"stopped\":true");
+    if (pending->pin.subject[0]) {
+        cx_admission_literal(patch,&n,",\"d04\":{\"subject\":\"");
+        cx_admission_field(patch,&n,pending->pin.subject);
+        cx_admission_literal(patch,&n,"\",\"epoch\":\"");
+        cx_admission_field(patch,&n,pending->pin.epoch);
+        cx_admission_literal(patch,&n,"\"}");
+    }
+    cx_admission_literal(patch,&n,"}}");
     return cx_config_patch_device_admission_file(path, patch, n, error, errorCap);
 }
 
-/* Only the fixed existing endpoint and the exact native-host contract. */
+/* Both routes return an admission receipt. A D04-selected attempt can never use the legacy route. */
 static BOOL cx_admission_request(const WCHAR *base, const WCHAR *auth, const CX_ADMISSION_PENDING *pending,
-    DWORD timeout, BOOL *conflict) {
+    DWORD timeout, const CX_DEVICE_D04_OPS *d04, void *context, BOOL *conflict) {
     char json[CX_DEVICE_ID_CAP + CX_DEVICE_INSTANCE_CAP + 64];
     DWORD n = 0;
     CX_ADAPTER_REPLY reply = {0};
@@ -643,7 +727,9 @@ static BOOL cx_admission_request(const WCHAR *base, const WCHAR *auth, const CX_
     cx_admission_field(json, &n, pending->instance);
     cx_admission_literal(json, &n, "\"}");
     json[n] = 0;
-    if (!cx_adapter_request(base, L"POST", L"/api/user/device-admission", auth, json,
+    if (pending->pin.subject[0]) {
+        if (!d04 || !d04->post || !d04->post(pending->id,pending->instance,&pending->pin,json,context,&reply)) goto done;
+    } else if (!cx_adapter_request(base, L"POST", L"/api/user/device-admission", auth, json,
         timeout, CX_ADMISSION_REPLY_CAP, &reply, NULL, 0)) goto done;
     if ((reply.status != 200 && reply.status != 409) || !reply.body || !reply.length ||
         reply.length > CX_ADMISSION_REPLY_CAP ||
@@ -655,22 +741,63 @@ static BOOL cx_admission_request(const WCHAR *base, const WCHAR *auth, const CX_
         goto done;
     }
     value = cx_admission_member(reply.body, t, 0, L"admitted");
-    admitted = value >= 0 && t[value].type == 'p' && jeq(reply.body, t, value, "true")
+    admitted = (!pending->pin.subject[0] || t[0].count == 4) && value >= 0 && t[value].type == 'p' && jeq(reply.body, t, value, "true")
         && cx_admission_token_eq(reply.body, t, cx_admission_member(reply.body, t, 0, L"deviceId"), pending->id);
 done:
     cx_adapter_reply_free(&reply);
     return admitted;
 }
 
+static BOOL cx_d04_select(const CX_DEVICE_D04_OPS *ops, void *ctx, CX_ADMISSION_PENDING *p, BOOL resume) {
+    CX_DEVICE_D04_PIN live = {0};
+    CX_D04_ROUTE route = ops && ops->select ? ops->select(p->id,p->instance,ctx,&live) : CX_D04_NONE;
+    if (route == CX_D04_NONE) return !p->pin.subject[0];
+    if (route != CX_D04_REQUIRED || !ops->post || !cx_d04_pin_valid(&live)) return FALSE;
+    if (resume) return !lstrcmpW(live.subject,p->pin.subject) && !lstrcmpW(live.epoch,p->pin.epoch);
+    p->pin = live;
+    return TRUE;
+}
+
+BOOL cx_device_host_d04_restore(const WCHAR *path, const WCHAR *base, const WCHAR *key,
+    const WCHAR *device, const CX_DEVICE_D04_OPS *ops, void *ctx, BOOL explicitlyReaccepted, BOOL allowPost) {
+    CX_ADMISSION_PENDING stored = {0};
+    CX_DEVICE_D04_PIN live = {0};
+    WCHAR scope[CX_ADMISSION_SCOPE_CAP];
+    HANDLE lock;
+    BOOL conflict, ok = FALSE;
+    if (!path || !path[0] || !device || !ops || !ops->select || !ops->post || !cx_admission_scope(base,key,scope)) return FALSE;
+    lock = cx_admission_lock(path);
+    if (lock == INVALID_HANDLE_VALUE) return FALSE;
+    if (!cx_admission_confirmed(path,base,key,&stored) || lstrcmpW(stored.id,device) || !stored.pin.subject[0]
+        || ops->select(device,stored.instance,ctx,&live) != CX_D04_REQUIRED || !cx_d04_pin_valid(&live)
+        || lstrcmpW(live.subject,stored.pin.subject)) goto done;
+    if (!lstrcmpW(live.epoch,stored.pin.epoch)) { ok = TRUE; goto done; }
+    if (!cx_d04_epoch_after(live.epoch,stored.pin.epoch)) goto done;
+    if (lstrcmpW(stored.renewEpoch,live.epoch)) {
+        if (!explicitlyReaccepted) goto done;
+        lstrcpyW(stored.renewEpoch,live.epoch);
+        if (!cx_admission_save(path,scope,&stored,TRUE,NULL,0)) goto done;
+    }
+    if (!allowPost) goto done;
+    stored.renewEpoch[0] = 0;
+    stored.pin = live;
+    /* A renewal never rotates on 409 and never registers a different slot. */
+    ok = cx_admission_request(base,NULL,&stored,8000,ops,ctx,&conflict)
+        && cx_admission_save(path,scope,&stored,TRUE,NULL,0);
+done:
+    CloseHandle(lock);
+    return ok;
+}
+
 BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     const WCHAR *ordinaryApiKey, CX_DEVICE_HOST_MODE mode, BOOL noDiskWrite,
-    DWORD timeoutMs, CX_DEVICE_HOST_CONSENT verifyConsent, void *consentContext,
+    DWORD timeoutMs, CX_DEVICE_HOST_CONSENT verifyConsent, void *consentContext, const CX_DEVICE_D04_OPS *d04,
     WCHAR *publishedId, DWORD cap, WCHAR *error, DWORD errorCap) {
     CX_ADMISSION_PENDING pending = {0};
     WCHAR scope[CX_ADMISSION_SCOPE_CAP], previousId[CX_DEVICE_ID_CAP], previousInstance[CX_DEVICE_INSTANCE_CAP];
     WCHAR *auth = NULL;
     HANDLE lock = INVALID_HANDLE_VALUE;
-    BOOL resume, conflict, ok = FALSE;
+    BOOL resume, selectFresh, conflict, ok = FALSE;
     if (error && errorCap) error[0] = 0;
     if (noDiskWrite || mode != CX_DEVICE_HOST_ORDINARY || !configPath || !configPath[0]
         || !publishedId || cap < CX_DEVICE_ID_CAP)
@@ -689,24 +816,34 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
         cx_admission_fail(error, errorCap, L"设备登记配置无效，或待确认记录与当前普通凭据不匹配");
         goto done;
     }
+    if (pending.stopped) goto receipt_failed;
     auth = cx_device_auth(ordinaryApiKey);
     if (!auth) { cx_admission_fail(error, errorCap, L"普通设备登记凭据不可用"); goto done; }
+    /* An existing business ID or legacy pending record has no D04 provenance. */
+    selectFresh = !resume && !pending.id[0];
     if (!resume &&
         ((!pending.id[0] && !cx_device_uuid_v4(pending.id, ARRAYSIZE(pending.id))) ||
          !cx_device_instance_new(pending.instance, ARRAYSIZE(pending.instance)))) goto random_failed;
     if (!verifyConsent(pending.id, consentContext)) goto consent_failed;
+    if ((selectFresh || pending.pin.subject[0]) && !cx_d04_select(d04,consentContext,&pending,resume)) goto consent_failed;
     if (!resume && !cx_admission_save(configPath, scope, &pending, FALSE, error, errorCap)) goto done;
-    if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, &conflict)) {
-        if (!conflict || pending.retried) goto receipt_failed;
+    if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, d04, consentContext, &conflict)) {
+        if (!conflict) goto receipt_failed;
+        if (pending.retried) goto final_conflict;
         lstrcpyW(previousId, pending.id);
         lstrcpyW(previousInstance, pending.instance);
         if (!cx_device_uuid_v4(pending.id, ARRAYSIZE(pending.id)) ||
             !cx_device_instance_new(pending.instance, ARRAYSIZE(pending.instance)) ||
             !lstrcmpW(previousId, pending.id) || !lstrcmpW(previousInstance, pending.instance)) goto random_failed;
         if (!verifyConsent(pending.id, consentContext)) goto consent_failed;
+        if (pending.pin.subject[0] && (!cx_d04_select(d04,consentContext,&pending,FALSE) || !pending.pin.subject[0]))
+            goto consent_failed;
         pending.retried = TRUE;
         if (!cx_admission_save(configPath, scope, &pending, FALSE, error, errorCap)) goto done;
-        if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, &conflict)) goto receipt_failed;
+        if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, d04, consentContext, &conflict)) {
+            if (conflict) goto final_conflict;
+            goto receipt_failed;
+        }
     }
     if (!cx_admission_save(configPath, scope, &pending, TRUE, error, errorCap)) goto done;
     lstrcpynW(publishedId, pending.id, CX_DEVICE_ID_CAP);
@@ -718,6 +855,11 @@ consent_failed:
 random_failed:
     cx_admission_fail(error, errorCap, L"无法生成新的设备登记标识");
     goto done;
+final_conflict:
+    if (pending.pin.subject[0]) {
+        pending.stopped = TRUE;
+        if (!cx_admission_save(configPath, scope, &pending, FALSE, error, errorCap)) goto done;
+    }
 receipt_failed:
     cx_admission_fail(error, errorCap, L"普通设备登记未取得有效回执");
 done:

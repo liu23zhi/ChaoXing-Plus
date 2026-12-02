@@ -34,6 +34,19 @@ BOOL cx_ordinary_receipts_pump_scoped(const WCHAR *dir, const WCHAR *base, const
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration,
     const WCHAR *browser, const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context);
 
+/* D04 is a separate, memory-only observation channel. The caller must have a
+   current exact D04 device binding; keep must guard the same consent epoch.
+   statusCurrent guards only the status actor's lifetime (e.g. leaving the
+   ordinary view); false or absent suppresses status but never purges events.
+   An optional host inspection witness is live (using the same context), not
+   a persisted flag: return TRUE only while its original bounded observation
+   still proves no eligible producer. Never supply it for a retry/heartbeat.
+   The result still denotes ONLY retirement of an exact event receipt. */
+BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
+    const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration,
+    const WCHAR *browser, const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context,
+    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *));
+
 /* Host-only directory; missing opt-out means enabled, read errors mean off.
    Disabling atomically publishes opt-out without waiting for the network.
    Re-enabling first purges pending work and returns FALSE if the queue is busy

@@ -10,6 +10,12 @@
 #error The native host contract must exercise the x86 ABI.
 #endif
 
+#ifdef CX_DEVICE_HOST_D04
+#define NO_D04_OPS NULL,
+#else
+#define NO_D04_OPS
+#endif
+
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "native admission assertion failed (line %d): %s\n", __LINE__, #x); return 1; \
 } } while (0)
@@ -28,7 +34,7 @@ static const char neverAdmitted[] = "{\"settings\":{\"unknown.interleaved\":{\"v
 
 enum SCENARIO { ACCEPT, CONFLICT_ONCE, CONFLICT_ALWAYS, CONFLICT_MALFORMED, GENERIC409, FORBIDDEN,
     ACCOUNT_DENIED, UNAUTHORIZED, BAD_GATEWAY, WRONG_ID, WRONG_STATUS, ABSENT, CORRUPT, ESCAPED_NUL,
-    FALSE_ADMITTED, STRING_ADMITTED, DUPLICATE_ID, MALFORMED_UTF8, LOST_AFTER_ACCEPT, BLOCK_PROMOTION, REENTER };
+    FALSE_ADMITTED, STRING_ADMITTED, DUPLICATE_ID, EXTRA_RECEIPT_FIELD, CONFLICT_THEN_LOST, MALFORMED_UTF8, LOST_AFTER_ACCEPT, BLOCK_PROMOTION, REENTER };
 
 static enum SCENARIO scenario;
 static unsigned requests, committed;
@@ -75,7 +81,8 @@ static BOOL admit(const WCHAR *url, const WCHAR *key, BOOL diskless, BOOL script
     WCHAR err[128];
 #if defined(CX_DEVICE_HOST_CONSENT_REQUIRED)
     return cx_device_host_admit(fixturePath, url, key, script ? CX_DEVICE_HOST_SCRIPT : CX_DEVICE_HOST_ORDINARY,
-        diskless, 4000, ownedConsent, NULL, out, CX_DEVICE_ID_CAP, err, ARRAYSIZE(err));
+        diskless, 4000, ownedConsent, NULL,
+NO_D04_OPS out, CX_DEVICE_ID_CAP, err, ARRAYSIZE(err));
 #elif defined(CX_DEVICE_ADMISSION_PENDING_KEY)
     /* Real pre-gate core so the regression can demonstrate a behavioral red. */
     return cx_device_host_admit(fixturePath, url, key, script ? CX_DEVICE_HOST_SCRIPT : CX_DEVICE_HOST_ORDINARY,
@@ -133,7 +140,7 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
     if (!jstr(json, t, d, id, sizeof(id)) || !id[0] ||
         !jwstr(json, t, d, devices[index], ARRAYSIZE(devices[index])) ||
         !jwstr(json, t, i, instances[index], ARRAYSIZE(instances[index])) || !instances[index][0]) return FALSE;
-    if (scenario == CONFLICT_ALWAYS || (scenario == CONFLICT_ONCE && index == 0)) {
+    if (scenario == CONFLICT_ALWAYS || ((scenario == CONFLICT_ONCE || scenario == CONFLICT_THEN_LOST) && index == 0)) {
         replyWith(reply, 409, "{\"code\":\"DEVICE_ID_CONFLICT\",\"message\":\"owned\"}"); return TRUE;
     }
     if (scenario == CONFLICT_MALFORMED) {
@@ -155,6 +162,10 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
         sprintf_s(response, sizeof(response), "{\"admitted\":true,\"deviceId\":\"%s\",\"deviceId\":\"wrong\"}", id);
         replyWith(reply, 200, response); return TRUE;
     }
+    if (scenario == EXTRA_RECEIPT_FIELD) {
+        sprintf_s(response,sizeof(response),"{\"admitted\":true,\"deviceId\":\"%s\",\"unknown\":true}",id);
+        replyWith(reply,200,response); return TRUE;
+    }
     if (scenario == MALFORMED_UTF8) {
         replyWith(reply, 200, "{\"admitted\":true,\"deviceId\":\"\xff\"}"); return TRUE;
     }
@@ -168,7 +179,7 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
         reentered = admit(resource, fixtureKey, FALSE, FALSE, out);
     }
     if (lstrcmpW(remoteDevice, devices[index])) { ++committed; lstrcpyW(remoteDevice, devices[index]); }
-    if (scenario == LOST_AFTER_ACCEPT) return FALSE;
+    if (scenario == LOST_AFTER_ACCEPT || scenario == CONFLICT_THEN_LOST) return FALSE;
     if (scenario == BLOCK_PROMOTION) {
         if (!readFixture(fileBeforePromotion, sizeof(fileBeforePromotion))) return FALSE;
         writeBarrier = CreateFileW(fixturePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -205,7 +216,8 @@ static int consentGate(void) {
     {
         WCHAR error[256];
         CHECK(!cx_device_host_admit(fixturePath, resource, fixtureKey, CX_DEVICE_HOST_ORDINARY, FALSE, 4000,
-            NULL, NULL, out, CX_DEVICE_ID_CAP, error, ARRAYSIZE(error)));
+            NULL, NULL,
+NO_D04_OPS out, CX_DEVICE_ID_CAP, error, ARRAYSIZE(error)));
         CHECK(requests == 0 && !lstrcmpW(out, L"unchanged") &&
             readFixture(after, sizeof(after)) && !strcmp(before, after));
     }
@@ -243,7 +255,9 @@ static int consentGate(void) {
     return 0;
 }
 
-static int splitProcess(BOOL reopen) {
+static BOOL d04Admit(WCHAR *);
+static unsigned d04Posts;
+static int splitProcess(BOOL reopen, BOOL d04) {
     const WCHAR *stateFile = L"owned-modeled-remote.bin";
     WCHAR out[CX_DEVICE_ID_CAP], previous[CX_DEVICE_ID_CAP], priorInstance[CX_DEVICE_INSTANCE_CAP];
     HANDLE file;
@@ -251,7 +265,8 @@ static int splitProcess(BOOL reopen) {
     if (!reopen) {
         phase(LOST_AFTER_ACCEPT);
         CHECK(writeFixture(neverAdmitted)); lstrcpyW(out, L"unchanged");
-        CHECK(!admit(resource, fixtureKey, FALSE, FALSE, out));
+        CHECK(!(d04 ? d04Admit(out) : admit(resource, fixtureKey, FALSE, FALSE, out)));
+        CHECK(d04Posts == (d04 ? 1u : 0u));
         CHECK(requests == 1 && committed == 1 && checkConfig(NULL, TRUE) && !lstrcmpW(out, L"unchanged"));
         file = CreateFileW(stateFile, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         CHECK(file != INVALID_HANDLE_VALUE);
@@ -267,7 +282,8 @@ static int splitProcess(BOOL reopen) {
     CHECK(ReadFile(file, priorInstance, sizeof(priorInstance), &got, NULL) && got == sizeof(priorInstance));
     CHECK(CloseHandle(file));
     phase(ACCEPT); committed = 1; lstrcpyW(remoteDevice, previous);
-    CHECK(admit(resource, fixtureKey, FALSE, FALSE, out));
+    CHECK(d04 ? d04Admit(out) : admit(resource, fixtureKey, FALSE, FALSE, out));
+    CHECK(d04Posts == (d04 ? 1u : 0u));
     CHECK(requests == 1 && committed == 1 && !lstrcmpW(previous, devices[0]) &&
         !lstrcmpW(priorInstance, instances[0]) && !lstrcmpW(previous, out) && checkConfig(out, FALSE));
     {
@@ -330,6 +346,112 @@ static int transportPolicy(void) {
     return 0;
 }
 
+/* Real admission state and config serialization; both transports are owned
+   counters. Never infer the D04 route from a pending/legacy business ID. */
+#ifdef CX_DEVICE_HOST_D04
+static const WCHAR *testEpoch = L"1";
+static WCHAR subjectChar = L'a';
+static BOOL statusEnabled = TRUE;
+static CX_D04_ROUTE testSelect(const WCHAR *id, const WCHAR *instance, void *ctx, CX_DEVICE_D04_PIN *pin) {
+    (void)ctx;
+    if (!statusEnabled) return CX_D04_NONE;
+    if (!instance || !instance[0] || lstrcmpW(id,checkedCandidate)) return CX_D04_DENY;
+    for (int i = 0; i < 64; ++i) pin->subject[i] = subjectChar;
+    pin->subject[64] = 0;
+    lstrcpyW(pin->epoch,testEpoch);
+    return CX_D04_REQUIRED;
+}
+static BOOL testPost(const WCHAR *id, const WCHAR *instance, const CX_DEVICE_D04_PIN *pin, const char *json,
+    void *ctx, CX_ADAPTER_REPLY *reply) {
+    ++d04Posts;
+    if (!instance || !instance[0] || lstrcmpW(id,checkedCandidate) || lstrcmpW(pin->epoch,testEpoch)) return FALSE;
+    return cx_adapter_request(resource,L"POST",L"/api/user/device-admission",L"Bearer fixture-key-only",
+        json,4000,4096,reply,NULL,0);
+}
+static const CX_DEVICE_D04_OPS ownedOps = {testSelect,testPost};
+#endif
+static BOOL d04Admit(WCHAR *out) {
+#ifdef CX_DEVICE_HOST_D04
+    WCHAR error[128];
+    return cx_device_host_admit(fixturePath,resource,fixtureKey,CX_DEVICE_HOST_ORDINARY,FALSE,
+        4000,ownedConsent,NULL,&ownedOps,out,CX_DEVICE_ID_CAP,error,ARRAYSIZE(error));
+#else
+    return admit(resource,fixtureKey,FALSE,FALSE,out);
+#endif
+}
+static int d04Admission(void) {
+    WCHAR out[CX_DEVICE_ID_CAP], chosen[CX_DEVICE_ID_CAP], instance[CX_DEVICE_INSTANCE_CAP];
+    char disk[8192];
+    phase(LOST_AFTER_ACCEPT); d04Posts = 0;
+    CHECK(writeFixture(neverAdmitted));
+    CHECK(!d04Admit(out));
+    printf("fresh lost receipt: d04=%u legacy=%u committed=%u\n",d04Posts,requests-d04Posts,committed);
+    CHECK(d04Posts == 1 && requests == 1 && committed == 1 && checkConfig(NULL, TRUE));
+#ifdef CX_DEVICE_HOST_D04
+    lstrcpyW(chosen,devices[0]); lstrcpyW(instance,instances[0]);
+    statusEnabled = FALSE;
+    CHECK(!d04Admit(out) && requests == 1);
+    statusEnabled = TRUE; testEpoch = L"2";
+    CHECK(!d04Admit(out) && requests == 1);
+    testEpoch = L"1"; subjectChar = L'b';
+    CHECK(!d04Admit(out) && requests == 1);
+    subjectChar = L'a'; scenario = ACCEPT;
+    CHECK(d04Admit(out) && requests == 2 && d04Posts == 2 && committed == 1
+        && !lstrcmpW(out,chosen) && !lstrcmpW(instance,instances[1]));
+    CHECK(readFixture(disk,sizeof(disk)) && !strstr(disk,"fixture-key-only") && !strstr(disk,"agd_"));
+    CHECK(cx_device_host_d04_restore(fixturePath,resource,fixtureKey,out,&ownedOps,NULL,FALSE,FALSE) && requests == 2);
+    subjectChar = L'b';
+    CHECK(!cx_device_host_d04_restore(fixturePath,resource,fixtureKey,out,&ownedOps,NULL,TRUE,TRUE) && requests == 2);
+    subjectChar = L'a'; testEpoch = L"3";
+    CHECK(!cx_device_host_d04_restore(fixturePath,resource,fixtureKey,out,&ownedOps,NULL,FALSE,FALSE) && requests == 2);
+    scenario = GENERIC409;
+    CHECK(!cx_device_host_d04_restore(fixturePath,resource,fixtureKey,out,&ownedOps,NULL,TRUE,TRUE) && requests == 3);
+    /* No additional explicit consent: the original matched intent is durable.
+       A read-only startup may see it but cannot dispatch it. */
+    scenario = ACCEPT;
+    CHECK(!cx_device_host_d04_restore(fixturePath,resource,fixtureKey,out,&ownedOps,NULL,FALSE,FALSE) && requests == 3);
+    CHECK(cx_device_host_d04_restore(fixturePath,resource,fixtureKey,out,&ownedOps,NULL,FALSE,TRUE) && requests == 4
+        && d04Posts == 4 && committed == 1 && !lstrcmpW(instance,instances[3]));
+    CHECK(cx_device_host_d04_restore(fixturePath,resource,fixtureKey,out,&ownedOps,NULL,FALSE,FALSE) && requests == 4);
+    phase(ACCEPT); d04Posts = 0; testEpoch = L"1";
+    CHECK(writeFixture(oldFile) && d04Admit(out) && requests == 1 && !d04Posts);
+    CHECK(!cx_device_host_d04_restore(fixturePath,resource,fixtureKey,out,&ownedOps,NULL,TRUE,TRUE) && requests == 1);
+    phase(CONFLICT_ONCE); d04Posts = 0;
+    CHECK(writeFixture(neverAdmitted) && d04Admit(out) && requests == 2 && d04Posts == 2 && committed == 1
+        && lstrcmpW(devices[0],devices[1]) && !lstrcmpW(checkedCandidate,out));
+    phase(CONFLICT_ALWAYS); d04Posts = 0;
+    CHECK(writeFixture(neverAdmitted) && !d04Admit(out) && d04Posts == 2 && requests == 2 && !committed);
+    scenario = ACCEPT;
+    CHECK(!d04Admit(out) && !d04Admit(out) && d04Posts == 2 && requests == 2 && !committed);
+    phase(CONFLICT_THEN_LOST); d04Posts = 0;
+    CHECK(writeFixture(neverAdmitted) && !d04Admit(out) && d04Posts == 2 && requests == 2 && committed == 1);
+    CHECK(!d04Admit(out) && d04Posts == 3 && requests == 3 && committed == 1);
+    scenario = ACCEPT;
+    CHECK(d04Admit(out) && d04Posts == 4 && requests == 4 && committed == 1
+        && !lstrcmpW(devices[1],devices[2]) && !lstrcmpW(devices[2],devices[3]) &&
+        !lstrcmpW(instances[1],instances[2]) && !lstrcmpW(instances[2],instances[3]));
+    puts("D04: two explicit conflicts stop future launches; uncertain replacement reuses one id/instance");
+    phase(EXTRA_RECEIPT_FIELD); d04Posts = 0;
+    CHECK(writeFixture(neverAdmitted) && !d04Admit(out) && requests == 1 && d04Posts == 1 && checkConfig(NULL, TRUE));
+    /* A shared-ID change after a lost response is not the staged subject. */
+    CHECK(readFixture(disk,sizeof(disk)));
+    {
+        char changed[8300]; char *settings = strstr(disk,"\"settings\":{");
+        CHECK(settings);
+        settings += strlen("\"settings\":{"); *settings = 0;
+        sprintf_s(changed,sizeof(changed),"%s\"common.settings.device-id\":\"existing\",%s%s",disk,"\"",settings+1);
+        CHECK(writeFixture(changed));
+    }
+    scenario = ACCEPT;
+    CHECK(!d04Admit(out) && requests == 1 && d04Posts == 1);
+    puts("D04: extra success fields and interleaved shared-ID changes are not admission");
+    puts("D04: lost receipt reused exact route/id/instance; opt-out, wrong proof and epoch sent nothing");
+    puts("D04: matched fresh consent renewed one bound slot; old device never adopted; scoped conflict checked replacement");
+#endif
+    CHECK(DeleteFileW(fixturePath));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     WCHAR out[CX_DEVICE_ID_CAP], chosen[CX_DEVICE_ID_CAP], instance[CX_DEVICE_INSTANCE_CAP];
     char before[8192], after[8192];
@@ -339,9 +461,25 @@ int main(int argc, char **argv) {
         DUPLICATE_ID, MALFORMED_UTF8};
 
     if (argc == 2 && !strcmp(argv[1], "--consent-gate")) return consentGate();
-    if (argc == 2 && !strcmp(argv[1], "--stage-exit")) return splitProcess(FALSE);
-    if (argc == 2 && !strcmp(argv[1], "--reopen")) return splitProcess(TRUE);
+    if (argc == 2 && !strcmp(argv[1], "--stage-exit")) return splitProcess(FALSE,FALSE);
+    if (argc == 2 && !strcmp(argv[1], "--reopen")) return splitProcess(TRUE,FALSE);
+    if (argc == 2 && !strcmp(argv[1],"--d04-stage-exit")) return splitProcess(FALSE,TRUE);
+    if (argc == 2 && !strcmp(argv[1],"--d04-reopen")) return splitProcess(TRUE,TRUE);
+    if (argc == 2 && !strcmp(argv[1],"--d04-stage-stop")) {
+        phase(CONFLICT_ALWAYS); d04Posts = 0;
+        CHECK(writeFixture(neverAdmitted) && !d04Admit(out) && d04Posts == 2 && requests == 2 && !committed);
+        puts("staged two explicit D04 conflicts; no committed slot");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1],"--d04-reopen-stop")) {
+        phase(ACCEPT); d04Posts = 0;
+        CHECK(!d04Admit(out) && !requests && !committed && !d04Posts);
+        puts("new process: stopped D04 marker; zero legacy or D04 requests");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--d04")) return d04Admission();
     CHECK(argc == 1);
+    CHECK(d04Admission() == 0);
     CHECK(transportPolicy() == 0);
     CHECK(writeFixture(neverAdmitted));
     phase(ACCEPT);

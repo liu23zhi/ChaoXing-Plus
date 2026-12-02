@@ -1,4 +1,5 @@
 #include "adapter-account.h"
+#include "native-d04.h"
 #include "json.h"
 #include <winhttp.h>
 #include <wincrypt.h>
@@ -148,10 +149,14 @@ static BOOL cx_append_w(WCHAR *out, DWORD cap, DWORD *used, const WCHAR *text) {
     CopyMemory(out + *used, text, (SIZE_T)n * sizeof(WCHAR)); *used += n; out[*used] = 0; return TRUE;
 }
 static BOOL cx_build_url(const WCHAR *base, const WCHAR *path, WCHAR *out, DWORD cap) {
-    DWORD n, p;
+    DWORD n, p, pathAt = 0;
     if (!base || !path || !out || cap < 2) return FALSE;
     n = cx_wlen(base); while (n && base[n - 1] == L'/') n--;
-    n = cx_strip_api_prefix(base, n);
+    /* Strip a historical API prefix from the path, never the authority. */
+    if (n >= 8 && CompareStringOrdinal(base, 8, L"https://", 8, TRUE) == CSTR_EQUAL) pathAt = 8;
+    else if (n >= 7 && CompareStringOrdinal(base, 7, L"http://", 7, TRUE) == CSTR_EQUAL) pathAt = 7;
+    while (pathAt < n && base[pathAt] != L'/') ++pathAt;
+    n = pathAt + cx_strip_api_prefix(base + pathAt, n - pathAt);
     p = 0; while (path[p] == L'/') p++;
     if (n + 1 + cx_wlen(path + p) >= cap) return FALSE;
     CopyMemory(out, base, (SIZE_T)n * sizeof(WCHAR)); out[n] = L'/';
@@ -475,6 +480,9 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
         if (!lstrcmpW(path, L"api/agreements/decisions")) {
             if ((!lstrcmpW(method, L"GET") && json) || (!lstrcmpW(method, L"POST") && (!json || !json[0]))
                 || (lstrcmpW(method, L"GET") && lstrcmpW(method, L"POST"))) return FALSE;
+        } else if (cx_d04_transport_allowed(base, method, path, json)) {
+            /* D04 may use only the pinned origin, exact operation and UUID.
+               Continue through the same proof and secure WinHTTP checks. */
         } else if (!lstrcmpW(path, L"api/agreements/consents") || !lstrcmpW(path, L"api/extension-logs/batches")) {
             if (lstrcmpW(method, L"POST") || !json) return FALSE;
         } else {

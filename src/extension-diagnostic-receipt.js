@@ -1,5 +1,5 @@
 import {AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE} from './extension-agreement-core.js';
-import { createDiagnosticOutbox, DIAGNOSTIC_OUTBOX_PENDING_LIMIT } from './runtime/diagnostic-outbox.js';
+import { createDiagnosticOutbox, diagnosticPendingBatches, DIAGNOSTIC_OUTBOX_PENDING_LIMIT } from './runtime/diagnostic-outbox.js';
 
 export { DIAGNOSTICS_OPT_OUT };
 export const OUTBOX_KEY = 'extension.diagnostics.outbox.v2';
@@ -12,9 +12,77 @@ const LEVELS = new Map([
   ['network.timeout','warn'], ['network.offline','warn'], ['runtime.error','error']
 ]);
 
+// Ordinary receipts have exactly one producer class: top-level site content
+// scripts. A popup can sometimes prove that there was no such producer for a
+// short interval. Inspect no page data; use only exact extension-owned URLs.
+// Redacted tabs need independent primary-document proof. Any ambiguity abstains.
+function noProducerObservation(api) {
+  const ownOrigin = api.runtime.getURL('').replace(/\/$/, '');
+  const owned = new Set(['extension-agreement.html','extension-deep-thinking-settings.html','popup.html']
+    .map(file => api.runtime.getURL(file)));
+  return async (valid, publish) => {
+    const tabs = api.tabs, hooks = ['onCreated','onReplaced','onUpdated','onRemoved','onAttached','onDetached'];
+    if (!tabs?.query || !api.runtime.getContexts || !api.extension?.isAllowedIncognitoAccess ||
+      !hooks.every(k => tabs[k]?.addListener && tabs[k]?.removeListener)) return;
+    let stable = true, timer;
+    const listeners = [];
+    const invalidate = () => { stable = false; };
+    const expires = performance.now() + 1500;
+    const current = () => stable && valid() && performance.now() <= expires;
+    const sample = async () => {
+      const [all, contexts] = await Promise.all([tabs.query({}), api.runtime.getContexts({contextTypes:['TAB']})]);
+      if (!current() || !Array.isArray(all) || all.length > 64 || !Array.isArray(contexts) ||
+        all.length !== contexts.length) return;
+      // Chrome can hide even our own tab URLs without the tabs permission.
+      // getContexts binds the document UUID to its tab; Chrome assigns frame
+      // ID 0 only to the primary main frame, not a cached/prerendered page.
+      const documents = new Map(), unique = new Set();
+      for (const c of contexts) {
+        if (c.contextType !== 'TAB' || c.frameId !== 0 || c.incognito !== false || c.documentOrigin !== ownOrigin ||
+          !owned.has(c.documentUrl) || typeof c.documentId !== 'string' || !c.documentId || c.documentId.length > 128 ||
+          (c.documentLifecycle !== undefined && c.documentLifecycle !== 'active') ||
+          documents.has(c.tabId) || unique.has(c.documentId)) return;
+        documents.set(c.tabId, c);
+        unique.add(c.documentId);
+      }
+      const observed = [];
+      for (const t of all) {
+        const c = documents.get(t.id);
+        if (!c || !Number.isSafeInteger(t.id) || t.id < 0 || t.incognito !== false || t.status !== 'complete' ||
+          t.pendingUrl || (t.url !== undefined && t.url !== c.documentUrl)) return;
+        documents.delete(t.id); // duplicate or unmatched IDs cannot prove full coverage
+        observed.push([t.id, c.documentId]);
+      }
+      return JSON.stringify(observed.sort((a,b) => a[0]-b[0]));
+    };
+    try {
+      for (const k of hooks) { tabs[k].addListener(invalidate); listeners.push(tabs[k]); }
+      const proof = async () => {
+        if (await api.extension.isAllowedIncognitoAccess() !== false || !current()) return false;
+        const first = await sample();
+        if (first === undefined || !current()) return false;
+        await new Promise(r => setTimeout(r, 50));
+        return current() && first === await sample() && current();
+      };
+      const timeout = new Promise(r => { timer = setTimeout(() => r(false), 1500); });
+      if (await Promise.race([proof(), timeout]) && current()) await publish(current);
+    } catch { /* Missing APIs, failed observations and unknowns do not mean zero. */ }
+    finally {
+      stable = false; clearTimeout(timer);
+      for (const event of listeners) event.removeListener(invalidate);
+    }
+  };
+}
+
 export function createReceiptDiagnostics({storage, session, version, authority, now = Date.now,
-  schedule = setTimeout, cancel = clearTimeout}) {
-  let queue = Promise.resolve(), timer, epoch = 0, inFlight, state = 'checking', failures = 0, queuedRecords = 0, wakeFlight;
+  observeNoProducer, online = () => globalThis.navigator?.onLine === true, schedule = setTimeout, cancel = clearTimeout}) {
+  let queue = Promise.resolve(), timer, epoch = 0, inFlight, state = 'checking', failures = 0, queuedRecords = 0, producerVersion = 0, wakeFlight;
+  let linkVersion = 0, statusController;
+  const networkWindow = () => {
+    const startedOnline = online(), initial = linkVersion;
+    return () => startedOnline && initial === linkVersion && online();
+  };
+  function linkChanged() { linkVersion++; statusController?.abort(); }
   const inspect = () => ({state});
   const ordered = work => {
     const generation = epoch;
@@ -140,8 +208,45 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
       }
     }});
   }
+  // An observation is never saved or retried. Failure of this independent
+  // channel must not alter the durable receipt, its retry or the popup state.
+  async function postStatus(a, report, live, valid) {
+    const ready = () => live() && online() && valid();
+    if (typeof a.sendStatus !== 'function' || !ready()) return;
+    const ctrl = new AbortController();
+    try {
+      if (await optedOut() || !ready()) return;
+      statusController = inFlight = ctrl;
+      await a.sendStatus(report, ctrl.signal, ready);
+    } catch { /* Drop. A later operation measures a new observation. */ }
+    finally {
+      if (inFlight === ctrl) inFlight = undefined;
+      if (statusController === ctrl) statusController = undefined;
+    }
+  }
+  function batches(data, a) {
+    const launches = new Set();
+    let total = 0;
+    if (data.binding !== a.binding || count(data) > DIAGNOSTIC_OUTBOX_PENDING_LIMIT) return;
+    try {
+      for (const {snapshot:s} of data.streams) {
+        if (s.scope.mode !== 'extension' || s.scope.device_id !== a.deviceId || launches.has(s.scope.launch_id)) return;
+        launches.add(s.scope.launch_id);
+        total += diagnosticPendingBatches(s);
+      }
+    } catch { return; } // Malformed or ambiguous durable input is not evidence.
+    if (Number.isSafeInteger(total) && total >= 0 && total <= DIAGNOSTIC_OUTBOX_PENDING_LIMIT) return total;
+  }
+  async function reportPending(a, data, live, lastError, previous) {
+    if (typeof a.sendStatus !== 'function') return;
+    const n = batches(data, a);
+    if (!n || n === previous) return;
+    const report = lastError ? {queued_batches:n, last_error:lastError} : {queued_batches:n};
+    await postStatus(a, report, live, () => data.streams.every(s => !s.snapshot.entries.length || fresh(s.firstAt)));
+  }
   function record(event, duration) {
-    const level = LEVELS.get(event), at = now();
+    const level = LEVELS.get(event), at = now(), network = networkWindow();
+    if (level) producerVersion++; // Include filtered/overflowed events in a concurrent no-source observation.
     if (!level || queuedRecords >= DIAGNOSTIC_OUTBOX_PENDING_LIMIT) return Promise.resolve(inspect());
     queuedRecords++;
     return ordered(async live => {
@@ -158,24 +263,33 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
         await session.set({[LAUNCH_KEY]: launch_id});
       }
       if (!live() || !fresh(at)) return;
+      const before = typeof a.sendStatus === 'function' ? batches(data, a) : undefined;
       const scope = {mode: 'extension', version, device_id: a.deviceId, launch_id};
       const entry = {time: new Date(at).toISOString(), event, level};
       if (Number.isSafeInteger(duration) && duration >= 0 && duration <= 60000) entry.duration_ms = duration;
-      await outbox(data, scope, live, at).enqueue(entry);
+      const added = await outbox(data, scope, live, at).enqueue(entry);
       if (!live()) return;
       state = 'pending';
       later();
+      if (added.state === 'queued') await reportPending(a, data, () => live() && network(), undefined, before);
     }).finally(() => { queuedRecords--; });
   }
-  function wake() {
-    if (wakeFlight?.epoch === epoch) return wakeFlight.work;
-    const flight = {epoch};
+  function wake(popup = false, reconnect = false) {
+    if (wakeFlight?.epoch === epoch && (!popup || wakeFlight.popup) &&
+      (!reconnect || (wakeFlight.reconnect && wakeFlight.network()))) return wakeFlight.work;
+    const network = networkWindow();
+    const flight = {epoch, popup, reconnect, network}, initialProducer = producerVersion;
+    const clean = () => initialProducer === producerVersion && !queuedRecords && network();
     flight.work = ordered(async live => {
       stopTimer();
       const a = await authorityOrDeny(live);
       if (!a) return;
       const enabled = await policy(a, live);
       if (!live() || (!enabled && state !== 'unavailable')) return;
+      // Observe only on a private popup inspection, never on startup/online,
+      // expiry/discard, after drain, or merely because a queue looks empty.
+      const probe = popup && enabled && observeNoProducer && typeof a.sendStatus === 'function' && clean() &&
+        (await setting(storage, OUTBOX_KEY)) === undefined;
       const data = await load(a, live);
       if (!data) return;
       if (!enabled) {
@@ -183,18 +297,37 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
         return;
       }
       const next = data.streams.find(s => s.snapshot.entries.length);
-      if (!next) { failures = 0; if (state !== 'received') state = 'enabled'; return; }
+      if (!next) {
+        failures = 0; if (state !== 'received') state = 'enabled';
+        if (probe && !data.streams.length && clean() && live()) {
+          await observeNoProducer(() => live() && clean(), async current => {
+            if ((await setting(storage, OUTBOX_KEY)) === undefined && current()) {
+              await postStatus(a, {queued_batches:0}, live, current);
+            }
+          });
+        }
+        return;
+      }
       const scope = next.snapshot.scope;
       if (scope.device_id !== a.deviceId || scope.mode !== 'extension') { await deny('waiting-agreement'); return; }
-      let expired = false;
+      let expired = false, uploadError;
       const canDispatch = () => {
         expired ||= !fresh(next.firstAt);
         return live() && !expired;
       };
       const r = await outbox(data, scope, live).flush({enabled: true,
         transport: async packet => {
-          const reply = await request(a, packet, live, canDispatch);
-          return {status: reply?.status, receipt: reply?.body};
+          try {
+            const reply = await request(a, packet, live, canDispatch);
+            const status = reply?.status;
+            if (status === 429 || (Number.isInteger(status) && status >= 500 && status < 600)) uploadError = 'sync.failed';
+            return {status, receipt: reply?.body};
+          } catch (err) {
+            // Generic fetch failures and missing/malformed receipts do not
+            // prove a timeout, offline condition or server rejection.
+            if (err instanceof DOMException && err.name === 'TimeoutError') uploadError = 'network.timeout';
+            throw err;
+          }
         }});
       if (!live()) return;
       if (expired) {
@@ -210,6 +343,7 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
         if (count(data)) later();
       } else if (r.state === 'unauthorized' || r.state === 'forbidden') await deny('waiting-agreement');
       else { state = r.state === 'unconfirmed' ? 'unconfirmed' : 'pending'; later(true); }
+      if (!expired && r.state !== 'unauthorized' && r.state !== 'forbidden') await reportPending(a, data, () => live() && network(), uploadError);
     }).finally(() => { if (wakeFlight === flight) wakeFlight = undefined; });
     wakeFlight = flight;
     return flight.work;
@@ -226,23 +360,25 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
       void wake();
     }
   }
-  return {record, wake, changed};
+  return {record, wake: () => wake(), inspectPopup: () => wake(true), reconnect: () => wake(false, true), changed, linkChanged};
 }
 
 export function registerReceiptDiagnostics(api, authority) {
   const d = createReceiptDiagnostics({storage: api.storage.local, session: api.storage.session,
-    version: api.runtime.getManifest().version, authority});
+    version: api.runtime.getManifest().version, authority, observeNoProducer:noProducerObservation(api)});
+  globalThis.addEventListener?.('offline', d.linkChanged);
+  globalThis.addEventListener?.('online', () => { d.linkChanged(); void d.reconnect(); });
   api.storage.onChanged.addListener(d.changed);
   api.runtime.onStartup.addListener(() => void d.wake());
   api.runtime.onInstalled.addListener(() => void d.wake());
   api.runtime.onMessage.addListener((msg, sender, reply) => {
     if (sender.id !== api.runtime.id || msg?.kind !== KIND) return false;
     let work;
-    if (msg.op === 'inspect' && sender.url === api.runtime.getURL('popup.html')) work = d.wake();
+    if (msg.op === 'inspect' && sender.url === api.runtime.getURL('popup.html') && Object.keys(msg).length === 2) work = d.inspectPopup();
     else if (sender.frameId === 0 && Number.isInteger(sender.tab?.id)
       && /^https?:\/\/(?:[a-z0-9-]+\.)*chaoxing\.com(?::[0-9]+)?(?:\/|$)/i.test(sender.url ?? '')) {
       if (msg.op === 'record') work = d.record(msg.event, msg.duration_ms).then(() => null);
-      else if (msg.op === 'online') work = d.wake().then(() => null);
+      else if (msg.op === 'online') work = d.reconnect().then(() => null);
     }
     if (!work) return false;
     void work.then(reply, () => reply(null));

@@ -1,4 +1,4 @@
-// Local T08 core, intentionally not imported by any runtime entry. The
+// Receipt outbox shared by the ordinary extension and its unit tests. The
 // caller binds storage to an approved owner/destination and one fixed stream;
 // nothing in the event can choose a recipient, credential, or stream.
 export const DIAGNOSTIC_OUTBOX_PENDING_LIMIT = 64;
@@ -74,6 +74,14 @@ function snapshotFor(saved, scope) {
     throw new TypeError('invalid or differently bound diagnostic outbox snapshot');
   }
   return saved;
+}
+
+// A staged prefix keeps its original size after new entries arrive. It cannot
+// be combined with the tail, even if they would fit in one new batch.
+export function diagnosticPendingBatches(snapshot) {
+  const s = snapshotFor(snapshot, snapshot.scope);
+  const prefix = s.batch?.size ?? 0;
+  return Number(prefix > 0) + Math.ceil((s.entries.length - prefix) / DIAGNOSTIC_OUTBOX_BATCH_LIMIT);
 }
 
 function responseState(response, packet, scope) {
