@@ -383,6 +383,26 @@ static void reset(void) {
     launchEnvironmentOK = TRUE; homeFreshOptions = homeSelectedOptions = FALSE;
     h_needs_elevation = FALSE; h_exit_code = 0;
 }
+static void script_address_diagnostics_tests(void) {
+    reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script";
+    expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
+    homeInvokesExam = FALSE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage && homeNoPreScan && !homeExamCalls && !resolveCalls && !scans && !launches && !tokenQueries,
+        "standalone script URL opens callback-free, read-only diagnostics");
+    reset(); commandLineFixture = L"host.exe --script-url";
+    defaultJson = "{\"elevateOnStart\":true,\"noDiskWrite\":true}";
+    homeInvokesExam = FALSE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage && !homeExamCalls && !resolveCalls && !scans && !launches && !tokenQueries && !restartCalls,
+        "empty diagnostics neither opens the exam path nor inherits elevation from the default configuration");
+    reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script --version";
+    expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 2 && !homeCalls && !resolveCalls && !scans && !launches,
+        "mixing a status selector with read-only URL diagnostics is rejected before either action");
+}
+void __stdcall ElevationScriptInputTestMain(void) {
+    script_address_diagnostics_tests();
+    ExitProcess(failures ? 1 : 0);
+}
 static void test_diagnostics_cleanup(void) {
     static WCHAR temp[HOST_PATH_CAP], root[HOST_PATH_CAP], run[HOST_PATH_CAP], file[HOST_PATH_CAP], keep[HOST_PATH_CAP];
     static const WCHAR *const names[] = {
@@ -562,11 +582,7 @@ void __stdcall ElevationHostTestMain(void) {
     commandLineFixture = L"host.exe --client D:\\Explicit\\CXExam.exe --quiet"; launchFailure = ERROR_ACCESS_DENIED;
     check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && homeNoPreScan && !homeExamCalls && !launches && !tokenQueries,
         "explicit client path alone never starts the exam client and opens diagnostics");
-    reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script";
-    expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
-    homeInvokesExam = FALSE;
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && homeExamPage && homeNoPreScan && !homeExamCalls && !scans && !launches && !tokenQueries,
-        "a script URL launch parameter opens the exam page before its asynchronous authorization");
+    script_address_diagnostics_tests();
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe --exam-test --console --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
     launchFailure = ERROR_ACCESS_DENIED;

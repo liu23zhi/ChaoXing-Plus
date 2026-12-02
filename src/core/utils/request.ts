@@ -14,6 +14,7 @@ import {
   matchesOrdinaryDeviceProvider, tikuAdapterAdmittedDeviceHeaders, usesOrdinaryDeviceAdmission
 } from '../../runtime/device-identity.js';
 import { hasTikuAgreement } from '../../runtime/agreement-gate.js';
+import { runtimeStore } from '../../runtime/store.js';
 
 export async function request<T extends 'json' | 'text'>(
   url: string,
@@ -58,6 +59,8 @@ export async function request<T extends 'json' | 'text'>(
   const tikuIdentity = candidateIdentity && (!ordinary || matchesOrdinaryDeviceProvider(candidateIdentity.baseurl))
     ? candidateIdentity : undefined;
   const isTikuAdapterRequest = Boolean(tikuIdentity);
+  const providerRevision = ordinary && isTikuAdapterRequest ? runtimeStore.getProviderConfigRevision() : undefined;
+  const currentProvider = () => !ordinary || !isTikuAdapterRequest || providerRevision === runtimeStore.getProviderConfigRevision();
   const callerIdentity = Object.keys(headers).some(name => {
     const header = name.toLowerCase();
     return header === 'x-script-identity' || header === 'x-device-id';
@@ -85,9 +88,10 @@ export async function request<T extends 'json' | 'text'>(
 
     try {
       // Never start a protected ordinary request with an unconfirmed ID.
+      const mayDispatch = () => currentProvider() && !controller.signal.aborted && Date.now() < deadlineAt;
       const scopedHeaders = isTikuAdapterRequest
         ? await tikuAdapterAdmittedDeviceHeaders(tikuIdentity ?? { baseurl: '', key: '' },
-          { mayDispatch: () => !controller.signal.aborted && Date.now() < deadlineAt })
+          { mayDispatch })
         : {};
       if (isTikuAdapterRequest && ordinary && Object.entries(headers).some(([name, value]) => {
         switch (name.toLowerCase()) {
@@ -103,10 +107,13 @@ export async function request<T extends 'json' | 'text'>(
       if (controller.signal.aborted) throw controller.signal.reason;
       if (conflictReplay) {
         if (attemptHeaders[DEVICE_ID_HEADER] !== conflictReplay.deviceId
-          || (ordinary && (!tikuIdentity || !(await hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key,
-            () => !controller.signal.aborted && Date.now() < deadlineAt))))) throw conflictReplay.error;
+          || (ordinary && (!tikuIdentity || !mayDispatch()
+            || !(await hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key, mayDispatch))))) throw conflictReplay.error;
         if (controller.signal.aborted) throw controller.signal.reason;
       }
+      // Consent and admission are asynchronous. A reply for the prior source
+      // cannot authorize dispatch after the browser has hydrated new settings.
+      if (!currentProvider()) throw conflictReplay?.error ?? new Error(DEVICE_ADMISSION_REQUIRED_MESSAGE);
       const response = await fetch(url, {
         method: upperMethod,
         headers: Object.keys(attemptHeaders).length ? attemptHeaders : undefined,
@@ -131,7 +138,7 @@ export async function request<T extends 'json' | 'text'>(
               const signal = opts?.signal;
               const deviceId = await beforeConflictDeadline(deadlineAt, signal,
                 () => recoverDeviceIdAfterConflict(attemptHeaders[DEVICE_ID_HEADER], tikuIdentity,
-                  () => !signal?.aborted && Date.now() < deadlineAt));
+                  () => currentProvider() && !signal?.aborted && Date.now() < deadlineAt));
               if (deviceId && Date.now() < deadlineAt) {
                 conflictReplay = { deviceId, error };
                 attempt--;

@@ -713,7 +713,7 @@ static BOOL cx_admission_save(const WCHAR *path, const WCHAR *scope, const CX_AD
 
 /* Both routes return an admission receipt. A D04-selected attempt can never use the legacy route. */
 static BOOL cx_admission_request(const WCHAR *base, const WCHAR *auth, const CX_ADMISSION_PENDING *pending,
-    DWORD timeout, const CX_DEVICE_D04_OPS *d04, void *context, BOOL *conflict) {
+    DWORD timeout, const CX_DEVICE_D04_OPS *d04, void *context, BOOL *conflict, const WCHAR **denial) {
     char json[CX_DEVICE_ID_CAP + CX_DEVICE_INSTANCE_CAP + 64];
     DWORD n = 0;
     CX_ADAPTER_REPLY reply = {0};
@@ -721,6 +721,7 @@ static BOOL cx_admission_request(const WCHAR *base, const WCHAR *auth, const CX_
     int value;
     BOOL admitted = FALSE;
     *conflict = FALSE;
+    if (denial) *denial = NULL;
     cx_admission_literal(json, &n, "{\"deviceId\":\"");
     cx_admission_field(json, &n, pending->id);
     cx_admission_literal(json, &n, "\",\"clientInstance\":\"");
@@ -731,13 +732,30 @@ static BOOL cx_admission_request(const WCHAR *base, const WCHAR *auth, const CX_
         if (!d04 || !d04->post || !d04->post(pending->id,pending->instance,&pending->pin,json,context,&reply)) goto done;
     } else if (!cx_adapter_request(base, L"POST", L"/api/user/device-admission", auth, json,
         timeout, CX_ADMISSION_REPLY_CAP, &reply, NULL, 0)) goto done;
-    if ((reply.status != 200 && reply.status != 409) || !reply.body || !reply.length ||
+    if ((reply.status != 200 && reply.status != 403 && reply.status != 409) || !reply.body || !reply.length ||
         reply.length > CX_ADMISSION_REPLY_CAP ||
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, reply.body, (int)reply.length, NULL, 0) ||
         jparse(reply.body, (int)reply.length, t, ARRAYSIZE(t)) <= 0 || t[0].type != '{') goto done;
     if (reply.status == 409) {
         value = cx_admission_member(reply.body, t, 0, L"code");
         *conflict = cx_admission_token_eq(reply.body, t, value, L"DEVICE_ID_CONFLICT");
+        goto done;
+    }
+    if (reply.status == 403) {
+        /* Both providers use the same 403 code; only the exact reason distinguishes
+           a blocked device from a full pool. Never display raw server text. */
+        value = cx_admission_member(reply.body, t, 0, L"code");
+        if (denial && cx_admission_token_eq(reply.body, t, value, L"DEVICE_LIMIT_EXCEEDED")) {
+            value = cx_admission_member(reply.body, t, 0, L"reason");
+            if (cx_admission_token_eq(reply.body, t, value, L"device-blacklisted"))
+                *denial = L"此宿主设备已被限制使用，请联系管理员。";
+            else if (cx_admission_token_eq(reply.body, t, value, L"user-blocked"))
+                *denial = L"此宿主设备已被当前账号拉黑。";
+            else if (cx_admission_token_eq(reply.body, t, value, L"limit-exceeded"))
+                *denial = L"设备名额已满，请解绑不再使用的设备后重试。";
+            else if (cx_admission_token_eq(reply.body, t, value, L"forbidden"))
+                *denial = L"当前账号等级不允许登记设备，请联系管理员。";
+        }
         goto done;
     }
     value = cx_admission_member(reply.body, t, 0, L"admitted");
@@ -782,7 +800,7 @@ BOOL cx_device_host_d04_restore(const WCHAR *path, const WCHAR *base, const WCHA
     stored.renewEpoch[0] = 0;
     stored.pin = live;
     /* A renewal never rotates on 409 and never registers a different slot. */
-    ok = cx_admission_request(base,NULL,&stored,8000,ops,ctx,&conflict)
+    ok = cx_admission_request(base,NULL,&stored,8000,ops,ctx,&conflict,NULL)
         && cx_admission_save(path,scope,&stored,TRUE,NULL,0);
 done:
     CloseHandle(lock);
@@ -796,6 +814,7 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     CX_ADMISSION_PENDING pending = {0};
     WCHAR scope[CX_ADMISSION_SCOPE_CAP], previousId[CX_DEVICE_ID_CAP], previousInstance[CX_DEVICE_INSTANCE_CAP];
     WCHAR *auth = NULL;
+    const WCHAR *denial = NULL;
     HANDLE lock = INVALID_HANDLE_VALUE;
     BOOL resume, selectFresh, conflict, ok = FALSE;
     if (error && errorCap) error[0] = 0;
@@ -827,7 +846,7 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     if (!verifyConsent(pending.id, consentContext)) goto consent_failed;
     if ((selectFresh || pending.pin.subject[0]) && !cx_d04_select(d04,consentContext,&pending,resume)) goto consent_failed;
     if (!resume && !cx_admission_save(configPath, scope, &pending, FALSE, error, errorCap)) goto done;
-    if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, d04, consentContext, &conflict)) {
+    if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, d04, consentContext, &conflict, &denial)) {
         if (!conflict) goto receipt_failed;
         if (pending.retried) goto final_conflict;
         lstrcpyW(previousId, pending.id);
@@ -840,7 +859,7 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
             goto consent_failed;
         pending.retried = TRUE;
         if (!cx_admission_save(configPath, scope, &pending, FALSE, error, errorCap)) goto done;
-        if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, d04, consentContext, &conflict)) {
+        if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, d04, consentContext, &conflict, &denial)) {
             if (conflict) goto final_conflict;
             goto receipt_failed;
         }
@@ -860,8 +879,9 @@ final_conflict:
         pending.stopped = TRUE;
         if (!cx_admission_save(configPath, scope, &pending, FALSE, error, errorCap)) goto done;
     }
+    denial = L"设备标识冲突；更换一次后仍未通过登记。";
 receipt_failed:
-    cx_admission_fail(error, errorCap, L"普通设备登记未取得有效回执");
+    cx_admission_fail(error, errorCap, denial ? denial : L"普通设备登记未取得有效回执");
 done:
     if (auth) {
         SecureZeroMemory(auth, (CX_ADAPTER_TOKEN_CAP + 8) * sizeof(WCHAR));

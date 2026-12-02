@@ -75,6 +75,31 @@ test('the same business request can replay once only, after the worker confirmed
   assert.equal(f.messages.filter(v => v.rejectedId).length, 1);
 }));
 
+test('switching provider settings while conflict replay awaits consent preserves the original 409', () => owned(async f => {
+  let signalChecking;
+  let allowReplay;
+  const checking = new Promise(resolve => { signalChecking = resolve; });
+  const consent = new Promise(resolve => { allowReplay = resolve; });
+  f.reply = message => {
+    if (message.operation === 'authorize') {
+      signalChecking();
+      return consent;
+    }
+    if (message.rejectedId === rejected) f.id = accepted;
+    return { deviceId: f.id, clientInstance };
+  };
+  f.answer = () => f.requests.length === 1
+    ? Response.json({ code: 'DEVICE_ID_CONFLICT' }, { status: 409 })
+    : Response.json({ answer: { answerText: 'unexpected replay' } });
+  const pending = assert.rejects(request(url, { headers: authorization, timeoutMs: 2000 }), { status: 409 });
+  await checking;
+  f.revision++;
+  f.base = 'https://another-owned-provider.invalid';
+  allowReplay({ allowed: true });
+  await pending;
+  assert.deepEqual(f.requests.map(v => v['X-Device-Id']), [rejected]);
+}));
+
 test('malformed receipt or account switch does not dispatch protected HTTP', () => owned(async f => {
   f.reply = () => ({ deviceId: accepted, clientInstance, key: 'must not be accepted' });
   await assert.rejects(request(url, { headers: authorization, timeoutMs: 2000 }), { message: new RegExp(known) });

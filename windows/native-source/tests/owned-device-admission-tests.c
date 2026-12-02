@@ -33,7 +33,8 @@ static const char neverAdmitted[] = "{\"settings\":{\"unknown.interleaved\":{\"v
     "\"version\":9,\"opaque\":[{\"keep\":true}],\"localOnly\":false,\"settings\\u00ad\":7}";
 
 enum SCENARIO { ACCEPT, CONFLICT_ONCE, CONFLICT_ALWAYS, CONFLICT_MALFORMED, GENERIC409, FORBIDDEN,
-    ACCOUNT_DENIED, UNAUTHORIZED, BAD_GATEWAY, WRONG_ID, WRONG_STATUS, ABSENT, CORRUPT, ESCAPED_NUL,
+    ACCOUNT_DENIED, BLACKLISTED, USER_BLOCKED, SLOT_LIMIT, POLICY_FORBIDDEN, CONFLICT_THEN_LIMIT,
+    DUPLICATE_REASON, WRONG_REASON_CODE, UNAUTHORIZED, BAD_GATEWAY, WRONG_ID, WRONG_STATUS, ABSENT, CORRUPT, ESCAPED_NUL,
     FALSE_ADMITTED, STRING_ADMITTED, DUPLICATE_ID, EXTRA_RECEIPT_FIELD, CONFLICT_THEN_LOST, MALFORMED_UTF8, LOST_AFTER_ACCEPT, BLOCK_PROMOTION, REENTER };
 
 static enum SCENARIO scenario;
@@ -77,22 +78,26 @@ static BOOL readFixture(char *out, DWORD cap) {
     return ok;
 }
 
-static BOOL admit(const WCHAR *url, const WCHAR *key, BOOL diskless, BOOL script, WCHAR *out) {
-    WCHAR err[128];
+static BOOL admitResult(const WCHAR *url, const WCHAR *key, BOOL diskless, BOOL script, WCHAR *out, WCHAR *err, DWORD errCap) {
 #if defined(CX_DEVICE_HOST_CONSENT_REQUIRED)
     return cx_device_host_admit(fixturePath, url, key, script ? CX_DEVICE_HOST_SCRIPT : CX_DEVICE_HOST_ORDINARY,
         diskless, 4000, ownedConsent, NULL,
-NO_D04_OPS out, CX_DEVICE_ID_CAP, err, ARRAYSIZE(err));
+NO_D04_OPS out, CX_DEVICE_ID_CAP, err, errCap);
 #elif defined(CX_DEVICE_ADMISSION_PENDING_KEY)
     /* Real pre-gate core so the regression can demonstrate a behavioral red. */
     return cx_device_host_admit(fixturePath, url, key, script ? CX_DEVICE_HOST_SCRIPT : CX_DEVICE_HOST_ORDINARY,
-        diskless, 4000, out, CX_DEVICE_ID_CAP, err, ARRAYSIZE(err));
+        diskless, 4000, out, CX_DEVICE_ID_CAP, err, errCap);
 #else
     /* Exact baseline had no explicit admission; compare its real native identity
        entry, not a simulation of the desired state machine. */
     (void)url; (void)key; (void)script;
-    return cx_device_id_ensure(fixturePath, diskless, out, CX_DEVICE_ID_CAP, err, ARRAYSIZE(err));
+    return cx_device_id_ensure(fixturePath, diskless, out, CX_DEVICE_ID_CAP, err, errCap);
 #endif
+}
+
+static BOOL admit(const WCHAR *url, const WCHAR *key, BOOL diskless, BOOL script, WCHAR *out) {
+    WCHAR err[128];
+    return admitResult(url, key, diskless, script, out, err, ARRAYSIZE(err));
 }
 
 static int field(const char *json, JT *tokens, int object, const char *key) {
@@ -140,7 +145,8 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
     if (!jstr(json, t, d, id, sizeof(id)) || !id[0] ||
         !jwstr(json, t, d, devices[index], ARRAYSIZE(devices[index])) ||
         !jwstr(json, t, i, instances[index], ARRAYSIZE(instances[index])) || !instances[index][0]) return FALSE;
-    if (scenario == CONFLICT_ALWAYS || ((scenario == CONFLICT_ONCE || scenario == CONFLICT_THEN_LOST) && index == 0)) {
+    if (scenario == CONFLICT_ALWAYS || ((scenario == CONFLICT_ONCE || scenario == CONFLICT_THEN_LOST ||
+        scenario == CONFLICT_THEN_LIMIT) && index == 0)) {
         replyWith(reply, 409, "{\"code\":\"DEVICE_ID_CONFLICT\",\"message\":\"owned\"}"); return TRUE;
     }
     if (scenario == CONFLICT_MALFORMED) {
@@ -149,6 +155,18 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
     if (scenario == GENERIC409) { replyWith(reply, 409, "{\"code\":\"OTHER\"}"); return TRUE; }
     if (scenario == FORBIDDEN) { replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\"}"); return TRUE; }
     if (scenario == ACCOUNT_DENIED) { replyWith(reply, 403, "{\"code\":\"DEVICE_ID_CONFLICT\"}"); return TRUE; }
+    if (scenario == BLACKLISTED) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"device-blacklisted\",\"message\":\"not UI text\",\"limit\":0,\"used\":-1}"); return TRUE;
+    }
+    if (scenario == USER_BLOCKED) { replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"user-blocked\"}"); return TRUE; }
+    if (scenario == SLOT_LIMIT || scenario == CONFLICT_THEN_LIMIT) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":2,\"used\":2}"); return TRUE;
+    }
+    if (scenario == POLICY_FORBIDDEN) { replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"forbidden\"}"); return TRUE; }
+    if (scenario == DUPLICATE_REASON) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"reason\":\"device-blacklisted\"}"); return TRUE;
+    }
+    if (scenario == WRONG_REASON_CODE) { replyWith(reply, 403, "{\"code\":\"OTHER\",\"reason\":\"device-blacklisted\"}"); return TRUE; }
     if (scenario == UNAUTHORIZED) { replyWith(reply, 401, NULL); return TRUE; }
     if (scenario == BAD_GATEWAY) { replyWith(reply, 503, NULL); return TRUE; }
     if (scenario == ABSENT) { replyWith(reply, 200, NULL); return TRUE; }
@@ -192,6 +210,33 @@ void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) { ZeroMemory(reply, sizeof(*
 
 static void phase(enum SCENARIO next) {
     requests = committed = 0; remoteDevice[0] = 0; scenario = next; reentered = FALSE;
+}
+
+static int denialMessages(void) {
+    static const struct { enum SCENARIO scenario; unsigned posts; const WCHAR *message; } cases[] = {
+        {CONFLICT_ALWAYS, 2, L"设备标识冲突；更换一次后仍未通过登记。"},
+        {BLACKLISTED, 1, L"此宿主设备已被限制使用，请联系管理员。"},
+        {USER_BLOCKED, 1, L"此宿主设备已被当前账号拉黑。"},
+        {SLOT_LIMIT, 1, L"设备名额已满，请解绑不再使用的设备后重试。"},
+        {POLICY_FORBIDDEN, 1, L"当前账号等级不允许登记设备，请联系管理员。"},
+        {CONFLICT_THEN_LIMIT, 2, L"设备名额已满，请解绑不再使用的设备后重试。"},
+        {FORBIDDEN, 1, L"普通设备登记未取得有效回执"},
+        {DUPLICATE_REASON, 1, L"普通设备登记未取得有效回执"},
+        {WRONG_REASON_CODE, 1, L"普通设备登记未取得有效回执"},
+        {ACCOUNT_DENIED, 1, L"普通设备登记未取得有效回执"},
+    };
+    WCHAR out[CX_DEVICE_ID_CAP], error[128];
+    unsigned i;
+    for (i = 0; i < ARRAYSIZE(cases); ++i) {
+        phase(cases[i].scenario); CHECK(writeFixture(oldFile));
+        lstrcpyW(out, L"untouched");
+        CHECK(!admitResult(resource, fixtureKey, FALSE, FALSE, out, error, ARRAYSIZE(error)));
+        CHECK(requests == cases[i].posts && committed == 0 && !lstrcmpW(out, L"untouched") && checkConfig(oldID, TRUE));
+        CHECK(!lstrcmpW(error, cases[i].message));
+    }
+    CHECK(DeleteFileW(fixturePath));
+    printf("admission denial messages: %u exact outcomes; no denied ID promoted or extra retry\n", (unsigned)ARRAYSIZE(cases));
+    return 0;
 }
 
 static int consentGate(void) {
@@ -461,6 +506,7 @@ int main(int argc, char **argv) {
         DUPLICATE_ID, MALFORMED_UTF8};
 
     if (argc == 2 && !strcmp(argv[1], "--consent-gate")) return consentGate();
+    if (argc == 2 && !strcmp(argv[1], "--denial-messages")) return denialMessages();
     if (argc == 2 && !strcmp(argv[1], "--stage-exit")) return splitProcess(FALSE,FALSE);
     if (argc == 2 && !strcmp(argv[1], "--reopen")) return splitProcess(TRUE,FALSE);
     if (argc == 2 && !strcmp(argv[1],"--d04-stage-exit")) return splitProcess(FALSE,TRUE);
@@ -481,6 +527,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 1);
     CHECK(d04Admission() == 0);
     CHECK(transportPolicy() == 0);
+    CHECK(denialMessages() == 0);
     CHECK(writeFixture(neverAdmitted));
     phase(ACCEPT);
     CHECK(admit(resource, fixtureKey, FALSE, FALSE, out));

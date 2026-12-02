@@ -43,6 +43,7 @@
 #define HOME_SESSION_HEADING 1423
 #define HOME_NATIVE_WITHDRAW 1424
 #define HOME_D04_INSPECT 1425
+#define HOME_SCRIPT_RESOLVE 1426
 #define HOME_FIXED_STYLE (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
 #define HOME_REFLOW_STYLE (WS_THICKFRAME | WS_VSCROLL | WS_CLIPCHILDREN)
 #define HOME_ORDINARY_EXTENSION_ID L"lcmeenlnjihhjcjoakekikoaldigonac"
@@ -152,7 +153,6 @@ typedef struct HOME_STATE {
     WCHAR pendingBrowser[16];
     WCHAR pendingScriptUrl[CX_HOME_ADAPTER_URL_CAP];
     WCHAR resolvedScriptUrl[CX_HOME_ADAPTER_URL_CAP];
-    BOOL launchAfterCheck;
     BOOL examPage;
     BOOL ordinaryLayout;
     HOME_VIEW view;
@@ -303,7 +303,7 @@ static BOOL home_json_append_pair(char *out, DWORD cap, DWORD *at, const char *k
     const WCHAR *value, BOOL *first);
 static void home_show_exam(HOME_STATE *state);
 static void home_show_main(HOME_STATE *state);
-static void home_exam(HOME_STATE *state);
+static void home_exam(HOME_STATE *state, BOOL requireGrant);
 static void home_initialize_device(HOME_STATE *state);
 
 static BOOL home_build_script_identity(WCHAR *out, DWORD cap) { return cx_script_identity(out, cap); }
@@ -1525,10 +1525,10 @@ static DWORD WINAPI home_work(LPVOID context) {
     HOME_NATIVE_SCOPE *scope = NULL;
     BOOL forceRefresh;
     state->operationOK = FALSE; state->error[0] = 0;
-    if (state->operation == HOME_SCRIPT_CHECK) {
-        if (!state->examRun) {
+    if (state->operation == HOME_SCRIPT_CHECK || state->operation == HOME_SCRIPT_RESOLVE) {
+        if (state->operation == HOME_SCRIPT_CHECK) {
             state->operationOK = cx_adapter_script_address_check(state->pendingScriptUrl, state->error, 512);
-        } else {
+        } else if (state->examRun) {
             CopyMemory(&state->pendingConfig, state->config, sizeof(state->pendingConfig));
             state->operationOK = cx_home_config_resolve_script(&state->pendingConfig,
                 state->pendingScriptUrl, state->error, 512);
@@ -1686,7 +1686,8 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     home_status(state, operation == HOME_NATIVE_WITHDRAW ? L"正在核对本机协议同意…"
         : operation == HOME_ORDINARY_ADMIT ? L"正在确认普通宿主协议与设备登记…"
         : state->ordinaryLayout && !state->examPage && operation == HOME_UPDATE ? L"正在检查扩展更新…"
-        : operation == HOME_SCRIPT_CHECK ? L"正在获取脚本授权…"
+        : operation == HOME_SCRIPT_CHECK ? L"正在只读检查脚本地址…"
+        : operation == HOME_SCRIPT_RESOLVE ? L"正在获取脚本授权…"
         : operation == HOME_EXIT || operation == HOME_CLOSE_SESSION ? L"正在关闭并清理临时会话..." : L"正在从 tikuAdapter 获取扩展，请稍候...");
     state->worker = CreateThread(NULL, 0, home_work, state, 0, NULL);
     if (!state->worker) { home_buttons(state, TRUE); state->closing = FALSE; home_status(state, L"无法创建工作线程"); }
@@ -2198,11 +2199,12 @@ done:
     if (options) { SecureZeroMemory(options, sizeof(*options)); HeapFree(GetProcessHeap(), 0, options); }
 }
 
-static void home_exam(HOME_STATE *state) {
+static void home_exam(HOME_STATE *state, BOOL requireGrant) {
     if (!state || !state->config || !state->examRun) return;
     /* 本地无地址测试可以启动客户端，但不会伪造脚本授权或占用服务端租约。 */
-    if (!cx_script_lease_active()) { home_authorized_exam(state); return; }
-    if (!cx_grant_dispatch(&state->config->verifiedExam, state->config->adapterBaseUrl, state->config->apiKey, state->config->scriptIdentity,
+    if (!requireGrant && !cx_script_lease_active()) { home_authorized_exam(state); return; }
+    if (!cx_script_lease_active() || !cx_script_lease_valid() ||
+        !cx_grant_dispatch(&state->config->verifiedExam, state->config->adapterBaseUrl, state->config->apiKey, state->config->scriptIdentity,
                            home_authorized_exam, state)) {
         home_status(state, L"脚本授权已失效，请重新填写脚本 URL 获取授权。");
         SetFocus(GetDlgItem(state->window, HOME_SCRIPT_URL));
@@ -2222,23 +2224,24 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
     }
     if (message == HOME_OPERATION_DONE) {
         if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
-        if (state->operation == HOME_SCRIPT_CHECK) {
-            if (state->closing && !state->examRun) { DestroyWindow(window); return 0; }
+        if (state->operation == HOME_SCRIPT_CHECK || state->operation == HOME_SCRIPT_RESOLVE) {
             home_buttons(state, TRUE);
-            if (!state->examRun) {
+            if (state->operation == HOME_SCRIPT_CHECK) {
                 SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
-                home_status(state, state->operationOK ? L"脚本地址可用。只读测试已完成。" : state->error);
+                if (state->closing) {
+                    if (state->examRun) home_begin(state, HOME_EXIT, NULL, NULL);
+                    else DestroyWindow(window);
+                } else home_status(state, state->operationOK ? L"脚本地址可用。只读检查未取得启动授权。" : state->error);
                 return 0;
             }
-            if (state->operationOK) {
+            if (state->operationOK && !state->closing) {
                 CopyMemory(state->config, &state->pendingConfig, sizeof(*state->config));
                 home_copy(state->resolvedScriptUrl, CX_HOME_ADAPTER_URL_CAP, state->pendingScriptUrl);
             }
             SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
             cx_home_config_clear(&state->pendingConfig);
             home_status(state, state->operationOK ? L"脚本授权已就绪，可以启动考试客户端。" : state->error);
-            if (state->operationOK && state->launchAfterCheck && !state->closing) home_exam(state);
-            state->launchAfterCheck = FALSE;
+            if (state->operationOK && !state->closing) home_exam(state, TRUE);
             if (state->closing) home_begin(state, HOME_EXIT, NULL, NULL);
             return 0;
         }
@@ -2306,9 +2309,9 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (LOWORD(wParam) != HOME_D04_INSPECT) InterlockedIncrement(&state->readyGeneration);
         switch (LOWORD(wParam)) {
         case HOME_SCRIPT_CHECK:
+            if (state->closing) return 0;
             GetDlgItemTextW(window, HOME_SCRIPT_URL, state->pendingScriptUrl, CX_HOME_ADAPTER_URL_CAP);
-            if (!state->pendingScriptUrl[0]) { home_status(state, L"地址可留空，点击「启动考试客户端」进入无地址测试模式。"); return 0; }
-            state->launchAfterCheck = FALSE;
+            if (!state->pendingScriptUrl[0]) { home_status(state, L"请填写脚本 URL 或题库生成的命令。"); return 0; }
             home_begin(state, HOME_SCRIPT_CHECK, NULL, NULL);
             if (!state->worker) SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
             return 0;
@@ -2386,11 +2389,17 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             return 0;
         case HOME_EXAM_BACK: home_show_main(state); return 0;
         case HOME_EXAM_START:
+            if (!state->examRun || state->closing) return 0;
             GetDlgItemTextW(window, HOME_SCRIPT_URL, state->pendingScriptUrl, CX_HOME_ADAPTER_URL_CAP);
-            if (state->pendingScriptUrl[0] && lstrcmpW(state->pendingScriptUrl, state->resolvedScriptUrl)) {
-                state->launchAfterCheck = TRUE;
-                home_begin(state, HOME_SCRIPT_CHECK, NULL, NULL);
-            } else home_exam(state);
+            if (state->pendingScriptUrl[0] && (lstrcmpW(state->pendingScriptUrl, state->resolvedScriptUrl)
+                || !cx_script_lease_active() || !cx_script_lease_valid())) {
+                home_begin(state, HOME_SCRIPT_RESOLVE, NULL, NULL);
+                if (!state->worker) SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
+            } else {
+                BOOL requireGrant = state->pendingScriptUrl[0] != 0;
+                SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
+                home_exam(state, requireGrant);
+            }
             return 0;
         case HOME_EXIT: SendMessageW(window, WM_CLOSE, 0, 0); return 0;
         default: break;
@@ -2429,7 +2438,7 @@ static void home_script_controls(HWND window, int y) {
     url = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
         158, y, 512, 30, window, HOME_SCRIPT_URL);
     SendMessageW(url, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP - 1, 0);
-    home_control(0, L"BUTTON", L"获取脚本授权", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 680, y, 124, 30, window, HOME_SCRIPT_CHECK);
+    home_control(0, L"BUTTON", L"检查脚本地址", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 680, y, 124, 30, window, HOME_SCRIPT_CHECK);
 }
 
 static BOOL CALLBACK home_hide_main_control(HWND child, LPARAM unused) {
@@ -2462,7 +2471,7 @@ static void home_show_exam(HOME_STATE *state) {
     }
     SetWindowTextW(state->window, L"考试客户端 · 测试启动");
     home_control(0, L"STATIC", L"考试客户端", WS_CHILD | WS_VISIBLE, 24, 20, 700, 32, state->window, 0);
-    home_control(0, L"STATIC", L"地址可留空直接测试；填写脚本 URL 或 PowerShell 指令后按正式脚本流程获取授权。", WS_CHILD | WS_VISIBLE, 24, 56, 780, 28, state->window, 0);
+    home_control(0, L"STATIC", L"检查地址不会启动客户端；填入脚本后点击启动才会按正式流程获取授权。", WS_CHILD | WS_VISIBLE, 24, 56, 780, 28, state->window, 0);
     home_script_controls(state->window, 96);
     state->status = home_control(0, L"STATIC", cx_script_lease_active()
         ? L"当前脚本授权仍有效；长短命令共用本次运行会话。"

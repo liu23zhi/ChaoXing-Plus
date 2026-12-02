@@ -3541,7 +3541,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             }
         }
     }
-    LPWSTR *argv; int argc, argument; BOOL ok, elevated = FALSE, ordinaryExportCli; WSADATA data; (void)instance; (void)previous; (void)commandLine; (void)show;
+    LPWSTR *argv; int argc, argument; BOOL ok, elevated = FALSE, ordinaryExportCli;
+    BOOL scriptUrlOption = FALSE, explicitExamTest = FALSE;
+    WSADATA data; (void)instance; (void)previous; (void)commandLine; (void)show;
     h_zero(h_main_error, sizeof(h_main_error)); h_zero(h_exe_path, sizeof(h_exe_path)); GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
     cx_options_init(&h_base_options); cx_options_init(&h_cli_options); cx_options_init(&h_config_options); cx_options_init(&h_json_options);
     argv = CommandLineToArgvW(GetCommandLineW(), &argc); if (!argv) return 2;
@@ -3551,9 +3553,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     h_exam_test = FALSE; h_script_test_input[0] = 0; h_script_bootstrap_present = FALSE;
     for (argument = 1; argument < argc;) {
         int take = 0, next;
-        if (h_equal(argv[argument], L"--exam-test")) { h_exam_test = TRUE; take = 1; }
+        if (h_equal(argv[argument], L"--exam-test")) { explicitExamTest = h_exam_test = TRUE; take = 1; }
         else if (h_equal(argv[argument], L"--script-url")) {
-            h_exam_test = TRUE; take = 1;
+            scriptUrlOption = h_exam_test = TRUE; take = 1;
             if (argument + 1 < argc && argv[argument + 1][0] != L'-') {
                 if (!h_copy(h_script_test_input, CX_HOME_ADAPTER_URL_CAP, argv[argument + 1])) { LocalFree(argv); return 2; }
                 take = 2;
@@ -3568,9 +3570,26 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
         for (next = argument; next + take < argc; ++next) argv[next] = argv[next + take];
         argc -= take;
     }
-    if (!cx_options_load_default(&h_base_options, h_exe_path, h_main_error, HOST_ERROR_CAP)) { LocalFree(argv); return 2; }
     ok = cx_options_parse_cli(&h_cli_options, argc - 1, argv + 1, h_main_error, HOST_ERROR_CAP);
     if (!ok) { if (!h_cli_options.quiet) h_print(h_main_error); LocalFree(argv); return 2; }
+    /* A standalone diagnostic never inherits a launch, elevation, or disk
+       action from a profile. Explicit existing launch modes stay separate. */
+    if (scriptUrlOption && !explicitExamTest && !h_cli_options.silentScenario) {
+        for (argument = 1; argument < argc; ++argument) {
+            if (h_equal(argv[argument], L"--console") || h_equal(argv[argument], L"--quiet")
+                || h_equal(argv[argument], L"--no-disk-write")) continue;
+            if (!h_cli_options.quiet) h_print(L"请单独使用 --script-url 检查地址，不能与其他操作混用。");
+            LocalFree(argv);
+            SecureZeroMemory(h_script_test_input, sizeof(h_script_test_input));
+            return 2;
+        }
+        LocalFree(argv);
+        h_base_options.quiet = h_cli_options.quiet;
+        int result = h_script_address_diagnostics(h_script_test_input);
+        SecureZeroMemory(h_script_test_input, sizeof(h_script_test_input));
+        return result;
+    }
+    if (!cx_options_load_default(&h_base_options, h_exe_path, h_main_error, HOST_ERROR_CAP)) { LocalFree(argv); return 2; }
     /* A double-click must allow choosing a client even when defaults name one. */
     h_default_gui = TRUE;
     for (argument = 1; !ordinaryExportCli && argument < argc; ++argument) {
@@ -3654,7 +3673,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     "      --wipe-runtime-retry|--no-wipe-runtime-retry --wipe-runtime-interval <1-86400 秒>（默认 30）\n"
             "  无参数启动显示首页，可创建 Edge/Chrome 临时会话，或进入考试客户端选择窗口。\n"
             "  --exam-test（直接进入考试客户端测试；空地址无需脚本特殊令牌）\n"
-            "  --script-url [URL或PowerShell命令]（获取正式脚本授权并启动考试客户端；留空为本地测试）\n"
+            "  --script-url [URL或PowerShell命令]（单独使用时只读检查，不获取授权或启动客户端）\n"
             "  浏览器扩展仅从 tikuAdapter 在线获取；关闭临时会话后清理资料。\n"
             "  common 只检查常见根目录及一级子目录；fallback-all 仅在常规无结果时递归。\n"
             "  原生选择/进度窗口为 DPI 感知界面，会按系统缩放比例调整控件与字体。\n"
