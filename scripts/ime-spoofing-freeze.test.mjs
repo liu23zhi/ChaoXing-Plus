@@ -43,7 +43,7 @@ test('语言包已删除，仓库不再追踪 LFS 规则', async () => {
 });
 
 test('CI 不执行封存工具，也不安装输入法', async () => {
-  const workflow = await read('.github/workflows/ci.yml');
+  const workflow = await read('.github/workflows/ci-linux.yml');
   assert.doesNotMatch(workflow, /windows-fake-ime/u, '不得残留伪装输入法 job');
   assert.doesNotMatch(workflow, /cx-fake-ime-modules|CX_FAKE_IME_/u, '不得残留产物名与开关');
   assert.doesNotMatch(workflow, /Install-FakeInputMethod|build-cxime|Probe-ImeLoad|Language\.Basic/u,

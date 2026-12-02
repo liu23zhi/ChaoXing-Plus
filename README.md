@@ -1,6 +1,6 @@
 # 超星学习助手
 
-[![持续集成](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci.yml/badge.svg)](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci.yml)
+[![持续集成](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml/badge.svg)](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)
 
 内部项目，不接受外部贡献。
 
@@ -16,15 +16,11 @@
 
 ## 联合 CI 与人工验收
 
-每个发往 `main` 的 PR 以及合并后的 `main` 都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci.yml)。不按浏览器/客户端路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过。
+每个发往 `main` 的 PR 以及合并后的 `main` 都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)。不按浏览器/客户端路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过。
 
-| 模式 | 自动验证的第一方行为 |
-| --- | --- |
-| 普通扩展 | 用打包的 MV3 扩展在真实 Chromium 上验证设备标识、启动分档、重试与后台唤醒。 |
-| EXE 多浏览器 | 在三个隔离的真实浏览器资料中传入同一宿主设备及各自浏览器标识，确认分档不串；Windows 自有计数夹具与实际服务端共同核对 3 个浏览器占 3 个名额、正常退出后保留 1 个。 |
-| 考试模式 | 自有启动器以无操作回调验证授权边界；实际服务校验专用短租约，普通令牌不能替代。日志不续租、不计费、不登记设备。 |
+Actions 仅运行 Ubuntu 检查：第一方源码、类型检查、扩展构建和分组覆盖率，以及连接固定版本 TiKuHelper 的三模式发送器契约。后者使用临时 SQLite 和回环服务，覆盖普通扩展、同设备多浏览器与考试租约。
 
-三种模式共用固定版本的 TiKuHelper 控制器、临时 SQLite 和回环服务，检查账号与启动文件隔离；Windows 另有本机 WinHTTP 验证。源码作业保留类型检查、扩展构建和对列明的第一方源码的分组覆盖率阈值，不把浏览器渲染或原生进程计入 Node 行覆盖率。
+**需要 Windows 真机测试。** 打包扩展实跑、Chrome／Edge 与原生宿主交互、四入口原生构建、WinHTTP、诊断和启动授权不再用 GitHub 托管 Windows 虚拟机验收；Ubuntu 门禁通过不代表这些项目通过。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
 
 **真实第三方客户端只做人工验收。** Actions 不下载或运行第三方客户端、访问真实账号或读取用户数据。人工结果单独记录对应提交、授权环境、验收人、日期及结论；未验收就标记「未执行」。CI 通过不等于这部分已通过。
 
