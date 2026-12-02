@@ -342,6 +342,11 @@ test('content bridge marks non-durable state as memory and rehydrates a restored
       runtime: { id: 'fixture-id', onMessage: { addListener() {} },
         getURL() { return 'data:text/javascript,window.fixtureMainStarted=true'; },
         sendMessage(message, callback) {
+          // Runtime diagnostics use the same transport but are not pause hydration reads.
+          if (message.kind !== 'chaoxing-plus:tab-answer-pause' || message.operation !== 'read') {
+            callback?.();
+            return;
+          }
           window.__hydrations += 1;
           callback({ kind: message.kind, requestId: message.requestId, paused: true, durable: false, tabIdentity: '8' });
         }
@@ -353,6 +358,7 @@ test('content bridge marks non-durable state as memory and rehydrates a restored
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-chaoxing-plus-tab-pause-ready')), 'memory');
   await page.addScriptTag({ content: `${pauseSource}\nwindow.pauseController = getTabAnswerPauseController();` });
   assert.equal(await page.evaluate(() => window.pauseController.canReload()), false);
+  assert.equal(await page.evaluate(() => window.__hydrations), 1);
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
   assert.equal(await page.evaluate(() => window.__hydrations), 2);
 });

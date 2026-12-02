@@ -18,9 +18,10 @@
 
 每个发往 `main` 的 PR 以及合并后的 `main` 都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)。不按浏览器/客户端路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过。
 
-Actions 仅运行 Ubuntu 检查：第一方源码、类型检查、扩展构建和分组覆盖率，以及连接固定版本 TiKuHelper 的三模式发送器契约。后者使用临时 SQLite 和回环服务，覆盖普通扩展、同设备多浏览器与考试租约。
+- **Ubuntu：** 第一方源码、类型检查、扩展构建和分组覆盖率，以及连接固定版本 TiKuHelper 的三模式发送器契约。契约测试使用临时 SQLite 和回环服务，覆盖普通扩展、同设备多浏览器与考试租约。
+- **托管 Windows：** 打包扩展和标签页暂停、Chrome／Edge 临时会话、自有 x86 窗口／授权／回环 WinHTTP 夹具、离线设备配置跨版本兼容，以及合成发布包布局与 SHA-256。上传覆盖率和回归 TAP，不上传可执行安装包。
 
-**需要 Windows 真机测试。** 打包扩展实跑、Chrome／Edge 与原生宿主交互、四入口原生构建、WinHTTP、诊断和启动授权不再用 GitHub 托管 Windows 虚拟机验收；Ubuntu 门禁通过不代表这些项目通过。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
+**仍需要 Windows 真机测试。** 托管夹具不能代替原生正式发行构建、真实网络与签名配对等现场验收。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
 
 **真实第三方客户端只做人工验收。** Actions 不下载或运行第三方客户端、访问真实账号或读取用户数据。人工结果单独记录对应提交、授权环境、验收人、日期及结论；未验收就标记「未执行」。CI 通过不等于这部分已通过。
 

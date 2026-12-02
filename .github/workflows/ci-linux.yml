@@ -1,7 +1,7 @@
 name: 三模式联合 CI
 
 # One workflow and one fail-closed verdict for every main PR/push, including docs-only changes.
-# Only Linux gates run in Actions. Windows physical-device and real third-party acceptance are separate.
+# Hosted Windows runs first-party fixtures only. Physical-device and real third-party acceptance are separate.
 'on':
   push:
     branches: [main]
@@ -37,7 +37,7 @@ jobs:
           if ! /usr/bin/python3 -c 'import yaml'; then
             sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends python3-yaml
           fi
-          /usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci-linux.yml
+          /usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci-linux.yml .github/workflows/ci.yml
           /usr/bin/python3 -B scripts/ci/check-joint-workflow.test.py
       - run: npm ci
       - run: npm run typecheck
@@ -48,6 +48,14 @@ jobs:
           set -euo pipefail
           node scripts/ci/owned-unit.mjs | tee coverage.tap
           node scripts/ci/check-coverage.mjs coverage.tap
+      - name: 上传源码覆盖率 TAP
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: source-coverage-tap
+          path: coverage.tap
+          if-no-files-found: warn
+          retention-days: 7
 
   service-contract:
     name: 三模式发送器 × TiKuHelper 实际服务契约
@@ -80,9 +88,13 @@ jobs:
           TIKUHELPER_ROOT: ${{ github.workspace }}/.joint-service
         run: node --test scripts/ci/three-mode-contract.test.mjs
 
+  windows-contract:
+    name: Windows 第一方回归
+    uses: ./.github/workflows/ci.yml
+
   joint-gate:
     name: 三模式联合门禁
-    needs: [source-checks, service-contract]
+    needs: [source-checks, service-contract, windows-contract]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -94,7 +106,7 @@ jobs:
           python3 - <<'PY'
           import json, os, sys
           needs = json.loads(os.environ["REQUIRED_RESULTS"])
-          wanted = {"source-checks", "service-contract"}
+          wanted = {"source-checks", "service-contract", "windows-contract"}
           verdict = {job: needs.get(job, {}).get("result", "missing") for job in sorted(wanted)}
           print(verdict)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
