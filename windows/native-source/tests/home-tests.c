@@ -255,6 +255,7 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
 static WCHAR lastReportDeviceId[CX_DEVICE_ID_CAP];
 static int lastReportCount = -1;
 static DWORD reportCalls, quotaCalls;
+static DWORD reportFailuresRemaining, reportReceipts;
 /* 配额查询结果由用例指定。 */
 static BOOL quotaFetchResult = FALSE;
 static int quotaLimit, quotaUsed, quotaAvailable;
@@ -283,10 +284,12 @@ static BOOL test_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKe
     ++reportCalls;
     home_copy(lastReportDeviceId, CX_DEVICE_ID_CAP, deviceId);
     lastReportCount = count;
-    if (reportFails) {
+    if (reportFails || reportFailuresRemaining) {
+        if (reportFailuresRemaining) --reportFailuresRemaining;
         if (error && errorCap) lstrcpynW(error, L"mock report failure", (int)errorCap);
         return FALSE;
     }
+    ++reportReceipts;
     if (error && errorCap) error[0] = 0;
     return TRUE;
 }
@@ -855,6 +858,64 @@ static void test_attach_admitted_device(HOME_STATE *state) {
     home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), L"owned-count-fixture");
     home_copy(state->admittedOwner.device, ARRAYSIZE(state->admittedOwner.device), L"host-device-id");
     home_copy(state->deviceId, CX_DEVICE_ID_CAP, state->admittedOwner.device);
+}
+
+static BOOL exitReceiptTickSeen;
+static void CALLBACK exit_receipt_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    HWND window = owned_window(HOME_CLASS);
+    HOME_STATE *state = window ? (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA) : NULL;
+    (void)timerWindow; (void)message; (void)time;
+    KillTimer(NULL, timer);
+    if (!state || !state->ordinaryLayout) { PostQuitMessage(1); return; }
+    exitReceiptTickSeen = TRUE;
+    test_attach_admitted_device(state);
+    state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)10;
+    state->sessions[1].session = (CX_BROWSER_SESSION *)(UINT_PTR)11;
+    state->heartbeatAt = GetTickCount();
+    SendMessageW(window, WM_CLOSE, 0, 0);
+}
+
+static void exit_receipt_tests(void) {
+    static const struct {
+        DWORD failuresBeforeSuccess, posts, receipts;
+        const char *name;
+    } cases[] = {
+        {0, 1, 1, "confirmed exit zero does not POST again in message-loop teardown"},
+        {1, 2, 1, "unconfirmed exit zero is retried once in message-loop teardown"},
+        {2, 2, 0, "two unconfirmed exit zeros still finish ordinary shutdown"},
+    };
+    DWORD i, browserCallsBefore = browserStarts, networkCallsBefore = networkCalls;
+    BOOL oldShowWindows = showWindows;
+    showWindows = FALSE;
+    for (i = 0; i < ARRAYSIZE(cases); ++i) {
+        char line[100];
+        BOOL ok;
+        reportCalls = reportReceipts = closedSessions = destroyedSessions = 0;
+        reportFailuresRemaining = cases[i].failuresBeforeSuccess;
+        lastReportCount = -1;
+        exitReceiptTickSeen = FALSE;
+        cx_options_init(&options); cx_home_config_init(&shared);
+        options.noDiskWrite = options.noDiskWriteSet = TRUE;
+        if (!SetTimer(NULL, 0, 20, exit_receipt_tick)) ExitProcess(7);
+        ok = cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
+        wsprintfA(line, "EXIT_ZERO failures=%lu posts=%lu receipts=%lu last_count=%d\n",
+            (unsigned long)cases[i].failuresBeforeSuccess, (unsigned long)reportCalls,
+            (unsigned long)reportReceipts, lastReportCount);
+        output(line);
+        check(ok && exitReceiptTickSeen && closedSessions == 2 && destroyedSessions == 2 &&
+            !owned_window(HOME_CLASS) && reportCalls == cases[i].posts &&
+            reportReceipts == cases[i].receipts && lastReportCount == 0 &&
+            !lstrcmpW(lastReportDeviceId, L"host-device-id"), cases[i].name);
+    }
+    showWindows = oldShowWindows;
+    check(browserStarts == browserCallsBefore && networkCalls == networkCallsBefore,
+        "only owned shutdown and acknowledgement doubles ran; no browser or network was started");
+}
+
+void HomeExitReceiptTestMain(void) {
+    exit_receipt_tests();
+    output(failures ? "ORDINARY HOME EXIT RECEIPTS FAIL\n" : "ORDINARY HOME EXIT RECEIPTS PASS\n");
+    ExitProcess(failures ? 1 : 0);
 }
 
 static void device_report_tests(void) {
@@ -1668,6 +1729,7 @@ void OrdinaryHomeLayoutMain(void) {
     }
     check(fileUnchanged, "ordinary open, cancel and in-memory save preserve the exact legacy fixture bytes");
     DeleteFileW(path);
+    exit_receipt_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

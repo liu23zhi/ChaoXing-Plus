@@ -140,6 +140,7 @@ typedef struct HOME_STATE {
     WCHAR error[512];
     BOOL closing;
     BOOL endLeaseOnClose;
+    BOOL exitDeviceCountConfirmed;
     volatile LONG agreementCancelled;
     volatile LONG agreementWithdrawalHold;
     volatile LONG diagnosticEpoch;
@@ -1305,20 +1306,22 @@ static void home_device_wait(HOME_STATE *state) {
    所以这里：先把手上的设备线程收干净，再就地同步发一次 0。
    超时上限 3 秒：等不到也不阻断退出（fail-open，与 137 一致）。
 */
-static void home_device_flush_exit(HOME_STATE *state) {
+static BOOL home_device_flush_exit(HOME_STATE *state) {
     WCHAR error[256];
-    if (!state || !state->deviceInitialized || !state->admittedOwner.device[0]) return;
+    BOOL confirmed;
+    if (!state || !state->deviceInitialized || !state->admittedOwner.device[0]) return FALSE;
     /* The worker owns the job until exit, even when its deadline elapsed. */
     home_device_wait(state);
-    if (state->deviceWorker) return;
+    if (state->deviceWorker) return FALSE;
     if (state->deviceJob) {
         SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob));
         HeapFree(GetProcessHeap(), 0, state->deviceJob);
         state->deviceJob = NULL;
     }
     error[0] = 0;
-    (void)cx_device_sessions_report(state->admittedOwner.base, state->admittedOwner.key, state->admittedOwner.device, 0, 3000, error, 256);
+    confirmed = cx_device_sessions_report(state->admittedOwner.base, state->admittedOwner.key, state->admittedOwner.device, 0, 3000, error, 256);
     if (error[0]) home_device_notice(state, error);
+    return confirmed;
 }
 
 /* HOME_DEVICE_DONE：把设备线程结果搬到 UI 线程的 state 上。 */
@@ -2394,8 +2397,10 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (state->operation == HOME_CLOSE_SESSION) home_device_report(state);
         /* 时机 4（141 §5.3）：退出全部 → 归 0，且必须真的发出去（R7 回落）。
            HOME_EXIT 会销毁窗口，之后无法再走 HOME_DEVICE_DONE，所以同步发。 */
-        if (state->operation == HOME_EXIT) home_device_flush_exit(state);
-        if (state->operation == HOME_EXIT) { KillTimer(window, HOME_TIMER); DestroyWindow(window); return 0; }
+        if (state->operation == HOME_EXIT) {
+            state->exitDeviceCountConfirmed = home_device_flush_exit(state);
+            KillTimer(window, HOME_TIMER); DestroyWindow(window); return 0;
+        }
         if (state->operation == HOME_UPDATE) {
             home_copy(state->error, 512, L"已校验在线扩展 "); home_append(state->error, 512, state->extensionVersion);
             home_append(state->error, 512, L"；新会话将获取当前发布版本。"); home_status(state, state->error);
@@ -2696,8 +2701,8 @@ message_loop:
         home_dispatch(window, state->ordinaryLayout && !state->examPage ? &state->view : NULL, &message);
     }
     if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
-    /* 退出路径兜底：把 count=0 发出去（R7），再收设备线程与句柄。 */
-    if (examRun) home_device_flush_exit(state);
+    /* Only retry count=0 if shutdown did not get the endpoint's empty 204. */
+    if (examRun && !state->exitDeviceCountConfirmed) (void)home_device_flush_exit(state);
     if (state->deviceWorker) { WaitForSingleObject(state->deviceWorker, INFINITE); CloseHandle(state->deviceWorker); state->deviceWorker = NULL; }
     if (state->deviceJob) { SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob)); HeapFree(GetProcessHeap(), 0, state->deviceJob); state->deviceJob = NULL; }
     for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
