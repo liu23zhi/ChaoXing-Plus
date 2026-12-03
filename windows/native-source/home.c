@@ -128,6 +128,7 @@ typedef struct HOME_NATIVE_READY {
     WCHAR instance[CX_DEVICE_INSTANCE_CAP], version[64];
     FILETIME observed;
     LONG epoch, scope; /* Local generations only; no credential copies. */
+    BOOL heartbeatOnly; /* A pre-outbox UNKNOWN is retried in memory only. */
 } HOME_NATIVE_READY;
 
 typedef struct HOME_STATE {
@@ -207,8 +208,9 @@ static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *
 static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *owner);
 typedef struct HOME_RECEIPT_GUARD {
     HOME_STATE *home;
-    LONG epoch, readyGeneration, statusGeneration;
+    LONG epoch, readyGeneration, statusGeneration, deferredScope;
     BOOL ordinaryStatus;
+    BOOL checkDeferredScope;
     DWORD startedAt;
     BOOL observing;
 } HOME_RECEIPT_GUARD;
@@ -219,7 +221,8 @@ static LONG home_diagnostic_scope(HOME_STATE *state) {
     return InterlockedCompareExchange(&state->diagnosticScope, 0, 0);
 }
 static BOOL home_ready_is_current(const HOME_NATIVE_READY *ready, LONG epoch, LONG scope) {
-    return ready->instance[0] && ready->epoch == epoch && ready->scope == scope;
+    return ready->instance[0] && ready->epoch == epoch && ready->scope == scope
+        && (!ready->heartbeatOnly || cx_or_fresh(cx_or_ticks(&ready->observed)));
 }
 static DWORD home_ready_compact(HOME_NATIVE_READY *queue, DWORD count, LONG epoch, LONG scope) {
     DWORD i, kept = 0;
@@ -236,7 +239,8 @@ static BOOL home_agreement_withdrawal_held(HOME_STATE *state) {
 }
 static BOOL home_diagnostic_current(void *opaque) {
     const HOME_RECEIPT_GUARD *guard = (const HOME_RECEIPT_GUARD *)opaque;
-    return !home_agreement_withdrawal_held(guard->home) && guard->epoch == home_diagnostic_epoch(guard->home);
+    return !home_agreement_withdrawal_held(guard->home) && guard->epoch == home_diagnostic_epoch(guard->home)
+        && (!guard->checkDeferredScope || guard->deferredScope == home_diagnostic_scope(guard->home));
 }
 static BOOL home_diagnostic_status_current(void *opaque) {
     const HOME_RECEIPT_GUARD *g = (const HOME_RECEIPT_GUARD *)opaque;
@@ -1209,6 +1213,7 @@ static BOOL home_script_check_matches_input(const HOME_STATE *state) {
 #define HOME_DEVICE_REPORT 0x2u
 #define HOME_DEVICE_RECEIPTS 0x4u
 #define HOME_DEVICE_INSPECT 0x8u
+#define HOME_DEVICE_HEARTBEAT 0x10u /* Only the existing poll heartbeat sets this. */
 
 typedef struct HOME_DEVICE_JOB {
     HA_NATIVE_OWNER owner;
@@ -1216,11 +1221,33 @@ typedef struct HOME_DEVICE_JOB {
     LONG count;
     HOME_RECEIPT_GUARD diagnosticGuard;
     HOME_NATIVE_READY ready;
+    BOOL ownerUnknownBeforePump;
     CX_DEVICE_QUOTA quota;
     BOOL quotaOk;
     BOOL reportOk;
     WCHAR reportError[256];
 } HOME_DEVICE_JOB;
+
+static BOOL home_ready_retry_enabled(HOME_STATE *state) {
+    return state->ordinaryLayout && !state->examPage && !state->closing
+        && !home_agreement_withdrawal_held(state) && cx_ordinary_receipts_local_enabled(state->options->dataDir);
+}
+
+/* UI-thread only. The worker never took the outbox lock or appended this
+   ready. Preserve its original timestamp and scope at the old FIFO head. */
+static BOOL home_defer_ready(HOME_STATE *state, const HOME_DEVICE_JOB *job) {
+    LONG epoch = home_diagnostic_epoch(state), scope = home_diagnostic_scope(state);
+    DWORD i;
+    if (!home_ready_is_current(&job->ready, epoch, scope) || !cx_or_fresh(cx_or_ticks(&job->ready.observed))
+        || !home_ready_retry_enabled(state)) return FALSE;
+    state->diagnosticReadyCount = home_ready_compact(state->diagnosticReady, state->diagnosticReadyCount, epoch, scope);
+    if (state->diagnosticReadyCount == ARRAYSIZE(state->diagnosticReady)) return FALSE;
+    for (i = state->diagnosticReadyCount; i > 0; --i) state->diagnosticReady[i] = state->diagnosticReady[i - 1];
+    ++state->diagnosticReadyCount;
+    state->diagnosticReady[0] = job->ready;
+    state->diagnosticReady[0].heartbeatOnly = TRUE;
+    return TRUE;
+}
 
 /* 当前实际打开的浏览器会话数（state->sessions 里非 NULL 的个数）。 */
 static int home_open_sessions(const HOME_STATE *state) {
@@ -1303,6 +1330,8 @@ static DWORD WINAPI home_device_work(LPVOID context) {
         if (job->diagnosticGuard.observing) Sleep(50); /* worker only, before any outbox or DB lock */
         decision = home_ordinary_owner_decision(&job->owner);
         if (decision == HOME_NATIVE_DENIED && home_diagnostic_current(&job->diagnosticGuard)) home_diagnostic_revoke(state);
+        else if (decision == HOME_NATIVE_UNKNOWN && job->ready.instance[0] && job->owner.epoch[0])
+            job->ownerUnknownBeforePump = TRUE;
         else if (decision == HOME_NATIVE_CURRENT && job->owner.epoch[0] && home_diagnostic_current(&job->diagnosticGuard)) {
             WCHAR generation[82];
             const HOME_NATIVE_READY *ready;
@@ -1362,7 +1391,16 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     if ((state->deviceJob->operation & HOME_DEVICE_RECEIPTS) && state->diagnosticReadyCount) {
         state->diagnosticReadyCount = home_ready_compact(state->diagnosticReady, state->diagnosticReadyCount,
             state->deviceJob->diagnosticGuard.epoch, home_diagnostic_scope(state));
-        if (state->diagnosticReadyCount) state->deviceJob->ready = state->diagnosticReady[0];
+        if (state->diagnosticReadyCount && state->diagnosticReady[0].heartbeatOnly && !home_ready_retry_enabled(state)) {
+            ZeroMemory(state->diagnosticReady, sizeof(state->diagnosticReady));
+            state->diagnosticReadyCount = 0;
+        }
+        if (state->diagnosticReadyCount && (!state->diagnosticReady[0].heartbeatOnly
+            || (state->deviceJob->operation & HOME_DEVICE_HEARTBEAT))) {
+            state->deviceJob->ready = state->diagnosticReady[0];
+            state->deviceJob->diagnosticGuard.checkDeferredScope = state->deviceJob->ready.heartbeatOnly;
+            state->deviceJob->diagnosticGuard.deferredScope = state->deviceJob->ready.scope;
+        }
     }
     state->devicePending = TRUE;
     state->deviceWorker = CreateThread(NULL, 0, home_device_work, state, 0, NULL);
@@ -1437,6 +1475,11 @@ static void home_device_settle(HOME_STATE *state) {
     state->devicePending = FALSE;
     state->deviceOperation = 0;
     if (!job) { home_refresh_status(state); return; }
+    if (job->ownerUnknownBeforePump) {
+        job->ownerUnknownBeforePump = FALSE;
+        /* A heartbeat queued before this result is not a new retry opportunity. */
+        if (home_defer_ready(state, job)) queued &= ~HOME_DEVICE_HEARTBEAT;
+    }
     if ((operation & HOME_DEVICE_INSPECT) && !state->worker && home_diagnostic_status_current(&job->diagnosticGuard))
         home_status(state, L"本次检查已结束；未确认的状态不视为已接收。");
     if (state->ordinaryLayout) {
@@ -1746,7 +1789,8 @@ static void home_poll_sessions(HOME_STATE *state) {
         DWORD now = GetTickCount();
         if (!state->heartbeatAt || now - state->heartbeatAt >= HOME_HEARTBEAT_MS) {
             state->heartbeatAt = now;
-            home_device_kick(state, HOME_DEVICE_REPORT | HOME_DEVICE_FETCH | HOME_DEVICE_RECEIPTS, home_open_sessions(state));
+            home_device_kick(state, HOME_DEVICE_REPORT | HOME_DEVICE_FETCH | HOME_DEVICE_RECEIPTS | HOME_DEVICE_HEARTBEAT,
+                home_open_sessions(state));
         }
     }
 }
@@ -1783,6 +1827,7 @@ static BOOL home_ready_enqueue(HOME_STATE *state, const HOME_SESSION_SLOT *slot)
     ready->observed = state->pendingReadyAt;
     ready->epoch = epoch;
     ready->scope = scope;
+    ready->heartbeatOnly = FALSE;
     return TRUE;
 }
 

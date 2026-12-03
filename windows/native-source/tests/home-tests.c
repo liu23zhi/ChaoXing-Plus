@@ -198,8 +198,16 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #define MessageBoxW test_escrow_notice
 static HANDLE WINAPI test_create_thread(LPSECURITY_ATTRIBUTES attributes, SIZE_T stack,
     LPTHREAD_START_ROUTINE start, LPVOID argument, DWORD flags, LPDWORD threadId);
+static BOOL test_ready_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply);
+static BOOL test_ready_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply);
 #define CreateThread test_create_thread
+#define cx_adapter_ordinary_device_probe test_ready_device_probe
+#define cx_adapter_agreement_request test_ready_agreement_request
 #include "../home.c"
+#undef cx_adapter_agreement_request
+#undef cx_adapter_ordinary_device_probe
 #undef CreateThread
 #undef MessageBoxW
 #undef GetMonitorInfoW
@@ -213,6 +221,65 @@ static HOME_STATE *readyThreadFixture;
 static BOOL failReadyThread;
 static DWORD readyThreadFailures, readyThreadStarts;
 static HOME_NATIVE_READY readyThreadSnapshots[2];
+
+/* Only the dedicated owned fixture uses these responses. The ordinary owner
+ * decoder, policy check, outbox, worker, and HWND settle path stay real. */
+static HOME_STATE *readyDecisionFixture;
+static enum { READY_TEST_UNKNOWN, READY_TEST_CURRENT, READY_TEST_DENIED } readyTestDecision;
+static int readyTestPosts, readyTestUnexpected;
+static BOOL readyTestChangeScope;
+static char readyTestPacket[CX_OR_PACKET_CAP];
+static const WCHAR readyTestDevice[] = L"11111111-1111-4111-8111-111111111111";
+static const WCHAR readyTestLogical[] = L"22222222-2222-4222-8222-222222222222";
+static const WCHAR readyTestProof[] = L"agd_0000000000000000000000000000000000000000000";
+static const char readyTestHash[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+static BOOL ready_test_reply(CX_ADAPTER_REPLY *reply, DWORD status, const char *body) {
+    reply->status = status;
+    if (!body) return TRUE;
+    reply->length = lstrlenA(body);
+    reply->body = HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
+    if (!reply->body) return FALSE;
+    CopyMemory(reply->body, body, reply->length + 1);
+    return TRUE;
+}
+
+static BOOL test_ready_device_probe(const WCHAR *base, const WCHAR *auth, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply) {
+    if (!readyDecisionFixture) return cx_adapter_ordinary_device_probe(base, auth, device, quota, reply);
+    if (lstrcmpW(base, L"https://fixture.invalid") || lstrcmpW(auth, L"Bearer owned-count-fixture")
+        || lstrcmpW(device, readyTestDevice)) { ++readyTestUnexpected; return FALSE; }
+    if (readyTestDecision == READY_TEST_UNKNOWN) return FALSE;
+    if (readyTestDecision == READY_TEST_DENIED) return ready_test_reply(reply, 403, NULL);
+    return ready_test_reply(reply, 200, quota
+        ? "{\"schemaReady\":true,\"devices\":[{\"deviceId\":\"11111111-1111-4111-8111-111111111111\"}]}" : NULL);
+}
+
+static BOOL test_ready_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *auth, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply) {
+    if (!readyDecisionFixture) return cx_adapter_agreement_request(base, method, path, auth, proof, json, limit, reply);
+    if (!lstrcmpW(base, L"https://fixture.invalid") && !lstrcmpW(auth, L"Bearer owned-count-fixture")
+        && !lstrcmpW(proof, readyTestProof) && readyTestDecision == READY_TEST_CURRENT) {
+        if (!lstrcmpW(method, L"GET") && !lstrcmpW(path, L"api/agreements/decisions")) {
+            char body[256];
+            wsprintfA(body, "{\"deviceId\":\"%S\",\"version\":\"v1.0\",\"content_hash\":\"%s\",\"accepted\":true,\"epoch\":4}",
+                readyTestLogical, readyTestHash);
+            return ready_test_reply(reply, 200, body);
+        }
+        if (!lstrcmpW(method, L"GET") && !lstrcmpW(path, L"api/extension-logs/receipt-policy?mode=native_browser")) {
+            if (readyTestChangeScope) InterlockedIncrement(&readyDecisionFixture->diagnosticScope);
+            return ready_test_reply(reply, 200, "{\"transport\":\"receipt-v1\",\"enabled\":true}");
+        }
+        if (!lstrcmpW(method, L"POST") && !lstrcmpW(path, L"api/extension-logs/batches") && json
+            && lstrlenA(json) < ARRAYSIZE(readyTestPacket)) {
+            ++readyTestPosts;
+            lstrcpyA(readyTestPacket, json);
+            return FALSE; /* transport response lost after the real local append */
+        }
+    }
+    ++readyTestUnexpected;
+    return FALSE;
+}
 
 static HANDLE WINAPI test_create_thread(LPSECURITY_ATTRIBUTES attributes, SIZE_T stack,
     LPTHREAD_START_ROUTINE start, LPVOID argument, DWORD flags, LPDWORD threadId) {
@@ -2137,6 +2204,133 @@ void HomeReadyScheduleTestMain(void) {
     ExitProcess(failures ? 1 : 0);
 }
 
+static HOME_STATE *ready_unknown_fixture(FILETIME observed) {
+    HOME_STATE *state = make_home();
+    HOME_NATIVE_READY *ready = &state->diagnosticReady[0];
+    test_attach_admitted_device(state);
+    state->ordinaryLayout = TRUE;
+    state->diagnosticEpoch = 12; state->diagnosticScope = 7;
+    lstrcpyW(state->admittedOwner.device, readyTestDevice);
+    lstrcpyW(state->deviceId, readyTestDevice);
+    lstrcpyW(state->admittedOwner.logicalDevice, readyTestLogical);
+    lstrcpyW(state->admittedOwner.proof, readyTestProof);
+    lstrcpyA(state->admittedOwner.version, "v1.0");
+    lstrcpyA(state->admittedOwner.hash, readyTestHash);
+    lstrcpyA(state->admittedOwner.epoch, "4");
+    lstrcpyW(ready->instance, L"33333333-3333-4333-8333-333333333333");
+    lstrcpyW(ready->version, L"1.2.3");
+    ready->observed = observed; ready->epoch = 12; ready->scope = 7;
+    state->diagnosticReadyCount = 1;
+    readyDecisionFixture = state; readyTestDecision = READY_TEST_UNKNOWN;
+    readyTestPosts = readyTestUnexpected = 0; readyTestPacket[0] = 0; readyTestChangeScope = FALSE;
+    return state;
+}
+
+static void ready_fixture_heartbeat(HOME_STATE *state) {
+    state->heartbeatAt = GetTickCount() - HOME_HEARTBEAT_MS - 1;
+    home_poll_sessions(state);
+    drain_device(state);
+}
+
+static void ready_unknown_close(HOME_STATE *state) {
+    home_device_wait(state);
+    if (state->deviceWorker) ExitProcess(7);
+    readyDecisionFixture = NULL;
+    if (state->deviceJob) {
+        SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob));
+        HeapFree(GetProcessHeap(), 0, state->deviceJob);
+        state->deviceJob = NULL;
+    }
+    free_home(state);
+}
+
+static void ready_owner_unknown_tests(void) {
+    HOME_STATE *state;
+    HOME_NATIVE_READY original;
+    CX_OR_LOCATION storage;
+    CX_OR_FIELDS fields;
+    FILETIME observed;
+    SYSTEMTIME utc;
+    ULONGLONG at;
+    WCHAR path[MAX_PATH + 1], temp[MAX_PATH + 1], before[ARRAYSIZE(options.dataDir)];
+    DWORD i, browserBefore = browserStarts, networkBefore = networkCalls;
+    if (!GetTempPathW(ARRAYSIZE(temp), temp) || !GetTempFileNameW(temp, L"cxr", 0, path)
+        || !DeleteFileW(path) || !CreateDirectoryW(path, NULL)) ExitProcess(7);
+    home_copy(before, ARRAYSIZE(before), options.dataDir);
+    home_copy(options.dataDir, ARRAYSIZE(options.dataDir), path);
+    if (!cx_or_locate(path, &storage)) ExitProcess(7);
+    GetSystemTime(&utc);
+    if (!SystemTimeToFileTime(&utc, &observed)) ExitProcess(7);
+    state = ready_unknown_fixture(observed);
+    original = state->diagnosticReady[0];
+    readyThreadFixture = state; readyThreadStarts = 0; failReadyThread = FALSE;
+    ZeroMemory(readyThreadSnapshots, sizeof(readyThreadSnapshots));
+    home_device_kick(state, HOME_DEVICE_RECEIPTS, 0);
+    /* Coalesce this tick while the first worker is still pending for the UI,
+       so settling UNKNOWN cannot count it as a later retry opportunity. */
+    ready_fixture_heartbeat(state);
+    readyThreadFixture = NULL;
+    check(readyThreadStarts == 2 && same_ready_fixture(&readyThreadSnapshots[0], &original)
+        && !readyThreadSnapshots[1].instance[0], "a heartbeat queued before UNKNOWN settled does not dispatch the original again");
+    check(!readyTestPosts && !readyTestUnexpected && cx_or_absent(storage.path) && state->diagnosticReadyCount == 1
+        && same_ready_fixture(&state->diagnosticReady[0], &original),
+        "unknown owner before the pump retains the original ready without a spool or a POST");
+    readyTestDecision = READY_TEST_CURRENT;
+    home_device_kick(state, HOME_DEVICE_RECEIPTS, 0);
+    drain_device(state);
+    check(!readyTestPosts && cx_or_absent(storage.path) && state->diagnosticReadyCount == 1,
+        "an immediate non-heartbeat diagnostic job does not replay a deferred ready");
+    ready_fixture_heartbeat(state);
+    check(readyTestPosts == 1 && !state->diagnosticReadyCount && !cx_or_absent(storage.path)
+        && cx_or_packet_decode(readyTestPacket, "11111111-1111-4111-8111-111111111111", &fields, &at)
+        && at == cx_or_ticks(&observed),
+        "heartbeat rechecks owner and policy, then spools the original ready time once even if the POST response is lost");
+    readyTestDecision = READY_TEST_UNKNOWN;
+    ready_fixture_heartbeat(state);
+    check(readyTestPosts == 1 && !state->diagnosticReadyCount && !cx_or_absent(storage.path),
+        "unknown owner after a durable append neither sends nor requeues a native ready");
+    readyTestDecision = READY_TEST_DENIED;
+    ready_fixture_heartbeat(state);
+    check(readyTestPosts == 1 && !readyTestUnexpected && !state->diagnosticReadyCount && cx_or_absent(storage.path),
+        "an explicit denial still clears pending durable work without posting it");
+    ready_unknown_close(state);
+
+    for (i = 0; i < 4; ++i) {
+        ULARGE_INTEGER ticks;
+        GetSystemTimeAsFileTime(&observed);
+        if (i == 0) {
+            ticks.LowPart = observed.dwLowDateTime; ticks.HighPart = observed.dwHighDateTime;
+            ticks.QuadPart -= CX_OR_DAY;
+            observed.dwLowDateTime = ticks.LowPart; observed.dwHighDateTime = ticks.HighPart;
+        }
+        state = ready_unknown_fixture(observed);
+        home_device_kick(state, HOME_DEVICE_RECEIPTS, 0);
+        drain_device(state);
+        check(state->diagnosticReadyCount == (i == 0 ? 0u : 1u), "deferred retention respects the original ready time and TTL");
+        if (i == 1) InterlockedIncrement(&state->diagnosticScope);
+        if (i == 2 && !cx_ordinary_receipts_set_local_enabled(path, FALSE)) ExitProcess(7);
+        if (i == 3) readyTestChangeScope = TRUE;
+        readyTestDecision = READY_TEST_CURRENT;
+        ready_fixture_heartbeat(state);
+        check(!readyTestPosts && !readyTestUnexpected && !state->diagnosticReadyCount && cx_or_absent(storage.path),
+            "expired, replaced, disabled or in-flight outdated ready never reaches disk or POST");
+        ready_unknown_close(state);
+        if (i == 2 && !cx_ordinary_receipts_set_local_enabled(path, TRUE)) ExitProcess(7);
+    }
+    check(cx_ordinary_receipts_discard(path) && RemoveDirectoryW(path), "owned temporary outbox directory cleaned");
+    home_copy(options.dataDir, ARRAYSIZE(options.dataDir), before);
+}
+
+void HomeReadyUnknownTestMain(void) {
+    cx_options_init(&options); cx_home_config_init(&shared);
+    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!home_register_class()) ExitProcess(4);
+    ready_owner_unknown_tests();
+    output(failures ? "ORDINARY READY UNKNOWN FAIL\n" : "ORDINARY READY UNKNOWN PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
 static BOOL ordinaryNoticeRan;
 
 static void CALLBACK ordinary_notice_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD now) {
@@ -2279,6 +2473,7 @@ void OrdinaryHomeLayoutMain(void) {
     script_oversize_tests();
     ready_provenance_tests();
     ready_thread_retry_tests();
+    ready_owner_unknown_tests();
     script_inspect_date_tests();
     ordinary_device_notice_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
