@@ -16,10 +16,15 @@ static const WCHAR wireOrigin[] = L"https://owned-native-host.fixture.invalid";
 static const WCHAR wireConfig[] = L"fixture-config.json";
 static struct {
     HANDLE in, out;
-    BOOL seed, rejected;
+    BOOL seed, seedConflict, rejected;
     unsigned consents, admissions, heartbeats;
     WCHAR candidate[CX_DEVICE_ID_CAP], host[CX_DEVICE_ID_CAP];
+    WCHAR firstInstance[CX_DEVICE_INSTANCE_CAP];
 } wire;
+
+static unsigned expected_admissions(void) {
+    return wire.seed ? (wire.seedConflict ? 2u : 1u) : 0u;
+}
 
 static BOOL write_bytes(const void *bytes, DWORD size) {
     DWORD written;
@@ -61,7 +66,9 @@ static BOOL uuid4(const WCHAR *value) {
 
 static BOOL consent_for_owned_fixture(const WCHAR *candidate, void *context) {
     (void)context;
-    if (!wire.seed || ++wire.consents != 1 || !uuid4(candidate)) return FALSE;
+    if (wire.consents >= expected_admissions() || wire.consents != wire.admissions || !uuid4(candidate)
+        || (wire.consents && !lstrcmpW(wire.candidate, candidate))) return FALSE;
+    ++wire.consents;
     lstrcpyW(wire.candidate, candidate);
     return TRUE;
 }
@@ -103,6 +110,7 @@ BOOL owned_cold_host_adapter_request(const WCHAR *base, const WCHAR *method, con
     JT fields[12];
     const char *route;
     DWORD length, i;
+    BOOL expectConflict = FALSE;
     (void)timeout; (void)error; (void)errorCap;
     if (!base || lstrcmpW(base, wireOrigin) || !method || lstrcmpW(method, L"POST") || !path || !auth
         || CompareStringOrdinal(auth, -1, L"Bearer " WIRE_KEY_W, -1, FALSE) != CSTR_EQUAL
@@ -113,21 +121,32 @@ BOOL owned_cold_host_adapter_request(const WCHAR *base, const WCHAR *method, con
         || !jwstr(json, fields, jkey(json, fields, 0, "deviceId"), id, ARRAYSIZE(id)) || !uuid4(id)) goto fail;
     for (i = 0; i < length; ++i) if ((unsigned char)json[i] < 0x20 || (unsigned char)json[i] > 0x7e) goto fail;
     if (!lstrcmpW(path, L"/api/user/device-admission")) {
-        if (!wire.seed || wire.heartbeats || ++wire.admissions != 1 || wire.consents != 1
+        if (wire.heartbeats || ++wire.admissions > expected_admissions() || wire.consents != wire.admissions
             || lstrcmpW(wire.candidate, id)
             || !jwstr(json, fields, jkey(json, fields, 0, "clientInstance"), instance, ARRAYSIZE(instance))
             || !uuid4(instance) || !lstrcmpW(instance, id)) goto fail;
+        expectConflict = wire.seedConflict && wire.admissions == 1;
+        if (expectConflict) lstrcpyW(wire.firstInstance, instance);
+        else if (wire.seedConflict && !lstrcmpW(instance, wire.firstInstance)) goto fail;
         route = "ADMISSION";
     } else if (!lstrcmpW(path, L"/api/user/device-sessions")) {
-        if (wire.admissions != (wire.seed ? 1u : 0u) || ++wire.heartbeats != 1
+        if (wire.admissions != expected_admissions() || ++wire.heartbeats != 1
             || lstrcmpW(wire.host, id)
             || jint(json, fields, jkey(json, fields, 0, "count"), -1) != (wire.seed ? 3 : 0)) goto fail;
         route = "HEARTBEAT";
     } else goto fail;
     ZeroMemory(reply, sizeof(*reply));
-    if (write_bytes(prefix, sizeof(prefix) - 1) && write_bytes(route, (DWORD)strlen(route)) &&
-        write_bytes(" ", 1) && write_bytes(json, length) && write_bytes("\n", 1) && relay_reply(reply, limit))
-        return TRUE;
+    if (!write_bytes(prefix, sizeof(prefix) - 1) || !write_bytes(route, (DWORD)strlen(route)) ||
+        !write_bytes(" ", 1) || !write_bytes(json, length) || !write_bytes("\n", 1) || !relay_reply(reply, limit)) goto fail;
+    if (expectConflict) {
+        JT response[64];
+        /* Fail closed if the planned isolated collision did not happen.
+           Otherwise hand the unmodified real reply to the native parser. */
+        if (reply->status != 409 || !reply->body ||
+            jparse(reply->body, (int)reply->length, response, ARRAYSIZE(response)) < 1 ||
+            !jeq(reply->body, response, jkey(reply->body, response, 0, "code"), "DEVICE_ID_CONFLICT")) goto fail;
+    }
+    return TRUE;
 fail:
     wire.rejected = TRUE;
     return FALSE;
@@ -184,14 +203,15 @@ static BOOL run_wire(void) {
     if (wire.seed && (!write_seed_config() ||
         !cx_device_host_admit(wireConfig, wireOrigin, WIRE_KEY_W, CX_DEVICE_HOST_ORDINARY, FALSE,
             5000, consent_for_owned_fixture, NULL, NULL, wire.host, ARRAYSIZE(wire.host), NULL, 0)
-        || wire.consents != 1 || wire.admissions != 1 || lstrcmpW(wire.host, wire.candidate)))
+        || wire.consents != expected_admissions() || wire.admissions != expected_admissions()
+        || lstrcmpW(wire.host, wire.candidate)))
         return FALSE;
     if (!read_config(before, sizeof(before), &oldLength)
         || !cx_device_host_confirmed(wireConfig, wireOrigin, WIRE_KEY_W, confirmed, ARRAYSIZE(confirmed))
         || !uuid4(confirmed) || (wire.seed && lstrcmpW(confirmed, wire.host))) return FALSE;
     lstrcpyW(wire.host, confirmed);
     if (!cx_device_sessions_report(wireOrigin, WIRE_KEY_W, wire.host, wire.seed ? 3 : 0, 5000, NULL, 0)
-        || wire.rejected || wire.admissions != (wire.seed ? 1u : 0u) || wire.heartbeats != 1
+        || wire.rejected || wire.admissions != expected_admissions() || wire.heartbeats != 1
         || !read_config(after, sizeof(after), &newLength) || oldLength != newLength
         || memcmp(before, after, oldLength)) return FALSE;
     return TRUE;
@@ -199,11 +219,13 @@ static BOOL run_wire(void) {
 
 int wmain(int argc, WCHAR **argv) {
     const char *marker;
-    if (argc != 2 || (lstrcmpW(argv[1], L"--seed") && lstrcmpW(argv[1], L"--cold-close"))) {
+    if (argc != 2 || (lstrcmpW(argv[1], L"--seed") && lstrcmpW(argv[1], L"--seed-conflict")
+        && lstrcmpW(argv[1], L"--cold-close"))) {
         fputs("T07_HOST_FIXTURE_MODE_INVALID\n", stderr);
         return 2;
     }
-    wire.seed = !lstrcmpW(argv[1], L"--seed");
+    wire.seedConflict = !lstrcmpW(argv[1], L"--seed-conflict");
+    wire.seed = wire.seedConflict || !lstrcmpW(argv[1], L"--seed");
     wire.in = GetStdHandle(STD_INPUT_HANDLE); wire.out = GetStdHandle(STD_OUTPUT_HANDLE);
     if (GetFileType(wire.in) != FILE_TYPE_PIPE || GetFileType(wire.out) != FILE_TYPE_PIPE || !owned_profile()) {
         fputs("T07_HOST_FIXTURE_PROFILE_OR_PIPE_INVALID\n", stderr);
