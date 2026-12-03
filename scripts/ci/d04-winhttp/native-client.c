@@ -162,18 +162,52 @@ static BOOL outbox_one(CX_OR_LOCATION *loc, const WCHAR *device) {
 /* Submit the same inputs that ordinary home settles after a browser launch.
  * The ready event itself is synthetic, but actual home worker owner/policy/
  * notice checks and receipt producer, durable outbox and sends run unchanged. */
+static BOOL queue_ready(void) {
+    HOME_SESSION_SLOT slot = {0};
+    BOOL queued;
+    slot.native = &ci_scope;
+    require(cx_device_instance_new(slot.instance, ARRAYSIZE(slot.instance)), "new owned browser-ready instance");
+    lstrcpyW(slot.version, L"1.2.3");
+    GetSystemTimeAsFileTime(&ci_home.pendingReadyAt);
+    InterlockedIncrement(&ci_home.readyGeneration);
+    queued = home_ready_enqueue(&ci_home, &slot);
+    SecureZeroMemory(&ci_home.pendingReadyAt, sizeof(ci_home.pendingReadyAt));
+    return queued;
+}
+
 static void work(BOOL ready, BOOL inspect) {
-    if (ready) {
-        HOME_NATIVE_READY *r = &ci_home.diagnosticReady[0];
-        require(cx_device_instance_new(r->instance, ARRAYSIZE(r->instance)), "new owned browser-ready instance");
-        lstrcpyW(r->version, L"1.2.3");
-        ci_home.diagnosticReadyCount = 1;
-        InterlockedIncrement(&ci_home.readyGeneration);
-    }
+    if (ready) require(queue_ready() != home_agreement_withdrawal_held(&ci_home), "owned ready obeys the current withdrawal fence");
     home_device_kick(&ci_home, HOME_DEVICE_RECEIPTS | (inspect ? HOME_DEVICE_INSPECT : 0), 0);
     require(ci_home.deviceWorker && WaitForSingleObject(ci_home.deviceWorker, 120000) == WAIT_OBJECT_0,
         "real host diagnostic worker completed");
     home_device_wait(&ci_home);
+}
+
+/* Local-only assertion against the same queue producer used by probe().
+ * No transport or diagnostic worker is started with this synthetic owner. */
+static void ready_probe(const WCHAR *dir) {
+    const HOME_NATIVE_READY *first = &ci_home.diagnosticReady[0], *second = &ci_home.diagnosticReady[1];
+    cx_options_init(&ci_options); prepare_dir(dir);
+    ci_home.options = &ci_options;
+    ci_home.diagnosticEpoch = 7; ci_home.diagnosticScope = 11;
+    lstrcpyW(ci_home.admittedOwner.base, CI_ORIGIN);
+    lstrcpyW(ci_home.admittedOwner.key, CI_TOKEN);
+    lstrcpyW(ci_home.admittedOwner.device, L"11111111-2222-4333-8444-555555555551");
+    lstrcpyW(ci_home.admittedOwner.logicalDevice, L"11111111-2222-4333-8444-555555555552");
+    lstrcpyW(ci_home.admittedOwner.proof, L"agd_0000000000000000000000000000000000000000000");
+    lstrcpyA(ci_home.admittedOwner.version, CX_D04_VERSION);
+    lstrcpyA(ci_home.admittedOwner.hash, CX_D04_HASH);
+    lstrcpyA(ci_home.admittedOwner.epoch, "1");
+    ci_scope.home = &ci_home; ci_scope.owner = ci_home.admittedOwner;
+    require(queue_ready() && ci_home.diagnosticReadyCount == 1
+        && home_ready_is_current(first, 7, 11) && cx_or_fresh(cx_or_ticks(&first->observed)),
+        "first owned ready carries fresh time and current epoch and scope");
+    require(queue_ready() && ci_home.diagnosticReadyCount == 2
+        && home_ready_is_current(second, 7, 11) && cx_or_fresh(cx_or_ticks(&second->observed))
+        && lstrcmpW(first->instance, second->instance) != 0, "second owned ready kept a distinct browser instance");
+    InterlockedExchange(&ci_scope.revoked, 1);
+    require(!queue_ready() && ci_home.diagnosticReadyCount == 2, "revoked scope did not enqueue another owned ready");
+    SecureZeroMemory(&ci_scope, sizeof(ci_scope)); SecureZeroMemory(&ci_home, sizeof(ci_home));
 }
 
 static void probe(const WCHAR *dir) {
@@ -201,7 +235,10 @@ static void probe(const WCHAR *dir) {
         && ci_home.pendingOwner.d04Notice == 1 && !lstrcmpA(ci_home.pendingOwner.epoch,"1")
         && !lstrcmpW(ci_home.pendingOwner.device, firstDevice) && !lstrcmpW(ci_home.pendingOwner.logicalDevice, firstLogical)
         && ci_clicks == 1, "same installation/slot revalidated from disk without another consent or admission");
+    if (!home_ready_same_scope(&ci_home.admittedOwner, &ci_home.pendingOwner))
+        InterlockedIncrement(&ci_home.diagnosticScope);
     ci_home.admittedOwner = ci_home.pendingOwner;
+    ci_scope.home = &ci_home; ci_scope.owner = ci_home.admittedOwner;
     lstrcpyW(ci_home.deviceId, ci_home.admittedOwner.device); ci_home.deviceInitialized = TRUE;
     ci_home.pendingAdmitted = FALSE; SecureZeroMemory(&ci_home.pendingOwner, sizeof(ci_home.pendingOwner));
     require(cx_or_locate(dir, &location) && cx_or_absent(location.path) && cx_or_absent(location.temp), "clean atomic outbox");
@@ -210,7 +247,6 @@ static void probe(const WCHAR *dir) {
     require(outbox_one(&location, firstDevice), "unknown first receipt retained exactly one complete native packet and no staging file");
     work(FALSE, FALSE);
     require(cx_or_absent(location.path) && cx_or_absent(location.temp), "matching replay receipt retired the native packet");
-    ci_scope.home = &ci_home; ci_scope.owner = ci_home.admittedOwner;
     ci_home.sessions[0].native = &ci_scope;
     ci_action = CI_WITHDRAW;
     require(home_ordinary_withdraw(&ci_home) && ci_clicks == 2 && home_agreement_withdrawal_held(&ci_home)
@@ -227,6 +263,7 @@ void D04ClientMain(void) {
     WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc == 2 && !lstrcmpW(argv[1], L"--expect-untrusted")) expect_untrusted();
     else if (argv && argc == 3 && !lstrcmpW(argv[1], L"--probe")) probe(argv[2]);
-    else require(FALSE, "usage: client.exe --expect-untrusted | --probe EMPTY_SHORT_ABSOLUTE_DIR");
+    else if (argv && argc == 3 && !lstrcmpW(argv[1], L"--ready-probe")) ready_probe(argv[2]);
+    else require(FALSE, "usage: client.exe --expect-untrusted | (--probe | --ready-probe) EMPTY_SHORT_ABSOLUTE_DIR");
     LocalFree(argv); ExitProcess(0);
 }
