@@ -143,6 +143,17 @@ try {
         }
     } finally { $env:CXPLUS_NATIVE_UI_DPI = $previousHomeDpi }
 
+    Build-OwnedFixture 'owned-read-only-script-url' @(
+        'tests/elevation-host-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c',
+        'assets.c', 'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c',
+        'elevation.c', 'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c',
+        'browser-session.c', 'adapter-account.c', 'account-window.c', 'home.c', 'device-quota.c',
+        'script-lease.c', 'json.c', 'memory.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib',
+        'shell32.lib', 'comdlg32.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib'
+    ) @('/GS-', '/Gs9999999', '/Zl')
+    Invoke-Checked 'standalone read-only script URL dispatch (no network or launch)' (Join-Path $scratch.FullName 'owned-read-only-script-url.exe') @()
+
     if ($env:GITHUB_ACTIONS -ceq 'true') {
         if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
             throw 'Real ordinary browser contracts require the disposable hosted Windows runner.'
