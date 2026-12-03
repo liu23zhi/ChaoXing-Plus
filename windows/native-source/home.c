@@ -890,9 +890,21 @@ static BOOL home_inspect_render(const CX_ADAPTER_REPLY *reply, WCHAR *text, DWOR
     expiry[0] = 0;
     if (tokens[field].type == 's') {
         static const WCHAR format[] = L"0000-00-00T00:00:00Z";
+        static const BYTE monthDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        unsigned year, month, day, days;
         if (!jwstr(reply->body, tokens, field, expiry, ARRAYSIZE(expiry)) || lstrlenW(expiry) != 20) return FALSE;
         for (i = 0; i < 20; ++i)
             if (format[i] == L'0' ? (expiry[i] < L'0' || expiry[i] > L'9') : expiry[i] != format[i]) return FALSE;
+        /* The provider sends whole-second RFC3339 UTC. Reject impossible
+           dates before showing the inspection; don't compare local clocks. */
+        year = cx_grant_number(expiry, 0, 4);
+        month = cx_grant_number(expiry, 5, 2);
+        day = cx_grant_number(expiry, 8, 2);
+        if (!year || !month || month > ARRAYSIZE(monthDays) || !day) return FALSE;
+        days = monthDays[month - 1];
+        if (month == 2 && (!(year % 400) || (!(year % 4) && year % 100))) ++days;
+        if (day > days || cx_grant_number(expiry, 11, 2) > 23 || cx_grant_number(expiry, 14, 2) > 59
+            || cx_grant_number(expiry, 17, 2) > 59) return FALSE;
     } else if (tokens[field].type != 'p' || !jeq(reply->body, tokens, field, "null")) return FALSE;
     home_copy(text, cap, L"脚本 "); home_append(text, cap, mask);
     home_append(text, cap, L"："); home_append(text, cap, status);

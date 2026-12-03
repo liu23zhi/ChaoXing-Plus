@@ -1561,6 +1561,102 @@ void HomeOversizeScriptInputProbe(void) {
     ExitProcess(failures ? 1 : 0);
 }
 
+static const struct {
+    const char *name, *expiry;
+    const WCHAR *display;
+    BOOL valid;
+} inspectDateCases[] = {
+    {"valid-leap", "\"2096-02-29T12:34:56Z\"", L"2096-02-29T12:34:56Z", TRUE},
+    {"valid-400-year", "\"2000-02-29T23:59:59Z\"", L"2000-02-29T23:59:59Z", TRUE},
+    {"valid-no-deadline", "null", L"未占用", TRUE},
+    {"bad-common-year", "\"2099-02-29T12:34:56Z\"", L"响应无效", FALSE},
+    {"bad-century", "\"2100-02-29T12:34:56Z\"", L"响应无效", FALSE},
+    {"bad-day", "\"2099-04-31T12:34:56Z\"", L"响应无效", FALSE},
+    {"bad-month", "\"2099-13-01T12:34:56Z\"", L"响应无效", FALSE},
+    {"bad-hour", "\"2099-01-01T24:00:00Z\"", L"响应无效", FALSE},
+    {"bad-minute", "\"2099-01-01T12:60:00Z\"", L"响应无效", FALSE},
+    {"bad-second", "\"2099-01-01T12:00:60Z\"", L"响应无效", FALSE},
+    {"bad-offset", "\"2099-01-01T12:34:56+00:00\"", L"响应无效", FALSE},
+    {"transport-unavailable", NULL, L"无法连接", FALSE},
+};
+static DWORD inspectDateIndex, inspectDateBefore, inspectDateStarted;
+static BOOL inspectDatePending;
+static char inspectDateReply[192];
+
+static void CALLBACK inspect_date_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD now) {
+    HWND window = owned_window(HOME_CLASS);
+    HOME_STATE *state = window ? (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA) : NULL;
+    (void)timerWindow; (void)message;
+    if (!state || state->examRun || now - inspectDateStarted >= 10000) {
+        KillTimer(NULL, timer);
+        check(FALSE, "standalone-only inspection window and worker complete on time");
+        if (window) SendMessageW(window, WM_CLOSE, 0, 0);
+        else PostQuitMessage(1);
+        return;
+    }
+    if (state->worker) return;
+    if (inspectDatePending) {
+        WCHAR text[512];
+        char line[128];
+        BOOL masked;
+        GetWindowTextW(state->status, text, ARRAYSIZE(text));
+        masked = script_text_contains(text, L"****012");
+        wsprintfA(line, "INSPECT_UTC case=%s operation_ok=%d mask_visible=%d\n",
+            inspectDateCases[inspectDateIndex].name, state->operationOK, masked);
+        output(line);
+        check(inspectCalls == inspectDateBefore + inspectDateIndex + 1 &&
+            inspectWireOK && state->operationOK == inspectDateCases[inspectDateIndex].valid &&
+            masked == inspectDateCases[inspectDateIndex].valid &&
+            script_text_contains(text, inspectDateCases[inspectDateIndex].display)
+            && !GetDlgItem(window, HOME_EXAM_START), "standalone inspection reports only a valid date or a fixed failure");
+        ++inspectDateIndex;
+    }
+    if (inspectDateIndex == ARRAYSIZE(inspectDateCases)) {
+        KillTimer(NULL, timer);
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        return;
+    }
+    SetDlgItemTextW(window, HOME_SCRIPT_URL, L"https://fixture.invalid/launch");
+    inspectStatus = inspectDateCases[inspectDateIndex].expiry ? 200 : 0;
+    inspectReply = NULL;
+    if (inspectStatus) {
+        wsprintfA(inspectDateReply, "{\"maskedIdentity\":\"****012\",\"status\":\"active\","
+            "\"expiresAt\":%s,\"occupancy\":\"free\"}", inspectDateCases[inspectDateIndex].expiry);
+        inspectReply = inspectDateReply;
+    }
+    inspectDatePending = TRUE;
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
+}
+
+static void script_inspect_date_tests(void) {
+    CX_HOME_CONFIG *saved = HeapAlloc(GetProcessHeap(), 0, sizeof(*saved));
+    DWORD resolveBefore = resolveCalls, examBefore = resolveExamCalls, browserBefore = browserStarts;
+    DWORD probeBefore = addressProbeCalls;
+    BOOL oldNoDisk = options.noDiskWrite, oldShow = showWindows;
+    if (!saved) ExitProcess(7);
+    CopyMemory(saved, &shared, sizeof(shared));
+    cx_home_config_init(&shared); options.noDiskWrite = TRUE; showWindows = FALSE;
+    home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
+    inspectDatePending = FALSE; inspectDateIndex = 0; inspectDateBefore = inspectCalls;
+    inspectDateStarted = GetTickCount();
+    if (!SetTimer(NULL, 0, 20, inspect_date_tick)) ExitProcess(7);
+    check(cx_home_run(&options, &shared, NULL, errorText, ARRAYSIZE(errorText)) &&
+        inspectDateIndex == ARRAYSIZE(inspectDateCases) && resolveCalls == resolveBefore &&
+        resolveExamCalls == examBefore && browserStarts == browserBefore && addressProbeCalls == probeBefore &&
+        !cx_script_lease_active(), "calendar inspection exercises the real standalone window with no grant, launch or address probe");
+    CopyMemory(&shared, saved, sizeof(shared));
+    SecureZeroMemory(saved, sizeof(*saved)); HeapFree(GetProcessHeap(), 0, saved);
+    options.noDiskWrite = oldNoDisk; showWindows = oldShow;
+}
+
+void HomeScriptInspectDateTestMain(void) {
+    cx_options_init(&options); cx_home_config_init(&shared);
+    script_inspect_date_tests();
+    output(failures ? "SCRIPT INSPECT UTC TESTS FAIL\n" : "SCRIPT INSPECT UTC TESTS PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
 void HomeScriptInputTestMain(void) {
     cx_options_init(&options); cx_home_config_init(&shared);
     options.noDiskWrite = TRUE;
@@ -1570,6 +1666,7 @@ void HomeScriptInputTestMain(void) {
     script_resolve_tests();
     script_edit_status_tests();
     script_oversize_tests();
+    script_inspect_date_tests();
     output(failures ? "SCRIPT INPUT TESTS FAIL\n" : "SCRIPT INPUT TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
@@ -2010,6 +2107,7 @@ void OrdinaryHomeLayoutMain(void) {
     script_edit_status_tests();
     script_oversize_tests();
     ready_provenance_tests();
+    script_inspect_date_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
