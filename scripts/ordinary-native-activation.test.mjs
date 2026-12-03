@@ -38,7 +38,8 @@ test('a cold host only probes the previous exact receipt; no background re-regis
 })
 
 test('a separate browser keeps the main host registration scope even before first admission', () => {
-  const settings = inside('static BOOL home_settings_dialog(', 'typedef struct HOME_DIAGNOSTIC_JOB')
+  // Bound this check to the settings function, not the unrelated next symbol.
+  const settings = inside('static BOOL home_settings_dialog(', '\n}')
   assert.match(settings, /EnableWindow\(state->baseUrl, FALSE\)/)
   assert.match(settings, /EnableWindow\(state->apiKey, FALSE\)/)
   assert.match(settings, /home_copy\(out->apiKey,[^;]*home->config->apiKey\)/)
