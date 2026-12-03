@@ -156,6 +156,8 @@ typedef struct HOME_STATE {
     WCHAR pendingBrowser[16];
     WCHAR pendingScriptUrl[CX_HOME_ADAPTER_URL_CAP];
     WCHAR resolvedScriptUrl[CX_HOME_ADAPTER_URL_CAP];
+    BOOL scriptCheckInvalidated;
+    BOOL scriptInspectionShown;
     BOOL examPage;
     BOOL ordinaryLayout;
     HOME_VIEW view;
@@ -1111,8 +1113,25 @@ done:
 
 static void home_status(HOME_STATE *state, const WCHAR *text) {
     if (!state || !state->status) return;
+    state->scriptInspectionShown = FALSE;
     SetWindowTextW(state->status, text ? text : L"");
     if (state->ordinaryLayout && !state->examPage) home_layout_main(state);
+}
+
+static const WCHAR home_script_recheck_notice[] = L"输入已修改，请重新检查脚本地址。";
+
+static BOOL home_script_check_matches_input(const HOME_STATE *state) {
+    WCHAR current[CX_HOME_ADAPTER_URL_CAP];
+    HWND input = GetDlgItem(state->window, HOME_SCRIPT_URL);
+    int expected = lstrlenW(state->pendingScriptUrl);
+    BOOL match;
+    /* Do not rely on the disabled control or on delivery of EN_CHANGE. */
+    if (state->scriptCheckInvalidated || !input || !expected || GetWindowTextLengthW(input) != expected)
+        return FALSE;
+    match = GetWindowTextW(input, current, ARRAYSIZE(current)) == expected
+        && !state->scriptCheckInvalidated && !lstrcmpW(current, state->pendingScriptUrl);
+    SecureZeroMemory(current, sizeof(current));
+    return match;
 }
 
 /* ============================================================================
@@ -1791,6 +1810,7 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     DWORD i; LRESULT selected;
     BOOL isNewSession;
     if (state->worker) return;
+    if (operation == HOME_SCRIPT_CHECK) state->scriptCheckInvalidated = FALSE;
     InterlockedIncrement(&state->readyGeneration);
     isNewSession = operation == HOME_EDGE || operation == HOME_CHROME;
     if (isNewSession && !cx_script_lease_valid()) { SendMessageW(state->window, WM_CLOSE, 0, 0); return; }
@@ -2339,11 +2359,19 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (state->operation == HOME_SCRIPT_CHECK || state->operation == HOME_SCRIPT_RESOLVE) {
             home_buttons(state, TRUE);
             if (state->operation == HOME_SCRIPT_CHECK) {
+                BOOL current = !state->closing && home_script_check_matches_input(state);
                 SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
+                if (!current) {
+                    state->operationOK = FALSE;
+                    SecureZeroMemory(state->error, sizeof(state->error));
+                }
                 if (state->closing) {
                     if (state->examRun) home_begin(state, HOME_EXIT, NULL, NULL);
                     else DestroyWindow(window);
-                } else home_status(state, state->error);
+                } else {
+                    home_status(state, current ? state->error : home_script_recheck_notice);
+                    state->scriptInspectionShown = current;
+                }
                 return 0;
             }
             if (state->operationOK && !state->closing) {
@@ -2419,6 +2447,15 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
     }
     if (message == WM_TIMER) { home_poll_sessions(state); return 0; }
     if (message == HOME_DEVICE_DONE) { home_device_settle(state); return 0; }
+    if (message == WM_COMMAND && LOWORD(wParam) == HOME_SCRIPT_URL && HIWORD(wParam) == EN_CHANGE &&
+        lParam && (HWND)lParam == GetDlgItem(window, HOME_SCRIPT_URL)) {
+        if (!state->closing) {
+            BOOL checking = state->worker && state->operation == HOME_SCRIPT_CHECK;
+            if (checking) state->scriptCheckInvalidated = TRUE;
+            if (checking || state->scriptInspectionShown) home_status(state, home_script_recheck_notice);
+        }
+        return 0;
+    }
     if (message == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) {
         CX_HOME_CONFIG *separate; WCHAR browser[16];
         if (state->worker && LOWORD(wParam) != HOME_EXIT && LOWORD(wParam) != HOME_NATIVE_DIAGNOSTICS) return 0;
@@ -2604,6 +2641,7 @@ static void home_show_exam(HOME_STATE *state) {
 }
 static void home_show_main(HOME_STATE *state) {
     if (!state || !state->examPage) return;
+    state->scriptInspectionShown = FALSE;
     EnumChildWindows(state->window, home_restore_main_control, 0); state->examPage = FALSE;
     state->status = state->mainStatus; SetWindowTextW(state->window, L"超星学习助手");
     if (state->ordinaryLayout) {

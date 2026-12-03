@@ -45,6 +45,7 @@ static DWORD resolveCalls, resolveExamCalls, addressProbeCalls, inspectCalls;
 static DWORD inspectStatus;
 static const char *inspectReply;
 static BOOL inspectWireOK;
+static HANDLE scriptEditEntered, scriptEditRelease;
 static DWORD activationCalls, activationStatus, escrowNoticeCalls;
 static BOOL escrowNoticeFixed;
 static const char *activationReply;
@@ -213,6 +214,10 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
             && json && !lstrcmpA(json, "{\"address\":\"https://fixture.invalid/launch\"}")
             && timeout <= 10000 && limit <= 4096;
         if (!inspectWireOK || !inspectStatus || !inspectReply) return FALSE;
+        if (scriptEditEntered) {
+            SetEvent(scriptEditEntered);
+            if (WaitForSingleObject(scriptEditRelease, 5000) != WAIT_OBJECT_0) return FALSE;
+        }
         reply->status = inspectStatus;
         reply->length = lstrlenA(inspectReply);
         reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
@@ -1317,6 +1322,113 @@ static void script_resolve_tests(void) {
     SecureZeroMemory(saved, sizeof(*saved)); HeapFree(GetProcessHeap(), 0, saved);
 }
 
+static WNDPROC scriptEditOriginal;
+static DWORD scriptEditChanges;
+static BOOL scriptEditSuppressChange;
+
+static LRESULT CALLBACK script_edit_window_proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_COMMAND && LOWORD(wParam) == HOME_SCRIPT_URL && HIWORD(wParam) == EN_CHANGE &&
+        (HWND)lParam == GetDlgItem(window, HOME_SCRIPT_URL)) {
+        ++scriptEditChanges;
+        if (scriptEditSuppressChange) return 0;
+    }
+    return CallWindowProcW(scriptEditOriginal, window, message, wParam, lParam);
+}
+
+static void script_edit_drain(HOME_STATE *state) {
+    DWORD start = GetTickCount();
+    while (state->worker && GetTickCount() - start < 5000) {
+        clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+    }
+    check(!state->worker, "owned inspection worker settled");
+}
+
+static void script_edit_status_tests(void) {
+    static const WCHAR verified[] = L"https://fixture.invalid/launch";
+    static const WCHAR uninspected[] = L"https://fixture.invalid/uninspected";
+    CX_HOME_CONFIG *saved = HeapAlloc(GetProcessHeap(), 0, sizeof(*saved));
+    DWORD beforeInspect = inspectCalls, beforeResolve = resolveCalls, beforeExam = resolveExamCalls;
+    DWORD beforeBrowser = browserStarts, beforeAddressProbe = addressProbeCalls, i;
+    HOME_STATE *state;
+    WCHAR text[512];
+    BOOL oldShowWindows = showWindows, oldNoDisk = options.noDiskWrite, masked;
+    char line[180];
+    if (!saved) ExitProcess(7);
+    CopyMemory(saved, &shared, sizeof(shared));
+    cx_home_config_init(&shared); options.noDiskWrite = TRUE; showWindows = FALSE;
+    state = make_home(); state->examRun = resolve_exam;
+    home_show_exam(state);
+    home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
+    home_copy(state->resolvedScriptUrl, CX_HOME_ADAPTER_URL_CAP, L"https://fixture.invalid/prior-resolution");
+    SetDlgItemTextW(state->window, HOME_SCRIPT_URL, verified);
+    inspectStatus = 200;
+    inspectReply = "{\"maskedIdentity\":\"****012\",\"status\":\"active\",\"expiresAt\":\"2099-01-01T00:00:00Z\",\"occupancy\":\"free\"}";
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
+    script_edit_drain(state);
+    GetWindowTextW(state->status, text, ARRAYSIZE(text));
+    check(inspectCalls == beforeInspect + 1 && inspectWireOK && state->operationOK &&
+        script_text_contains(text, L"****012") && script_text_contains(text, L"未占用"),
+        "untouched script address displays its actual owned inspection result");
+
+    scriptEditOriginal = (WNDPROC)SetWindowLongPtrW(state->window, GWLP_WNDPROC, (LONG_PTR)script_edit_window_proc);
+    if (!scriptEditOriginal) ExitProcess(7);
+    scriptEditChanges = 0;
+    SetDlgItemTextW(state->window, HOME_SCRIPT_URL, uninspected);
+    GetWindowTextW(state->status, text, ARRAYSIZE(text));
+    masked = script_text_contains(text, L"****012");
+    wsprintfA(line, "SCRIPT_STATUS after_edit en_change=%lu inspect_calls=%lu stale_mask=%d\n",
+        (unsigned long)scriptEditChanges, (unsigned long)(inspectCalls - beforeInspect), masked);
+    output(line);
+    check(scriptEditChanges == 1 && inspectCalls == beforeInspect + 1 && !masked &&
+        script_text_contains(text, L"请重新检查"), "editing invalidates the previous masked inspection without a new request");
+
+    for (i = 0; i < 2; ++i) {
+        SetDlgItemTextW(state->window, HOME_SCRIPT_URL, verified);
+        scriptEditEntered = CreateEventW(NULL, TRUE, FALSE, NULL);
+        scriptEditRelease = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!scriptEditEntered || !scriptEditRelease) ExitProcess(7);
+        SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
+        check(WaitForSingleObject(scriptEditEntered, 5000) == WAIT_OBJECT_0 &&
+            !IsWindowEnabled(GetDlgItem(state->window, HOME_SCRIPT_URL)), "owned provider paused while EDIT was disabled");
+        scriptEditSuppressChange = i == 1;
+        SetDlgItemTextW(state->window, HOME_SCRIPT_URL, uninspected);
+        /* One case returns to the same text; the other loses its notification. */
+        if (i == 0) SetDlgItemTextW(state->window, HOME_SCRIPT_URL, verified);
+        scriptEditSuppressChange = FALSE;
+        SetEvent(scriptEditRelease);
+        script_edit_drain(state);
+        CloseHandle(scriptEditEntered); CloseHandle(scriptEditRelease);
+        scriptEditEntered = scriptEditRelease = NULL;
+        GetWindowTextW(state->status, text, ARRAYSIZE(text));
+        masked = script_text_contains(text, L"****012");
+        wsprintfA(line, "SCRIPT_STATUS delayed same_input=%d notification_suppressed=%d stale_mask=%d operation_ok=%d\n",
+            i == 0, i == 1, masked, state->operationOK);
+        output(line);
+        check(inspectCalls == beforeInspect + 2 + i && !masked && !state->operationOK &&
+            script_text_contains(text, L"请重新检查"), "delayed inspection never attaches after a changed input");
+    }
+    check(resolveCalls == beforeResolve && resolveExamCalls == beforeExam && browserStarts == beforeBrowser &&
+        addressProbeCalls == beforeAddressProbe && !cx_script_lease_active() &&
+        !lstrcmpW(state->resolvedScriptUrl, L"https://fixture.invalid/prior-resolution") &&
+        !lstrcmpW(shared.apiKey, L"tk_test_only"), "edits never resolve, start a client or alter prior resolution");
+    SetWindowLongPtrW(state->window, GWLP_WNDPROC, (LONG_PTR)scriptEditOriginal);
+    free_home(state); cx_home_config_clear(&shared);
+    CopyMemory(&shared, saved, sizeof(shared));
+    SecureZeroMemory(saved, sizeof(*saved)); HeapFree(GetProcessHeap(), 0, saved);
+    options.noDiskWrite = oldNoDisk; showWindows = oldShowWindows;
+}
+
+void HomeScriptInputStaleStatusProbe(void) {
+    cx_options_init(&options); cx_home_config_init(&shared);
+    home_instance = GetModuleHandleW(NULL);
+    home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!home_register_class()) ExitProcess(4);
+    script_edit_status_tests();
+    output(failures ? "SCRIPT EDIT STATUS TESTS FAIL\n" : "SCRIPT EDIT STATUS TESTS PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
 void HomeScriptInputTestMain(void) {
     cx_options_init(&options); cx_home_config_init(&shared);
     options.noDiskWrite = TRUE;
@@ -1324,6 +1436,7 @@ void HomeScriptInputTestMain(void) {
     home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
     script_resolve_tests();
+    script_edit_status_tests();
     output(failures ? "SCRIPT INPUT TESTS FAIL\n" : "SCRIPT INPUT TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
@@ -1730,6 +1843,7 @@ void OrdinaryHomeLayoutMain(void) {
     check(fileUnchanged, "ordinary open, cancel and in-memory save preserve the exact legacy fixture bytes");
     DeleteFileW(path);
     exit_receipt_tests();
+    script_edit_status_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
