@@ -10,7 +10,10 @@
 #endif
 
 static const WCHAR device[] = L"fixture-device";
-static int reports, counts[2] = {-1, -1};
+static int reports, counts[8];
+static BOOL responseReceived = TRUE;
+static DWORD responseStatus = 204;
+static const char *responseBody;
 
 /* Observe the report produced by device-quota.c, not a second implementation
    of its slot rule. Do not link the HTTP adapter into this fixture. */
@@ -21,7 +24,7 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
     WCHAR reportedDevice[CX_DEVICE_ID_CAP];
     int id, count;
     (void)timeout; (void)limit; (void)error; (void)errorCap;
-    if (reports >= 2 || lstrcmpW(base, L"https://fixture.invalid") ||
+    if (reports >= ARRAYSIZE(counts) || lstrcmpW(base, L"https://fixture.invalid") ||
         lstrcmpW(method, L"POST") || lstrcmpW(path, L"/api/user/device-sessions") ||
         lstrcmpW(auth, L"Bearer fixture-only") || !json || !reply)
         return FALSE;
@@ -33,7 +36,10 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
         lstrcmpW(reportedDevice, device) || count < 0 || t[count].type != 'p')
         return FALSE;
     counts[reports++] = jint(json, t, count, -1);
-    reply->status = 204;
+    if (!responseReceived) return FALSE;
+    reply->status = responseStatus;
+    reply->body = (char *)responseBody;
+    reply->length = responseBody ? lstrlenA(responseBody) : 0;
     return TRUE;
 }
 void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) { (void)reply; }
@@ -48,9 +54,23 @@ int main(void) {
         L"本 exe 占用：3 个（3 个浏览器会话）",
         L"本 exe 占用：1 个（0 个浏览器会话）"
     };
+    const struct {
+        const char *name;
+        BOOL received;
+        DWORD status;
+        const char *body;
+        BOOL acknowledged;
+    } replies[] = {
+        {"empty HTTP 204", TRUE, 204, NULL, TRUE},
+        {"HTTP 200 with unrelated body", TRUE, 200, "<html>unrelated fixture</html>", FALSE},
+        {"empty HTTP 202", TRUE, 202, NULL, FALSE},
+        {"HTTP 204 with unexpected body", TRUE, 204, "unexpected fixture body", FALSE},
+        {"HTTP 403", TRUE, 403, NULL, FALSE},
+        {"network failure", FALSE, 0, NULL, FALSE},
+    };
     CX_DEVICE_QUOTA quota = {0};
     WCHAR status[256];
-    int i;
+    int i, failures = 0;
     quota.known = TRUE;
     for (i = 0; i < 2; ++i) {
         CHECK(cx_device_sessions_report(L"https://fixture.invalid", L"fixture-only",
@@ -60,5 +80,19 @@ int main(void) {
         CHECK(wcsstr(status, expected[i]) != NULL);
     }
     puts("same native device: reported sessions 3 -> 0; displayed occupied slots 3 -> 1");
-    return 0;
+    for (i = 0; i < ARRAYSIZE(replies); ++i) {
+        BOOL acknowledged, matches;
+        WCHAR error[128];
+        responseReceived = replies[i].received;
+        responseStatus = replies[i].status;
+        responseBody = replies[i].body;
+        acknowledged = cx_device_sessions_report(L"https://fixture.invalid", L"fixture-only",
+            device, 0, 1000, error, ARRAYSIZE(error));
+        CHECK(reports == i + 3 && counts[i + 2] == 0);
+        matches = acknowledged == replies[i].acknowledged && (acknowledged ? !error[0] : !!error[0]);
+        printf("%s %s: acknowledged=%d expected=%d error=%d\n", matches ? "PASS" : "FAIL",
+            replies[i].name, (int)acknowledged, (int)replies[i].acknowledged, !!error[0]);
+        if (!matches) ++failures;
+    }
+    return failures ? 1 : 0;
 }

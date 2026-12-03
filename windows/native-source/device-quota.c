@@ -1006,10 +1006,13 @@ BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
         if (error && errorCap && !error[0]) lstrcpynW(error, L"会话数上报失败", (int)errorCap);
         return FALSE;
     }
-    ok = reply.status >= 200 && reply.status < 300;
+    /* Only the device-session endpoint's empty 204 acknowledges the count. */
+    ok = reply.status == 204 && reply.length == 0;
     if (!ok && error && errorCap) {
         WCHAR prefix[64];
-        wsprintfW(prefix, L"会话数上报被拒绝（HTTP %lu）", (unsigned long)reply.status);
+        const WCHAR *format = reply.status >= 200 && reply.status < 300
+            ? L"会话数上报未收到有效确认（HTTP %lu）" : L"会话数上报被拒绝（HTTP %lu）";
+        wsprintfW(prefix, format, (unsigned long)reply.status);
         lstrcpynW(error, prefix, (int)errorCap);
     }
     cx_adapter_reply_free(&reply);
