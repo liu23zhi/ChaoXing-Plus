@@ -2,6 +2,7 @@
    transports. Private seams are only available to the owned test binary.
    No launcher, CLI grant import, ordinary installation, or disk persistence. */
 #include "owned-exam-consent.h"
+#include "owned-exam-consent-view.h"
 typedef enum { XCO_ENROLL, XCO_STATUS, XCO_NOTICE, XCO_DECISION } XCO_ROUTE;
 typedef BOOL (*XCO_TRANSPORT)(void *, XCO_ROUTE, const WCHAR *, const CX_OWNED_RUN_GRANT *,
     const WCHAR *, const char *, const char *, CX_ADAPTER_REPLY *);
@@ -128,7 +129,8 @@ static BOOL xco_scope(const CX_OWNED_EXAM_CONSENT *c,const char *json,const JT *
 }
 
 static BOOL xco_prepare(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_OWNED_RUN_GRANT *g,
-    XCO_TRANSPORT fetch,XCO_NOTICE_ALLOWED approved,CX_OWNED_EXAM_NOTICE_DISPLAY display,void *ctx) {
+    XCO_TRANSPORT fetch,XCO_NOTICE_ALLOWED approved,CX_OWNED_EXAM_NOTICE_DISPLAY display,
+    void *ctx,void *displayContext) {
     CX_ADAPTER_REPLY r={0}; JT t[24];
     WCHAR id[37], *body=NULL;
     char proofBytes[48], digest[65], *utf8=NULL; int i, length, n;
@@ -172,7 +174,7 @@ static BOOL xco_prepare(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_O
     if (!ordinaryLooking || length<=1 || !cx_adapter_agreement_sha256((const BYTE *)utf8,(DWORD)length-1,digest) ||
         lstrcmpA(digest,c->digest)) goto done;
     /* Returning TRUE means the validated notice was displayed, NOT clicked. */
-    ok=display(ctx,c->version,body) && c->phase==XCO_READING && xco_live(c,g);
+    ok=display(displayContext,c->version,body) && c->phase==XCO_READING && xco_live(c,g);
     if (ok) c->phase=XCO_REVIEWED;
 done:
     xco_drop(&r);
@@ -272,7 +274,22 @@ BOOL cx_owned_exam_consent_review(CX_OWNED_EXAM_CONSENT *c,const WCHAR *platform
     BOOL ok;
     if (!current || !display || !c || c->phase!=XCO_NEW || !xco_enter(c)) return FALSE;
     c->current=current;
-    ok=xco_prepare(c,platform,g,xco_owned_transport,xco_approved_v1,display,ctx);
+    ok=xco_prepare(c,platform,g,xco_owned_transport,xco_approved_v1,display,ctx,ctx);
+    c->busy=FALSE;return ok;
+}
+
+static BOOL xco_display_dialog(void *owner,const char *version,const WCHAR *body) {
+    return cx_owned_exam_consent_view((HWND)owner,version,body)==CX_EXAM_CONSENT_VIEW_ACCEPT;
+}
+
+BOOL cx_owned_exam_consent_review_dialog(CX_OWNED_EXAM_CONSENT *c,const WCHAR *platform,const CX_OWNED_RUN_GRANT *g,
+    CX_OWNED_EXAM_CURRENT current,void *ctx,HWND owner) {
+    BOOL ok;
+    if (!current || !c || c->phase!=XCO_NEW || !xco_enter(c)) return FALSE;
+    c->current=current;
+    /* Only device enrollment and verified notice reads, like review().
+       A positive modal result is not a server decision acknowledgement. */
+    ok=xco_prepare(c,platform,g,xco_owned_transport,xco_approved_v1,xco_display_dialog,ctx,owner);
     c->busy=FALSE;return ok;
 }
 

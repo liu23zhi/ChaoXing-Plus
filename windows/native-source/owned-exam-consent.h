@@ -18,6 +18,14 @@ CX_OWNED_EXAM_CONSENT *cx_owned_exam_consent_new(void);
 BOOL cx_owned_exam_consent_review(CX_OWNED_EXAM_CONSENT *consent, const WCHAR *configuredPlatform,
     const CX_OWNED_RUN_GRANT *grant, CX_OWNED_EXAM_CURRENT isCurrent,
     CX_OWNED_EXAM_NOTICE_DISPLAY display, void *context);
+/* Owned Win32 dialog variant. TRUE means the user chose the explicit
+ * continue control after reviewing the pinned notice. Like review(), this
+ * only unlocks a subsequent explicit accept() call; it never POSTs a
+ * decision or diagnostic sample. Closing the dialog fails closed.
+ * owner is optional and, when supplied, belongs to the calling thread. */
+BOOL cx_owned_exam_consent_review_dialog(CX_OWNED_EXAM_CONSENT *consent,
+    const WCHAR *configuredPlatform, const CX_OWNED_RUN_GRANT *grant,
+    CX_OWNED_EXAM_CURRENT isCurrent, void *context, HWND owner);
 /* Call only in response to a separate affirmative action. Only an exact
  * server decision acknowledgement enables the same installation. */
 BOOL cx_owned_exam_consent_accept(CX_OWNED_EXAM_CONSENT *consent, const CX_OWNED_RUN_GRANT *grant,

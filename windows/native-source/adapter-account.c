@@ -1184,4 +1184,5 @@ done:
     return ok;
 }
 
+#include "owned-exam-consent-view.inc"
 #include "owned-exam-consent.inc"

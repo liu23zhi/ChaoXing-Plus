@@ -2,7 +2,13 @@
    with in-process WinHTTP I/O substitutes. No launcher or external process. */
 #include <stdio.h>
 #include <wchar.h>
+#ifndef CX_EXAM_CONSENT_VIEW_BASELINE
+#include <windows.h>
+#include "owned-exam-consent-view-probe.h"
+#define DialogBoxIndirectParamW fixture_dialog_box
+#endif
 #include "../adapter-account.c"
+#undef DialogBoxIndirectParamW
 
 #ifndef CX_OWNED_EXAM_CONSENT_H
 int wmain(void) {
@@ -130,6 +136,36 @@ static BOOL display_scope(void *ctx,const char *version,const WCHAR *body) {
     ++views;
     return !strcmp(version,"v1.0") && body && lstrlenW(body)>80;
 }
+/* The exact WinHTTP-stubbed, approved document is now shown in real
+   user32 controls. A button click alone is not a server decision. */
+static void actual_review_dialog(const CX_OWNED_RUN_GRANT *g,const CX_OWNED_EXAM_READY *e) {
+    CX_OWNED_EXAM_CONSENT *c;
+    VIEW_CHECK ui={0};HANDLE worker;
+    int before=decisions,writes=batches;
+    BOOL reviewed;
+    c=cx_owned_exam_consent_new();
+    ui.action=ACT_ACCEPT;
+    worker=CreateThread(NULL,0,exercise_dialog,&ui,0,NULL);
+    if (!c || !worker) {
+        if (worker) {WaitForSingleObject(worker,INFINITE);CloseHandle(worker);}
+        check(FALSE,"owned actual dialog test initialized");
+        goto done;
+    }
+    reviewed=cx_owned_exam_consent_review_dialog(c,origin,g,current_scope,NULL,NULL);
+    WaitForSingleObject(worker,INFINITE);CloseHandle(worker);
+    check(reviewed && ui.sawText && ui.sawButtons && ui.cancelDefault && ui.refusesBareAccept && ui.offscreen && ui.queued &&
+        decisions==before && !cx_owned_exam_consent_report_ready(c,g,e) && batches==writes,
+        "actual owned dialog confirmation is review intent only: no decision or event");
+    check(cx_owned_exam_consent_accept(c,g,L"55000000-0000-4000-8000-000000000005") &&
+        decisions==before+1 && batches==writes,
+        "separate explicit confirmation gets exact server decision, without any implicit upload");
+    check(cx_owned_exam_consent_withdraw(c,g,L"66000000-0000-4000-8000-000000000006") &&
+        decisions==before+2 && !cx_owned_exam_consent_report_ready(c,g,e) && batches==writes,
+        "actual dialog flow owner withdraws and does not send a diagnostic sample");
+done:
+    check(cx_owned_exam_consent_destroy(&c),"owned actual dialog scope destroyed");
+}
+
 int wmain(void) {
     static CX_OWNED_RUN_GRANT g;
     CX_OWNED_EXAM_CONSENT *c;
@@ -180,6 +216,7 @@ int wmain(void) {
         !cx_owned_exam_consent_report_ready(windowConsent,&g,&e) && calls==seen && batches==1,
         "withdrawal inside the current-grant callback stops locally even while busy; no HTTP");
     check(cx_owned_exam_consent_destroy(&windowConsent)&&!windowConsent,"free scope after nested withdrawal");
+    actual_review_dialog(&g,&e);
     puts(failures?"OWNED CONSENT PRODUCT FAIL":"OWNED CONSENT PRODUCT PASS");
     return failures?1:0;
 }

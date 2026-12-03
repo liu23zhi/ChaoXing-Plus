@@ -171,6 +171,8 @@ try {
     Invoke-Checked 'Win32 first-party agreement transport (no network)' (Join-Path $scratch.FullName 'owned-exam-agreement-wire.exe') @()
     Build-OwnedFixture 'owned-consent-product' @('tests/owned-exam-consent-product-tests.c', 'json.c')
     Invoke-Checked 'Win32 explicit standalone diagnostic consent controller (no network or target process)' (Join-Path $scratch.FullName 'owned-consent-product.exe') @()
+    Build-OwnedFixture 'owned-consent-view' @('tests/owned-exam-consent-view-tests.c')
+    Invoke-Checked 'Win32 owned diagnostic notice dialog (offscreen)' (Join-Path $scratch.FullName 'owned-consent-view.exe') @()
 
     Build-OwnedFixture 'silent-entry-tests' @(
         'tests/silent-entry-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c', 'assets.c',

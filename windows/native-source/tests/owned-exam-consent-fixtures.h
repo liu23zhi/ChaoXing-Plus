@@ -110,10 +110,10 @@ static void xf_run(const CX_OWNED_RUN_GRANT *g, const CX_OWNED_EXAM_READY *a) {
     xf_init(&f,&state,g,a);
     reset(ACCEPT);
     check(!xco_send(&state,g,a) && !requestCount, "owned consent: no writes before reviewing");
-    check(!xco_prepare(&state,L"https://different.fixture.test",g,xf_transport,NULL,xf_show,&f) &&
+    check(!xco_prepare(&state,L"https://different.fixture.test",g,xf_transport,NULL,xf_show,&f,&f) &&
         !f.calls[XCO_ENROLL], "owned consent: crossed origin does not even enroll");
     xf_init(&f,&state,g,a);
-    check(xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f) && f.panels==1 &&
+    check(xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f,&f) && f.panels==1 &&
         f.calls[XCO_ENROLL]==1 && f.calls[XCO_STATUS]==1 && f.calls[XCO_NOTICE]==1 && !f.calls[XCO_DECISION] &&
         !xco_send(&state,g,a) && !requestCount && !f.problems, "owned consent: fresh enrollment displays pinned hashed notice with no acceptance");
     other=*g; lstrcpyW(other.identity, L"2222222222222222222222222222222222222222222222222222222222222222");
@@ -131,7 +131,7 @@ static void xf_run(const CX_OWNED_RUN_GRANT *g, const CX_OWNED_EXAM_READY *a) {
 
     xf_init(&f,&state,g,a);
     f.lostAccept=TRUE;
-    check(xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f) && !xco_accept(&state,g,xf_accept_id) &&
+    check(xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f,&f) && !xco_accept(&state,g,xf_accept_id) &&
         f.calls[XCO_DECISION]==1 && f.accepted && !xco_send(&state,g,a) && batchCount==1 &&
         xco_withdraw(&state,g,xf_withdraw_id) && !f.accepted && f.calls[XCO_DECISION]==2 &&
         !xco_send(&state,g,a) && batchCount==1 && !f.problems,
@@ -139,24 +139,24 @@ static void xf_run(const CX_OWNED_RUN_GRANT *g, const CX_OWNED_EXAM_READY *a) {
 
     xf_init(&f,&state,g,a);
     f.tamperBody=TRUE;
-    check(!xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f) && !f.panels &&
+    check(!xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f,&f) && !f.panels &&
         !xco_accept(&state,g,xf_accept_id) && !f.calls[XCO_DECISION] && !f.problems,
         "owned consent: mismatched body digest cannot be displayed or accepted");
 
     xf_init(&f,&state,g,a);
     f.accepted=TRUE; f.epoch=2;
-    check(!xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f) && !f.panels && !f.calls[XCO_NOTICE] && !f.problems,
+    check(!xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f,&f) && !f.panels && !f.calls[XCO_NOTICE] && !f.problems,
         "owned consent: returned preaccepted enrollment cannot be reused");
 
     xf_init(&f,&state,g,a);
     f.closeOnReview=TRUE;
-    check(!xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f) && f.panels==1 &&
+    check(!xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f,&f) && f.panels==1 &&
         !xco_accept(&state,g,xf_accept_id) && !f.calls[XCO_DECISION] && !f.problems,
         "owned consent: closing from review sends no decision");
 
     xf_init(&f,&state,g,a);
     f.badAck=TRUE;
-    check(xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f) && !xco_accept(&state,g,xf_accept_id) &&
+    check(xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f,&f) && !xco_accept(&state,g,xf_accept_id) &&
         !xco_send(&state,g,a) && batchCount==1 && !f.problems, "owned consent: foreign decision acknowledgement is fail-closed");
     f.badAck=FALSE; f.lostWithdraw=TRUE;
     check(!xco_withdraw(&state,g,xf_withdraw_id) && f.calls[XCO_DECISION]==2 && !f.accepted &&
@@ -165,7 +165,7 @@ static void xf_run(const CX_OWNED_RUN_GRANT *g, const CX_OWNED_EXAM_READY *a) {
     xco_close(&state);
 
     xf_init(&f,&state,g,a);
-    check(xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f) && xco_accept(&state,g,xf_accept_id) &&
+    check(xco_prepare(&state,provider,g,xf_transport,NULL,xf_show,&f,&f) && xco_accept(&state,g,xf_accept_id) &&
         !xco_send(&state,&other,a) && batchCount==1,
         "owned consent: replacing the live lease is never allowed to upload");
     other=*g;
