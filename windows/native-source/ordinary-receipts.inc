@@ -462,27 +462,28 @@ static void cx_or_post_status(const CX_OR_LOCATION *location, const WCHAR *base,
 
 BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration, const WCHAR *browser,
-    const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context,
+    const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
     BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *)) {
     CX_OR_LOCATION location;
     WCHAR *auth = NULL;
     char deviceId[129], browserId[129], release[28], binding[65];
     const WCHAR *scopeParts[] = {consentGeneration ? L"cx-ordinary-diagnostic-binding-v2" : L"cx-ordinary-diagnostic-binding-v1",
         base, ordinaryKey, agreementProof, device, consentGeneration};
-    FILETIME observed;
+    const BOOL recordReady = readyAt != NULL;
+    FILETIME observed = {0};
     DWORD authSize = 0;
     CX_ADAPTER_REPLY reply = {0};
     CX_OR_FIELDS fields;
     CX_OR_QUEUE *queue = NULL;
     CX_OR_POLICY permission;
     BOOL received = FALSE, sent, d04, observeEmpty;
+    if (readyAt) observed = *readyAt;
     if (!base || lstrlenW(base) < 9 || lstrlenW(base) >= CX_ADAPTER_TOKEN_CAP
         || CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL || !cx_or_key(ordinaryKey, agreementProof)
         || !cx_or_ascii(device, deviceId, sizeof(deviceId)) || !cx_or_identifier(deviceId)
         || (consentGeneration && (!consentGeneration[0] || lstrlenW(consentGeneration) > 81))
         || (recordReady && (!cx_or_ascii(browser, browserId, sizeof(browserId)) || !cx_or_identifier(browserId)
             || !cx_or_ascii(version, release, sizeof(release)) || !cx_or_version(release)))) return FALSE;
-    GetSystemTimeAsFileTime(&observed);
     if (!cx_or_locate(dir, &location) || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts) - (consentGeneration ? 0 : 1), binding)
         || !cx_or_lock(&location, 1500)) return FALSE;
     if (!cx_or_running(&location, keep, context)) goto cancelled;
@@ -561,8 +562,10 @@ release:
 BOOL cx_ordinary_receipts_pump_scoped(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration, const WCHAR *browser,
     const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context) {
+    FILETIME observed;
+    if (recordReady) GetSystemTimeAsFileTime(&observed);
     return cx_ordinary_receipts_pump_d04(dir, base, ordinaryKey, agreementProof, device, consentGeneration,
-        browser, version, recordReady, keep, context, FALSE, NULL, NULL);
+        browser, version, recordReady ? &observed : NULL, keep, context, FALSE, NULL, NULL);
 }
 
 BOOL cx_ordinary_receipts_pump_guarded(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,

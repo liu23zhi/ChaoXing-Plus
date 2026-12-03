@@ -315,14 +315,17 @@ static BOOL test_no_event(void *context) {
     return testWitness;
 }
 static BOOL test_d04(const WCHAR *dir, BOOL capture, BOOL bound, BOOL witness) {
+    FILETIME observed;
+    if (capture) test_system_time(&observed);
     return cx_ordinary_receipts_pump_d04(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
-        capture ? TEST_BROWSER : NULL, capture ? TEST_VERSION : NULL, capture, test_keep, NULL, bound, test_actor,
+        capture ? TEST_BROWSER : NULL, capture ? TEST_VERSION : NULL, capture ? &observed : NULL, test_keep, NULL, bound, test_actor,
         witness ? test_no_event : NULL);
 }
 
 /* The host has only one eligible event per real launch, one batch per durable
    packet. Observe counts on disk, not the number of send attempts. */
 static void test_d04_status(const WCHAR *dir) {
+    FILETIME observed;
     DWORD attrs;
     HANDLE file;
     WCHAR debris[MAX_PATH];
@@ -405,15 +408,16 @@ static void test_d04_status(const WCHAR *dir) {
     CHECK(test_d04(dir, FALSE, TRUE, FALSE) && !test_read(dir) && testStatuses == start);
     testOriginal[0] = 0;
     testActor = TRUE;
+    test_system_time(&observed);
     CHECK(cx_ordinary_receipts_pump_d04(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
-        TEST_BROWSER, TEST_VERSION, TRUE, test_keep, NULL, TRUE, NULL, test_no_event) && testStatuses == start);
+        TEST_BROWSER, TEST_VERSION, &observed, test_keep, NULL, TRUE, NULL, test_no_event) && testStatuses == start);
     test_text("D04 actor cancellation during policy/batch: no status; lost event retried unchanged\r\n");
     /* Legacy, missing live guard, off-pin, policy/local denial or revocation cannot send D04. */
     CHECK(test_d04(dir, TRUE, FALSE, FALSE) && testStatuses == start);
     CHECK(cx_ordinary_receipts_pump_scoped(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
         TEST_BROWSER, TEST_VERSION, TRUE, test_keep, NULL) && testStatuses == start);
     CHECK(cx_ordinary_receipts_pump_d04(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
-        TEST_BROWSER, TEST_VERSION, TRUE, NULL, NULL, TRUE, test_actor, test_no_event) && testStatuses == start);
+        TEST_BROWSER, TEST_VERSION, &observed, NULL, NULL, TRUE, test_actor, test_no_event) && testStatuses == start);
     testBase = TEST_BASE;
     CHECK(test_d04(dir, TRUE, TRUE, FALSE) && testStatuses == start);
     testBase = CX_D04_PROVIDER_ORIGIN;
@@ -432,10 +436,46 @@ static void test_d04_status(const WCHAR *dir) {
     test_text("D04: exact pending counts, bounded no-event, classified 429/503, offline drop, separate receipt and guards passed\r\n");
 }
 
+static BOOL test_ready_at(const WCHAR *dir, const FILETIME *observed) {
+    return cx_ordinary_receipts_pump_d04(dir, TEST_BASE, TEST_KEY, TEST_PROOF, TEST_DEVICE,
+        NULL, observed ? TEST_BROWSER : NULL, observed ? TEST_VERSION : NULL, observed,
+        NULL, NULL, FALSE, NULL, NULL);
+}
+
+static void test_ready_clock(const WCHAR *dir) {
+    const char *expected = "2026-11-28T01:02:03.456Z";
+    char line[160], serialized[25];
+    FILETIME observed, future;
+    JT tokens[48];
+    int entries, posts = testPosts;
+    testAdvance = 0; test_system_time(&observed);
+    testAdvance = 50000000ULL; test_system_time(&future);
+    testPolicy = TEST_MATCH; testReceipt = TEST_LOST;
+    CHECK(!test_ready_at(dir, &observed) && testPosts == posts + 1 && test_read(dir));
+    lstrcpyA(testOriginal, testLast);
+    testAdvance = 100000000ULL; testReceipt = TEST_MATCH;
+    CHECK(test_ready_at(dir, NULL) && testPosts == posts + 2 && !test_read(dir));
+    CHECK(jparse(testLast, lstrlenA(testLast), tokens, ARRAYSIZE(tokens)) > 0);
+    entries = jkey(testLast, tokens, 0, "entries");
+    CHECK(entries >= 0 && jstr(testLast, tokens, jkey(testLast, tokens, entries + 1, "time"),
+        serialized, ARRAYSIZE(serialized)) && !lstrcmpA(expected, serialized));
+    wsprintfA(line, "ready_observed=%s serialized_event_time=%s mock_dispatch_delay_ms=5000 receipts_confirmed=1\r\n",
+        expected, serialized);
+    test_text(line);
+    testOriginal[0] = 0;
+    testAdvance = 0; /* system clock moved behind the original observation */
+    CHECK(!test_ready_at(dir, &future) && testPosts == posts + 2 && !test_read(dir));
+    testAdvance = TEST_DAY; /* the prior observation reached its retention limit */
+    CHECK(!test_ready_at(dir, &observed) && testPosts == posts + 2 && !test_read(dir));
+    test_text("delayed event kept its observation time; retry unchanged; future and expired events never posted\r\n");
+    testAdvance = 0; testReceipt = TEST_LOST;
+}
+
 void WINAPI OrdinaryReceiptsTestMain(void) {
     WCHAR temp[MAX_PATH], dir[MAX_PATH];
     WCHAR **argv;
     int argc, posts, i;
+    BOOL readyClockOnly;
     static const TEST_RESULT mismatched[] = {TEST_OTHER_SCOPE, TEST_COUNT_ONLY, TEST_EXTRA_ID, TEST_WRONG_BATCH, TEST_WRONG_EVENT};
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -467,11 +507,17 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
         LocalFree(argv);
         ExitProcess(0);
     }
-    CHECK(argc == 1);
+    readyClockOnly = argc == 2 && !lstrcmpW(argv[1], L"--ready-clock");
+    CHECK(argc == 1 || readyClockOnly);
     LocalFree(argv);
     CHECK(GetTempPathW(ARRAYSIZE(temp), temp) > 0 && lstrlenW(temp) < MAX_PATH - 64);
     wsprintfW(dir, L"%sCX-ordinary-receipts-fixture-%u-%u", temp, GetCurrentProcessId(), GetTickCount());
     CHECK(CreateDirectoryW(dir, NULL));
+    if (readyClockOnly) {
+        test_ready_clock(dir);
+        CHECK(RemoveDirectoryW(dir));
+        ExitProcess(0);
+    }
 
     CHECK(!test_run(dir, FALSE) && !test_read(dir) && testPosts == 0);
     testPolicy = TEST_UNKNOWN;
@@ -564,6 +610,7 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
     }
     test_cold_process(dir, L"--new-consent");
     test_d04_status(dir);
+    test_ready_clock(dir);
     CHECK(RemoveDirectoryW(dir));
     test_text("ordinary native receipts: policy, fixed safe data, exact receipts, cold retry, denial, scope, 24h and cap passed\r\n");
     ExitProcess(0);

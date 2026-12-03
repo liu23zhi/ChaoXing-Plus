@@ -126,6 +126,7 @@ typedef struct HA_NATIVE_OWNER {
 
 typedef struct HOME_NATIVE_READY {
     WCHAR instance[CX_DEVICE_INSTANCE_CAP], version[64];
+    FILETIME observed;
 } HOME_NATIVE_READY;
 
 typedef struct HOME_STATE {
@@ -163,6 +164,7 @@ typedef struct HOME_STATE {
     HWND mainStatus;
     CX_HOME_CONFIG pendingConfig;
     CX_BROWSER_SESSION *pendingSession;
+    FILETIME pendingReadyAt;
     DWORD pendingSlot;
     WCHAR extensionVersion[64];
     BOOL operationOK;
@@ -1216,7 +1218,7 @@ static DWORD WINAPI home_device_work(LPVOID context) {
             wsprintfW(generation, L"%S:%S", job->owner.hash, job->owner.epoch);
             (void)cx_ordinary_receipts_pump_d04(state->options->dataDir, job->owner.base, job->owner.key,
                 job->owner.proof, job->owner.device, generation, job->ready.instance, job->ready.version,
-                job->ready.instance[0] != 0, home_diagnostic_current, &job->diagnosticGuard,
+                job->ready.instance[0] ? &job->ready.observed : NULL, home_diagnostic_current, &job->diagnosticGuard,
                 job->owner.d04Bound && home_diagnostic_status_current(&job->diagnosticGuard)
                     && home_ordinary_d04_notice_current(&job->owner),
                 home_diagnostic_status_current, job->diagnosticGuard.observing ? home_diagnostic_no_event_current : NULL);
@@ -1752,6 +1754,7 @@ static DWORD WINAPI home_work(LPVOID context) {
     state->operationOK = cx_browser_start(&options, &state->pendingSession, state->error, 512);
     if (state->operationOK) {
         HOME_SESSION_SLOT *slot = &state->sessions[state->pendingSlot];
+        GetSystemTimeAsFileTime(&state->pendingReadyAt);
         slot->native = scope;
         scope = NULL;
         home_copy(slot->instance, ARRAYSIZE(slot->instance), state->injectInstance);
@@ -2378,8 +2381,10 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
                 const HOME_SESSION_SLOT *slot = &state->sessions[state->pendingSlot];
                 home_copy(ready->instance, ARRAYSIZE(ready->instance), slot->instance);
                 home_copy(ready->version, ARRAYSIZE(ready->version), slot->version);
+                ready->observed = state->pendingReadyAt;
                 home_device_kick(state, HOME_DEVICE_REPORT | HOME_DEVICE_RECEIPTS, home_open_sessions(state));
             } else home_device_report(state);
+            ZeroMemory(&state->pendingReadyAt, sizeof(state->pendingReadyAt));
         }
         if (state->operation == HOME_NATIVE_WITHDRAW && home_agreement_withdrawal_held(state)) {
             state->diagnosticReadyCount = 0;

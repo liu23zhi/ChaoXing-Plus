@@ -41,10 +41,13 @@ BOOL cx_ordinary_receipts_pump_scoped(const WCHAR *dir, const WCHAR *base, const
    An optional host inspection witness is live (using the same context), not
    a persisted flag: return TRUE only while its original bounded observation
    still proves no eligible producer. Never supply it for a retry/heartbeat.
-   The result still denotes ONLY retirement of an exact event receipt. */
+   readyAt is the original observation time of an owned successful browser
+   launch. NULL pumps existing work only; never replace an old observation
+   with the worker's current time. The result still denotes ONLY retirement
+   of an exact event receipt. */
 BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration,
-    const WCHAR *browser, const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context,
+    const WCHAR *browser, const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
     BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *));
 
 /* Host-only directory; missing opt-out means enabled, read errors mean off.
