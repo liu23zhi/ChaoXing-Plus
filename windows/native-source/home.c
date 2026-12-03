@@ -182,8 +182,9 @@ typedef struct HOME_STATE {
        考试模式与设置对话框的预览/校验路径因此天然不参与设备判定（红线 2）。 */
     BOOL injectDeviceKeys;
     WCHAR injectInstance[CX_DEVICE_INSTANCE_CAP];
-    /* 宿主自己那条状态文案（会话增减/心跳/启动各写一份），避免互相覆盖。 */
+    /* Local notices and the independent outcomes of the ordinary device calls. */
     WCHAR deviceNotice[256];
+    BOOL deviceQuotaFailed, deviceReportFailed;
     WCHAR deviceText[256];
     WCHAR statusNotice[512];
     CX_DEVICE_QUOTA quota;
@@ -1246,6 +1247,10 @@ static void home_refresh_status(HOME_STATE *state) {
     home_copy(state->deviceText, 256, text);
     text[0] = 0;
     home_append(text, 512, state->deviceText);
+    if (state->ordinaryLayout && state->deviceQuotaFailed)
+        home_append(text, 512, L"\r\n设备配额检查失败；稍后会自动重试。");
+    if (state->ordinaryLayout && state->deviceReportFailed)
+        home_append(text, 512, L"\r\n会话状态同步失败；稍后会自动重试。");
     if (state->deviceNotice[0]) {
         home_append(text, 512, L"\r\n");
         home_append(text, 512, state->deviceNotice);
@@ -1257,7 +1262,8 @@ static void home_refresh_status(HOME_STATE *state) {
         else if (!state->deviceInitialized && state->options->noDiskWrite)
             display = L"设备状态：本次运行未检查。";
         else if (!state->quota.known &&
-            ((state->worker && state->operation == HOME_ORDINARY_ADMIT) || (state->devicePending && !state->deviceNotice[0])))
+            ((state->worker && state->operation == HOME_ORDINARY_ADMIT) ||
+                (state->devicePending && !state->deviceNotice[0] && !state->deviceQuotaFailed && !state->deviceReportFailed)))
             display = L"正在检查设备状态…";
         SetDlgItemTextW(state->window, HOME_DEVICE, display);
         home_layout_main(state);
@@ -1268,6 +1274,12 @@ static void home_device_notice(HOME_STATE *state, const WCHAR *notice) {
     if (!state) return;
     home_copy(state->deviceNotice, 256, notice ? notice : L"");
     home_refresh_status(state);
+}
+
+static void home_clear_ordinary_device_notices(HOME_STATE *state) {
+    if (!state->ordinaryLayout) return;
+    state->deviceQuotaFailed = state->deviceReportFailed = FALSE;
+    state->deviceNotice[0] = 0;
 }
 
 /* 设备线程主体：一次只做一件事（查询配额 或 上报会话数），避免线程排队。 */
@@ -1424,36 +1436,42 @@ static void home_device_settle(HOME_STATE *state) {
     if (!job) { home_refresh_status(state); return; }
     if ((operation & HOME_DEVICE_INSPECT) && !state->worker && home_diagnostic_status_current(&job->diagnosticGuard))
         home_status(state, L"本次检查已结束；未确认的状态不视为已接收。");
-    if (operation & HOME_DEVICE_FETCH) {
-        if (job->quotaOk) {
-            state->quota = job->quota;
-            home_device_notice(state, L"");
-        } else {
-            /* fail-open：只改文案，不影响任何本地能力（含「新会话」）。 */
-            WCHAR notice[256];
-            notice[0] = 0;
-            home_copy(notice, 256, state->ordinaryLayout ? L"设备配额检查失败；稍后会自动重试。" : L"无法获取设备配额");
-            if (!state->ordinaryLayout && job->quota.error[0]) {
-                home_append(notice, 256, L"："); home_append(notice, 256, job->quota.error);
-            }
-            home_device_notice(state, notice);
+    if (state->ordinaryLayout) {
+        /* A quota response cannot acknowledge a heartbeat, or vice versa. */
+        if (operation & HOME_DEVICE_FETCH) {
+            state->deviceQuotaFailed = !job->quotaOk;
+            if (job->quotaOk) state->quota = job->quota;
         }
-    }
-    if (operation & HOME_DEVICE_REPORT) {
-        if (job->reportOk) home_device_notice(state, L"");
-        else if (job->reportError[0]) {
-            WCHAR notice[256];
-            notice[0] = 0;
-            if (state->ordinaryLayout) home_copy(notice, 256, L"会话状态同步失败；稍后会自动重试。");
-            else {
+        if (operation & HOME_DEVICE_REPORT) state->deviceReportFailed = !job->reportOk;
+        if (operation & (HOME_DEVICE_FETCH | HOME_DEVICE_REPORT)) state->deviceNotice[0] = 0;
+        home_refresh_status(state);
+    } else {
+        if (operation & HOME_DEVICE_FETCH) {
+            if (job->quotaOk) {
+                state->quota = job->quota;
+                home_device_notice(state, L"");
+            } else {
+                /* Preserve the older layout's single status with its details. */
+                WCHAR notice[256];
+                home_copy(notice, 256, L"无法获取设备配额");
+                if (job->quota.error[0]) {
+                    home_append(notice, 256, L"："); home_append(notice, 256, job->quota.error);
+                }
+                home_device_notice(state, notice);
+            }
+        }
+        if (operation & HOME_DEVICE_REPORT) {
+            if (job->reportOk) home_device_notice(state, L"");
+            else if (job->reportError[0]) {
+                WCHAR notice[256];
+                notice[0] = 0;
                 home_append(notice, 256, L"会话数未能上报：");
                 home_append(notice, 256, job->reportError);
+                home_device_notice(state, notice);
             }
-            home_device_notice(state, notice);
         }
+        if (!(operation & HOME_DEVICE_FETCH)) home_refresh_status(state);
     }
-    /* 刷新配额失败后重试一次心跳（心跳本身也会刷新配额）。 */
-    if (!(operation & HOME_DEVICE_FETCH)) home_refresh_status(state);
     if (queued && !state->closing) home_device_kick(state, queued, home_open_sessions(state));
 }
 
@@ -2488,7 +2506,10 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         }
         if (state->pendingAdmitted) {
             BOOL scopeChanged = !home_ordinary_same_owner(&state->admittedOwner, &state->pendingOwner);
-            if (scopeChanged) ZeroMemory(&state->quota, sizeof(state->quota));
+            if (scopeChanged) {
+                ZeroMemory(&state->quota, sizeof(state->quota));
+                home_clear_ordinary_device_notices(state);
+            }
             if (!home_ready_same_scope(&state->admittedOwner, &state->pendingOwner))
                 InterlockedIncrement(&state->diagnosticScope);
             CopyMemory(&state->admittedOwner, &state->pendingOwner, sizeof(state->admittedOwner));
@@ -2626,6 +2647,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
                     SecureZeroMemory(&state->admittedOwner, sizeof(state->admittedOwner));
                     SecureZeroMemory(state->deviceId, sizeof(state->deviceId));
                     ZeroMemory(&state->quota, sizeof(state->quota));
+                    home_clear_ordinary_device_notices(state);
                     state->deviceInitialized = FALSE;
                 }
                 home_initialize_device(state);

@@ -2049,6 +2049,89 @@ void HomeReadyProvenanceTestMain(void) {
     ExitProcess(failures ? 1 : 0);
 }
 
+static BOOL ordinaryNoticeRan;
+
+static void CALLBACK ordinary_notice_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD now) {
+    static const struct {
+        const char *name;
+        DWORD operation;
+        BOOL quotaOk, reportOk, wantQuotaNotice, wantReportNotice;
+    } cases[] = {
+        {"quota-failure-report-ok", HOME_DEVICE_FETCH | HOME_DEVICE_REPORT, FALSE, TRUE, TRUE, FALSE},
+        {"both-failed", HOME_DEVICE_FETCH | HOME_DEVICE_REPORT, FALSE, FALSE, TRUE, TRUE},
+        {"quota-only-recovered", HOME_DEVICE_FETCH, TRUE, FALSE, FALSE, TRUE},
+        {"report-recovered", HOME_DEVICE_REPORT, FALSE, TRUE, FALSE, FALSE},
+        {"report-only-failed", HOME_DEVICE_REPORT, FALSE, FALSE, FALSE, TRUE},
+        {"quota-success-keeps-report-failure", HOME_DEVICE_FETCH, TRUE, FALSE, FALSE, TRUE},
+        {"report-recovered-again", HOME_DEVICE_REPORT, FALSE, TRUE, FALSE, FALSE},
+        {"quota-only-failed", HOME_DEVICE_FETCH, FALSE, FALSE, TRUE, FALSE},
+        {"report-success-keeps-quota-failure", HOME_DEVICE_REPORT, FALSE, TRUE, TRUE, FALSE},
+        {"quota-recovered", HOME_DEVICE_FETCH, TRUE, FALSE, FALSE, FALSE},
+    };
+    HWND window = owned_window(HOME_CLASS);
+    HOME_STATE *state = window ? (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA) : NULL;
+    DWORD i;
+    (void)timerWindow; (void)message; (void)now;
+    KillTimer(NULL, timer);
+    if (!state || !state->ordinaryLayout || !GetDlgItem(window, HOME_DEVICE) || state->deviceWorker || state->worker) {
+        check(FALSE, "synthetic notice results target only an idle owned ordinary home");
+        if (window) SendMessageW(window, WM_CLOSE, 0, 0);
+        else PostQuitMessage(1);
+        return;
+    }
+    ordinaryNoticeRan = TRUE;
+    test_attach_admitted_device(state);
+    state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)42;
+    state->heartbeatAt = GetTickCount();
+    state->quota.known = TRUE; state->quota.limit = 3; state->quota.used = 1;
+    state->deviceJob = (HOME_DEVICE_JOB *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(HOME_DEVICE_JOB));
+    if (!state->deviceJob) ExitProcess(7);
+    for (i = 0; i < ARRAYSIZE(cases); ++i) {
+        HOME_DEVICE_JOB *job = state->deviceJob;
+        WCHAR text[512];
+        char line[180];
+        BOOL quotaNotice, reportNotice;
+        ZeroMemory(job, sizeof(*job));
+        job->operation = cases[i].operation;
+        job->quotaOk = cases[i].quotaOk; job->reportOk = cases[i].reportOk;
+        job->quota.known = TRUE; job->quota.limit = 3; job->quota.used = 1;
+        if (!job->reportOk) home_copy(job->reportError, ARRAYSIZE(job->reportError), L"mock-report-detail");
+        state->devicePending = TRUE;
+        SendMessageW(window, HOME_DEVICE_DONE, 0, 0);
+        GetDlgItemTextW(window, HOME_DEVICE, text, ARRAYSIZE(text));
+        quotaNotice = script_text_contains(text, L"设备配额检查失败");
+        reportNotice = script_text_contains(text, L"会话状态同步失败");
+        wsprintfA(line, "DEVICE_NOTICE case=%s quota_visible=%d report_visible=%d local_sessions=%d\n",
+            cases[i].name, quotaNotice, reportNotice, home_open_sessions(state));
+        output(line);
+        check(quotaNotice == cases[i].wantQuotaNotice && reportNotice == cases[i].wantReportNotice &&
+            !script_text_contains(text, L"mock-report-detail") && state->deviceInitialized
+            && !lstrcmpW(state->admittedOwner.device, L"host-device-id") && home_open_sessions(state) == 1,
+            "only the matching device operation can recover its notice, without changing the local session");
+    }
+    SendMessageW(window, WM_CLOSE, 0, 0);
+}
+
+static void ordinary_device_notice_tests(void) {
+    DWORD browserBefore = browserStarts, networkBefore = networkCalls, reportBefore = reportCalls;
+    BOOL oldShow = showWindows, oldNoDisk = options.noDiskWrite;
+    ordinaryNoticeRan = FALSE;
+    cx_home_config_init(&shared); options.noDiskWrite = TRUE; showWindows = FALSE;
+    if (!SetTimer(NULL, 0, 20, ordinary_notice_tick)) ExitProcess(7);
+    check(cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText)) && ordinaryNoticeRan &&
+        !owned_window(HOME_CLASS) && browserStarts == browserBefore && networkCalls == networkBefore &&
+        reportCalls == reportBefore + 1 && lastReportCount == 0,
+        "owned status fixture starts no browser or network and closes normally through its stub adapter");
+    showWindows = oldShow; options.noDiskWrite = oldNoDisk;
+}
+
+void HomeOrdinaryDeviceNoticeTestMain(void) {
+    cx_options_init(&options);
+    ordinary_device_notice_tests();
+    output(failures ? "ORDINARY DEVICE NOTICES FAIL\n" : "ORDINARY DEVICE NOTICES PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
 void OrdinaryHomeLayoutMain(void) {
     static const char legacy[] =
         "{\r\n  \"settings\": {\"common.settings.windows-panel-enabled\":false,"
@@ -2108,6 +2191,7 @@ void OrdinaryHomeLayoutMain(void) {
     script_oversize_tests();
     ready_provenance_tests();
     script_inspect_date_tests();
+    ordinary_device_notice_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
