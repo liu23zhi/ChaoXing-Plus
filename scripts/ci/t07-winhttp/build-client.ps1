@@ -1,6 +1,6 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutputDirectory)
+param([Parameter(Mandatory)][string]$OutputDirectory, [switch]$ConsentPipeFixture)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -25,6 +25,7 @@ try {
         (Join-Path $PSScriptRoot 'native-client.c'), (Join-Path $source 'json.c'),
         '/link', '/SUBSYSTEM:CONSOLE', '/MACHINE:X86', '/INCREMENTAL:NO', '/OPT:REF', 'user32.lib', 'gdi32.lib'
     )
+    if ($ConsentPipeFixture) { $args = @('/DCX_T07_OWNED_CONSENT_PIPE') + $args }
     & cl.exe @args
     if ($LASTEXITCODE -ne 0) { throw "T07 native fixture build exited $LASTEXITCODE." }
     (Get-Item -LiteralPath (Join-Path $out.FullName 't07-winhttp-client.exe')).FullName

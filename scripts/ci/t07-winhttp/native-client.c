@@ -12,6 +12,9 @@
 typedef struct {
     CX_OWNED_RUN_GRANT grant;
     WCHAR origin[32];
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    INTERNET_PORT port;
+#endif
     unsigned currentChecks;
     unsigned reviewed;
 } FIXTURE;
@@ -76,6 +79,9 @@ static BOOL read_grant(HANDLE input, FIXTURE *fixture) {
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fields[2], -1, identity, ARRAYSIZE(identity)) ||
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fields[3], -1, expiry, ARRAYSIZE(expiry))) goto done;
     if (swprintf_s(fixture->origin, ARRAYSIZE(fixture->origin), L"https://127.0.0.1:%u", port) < 0) goto done;
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    fixture->port = (INTERNET_PORT)port;
+#endif
     ok = cx_grant_capture(&fixture->grant, fixture->origin, token, identity, expiry);
 done:
     SecureZeroMemory(line, sizeof(line));
@@ -168,6 +174,10 @@ static BOOL marker(const char *value) {
     return puts(value) != EOF && fflush(stdout) == 0;
 }
 
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+#include "owned-consent-pipe.inc"
+#endif
+
 static BOOL denied_with_current(CX_OWNED_EXAM_CONSENT *consent, FIXTURE *fixture,
     const CX_OWNED_EXAM_READY *event) {
     unsigned before;
@@ -184,12 +194,22 @@ static BOOL trusted_lifecycle(HANDLE input, CX_OWNED_EXAM_CONSENT *consent, FIXT
     ready.batch = L"82222222-2222-4222-8222-222222222222";
     ready.event = L"83333333-3333-4333-8333-333333333333";
     GetSystemTimeAsFileTime(&ready.observed);
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    if (ownedPipe.fixture && cx_owned_exam_consent_report_ready(consent, &fixture->grant, &ready)) return FALSE;
+#endif
     if (!cx_owned_exam_consent_review(consent, fixture->origin, &fixture->grant,
             current_scope, review_notice, fixture) || fixture->reviewed != 1) {
         fputs("T07_FIXTURE_REVIEW_FAILED\n", stderr); return FALSE;
     }
-    if (cx_owned_exam_consent_report_ready(consent, &fixture->grant, &ready) ||
-        !cx_owned_exam_consent_accept(consent, &fixture->grant, L"86666666-6666-4666-8666-666666666666") ||
+    if (cx_owned_exam_consent_report_ready(consent, &fixture->grant, &ready)) {
+        fputs("T07_FIXTURE_UNCONSENTED_RECORD_FAILED\n", stderr); return FALSE;
+    }
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    if (ownedPipe.fixture && !pipe_wait_for_accept(input)) {
+        fputs("T07_FIXTURE_ACCEPT_SIGNAL_INVALID\n", stderr); return FALSE;
+    }
+#endif
+    if (!cx_owned_exam_consent_accept(consent, &fixture->grant, L"86666666-6666-4666-8666-666666666666") ||
         !cx_owned_exam_consent_report_ready(consent, &fixture->grant, &ready)) {
         fputs("T07_FIXTURE_EXPLICIT_ACCEPT_OR_RECEIPT_FAILED\n", stderr); return FALSE;
     }
@@ -214,8 +234,11 @@ int wmain(int argc, WCHAR **argv) {
     CX_OWNED_EXAM_CONSENT *consent = NULL;
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     int status = 2;
-    BOOL untrusted, ok;
-    if (argc != 2 || (lstrcmpW(argv[1], L"--expect-untrusted") && lstrcmpW(argv[1], L"--trusted"))) {
+    BOOL untrusted, ok, pipeMode = FALSE;
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    pipeMode = argc == 2 && !lstrcmpW(argv[1], L"--consent-pipe");
+#endif
+    if (argc != 2 || (!pipeMode && lstrcmpW(argv[1], L"--expect-untrusted") && lstrcmpW(argv[1], L"--trusted"))) {
         fputs("T07_FIXTURE_MODE_INVALID\n", stderr); goto done;
     }
     if (GetFileType(input) != FILE_TYPE_PIPE || !read_grant(input, &fixture)) {
@@ -223,12 +246,26 @@ int wmain(int argc, WCHAR **argv) {
     }
     consent = cx_owned_exam_consent_new();
     if (!consent) goto done;
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    if (pipeMode && !install_consent_pipe(input, &fixture)) {
+        fputs("T07_FIXTURE_PIPE_SETUP_FAILED\n", stderr); goto done;
+    }
+#endif
     untrusted = !lstrcmpW(argv[1], L"--expect-untrusted");
     ok = untrusted ? untrusted_control(consent, &fixture) : trusted_lifecycle(input, consent, &fixture);
     if (!ok && untrusted) fputs("T07_FIXTURE_INVALID_CA_NOT_OBSERVED\n", stderr);
     if (!cx_owned_exam_consent_destroy(&consent)) ok = FALSE;
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    if (ok && pipeMode && !pipe_completed()) {
+        fputs("T07_FIXTURE_PIPE_COUNTS_MISMATCH\n", stderr); ok = FALSE;
+    }
+#endif
     status = ok && marker(untrusted ? "T07_UNTRUSTED_OK" : "T07_OWNER_WITHDRAWAL_OK") ? 0 : 1;
 done:
+    if (consent) (void)cx_owned_exam_consent_destroy(&consent);
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    SecureZeroMemory(&ownedPipe, sizeof(ownedPipe));
+#endif
     SecureZeroMemory(&fixture, sizeof(fixture));
     return status;
 }
