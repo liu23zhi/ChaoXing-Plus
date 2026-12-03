@@ -130,21 +130,24 @@ async function confirmAgreement(page, stage) {
   return accepted.scope;
 }
 
-async function receiveTarget(browser, internal, device, previous) {
+async function receiveTarget(browser, internal, device, {previous = null, sameLaunch = false} = {}) {
   const popup = await browser.newPage();
   await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
   const page = await openDiagnosticPage(browser);
   try {
-    return await eventually(() => popup.evaluate(async ({outboxKey, launchKey, device, previous}) => {
+    return await eventually(() => popup.evaluate(async ({outboxKey, launchKey, device, previous, sameLaunch}) => {
       const result = await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
       if (result?.state !== 'received') return null;
       const [outbox, session] = await Promise.all([chrome.storage.local.get(outboxKey), chrome.storage.session.get(launchKey)]);
       const launch = session[launchKey];
       const streams = outbox[outboxKey]?.streams ?? [];
       const current = streams.find(s => s.snapshot?.scope?.launch_id === launch)?.snapshot;
-      return launch && launch !== previous && current?.scope.mode === 'extension' && current.scope.device_id === device &&
-        current.next_seq > 1 && current.batch === null && streams.every(s => s.snapshot.entries.length === 0) ? launch : null;
-    }, {outboxKey: outboxSetting, launchKey: launchSetting, device, previous}), 'target-receipt');
+      if (!launch || (sameLaunch ? launch !== previous?.launchId : launch === previous?.launchId) ||
+        current?.scope.mode !== 'extension' || current.scope.device_id !== device ||
+        !Number.isSafeInteger(current.next_seq) || current.next_seq <= (sameLaunch ? previous.nextSeq : 1) ||
+        current.batch !== null || streams.some(s => s.snapshot.entries.length !== 0)) return null;
+      return {launchId: launch, nextSeq: current.next_seq};
+    }, {outboxKey: outboxSetting, launchKey: launchSetting, device, previous, sameLaunch}), 'target-receipt');
   } finally {
     await page.close();
     await popup.close();
@@ -227,8 +230,15 @@ async function main() {
     stage = 'before-target';
     await marker('T07_CHROME_BEFORE_TARGET');
     requireFixture(await readLine(iter, 20000, 'target-permission-line') === 'OPEN_TARGET', 'target-permission');
-    const firstLaunch = await receiveTarget(browser, internal, candidate, null);
-    requireFixture(uuid.test(firstLaunch), 'first-launch');
+    stage = 'first-launch-target';
+    const firstReceipt = await receiveTarget(browser, internal, candidate);
+    requireFixture(uuid.test(firstReceipt.launchId), 'first-launch');
+    // Opening a second top-level page in the same process must not recycle the
+    // previous receipt or allocate a new launch. Require the next durable seq.
+    stage = 'same-launch-second-target';
+    const repeated = await receiveTarget(browser, internal, candidate, {previous: firstReceipt, sameLaunch: true});
+    requireFixture(repeated.launchId === firstReceipt.launchId && repeated.nextSeq > firstReceipt.nextSeq,
+      'same-launch-next-sequence');
     await close();
 
     stage = 'retained-admission';
@@ -238,8 +248,9 @@ async function main() {
     requireFixture(retained?.deviceId === candidate && uuid.test(retained.clientInstance) &&
       retained.clientInstance !== assigned.clientInstance && matchCommitted(await currentDevice(third.reader), candidate),
     'retained-receipt');
-    const secondLaunch = await receiveTarget(browser, internal, candidate, firstLaunch);
-    requireFixture(uuid.test(secondLaunch) && secondLaunch !== firstLaunch, 'second-launch');
+    stage = 'cold-launch-target';
+    const coldReceipt = await receiveTarget(browser, internal, candidate, {previous: repeated});
+    requireFixture(uuid.test(coldReceipt.launchId) && coldReceipt.launchId !== repeated.launchId, 'cold-launch');
     await close();
     stage = 'cleanup';
     await rm(root, {recursive: true, force: true, maxRetries: 3});
