@@ -196,7 +196,11 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #define cx_device_quota_fetch test_device_quota_fetch
 #define cx_device_sessions_report test_device_sessions_report
 #define MessageBoxW test_escrow_notice
+static HANDLE WINAPI test_create_thread(LPSECURITY_ATTRIBUTES attributes, SIZE_T stack,
+    LPTHREAD_START_ROUTINE start, LPVOID argument, DWORD flags, LPDWORD threadId);
+#define CreateThread test_create_thread
 #include "../home.c"
+#undef CreateThread
 #undef MessageBoxW
 #undef GetMonitorInfoW
 #undef ShowWindow
@@ -204,6 +208,29 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #undef cx_adapter_request
 #undef cx_adapter_script_address_check
 #undef cx_device_sessions_report
+
+static HOME_STATE *readyThreadFixture;
+static BOOL failReadyThread;
+static DWORD readyThreadFailures, readyThreadStarts;
+static HOME_NATIVE_READY readyThreadSnapshots[2];
+
+static HANDLE WINAPI test_create_thread(LPSECURITY_ATTRIBUTES attributes, SIZE_T stack,
+    LPTHREAD_START_ROUTINE start, LPVOID argument, DWORD flags, LPDWORD threadId) {
+    BOOL observed = readyThreadFixture && readyThreadFixture == argument && start == home_device_work;
+    HANDLE thread;
+    if (observed && failReadyThread) {
+        failReadyThread = FALSE;
+        ++readyThreadFailures;
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    thread = CreateThread(attributes, stack, start, argument, flags, threadId);
+    if (observed && thread) {
+        DWORD index = readyThreadStarts++;
+        if (index < ARRAYSIZE(readyThreadSnapshots)) readyThreadSnapshots[index] = readyThreadFixture->deviceJob->ready;
+    }
+    return thread;
+}
 
 static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
@@ -2049,6 +2076,67 @@ void HomeReadyProvenanceTestMain(void) {
     ExitProcess(failures ? 1 : 0);
 }
 
+static BOOL same_ready_fixture(const HOME_NATIVE_READY *actual, const HOME_NATIVE_READY *expected) {
+    return !lstrcmpW(actual->instance, expected->instance) && !lstrcmpW(actual->version, expected->version)
+        && !CompareFileTime(&actual->observed, &expected->observed)
+        && actual->epoch == expected->epoch && actual->scope == expected->scope;
+}
+
+static void ready_thread_retry_tests(void) {
+    static const HOME_NATIVE_READY current[] = {
+        {L"first owned ready", L"1.2.3", {0x01234567u, 0x01dc1111u}, 12, 7},
+        {L"second owned ready", L"1.2.4", {0x89abcdefu, 0x01dc2222u}, 12, 7},
+    };
+    HOME_STATE *state = make_home();
+    DWORD browserBefore = browserStarts, networkBefore = networkCalls;
+    test_attach_admitted_device(state);
+    /* An incomplete synthetic proof keeps the real worker off the network;
+       this fixture verifies only job scheduling and the local ready FIFO. */
+    state->diagnosticEpoch = 12; state->diagnosticScope = 7;
+    state->diagnosticReady[0] = current[0]; state->diagnosticReady[0].epoch = 11;
+    state->diagnosticReady[1] = current[0]; state->diagnosticReady[2] = current[1];
+    state->diagnosticReadyCount = 3;
+    readyThreadFixture = state; failReadyThread = TRUE;
+    readyThreadFailures = readyThreadStarts = 0;
+    ZeroMemory(readyThreadSnapshots, sizeof(readyThreadSnapshots));
+
+    home_device_kick(state, HOME_DEVICE_RECEIPTS, 0);
+    check(readyThreadFailures == 1 && readyThreadStarts == 0 && !state->deviceWorker && !state->devicePending
+        && state->diagnosticReadyCount == 2 && same_ready_fixture(&state->diagnosticReady[0], &current[0])
+        && same_ready_fixture(&state->diagnosticReady[1], &current[1]),
+        "failed device thread creation leaves the same two current ready events in FIFO order");
+
+    /* Drive the existing ordinary heartbeat fallback without waiting a minute. */
+    state->heartbeatAt = GetTickCount() - HOME_HEARTBEAT_MS - 1;
+    home_poll_sessions(state);
+    drain_device(state);
+    check(readyThreadStarts == 2 && !state->deviceWorker && !state->devicePending && !state->diagnosticReadyCount
+        && same_ready_fixture(&readyThreadSnapshots[0], &current[0])
+        && same_ready_fixture(&readyThreadSnapshots[1], &current[1]),
+        "successful heartbeat scheduling hands the original timestamps and provenance to real workers in FIFO order");
+    check(browserStarts == browserBefore && networkCalls == networkBefore,
+        "ready retry fixture started no browser and used no network");
+    readyThreadFixture = NULL;
+    home_device_wait(state);
+    if (state->deviceWorker) ExitProcess(7);
+    if (state->deviceJob) {
+        SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob));
+        HeapFree(GetProcessHeap(), 0, state->deviceJob);
+        state->deviceJob = NULL;
+    }
+    free_home(state);
+}
+
+void HomeReadyScheduleTestMain(void) {
+    cx_options_init(&options); cx_home_config_init(&shared);
+    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!home_register_class()) ExitProcess(4);
+    ready_thread_retry_tests();
+    output(failures ? "ORDINARY READY THREAD RETRY FAIL\n" : "ORDINARY READY THREAD RETRY PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
 static BOOL ordinaryNoticeRan;
 
 static void CALLBACK ordinary_notice_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD now) {
@@ -2190,6 +2278,7 @@ void OrdinaryHomeLayoutMain(void) {
     script_edit_status_tests();
     script_oversize_tests();
     ready_provenance_tests();
+    ready_thread_retry_tests();
     script_inspect_date_tests();
     ordinary_device_notice_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");

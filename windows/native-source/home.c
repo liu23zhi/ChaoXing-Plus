@@ -1362,20 +1362,23 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     if ((state->deviceJob->operation & HOME_DEVICE_RECEIPTS) && state->diagnosticReadyCount) {
         state->diagnosticReadyCount = home_ready_compact(state->diagnosticReady, state->diagnosticReadyCount,
             state->deviceJob->diagnosticGuard.epoch, home_diagnostic_scope(state));
-        if (state->diagnosticReadyCount) {
-            DWORD i;
-            state->deviceJob->ready = state->diagnosticReady[0];
-            for (i = 1; i < state->diagnosticReadyCount; ++i) state->diagnosticReady[i - 1] = state->diagnosticReady[i];
-            --state->diagnosticReadyCount;
-            ZeroMemory(&state->diagnosticReady[state->diagnosticReadyCount], sizeof(HOME_NATIVE_READY));
-            if (state->diagnosticReadyCount) state->deviceOperation |= HOME_DEVICE_RECEIPTS;
-        }
+        if (state->diagnosticReadyCount) state->deviceJob->ready = state->diagnosticReady[0];
     }
     state->devicePending = TRUE;
     state->deviceWorker = CreateThread(NULL, 0, home_device_work, state, 0, NULL);
     if (!state->deviceWorker) {
         state->devicePending = FALSE; state->deviceOperation = 0;
         home_device_notice(state, L"无法创建设备状态线程");
+        return;
+    }
+    /* Only the UI thread owns the FIFO. Keep the original ready event until
+       the worker exists and owns its copy, so a failed start loses nothing. */
+    if (state->deviceJob->ready.instance[0]) {
+        DWORD i;
+        for (i = 1; i < state->diagnosticReadyCount; ++i) state->diagnosticReady[i - 1] = state->diagnosticReady[i];
+        --state->diagnosticReadyCount;
+        ZeroMemory(&state->diagnosticReady[state->diagnosticReadyCount], sizeof(HOME_NATIVE_READY));
+        if (state->diagnosticReadyCount) state->deviceOperation |= HOME_DEVICE_RECEIPTS;
     }
 }
 
