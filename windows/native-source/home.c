@@ -1120,6 +1120,35 @@ static void home_status(HOME_STATE *state, const WCHAR *text) {
 
 static const WCHAR home_script_recheck_notice[] = L"输入已修改，请重新检查脚本地址。";
 
+static int home_script_edit_length(HWND input) {
+    int length;
+    if (!input) return -1;
+    SetLastError(ERROR_SUCCESS);
+    length = GetWindowTextLengthW(input);
+    return !length && GetLastError() != ERROR_SUCCESS ? -1 : length;
+}
+
+static BOOL home_read_pending_script(HOME_STATE *state) {
+    HWND input = GetDlgItem(state->window, HOME_SCRIPT_URL);
+    const int cap = ARRAYSIZE(state->pendingScriptUrl);
+    int length = home_script_edit_length(input), copied;
+    SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
+    if (length >= 0 && length < cap) {
+        SetLastError(ERROR_SUCCESS);
+        copied = GetWindowTextW(input, state->pendingScriptUrl, cap);
+        if (copied == length && (copied || GetLastError() == ERROR_SUCCESS)) {
+            length = home_script_edit_length(input);
+            if (length == copied) return TRUE;
+        }
+    }
+    /* Do not allow a truncated prefix or an unreadable EDIT to act as input. */
+    SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
+    state->operationOK = FALSE;
+    home_status(state, length >= cap ? L"脚本 URL 或命令过长，请缩短后重试。"
+                                      : L"无法读取完整的脚本 URL 或命令，请重新输入。");
+    return FALSE;
+}
+
 static BOOL home_script_check_matches_input(const HOME_STATE *state) {
     WCHAR current[CX_HOME_ADAPTER_URL_CAP];
     HWND input = GetDlgItem(state->window, HOME_SCRIPT_URL);
@@ -2463,7 +2492,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         switch (LOWORD(wParam)) {
         case HOME_SCRIPT_CHECK:
             if (state->closing) return 0;
-            GetDlgItemTextW(window, HOME_SCRIPT_URL, state->pendingScriptUrl, CX_HOME_ADAPTER_URL_CAP);
+            if (!home_read_pending_script(state)) return 0;
             if (!state->pendingScriptUrl[0]) { home_status(state, L"请填写脚本 URL 或题库生成的命令。"); return 0; }
             home_begin(state, HOME_SCRIPT_CHECK, NULL, NULL);
             if (!state->worker) SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
@@ -2543,7 +2572,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         case HOME_EXAM_BACK: home_show_main(state); return 0;
         case HOME_EXAM_START:
             if (!state->examRun || state->closing) return 0;
-            GetDlgItemTextW(window, HOME_SCRIPT_URL, state->pendingScriptUrl, CX_HOME_ADAPTER_URL_CAP);
+            if (!home_read_pending_script(state)) return 0;
             if (state->pendingScriptUrl[0] && (lstrcmpW(state->pendingScriptUrl, state->resolvedScriptUrl)
                 || !cx_script_lease_active() || !cx_script_lease_valid())) {
                 home_begin(state, HOME_SCRIPT_RESOLVE, NULL, NULL);
@@ -2594,7 +2623,9 @@ static void home_script_controls(HWND window, int y) {
     home_control(0, L"STATIC", L"脚本 URL / 命令", WS_CHILD | WS_VISIBLE, 24, y + 5, 131, 25, window, 0);
     url = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
         158, y, 512, 30, window, HOME_SCRIPT_URL);
-    SendMessageW(url, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP - 1, 0);
+    /* Keep one over-limit character so a capped edit/paste cannot become a
+       silently truncated, otherwise valid script address. */
+    SendMessageW(url, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP, 0);
     home_control(0, L"BUTTON", L"检查脚本地址", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 680, y, 124, 30, window, HOME_SCRIPT_CHECK);
 }
 

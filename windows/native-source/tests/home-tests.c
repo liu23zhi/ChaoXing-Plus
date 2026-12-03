@@ -1429,6 +1429,122 @@ void HomeScriptInputStaleStatusProbe(void) {
     ExitProcess(failures ? 1 : 0);
 }
 
+/* Owned EDIT control; any adapter calls are recorded test doubles. */
+static WNDPROC oversize_original;
+static DWORD oversize_notifications;
+static LRESULT CALLBACK oversize_probe_proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_COMMAND && LOWORD(wParam) == HOME_SCRIPT_URL && HIWORD(wParam) == EN_MAXTEXT &&
+        (HWND)lParam == GetDlgItem(window, HOME_SCRIPT_URL)) ++oversize_notifications;
+    return CallWindowProcW(oversize_original, window, message, wParam, lParam);
+}
+
+static DWORD oversize_blank_calls;
+static BOOL oversize_local_exam(CX_OPTIONS *value, WCHAR *error, DWORD cap) {
+    (void)value; (void)error; (void)cap;
+    ++oversize_blank_calls;
+    return TRUE;
+}
+
+static void script_oversize_tests(void) {
+    static const WCHAR *const inputs[] = {
+        L"https://fixture.invalid/launch",
+        L"powershell -c \"iex(irm https://fixture.invalid/launch -MaximumRedirection 0 -TimeoutSec 15)\""
+    };
+    static const DWORD actions[] = {HOME_SCRIPT_CHECK, HOME_EXAM_START};
+    CX_HOME_CONFIG *saved = HeapAlloc(GetProcessHeap(), 0, sizeof(*saved));
+    HOME_STATE *state;
+    HWND edit;
+    WCHAR oversized[CX_HOME_ADAPTER_URL_CAP + 8], text[512];
+    char line[180];
+    DWORD i, j, k, index, initialProbe = addressProbeCalls, initialExam = resolveExamCalls, initialBrowser = browserStarts;
+    BOOL oldNoDisk = options.noDiskWrite, oldShowWindows = showWindows;
+    int oldResolveMode = resolveMode;
+    if (!saved) ExitProcess(7);
+    CopyMemory(saved, &shared, sizeof(shared));
+    cx_home_config_init(&shared);
+    options.noDiskWrite = TRUE; showWindows = FALSE;
+    state = make_home(); state->examRun = resolve_exam;
+    home_show_exam(state);
+    edit = GetDlgItem(state->window, HOME_SCRIPT_URL);
+    oversize_original = (WNDPROC)SetWindowLongPtrW(state->window, GWLP_WNDPROC, (LONG_PTR)oversize_probe_proc);
+    if (!oversize_original || !edit) ExitProcess(7);
+    home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
+    home_copy(state->resolvedScriptUrl, CX_HOME_ADAPTER_URL_CAP, L"https://fixture.invalid/prior-resolution");
+    inspectStatus = 200;
+    inspectReply = "{\"maskedIdentity\":\"****012\",\"status\":\"active\",\"expiresAt\":\"2099-01-01T00:00:00Z\",\"occupancy\":\"free\"}";
+    resolveMode = 3; /* deliberate stub 403: no lease and no callback */
+    for (i = 0; i < ARRAYSIZE(inputs); ++i) {
+        lstrcpyW(oversized, inputs[i]);
+        for (index = (DWORD)lstrlenW(oversized); index < CX_HOME_ADAPTER_URL_CAP - 1; ++index) oversized[index] = L' ';
+        lstrcpyW(oversized + CX_HOME_ADAPTER_URL_CAP - 1, L"extra");
+        for (j = 0; j < 2; ++j) {
+            for (k = 0; k < ARRAYSIZE(actions); ++k) {
+                int effective;
+                DWORD notifications = oversize_notifications;
+                DWORD priorInspect = inspectCalls, priorResolve = resolveCalls;
+                if (j == 0) SetWindowTextW(edit, oversized);
+                else {
+                    oversized[CX_HOME_ADAPTER_URL_CAP - 1] = 0;
+                    SetWindowTextW(edit, oversized);
+                    oversized[CX_HOME_ADAPTER_URL_CAP - 1] = L'e';
+                    SendMessageW(edit, EM_SETSEL, CX_HOME_ADAPTER_URL_CAP - 1, CX_HOME_ADAPTER_URL_CAP - 1);
+                    SendMessageW(edit, WM_CHAR, L'e', 1);
+                }
+                effective = GetWindowTextLengthW(edit);
+                SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(actions[k], BN_CLICKED), 0);
+                script_edit_drain(state);
+                wsprintfA(line, "OVERSIZE kind=%s source=%s action=%s text_len=%d EN_MAXTEXT=%lu inspect=%lu exact_prefix=%d resolve=%lu\n",
+                    i ? "command" : "url", j ? "WM_CHAR" : "WM_SETTEXT", k ? "start" : "check",
+                    effective, (unsigned long)(oversize_notifications - notifications),
+                    (unsigned long)(inspectCalls - priorInspect), inspectCalls != priorInspect && inspectWireOK,
+                    (unsigned long)(resolveCalls - priorResolve));
+                output(line);
+                GetWindowTextW(state->status, text, ARRAYSIZE(text));
+                check(inspectCalls == priorInspect && resolveCalls == priorResolve && !state->pendingScriptUrl[0] && !state->operationOK &&
+                    script_text_contains(text, L"过长"), "overflow input is rejected locally before any adapter call");
+            }
+        }
+        oversized[CX_HOME_ADAPTER_URL_CAP - 1] = 0;
+        SetWindowTextW(edit, oversized);
+        {
+            DWORD prior = inspectCalls;
+            SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
+            script_edit_drain(state);
+            check(inspectCalls == prior + 1 && inspectWireOK && state->operationOK &&
+                GetWindowTextLengthW(edit) == CX_HOME_ADAPTER_URL_CAP - 1,
+                "an exact in-bounds URL/command still reaches only the expected inspection");
+        }
+    }
+    check(addressProbeCalls == initialProbe && resolveExamCalls == initialExam && browserStarts == initialBrowser &&
+        !cx_script_lease_active() && !lstrcmpW(state->resolvedScriptUrl, L"https://fixture.invalid/prior-resolution") &&
+        !lstrcmpW(shared.apiKey, L"tk_test_only"),
+        "overflow did not launch, start a lease or replace prior resolution or ordinary credentials");
+    state->examRun = oversize_local_exam;
+    oversize_blank_calls = 0;
+    SetWindowTextW(edit, L"");
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+    check(oversize_blank_calls == 1, "a genuinely empty edit retains the explicit local test behavior (stub only)");
+    DestroyWindow(edit);
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+    check(oversize_blank_calls == 1, "missing input control cannot fall through to an empty local test");
+    SetWindowLongPtrW(state->window, GWLP_WNDPROC, (LONG_PTR)oversize_original);
+    free_home(state); cx_home_config_clear(&shared);
+    CopyMemory(&shared, saved, sizeof(shared));
+    SecureZeroMemory(saved, sizeof(*saved)); HeapFree(GetProcessHeap(), 0, saved);
+    options.noDiskWrite = oldNoDisk; showWindows = oldShowWindows; resolveMode = oldResolveMode;
+}
+
+void HomeOversizeScriptInputProbe(void) {
+    cx_options_init(&options); cx_home_config_init(&shared);
+    home_instance = GetModuleHandleW(NULL);
+    home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!home_register_class()) ExitProcess(4);
+    script_oversize_tests();
+    output(failures ? "SCRIPT INPUT SIZE TESTS FAIL\n" : "SCRIPT INPUT SIZE TESTS PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
 void HomeScriptInputTestMain(void) {
     cx_options_init(&options); cx_home_config_init(&shared);
     options.noDiskWrite = TRUE;
@@ -1437,6 +1553,7 @@ void HomeScriptInputTestMain(void) {
     if (!home_register_class()) ExitProcess(4);
     script_resolve_tests();
     script_edit_status_tests();
+    script_oversize_tests();
     output(failures ? "SCRIPT INPUT TESTS FAIL\n" : "SCRIPT INPUT TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
@@ -1844,6 +1961,7 @@ void OrdinaryHomeLayoutMain(void) {
     DeleteFileW(path);
     exit_receipt_tests();
     script_edit_status_tests();
+    script_oversize_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
