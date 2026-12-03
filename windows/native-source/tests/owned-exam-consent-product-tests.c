@@ -1,0 +1,186 @@
+/* Exercise the public consent component and real transport implementation
+   with in-process WinHTTP I/O substitutes. No launcher or external process. */
+#include <stdio.h>
+#include <wchar.h>
+#include "../adapter-account.c"
+
+#ifndef CX_OWNED_EXAM_CONSENT_H
+int wmain(void) {
+    puts("FAIL No production first-party consent controller is available.");
+    return 1;
+}
+#else
+#include "owned-exam-consent-notice-fixture.h"
+
+#define SCOPE_ID "11000000-0000-4000-8000-000000000001"
+#define EVENT_ID "44000000-0000-4000-8000-000000000004"
+#define BATCH_ID "33000000-0000-4000-8000-000000000003"
+#define LAUNCH_ID "22000000-0000-4000-8000-000000000002"
+#define DIGEST "bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed"
+#define ACCEPT_REQ "55000000-0000-4000-8000-000000000005"
+#define WITHDRAW_REQ "66000000-0000-4000-8000-000000000006"
+static const WCHAR origin[] = L"https://owned.fixture.test";
+static const WCHAR identity[] = L"1111111111111111111111111111111111111111111111111111111111111111";
+static const WCHAR token[] = L"sr_synthetic_scope_1234567890";
+static const char enrollment[] = "{\"deviceId\":\"" SCOPE_ID "\",\"deviceCredential\":\"agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\"}";
+static const char state[] = "{\"deviceId\":\"" SCOPE_ID "\",\"version\":\"v1.0\",\"content_hash\":\"" DIGEST "\",\"epoch\":0,\"accepted\":false}";
+static const char unapproved[] = "{\"deviceId\":\"" SCOPE_ID "\",\"version\":\"unapproved\",\"content_hash\":\"" DIGEST "\",\"epoch\":0,\"accepted\":false}";
+static const char acceptance[] = "{\"deviceId\":\"" SCOPE_ID "\",\"version\":\"v1.0\",\"content_hash\":\"" DIGEST "\",\"epoch\":1,\"accepted\":true,\"request_id\":\"" ACCEPT_REQ "\",\"decidedAt\":\"2026-12-03T00:00:00Z\"}";
+static const char withdrawal[] = "{\"deviceId\":\"" SCOPE_ID "\",\"version\":\"v1.0\",\"content_hash\":\"" DIGEST "\",\"epoch\":2,\"accepted\":false,\"request_id\":\"" WITHDRAW_REQ "\",\"decidedAt\":\"2026-12-03T00:00:00Z\"}";
+static const char receipt[] = "{\"scope\":{\"mode\":\"native_exam\",\"version\":\"6.3.0\",\"device_id\":\"" SCOPE_ID "\",\"launch_id\":\"" LAUNCH_ID "\"},\"batch_id\":\"" BATCH_ID "\",\"accepted_event_ids\":[\"" EVENT_ID "\"]}";
+
+static int calls, decisions, batches, views, failures;
+static BOOL allowed=TRUE, foreignNotice=FALSE, reentrantCloseRejected=FALSE;
+static BOOL withdrawDuringCheck=FALSE, reentrantWithdrawUnconfirmed=FALSE;
+static CX_OWNED_EXAM_CONSENT *windowConsent;
+static enum { ENROLL, STATUS, REVIEW, DECIDE, POLICY, BATCH } endpoint;
+static const char *response;
+static DWORD statusCode, offset;
+static void check(BOOL ok,const char *name) {
+    printf("%s %s\n",ok?"PASS":"FAIL",name);
+    if (!ok) ++failures;
+}
+
+static HINTERNET WINAPI open_http(LPCWSTR agent,DWORD mode,LPCWSTR proxy,LPCWSTR bypass,DWORD flags) {
+    (void)agent;(void)proxy;(void)bypass;(void)flags;
+    return mode==WINHTTP_ACCESS_TYPE_NO_PROXY?(HINTERNET)1:NULL;
+}
+static HINTERNET WINAPI connect_http(HINTERNET open,LPCWSTR host,INTERNET_PORT port,DWORD reserved) {
+    (void)open;(void)reserved;
+    return !lstrcmpW(host,L"owned.fixture.test")&&port==443?(HINTERNET)2:NULL;
+}
+static HINTERNET WINAPI request_http(HINTERNET conn,LPCWSTR method,LPCWSTR path,LPCWSTR ver,LPCWSTR ref,LPCWSTR *types,DWORD flags) {
+    (void)conn;(void)ver;(void)ref;(void)types;
+    ++calls;
+    if (flags!=WINHTTP_FLAG_SECURE) return NULL;
+    if (!lstrcmpW(method,L"POST")&&!lstrcmpW(path,L"/api/agreements/devices")) endpoint=ENROLL;
+    else if (!lstrcmpW(method,L"GET")&&!lstrcmpW(path,L"/api/agreements/decisions")) endpoint=STATUS;
+    else if (!lstrcmpW(method,L"GET")&&!lstrcmpW(path,L"/api/agreements/current?version=v1.0")) endpoint=REVIEW;
+    else if (!lstrcmpW(method,L"POST")&&!lstrcmpW(path,L"/api/agreements/decisions")) endpoint=DECIDE;
+    else if (!lstrcmpW(method,L"GET")&&!lstrcmpW(path,L"/api/extension-logs/receipt-policy?mode=native_exam")) endpoint=POLICY;
+    else if (!lstrcmpW(method,L"POST")&&!lstrcmpW(path,L"/api/extension-logs/batches")) endpoint=BATCH;
+    else return NULL;
+    return (HINTERNET)3;
+}
+static BOOL WINAPI timeouts_http(HINTERNET h,int a,int b,int c,int d) {
+    (void)h;(void)a;(void)b;(void)c;(void)d;return TRUE;
+}
+static BOOL WINAPI options_http(HINTERNET h,DWORD opt,LPVOID value,DWORD length) {
+    (void)h;
+    return opt==WINHTTP_OPTION_DISABLE_FEATURE&&length==sizeof(DWORD)&&
+        *(DWORD*)value==(WINHTTP_DISABLE_COOKIES|WINHTTP_DISABLE_REDIRECTS|WINHTTP_DISABLE_AUTHENTICATION);
+}
+static BOOL WINAPI headers_http(HINTERNET h,LPCWSTR value,DWORD length,DWORD flags) {
+    (void)h;(void)length;(void)flags;
+    if (wcsstr(value,L"Cookie:")) return FALSE;
+    if (endpoint==ENROLL) return !wcsstr(value,L"Authorization:")&&!wcsstr(value,L"X-Script-Identity:")&&!wcsstr(value,L"X-Agreement-Device:");
+    return wcsstr(value,L"Authorization: Bearer sr_synthetic_scope_1234567890\r\n")&&
+        wcsstr(value,L"X-Script-Identity: 1111111111111111111111111111111111111111111111111111111111111111\r\n")&&
+        wcsstr(value,L"X-Agreement-Device: agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n");
+}
+static BOOL WINAPI send_http(HINTERNET h,LPCWSTR headers,DWORD hl,LPVOID payload,DWORD len,DWORD total,DWORD_PTR ctx) {
+    char body[1024];
+    (void)h;(void)headers;(void)hl;(void)ctx;
+    statusCode=200;offset=0;
+    if (len>=sizeof(body)||len!=total||((endpoint==DECIDE||endpoint==BATCH)?!payload||!len:payload||len)) return FALSE;
+    if (len) memcpy(body,payload,len);
+    body[len]=0;
+    switch(endpoint){
+    case ENROLL: statusCode=201;response=enrollment;break;
+    case STATUS: response=foreignNotice?unapproved:state;break;
+    case REVIEW: response=reviewedNotice;break;
+    case DECIDE:
+        if (!strstr(body,"\"content_hash\":\"" DIGEST "\"")) return FALSE;
+        if (strstr(body,"\"action\":\"accept\"")&&strstr(body,"\"epoch\":0")&&strstr(body,ACCEPT_REQ)) response=acceptance;
+        else if (strstr(body,"\"action\":\"withdraw\"")&&strstr(body,"\"epoch\":1")&&strstr(body,WITHDRAW_REQ)) response=withdrawal;
+        else return FALSE;
+        ++decisions;break;
+    case POLICY: response="{\"enabled\":true,\"transport\":\"receipt-v1\"}";break;
+    case BATCH:
+        if (!strstr(body,"\"device_id\":\"" SCOPE_ID "\"")||!strstr(body,"\"event\":\"sync.success\"")||
+            !strstr(body,EVENT_ID)||strstr(body,"browser_id")) return FALSE;
+        response=receipt;++batches;break;
+    }
+    return TRUE;
+}
+static BOOL WINAPI receive_http(HINTERNET h,LPVOID reserved){(void)h;(void)reserved;return TRUE;}
+static BOOL WINAPI query_http(HINTERNET h,DWORD flags,LPCWSTR name,LPVOID result,LPDWORD size,LPDWORD index){
+    (void)h;(void)flags;(void)name;(void)size;(void)index;*(DWORD*)result=statusCode;return TRUE;
+}
+static BOOL WINAPI read_http(HINTERNET h,LPVOID buf,DWORD limit,LPDWORD got){
+    DWORD left=(DWORD)strlen(response)-offset;(void)h;*got=limit<left?limit:left;
+    memcpy(buf,response+offset,*got);offset+=*got;return TRUE;
+}
+static BOOL WINAPI close_http(HINTERNET h){(void)h;return TRUE;}
+static BOOL current_scope(void *ctx,const CX_OWNED_RUN_GRANT *g) {
+    (void)ctx;
+    if (withdrawDuringCheck) {
+        withdrawDuringCheck=FALSE;
+        reentrantWithdrawUnconfirmed=!cx_owned_exam_consent_withdraw(windowConsent,g,L"66000000-0000-4000-8000-000000000006");
+    }
+    return g && allowed && !lstrcmpW(g->service,origin);
+}
+static BOOL display_scope(void *ctx,const char *version,const WCHAR *body) {
+    if (ctx) {
+        const CX_OWNED_RUN_GRANT *grant=ctx;
+        cx_owned_exam_consent_close(windowConsent);
+        reentrantCloseRejected=!cx_owned_exam_consent_destroy(&windowConsent) &&
+            !cx_owned_exam_consent_accept(windowConsent,grant,L"55000000-0000-4000-8000-000000000005");
+    }
+    ++views;
+    return !strcmp(version,"v1.0") && body && lstrlenW(body)>80;
+}
+int wmain(void) {
+    static CX_OWNED_RUN_GRANT g;
+    CX_OWNED_EXAM_CONSENT *c;
+    CX_OWNED_EXAM_READY e={0};
+    int seen;
+    if (!cx_load_http()||!cx_grant_capture(&g,origin,token,identity,L"2099-01-01T00:00:00Z")) return 2;
+    g_http.open=open_http;g_http.connect=connect_http;g_http.openRequest=request_http;
+    g_http.setTimeouts=timeouts_http;g_http.setOption=options_http;g_http.addHeaders=headers_http;
+    g_http.send=send_http;g_http.receive=receive_http;g_http.query=query_http;g_http.read=read_http;g_http.close=close_http;
+    c=cx_owned_exam_consent_new();
+    if (!c) return 2;
+    foreignNotice=TRUE;
+    check(!cx_owned_exam_consent_review(c,origin,&g,current_scope,display_scope,NULL)&&calls==2&&views==0&&decisions==0,
+        "unapproved current notice refused before display or decision");
+    check(cx_owned_exam_consent_destroy(&c)&&!c,"closed scope releases its private state");
+    c=cx_owned_exam_consent_new(); if (!c) return 2;
+    foreignNotice=FALSE;seen=calls;
+    check(cx_owned_exam_consent_review(c,origin,&g,current_scope,display_scope,NULL)&&calls==seen+3&&views==1&&decisions==0,
+        "canonical HTTPS enrollment, own epoch zero and exact approved document review");
+    e.device=L"77000000-0000-4000-8000-000000000077";e.launch=L"22000000-0000-4000-8000-000000000002";
+    e.batch=L"33000000-0000-4000-8000-000000000003"; e.event=L"44000000-0000-4000-8000-000000000004";
+    GetSystemTimeAsFileTime(&e.observed);
+    seen=calls;
+    check(!cx_owned_exam_consent_report_ready(c,&g,&e)&&calls==seen,"review without explicit decision cannot send");
+    allowed=FALSE;
+    check(!cx_owned_exam_consent_accept(c,&g,L"55000000-0000-4000-8000-000000000005")&&calls==seen,
+        "caller reports current grant absent: no write");
+    allowed=TRUE;
+    check(cx_owned_exam_consent_accept(c,&g,L"55000000-0000-4000-8000-000000000005")&&decisions==1,
+        "only an explicit exact decision acknowledgement enables the sender");
+    check(cx_owned_exam_consent_report_ready(c,&g,&e)&&batches==1,"ready event is bound to independently enrolled installation");
+    check(cx_owned_exam_consent_withdraw(c,&g,L"66000000-0000-4000-8000-000000000006")&&decisions==2,
+        "matching withdrawal removes the local permission");
+    seen=calls;
+    check(!cx_owned_exam_consent_report_ready(c,&g,&e)&&calls==seen&&batches==1,"post-withdrawal never transmits");
+    check(cx_owned_exam_consent_destroy(&c)&&!c,"release isolated consent state");
+    windowConsent=cx_owned_exam_consent_new(); if (!windowConsent) return 2;
+    check(!cx_owned_exam_consent_review(windowConsent,origin,&g,current_scope,display_scope,&g) &&
+        windowConsent && reentrantCloseRejected && decisions==2 &&
+        cx_owned_exam_consent_destroy(&windowConsent) && !windowConsent,
+        "close during review cannot accept or free in-flight state; owner may destroy after return");
+    windowConsent=cx_owned_exam_consent_new(); if (!windowConsent) return 2;
+    check(cx_owned_exam_consent_review(windowConsent,origin,&g,current_scope,display_scope,NULL) &&
+        cx_owned_exam_consent_accept(windowConsent,&g,L"55000000-0000-4000-8000-000000000005"),
+        "a separate scope can be explicitly enabled for the nested-withdrawal regression");
+    seen=calls; withdrawDuringCheck=TRUE;
+    check(!cx_owned_exam_consent_report_ready(windowConsent,&g,&e) && reentrantWithdrawUnconfirmed &&
+        !cx_owned_exam_consent_report_ready(windowConsent,&g,&e) && calls==seen && batches==1,
+        "withdrawal inside the current-grant callback stops locally even while busy; no HTTP");
+    check(cx_owned_exam_consent_destroy(&windowConsent)&&!windowConsent,"free scope after nested withdrawal");
+    puts(failures?"OWNED CONSENT PRODUCT FAIL":"OWNED CONSENT PRODUCT PASS");
+    return failures?1:0;
+}
+#endif

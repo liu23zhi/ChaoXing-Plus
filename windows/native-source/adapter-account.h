@@ -64,6 +64,25 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply);
 BOOL cx_adapter_agreement_sha256(const BYTE *data, DWORD length, char out[65]);
 
+typedef enum CX_EXAM_AGREEMENT_ROUTE {
+    CX_EXAM_AGREEMENT_ENROLL, CX_EXAM_AGREEMENT_STATUS,
+    CX_EXAM_AGREEMENT_NOTICE, CX_EXAM_AGREEMENT_DECISION
+} CX_EXAM_AGREEMENT_ROUTE;
+
+/* Fixed transport for the standalone first-party diagnostic-consent surface.
+   trustedOrigin must come independently from that surface's first-party pin,
+   never from a script URL, startup arguments, the lease itself, or a response.
+   All actions require the same unexpired lease on that exact canonical HTTPS
+   origin; enrollment sends no credentials. examProof must be separately
+   enrolled for the exam surface; never load an ordinary agreement proof.
+   version is required only for NOTICE; decisionJSON only for DECISION.
+   No automatic retry, consent, collection, launcher access or lease change.
+   The caller owns the reply; securely clear any enrollment response before
+   cx_adapter_reply_free(). TRUE means the request completed, not consent. */
+BOOL cx_adapter_exam_agreement_request(const WCHAR *trustedOrigin, const CX_OWNED_RUN_GRANT *grant,
+    CX_EXAM_AGREEMENT_ROUTE route, const WCHAR *examProof, const char *version,
+    const char *decisionJSON, CX_ADAPTER_REPLY *reply);
+
 /* One fixed, first-party launcher event. The caller must have an explicit
    exam installation receipt for the configured HTTPS platform, separately
    scoped in memory to this live lease. Do not source proof from ordinary

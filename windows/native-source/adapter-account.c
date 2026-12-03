@@ -417,7 +417,10 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
 done:
     if (deadline.done) SetEvent(deadline.done);
     if (watchdog) { WaitForSingleObject(watchdog, INFINITE); CloseHandle(watchdog); }
-    if (body) HeapFree(GetProcessHeap(), 0, body);
+    if (body) {
+        if (agreementRequest) SecureZeroMemory(body, (SIZE_T)cap + 1);
+        HeapFree(GetProcessHeap(), 0, body);
+    }
     if (deadline.done) req = (HINTERNET)InterlockedExchangePointer((PVOID volatile *)&deadline.request, NULL);
     if (req) g_http.close(req);
     if (deadline.done) CloseHandle(deadline.done);
@@ -973,6 +976,126 @@ static BOOL cx_exam_field(const char *json, const JT *t, int node, const char *k
     int n = jkey(json, t, node, key);
     return n >= 0 && t[n].type == 's' && jeq(json, t, n, value);
 }
+static BOOL cx_exam_agreement_version(const char *s, DWORD n) {
+    DWORD i;
+    if (!s || !n || n > 48) return FALSE;
+    for (i = 0; i < n; ++i) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            (i && (c == '.' || c == '-' || c == '_')))) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL cx_exam_agreement_decision(const char *json) {
+    JT t[24];
+    DWORD len = 0, n, i;
+    int version, digest, epoch, requestID;
+    ULONGLONG turns = 0;
+    WCHAR uuid[37];
+    char validUUID[37];
+    if (!json) return FALSE;
+    while (len < 512 && json[len]) ++len;
+    if (!len || len == 512 || jparse(json, (int)len, t, ARRAYSIZE(t)) < 1
+        || t[0].type != '{' || t[0].count != 10) return FALSE;
+    version = jkey(json,t,0,"version"); digest = jkey(json,t,0,"content_hash");
+    epoch = jkey(json,t,0,"epoch"); requestID = jkey(json,t,0,"request_id");
+    if (version < 0 || t[version].type != 's' ||
+        !cx_exam_agreement_version(json+t[version].start,(DWORD)(t[version].end-t[version].start)) ||
+        digest < 0 || t[digest].type != 's' || t[digest].end-t[digest].start != 64 ||
+        epoch < 0 || t[epoch].type != 'p' ||
+        requestID < 0 || t[requestID].type != 's' || t[requestID].end-t[requestID].start != 36 ||
+        (!cx_exam_field(json,t,0,"action","accept") && !cx_exam_field(json,t,0,"action","withdraw"))) return FALSE;
+    for (i = 0; i < 64; ++i) if (!cx_exam_hex((unsigned char)json[t[digest].start+i])) return FALSE;
+    n = (DWORD)(t[epoch].end-t[epoch].start);
+    if (!n || n > 16) return FALSE;
+    for (i = 0; i < n; ++i) {
+        char c = json[t[epoch].start+i];
+        if (c < '0' || c > '9') return FALSE;
+        turns = (turns*10) + (unsigned int)(c-'0');
+    }
+    if (turns >= (1ULL<<53)-1) return FALSE;
+    for (i = 0; i < 36; ++i) uuid[i] = (unsigned char)json[t[requestID].start+i];
+    uuid[36] = 0;
+    return cx_exam_uuid(uuid,validUUID);
+}
+
+static DWORD cx_exam_agreement_remaining(const CX_OWNED_RUN_GRANT *g) {
+    FILETIME now;
+    ULARGE_INTEGER time, deadline;
+    ULONGLONG remaining;
+    GetSystemTimeAsFileTime(&now);
+    time.LowPart=now.dwLowDateTime; time.HighPart=now.dwHighDateTime;
+    deadline.LowPart=g->expires.dwLowDateTime; deadline.HighPart=g->expires.dwHighDateTime;
+    if (time.QuadPart>=deadline.QuadPart) return 0;
+    remaining=deadline.QuadPart-time.QuadPart;
+    /* Cap in FILETIME ticks before converting: native x86 links without
+       the CRT's 64-bit division helper (__aulldiv). */
+    return remaining>=85000000ULL ? 8500 : (DWORD)remaining/10000UL;
+}
+
+BOOL cx_adapter_exam_agreement_request(const WCHAR *trustedOrigin, const CX_OWNED_RUN_GRANT *g,
+    CX_EXAM_AGREEMENT_ROUTE route, const WCHAR *examProof, const char *version,
+    const char *decisionJSON, CX_ADAPTER_REPLY *reply) {
+    static const WCHAR current[] = L"/api/agreements/current?version=";
+    WCHAR platform[1024], auth[264], pinned[ARRAYSIZE(current)+48];
+    const WCHAR *path, *method = L"GET";
+    DWORD i, n = 0, timeout, cap = 16384;
+    BOOL enroll = route == CX_EXAM_AGREEMENT_ENROLL, ok;
+    if (!reply) return FALSE;
+    ZeroMemory(reply,sizeof(*reply));
+    if (!g || !trustedOrigin || !cx_exam_agreement_remaining(g) ||
+        g->service[ARRAYSIZE(g->service)-1] || g->identity[64] ||
+        !cx_adapter_agreement_base(trustedOrigin,platform,ARRAYSIZE(platform)) ||
+        lstrcmpW(platform,trustedOrigin) || lstrcmpW(platform,g->service)) return FALSE;
+    for (i = 8; platform[i]; ++i) {
+        const WCHAR c = platform[i];
+        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
+            c == L'.' || c == L'-' || c == L':' || c == L'[' || c == L']')) return FALSE;
+    }
+    for (i = 0; i < 64; ++i) if (!cx_exam_hex(g->identity[i])) return FALSE;
+    if (g->token[0] != L's' || g->token[1] != L'r' || g->token[2] != L'_') return FALSE;
+    for (i = 3; i <= 256 && g->token[i]; ++i) {
+        WCHAR c = g->token[i];
+        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+            (c >= L'0' && c <= L'9') || c == L'-' || c == L'_')) return FALSE;
+    }
+    if (i < 19 || i > 256) return FALSE;
+    if (!enroll && !cx_agreement_proof_valid(examProof)) return FALSE;
+    switch (route) {
+    case CX_EXAM_AGREEMENT_ENROLL:
+        if (examProof || version || decisionJSON) return FALSE;
+        path=L"/api/agreements/devices"; method=L"POST"; break;
+    case CX_EXAM_AGREEMENT_STATUS:
+        if (version || decisionJSON) return FALSE;
+        path=L"/api/agreements/decisions"; break;
+    case CX_EXAM_AGREEMENT_NOTICE:
+        if (!version || decisionJSON) return FALSE;
+        while (n < 49 && version[n]) ++n;
+        if (!cx_exam_agreement_version(version,n)) return FALSE;
+        CopyMemory(pinned,current,sizeof(current));
+        for (i = 0; i < n; ++i) pinned[ARRAYSIZE(current)-1+i]=(WCHAR)version[i];
+        pinned[ARRAYSIZE(current)-1+n]=0;
+        path=pinned; cap=2UL*1024UL*1024UL; break;
+    case CX_EXAM_AGREEMENT_DECISION:
+        if (version || !cx_exam_agreement_decision(decisionJSON)) return FALSE;
+        path=L"/api/agreements/decisions"; method=L"POST"; break;
+    default: return FALSE;
+    }
+    timeout=cx_exam_agreement_remaining(g);
+    if (!timeout) return FALSE;
+    if (!enroll) { lstrcpyW(auth,L"Bearer "); lstrcpyW(auth+7,g->token); }
+    ok = cx_http_url_internal(platform,path,method,enroll?NULL:auth,enroll?NULL:g->identity,
+        decisionJSON,timeout,cap,reply,NULL,0,FALSE,TRUE,examProof,NULL);
+    SecureZeroMemory(auth,sizeof(auth));
+    if (ok && !cx_exam_agreement_remaining(g)) {
+        if (reply->body) SecureZeroMemory(reply->body,reply->length);
+        cx_adapter_reply_free(reply);
+        return FALSE;
+    }
+    return ok;
+}
+
 static BOOL cx_exam_policy(const CX_ADAPTER_REPLY *reply) {
     JT t[12]; int flag;
     const char *json = reply->body;
@@ -1060,3 +1183,5 @@ done:
     SecureZeroMemory(buffer,words*sizeof(WCHAR)); HeapFree(GetProcessHeap(),0,buffer);
     return ok;
 }
+
+#include "owned-exam-consent.inc"

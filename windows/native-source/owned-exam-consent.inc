@@ -1,35 +1,47 @@
-/* Standalone, single-window-thread controller for the OWNED synthetic fixture.
-   It cannot open a transport: those callbacks are provided only by its test.
-   No CLI, production consent, launch, ordinary proof import, or disk storage. */
+/* Included by adapter-account.c after its bounded agreement and receipt
+   transports. Private seams are only available to the owned test binary.
+   No launcher, CLI grant import, ordinary installation, or disk persistence. */
+#include "owned-exam-consent.h"
 typedef enum { XCO_ENROLL, XCO_STATUS, XCO_NOTICE, XCO_DECISION } XCO_ROUTE;
 typedef BOOL (*XCO_TRANSPORT)(void *, XCO_ROUTE, const WCHAR *, const CX_OWNED_RUN_GRANT *,
     const WCHAR *, const char *, const char *, CX_ADAPTER_REPLY *);
-typedef BOOL (*XCO_DISPLAY)(void *, const char *, const WCHAR *);
+typedef BOOL (*XCO_NOTICE_ALLOWED)(void *, const char *, const char *);
 typedef enum {
     XCO_NEW, XCO_READING, XCO_REVIEWED, XCO_UNCERTAIN, XCO_ON, XCO_OFF, XCO_CLOSED
 } XCO_PHASE;
 
-typedef struct CX_OWNED_EXAM_CONSENT {
+struct CX_OWNED_EXAM_CONSENT {
     XCO_PHASE phase;
+    BOOL busy;
     CX_OWNED_RUN_GRANT grant;
     WCHAR platform[1024], installation[37], proof[48];
     char version[49], digest[65];
     XCO_TRANSPORT fetch;
+    CX_OWNED_EXAM_CURRENT current;
     void *context;
-} CX_OWNED_EXAM_CONSENT;
+};
 
 #define XCO_NOTICE_MAX 8192
 
 static void xco_close(CX_OWNED_EXAM_CONSENT *c) {
-    SecureZeroMemory(c,sizeof(*c)); c->phase=XCO_CLOSED;
+    BOOL busy=c->busy;
+    SecureZeroMemory(c,sizeof(*c));
+    c->phase=XCO_CLOSED; c->busy=busy;
 }
 
-static BOOL xco_live(const CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g) {
+static BOOL xco_same_live(const CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g) {
     FILETIME now;
     GetSystemTimeAsFileTime(&now);
     return g && c->grant.token[0] && !lstrcmpW(c->grant.service,g->service)
         && !lstrcmpW(c->grant.token,g->token) && !lstrcmpW(c->grant.identity,g->identity)
         && CompareFileTime(&c->grant.expires,&g->expires)==0 && CompareFileTime(&g->expires,&now)>0;
+}
+
+static BOOL xco_live(const CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g) {
+    if (!xco_same_live(c,g)) return FALSE;
+    if (c->current && !c->current(c->context,&c->grant)) return FALSE;
+    /* A callback can synchronously close the owner window. */
+    return xco_same_live(c,g);
 }
 
 static BOOL xco_pin(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_OWNED_RUN_GRANT *g) {
@@ -39,7 +51,7 @@ static BOOL xco_pin(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_OWNED
     if (!g || !trusted || !cx_adapter_agreement_base(trusted,c->platform,ARRAYSIZE(c->platform))
         || lstrcmpW(c->platform,trusted) || lstrcmpW(c->platform,g->service)
         || cx_wlen(g->identity)!=64 || cx_wlen(g->token)<19 || cx_wlen(g->token)>256
-        || wcsncmp(g->token,L"sr_",3) || CompareFileTime(&g->expires,&now)<=0) return FALSE;
+        || !cx_mem_equal(g->token,L"sr_",3*sizeof(WCHAR)) || CompareFileTime(&g->expires,&now)<=0) return FALSE;
     for (i=8;c->platform[i];++i) if (c->platform[i]==L'/') return FALSE;
     for (i=0;i<64;++i) if (!cx_exam_hex(g->identity[i])) return FALSE;
     for (i=3;g->token[i];++i) {
@@ -50,8 +62,7 @@ static BOOL xco_pin(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_OWNED
     return TRUE;
 }
 
-/* The fake transport allocates replies like the native adapter. Treat even
-   synthetic credential bytes as secret. */
+/* Wipe replies with proof or agreement data before returning them. */
 static void xco_drop(CX_ADAPTER_REPLY *r) {
     if (r->body) SecureZeroMemory(r->body,r->length);
     cx_adapter_reply_free(r);
@@ -117,7 +128,7 @@ static BOOL xco_scope(const CX_OWNED_EXAM_CONSENT *c,const char *json,const JT *
 }
 
 static BOOL xco_prepare(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_OWNED_RUN_GRANT *g,
-    XCO_TRANSPORT fetch,XCO_DISPLAY display,void *ctx) {
+    XCO_TRANSPORT fetch,XCO_NOTICE_ALLOWED approved,CX_OWNED_EXAM_NOTICE_DISPLAY display,void *ctx) {
     CX_ADAPTER_REPLY r={0}; JT t[24];
     WCHAR id[37], *body=NULL;
     char proofBytes[48], digest[65], *utf8=NULL; int i, length, n;
@@ -125,7 +136,7 @@ static BOOL xco_prepare(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_O
     if (c->phase!=XCO_NEW || !fetch || !display) return FALSE;
     if (!xco_pin(c,trusted,g)) goto done;
     c->phase=XCO_READING; c->fetch=fetch; c->context=ctx;
-    if (!fetch(ctx,XCO_ENROLL,c->platform,NULL,NULL,NULL,NULL,&r) || c->phase!=XCO_READING ||
+    if (!xco_live(c,g) || !fetch(ctx,XCO_ENROLL,c->platform,&c->grant,NULL,NULL,NULL,&r) || c->phase!=XCO_READING ||
         !xco_live(c,g) || !xco_object(&r,201,t,ARRAYSIZE(t),2) ||
         !xco_uuid(r.body,t,"deviceId",c->installation) ||
         !xco_ascii(r.body,t,"deviceCredential",proofBytes,ARRAYSIZE(proofBytes)) ||
@@ -140,6 +151,7 @@ static BOOL xco_prepare(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_O
         !xco_ascii(r.body,t,"content_hash",c->digest,ARRAYSIZE(c->digest)) || !xco_digest(c->digest) ||
         (n=jkey(r.body,t,0,"epoch"))<0 || t[n].type!='p' || !jeq(r.body,t,n,"0") ||
         !xco_flag(r.body,t,"accepted",FALSE)) goto done;
+    if (approved && !approved(ctx,c->version,c->digest)) goto done;
     xco_drop(&r);
     body=(WCHAR *)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,(XCO_NOTICE_MAX+1)*sizeof(WCHAR));
     utf8=(char *)HeapAlloc(GetProcessHeap(),0,XCO_NOTICE_MAX*4+1);
@@ -153,20 +165,20 @@ static BOOL xco_prepare(CX_OWNED_EXAM_CONSENT *c,const WCHAR *trusted,const CX_O
     /* NUL escapes must not let display/hash silently truncate review content.
        Conservative even for a literal textual sequence. */
     for (i=t[n].start;i+6<=t[n].end;++i)
-        if (!memcmp(r.body+i,"\\u0000",6)) goto done;
+        if (cx_mem_equal(r.body+i,"\\u0000",6)) goto done;
     for (i=0;body[i];++i)
         if (body[i]>32) ordinaryLooking=TRUE;
     length=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,body,-1,utf8,XCO_NOTICE_MAX*4+1,NULL,NULL);
     if (!ordinaryLooking || length<=1 || !cx_adapter_agreement_sha256((const BYTE *)utf8,(DWORD)length-1,digest) ||
-        strcmp(digest,c->digest)) goto done;
+        lstrcmpA(digest,c->digest)) goto done;
     /* Returning TRUE means the validated notice was displayed, NOT clicked. */
     ok=display(ctx,c->version,body) && c->phase==XCO_READING && xco_live(c,g);
     if (ok) c->phase=XCO_REVIEWED;
 done:
     xco_drop(&r);
     SecureZeroMemory(proofBytes,sizeof(proofBytes));
-    if (body) HeapFree(GetProcessHeap(),0,body);
-    if (utf8) HeapFree(GetProcessHeap(),0,utf8);
+    if (body) {SecureZeroMemory(body,(XCO_NOTICE_MAX+1)*sizeof(WCHAR));HeapFree(GetProcessHeap(),0,body);}
+    if (utf8) {SecureZeroMemory(utf8,XCO_NOTICE_MAX*4+1);HeapFree(GetProcessHeap(),0,utf8);}
     if (!ok) xco_close(c);
     return ok;
 }
@@ -225,4 +237,83 @@ static BOOL xco_send(CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g,const 
     event.consentedIdentity=c->grant.identity;
     return cx_adapter_report_owned_exam_ready(&c->grant,&event);
 }
+/* Only the reviewed diagnostics v1.0 is approved for this component.
+   Never mistake an arbitrary, internally consistent notice for permission.
+   A future notice requires independent approval and an updated pin. */
+static BOOL xco_approved_v1(void *ctx,const char *version,const char *digest) {
+    (void)ctx;
+    return !lstrcmpA(version,"v1.0") &&
+        !lstrcmpA(digest,"bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed");
+}
+
+static BOOL xco_owned_transport(void *ctx,XCO_ROUTE route,const WCHAR *platform,const CX_OWNED_RUN_GRANT *g,
+    const WCHAR *proof,const char *version,const char *body,CX_ADAPTER_REPLY *reply) {
+    (void)ctx;
+    switch (route) {
+    case XCO_ENROLL: return cx_adapter_exam_agreement_request(platform,g,CX_EXAM_AGREEMENT_ENROLL,proof,version,body,reply);
+    case XCO_STATUS: return cx_adapter_exam_agreement_request(platform,g,CX_EXAM_AGREEMENT_STATUS,proof,version,body,reply);
+    case XCO_NOTICE: return cx_adapter_exam_agreement_request(platform,g,CX_EXAM_AGREEMENT_NOTICE,proof,version,body,reply);
+    case XCO_DECISION: return cx_adapter_exam_agreement_request(platform,g,CX_EXAM_AGREEMENT_DECISION,proof,version,body,reply);
+    }
+    return FALSE;
+}
+
+static BOOL xco_enter(CX_OWNED_EXAM_CONSENT *c) {
+    if (!c || c->busy || c->phase==XCO_CLOSED) return FALSE;
+    c->busy=TRUE; return TRUE;
+}
+
+CX_OWNED_EXAM_CONSENT *cx_owned_exam_consent_new(void) {
+    return (CX_OWNED_EXAM_CONSENT *)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(CX_OWNED_EXAM_CONSENT));
+}
+
+BOOL cx_owned_exam_consent_review(CX_OWNED_EXAM_CONSENT *c,const WCHAR *platform,const CX_OWNED_RUN_GRANT *g,
+    CX_OWNED_EXAM_CURRENT current,CX_OWNED_EXAM_NOTICE_DISPLAY display,void *ctx) {
+    BOOL ok;
+    if (!current || !display || !c || c->phase!=XCO_NEW || !xco_enter(c)) return FALSE;
+    c->current=current;
+    ok=xco_prepare(c,platform,g,xco_owned_transport,xco_approved_v1,display,ctx);
+    c->busy=FALSE;return ok;
+}
+
+BOOL cx_owned_exam_consent_accept(CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g,const WCHAR *requestId) {
+    BOOL ok;
+    if (!xco_enter(c)) return FALSE;
+    ok=xco_accept(c,g,requestId);
+    c->busy=FALSE;return ok;
+}
+
+BOOL cx_owned_exam_consent_withdraw(CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g,const WCHAR *requestId) {
+    BOOL ok;
+    if (c && c->busy) {
+        /* A current-grant or display callback can request withdrawal.
+           Do not send another request while one is being prepared, but
+           invalidate the local state before returning unconfirmed. */
+        xco_close(c);
+        return FALSE;
+    }
+    if (!xco_enter(c)) return FALSE;
+    ok=xco_withdraw(c,g,requestId);
+    c->busy=FALSE;return ok;
+}
+
+BOOL cx_owned_exam_consent_report_ready(CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g,const CX_OWNED_EXAM_READY *ready) {
+    BOOL ok; CX_OWNED_EXAM_READY event;
+    if (!ready || !xco_enter(c)) return FALSE;
+    event=*ready;
+    event.device=c->installation;
+    ok=xco_send(c,g,&event);
+    c->busy=FALSE;return ok;
+}
+
+void cx_owned_exam_consent_close(CX_OWNED_EXAM_CONSENT *c) {
+    if (c) xco_close(c);
+}
+
+BOOL cx_owned_exam_consent_destroy(CX_OWNED_EXAM_CONSENT **c) {
+    if (!c || !*c) return TRUE;
+    if ((*c)->busy) return FALSE;
+    xco_close(*c);HeapFree(GetProcessHeap(),0,*c);*c=NULL;return TRUE;
+}
+
 #undef XCO_NOTICE_MAX

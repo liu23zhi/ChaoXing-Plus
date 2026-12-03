@@ -167,6 +167,11 @@ try {
     Build-OwnedFixture 'owned-receipt' @('tests/owned-exam-log-tests.c', 'json.c')
     Invoke-Checked 'Win32 exam receipt protocol and secure HTTP flags (no network)' $node @($receiver, (Join-Path $scratch.FullName 'owned-receipt.exe'))
 
+    Build-OwnedFixture 'owned-exam-agreement-wire' @('tests/owned-exam-agreement-wire-tests.c', 'json.c')
+    Invoke-Checked 'Win32 first-party agreement transport (no network)' (Join-Path $scratch.FullName 'owned-exam-agreement-wire.exe') @()
+    Build-OwnedFixture 'owned-consent-product' @('tests/owned-exam-consent-product-tests.c', 'json.c')
+    Invoke-Checked 'Win32 explicit standalone diagnostic consent controller (no network or target process)' (Join-Path $scratch.FullName 'owned-consent-product.exe') @()
+
     Build-OwnedFixture 'silent-entry-tests' @(
         'tests/silent-entry-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c', 'assets.c',
         'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c', 'elevation.c',
