@@ -14,6 +14,7 @@ typedef struct {
     WCHAR origin[32];
 #ifdef CX_T07_OWNED_CONSENT_PIPE
     INTERNET_PORT port;
+    BOOL coldConsentPipe;
 #endif
     unsigned currentChecks;
     unsigned reviewed;
@@ -193,6 +194,15 @@ static BOOL trusted_lifecycle(HANDLE input, CX_OWNED_EXAM_CONSENT *consent, FIXT
     ready.launch = L"81111111-1111-4111-8111-111111111111";
     ready.batch = L"82222222-2222-4222-8222-222222222222";
     ready.event = L"83333333-3333-4333-8333-333333333333";
+#ifdef CX_T07_OWNED_CONSENT_PIPE
+    /* A second independently consented synthetic installation has its own
+       fixture event scope. Never accept caller-supplied event identifiers. */
+    if (fixture->coldConsentPipe) {
+        ready.launch = L"91111111-1111-4111-8111-111111111111";
+        ready.batch = L"92222222-2222-4222-8222-222222222222";
+        ready.event = L"93333333-3333-4333-8333-333333333333";
+    }
+#endif
     GetSystemTimeAsFileTime(&ready.observed);
 #ifdef CX_T07_OWNED_CONSENT_PIPE
     if (ownedPipe.fixture && cx_owned_exam_consent_report_ready(consent, &fixture->grant, &ready)) return FALSE;
@@ -236,7 +246,8 @@ int wmain(int argc, WCHAR **argv) {
     int status = 2;
     BOOL untrusted, ok, pipeMode = FALSE;
 #ifdef CX_T07_OWNED_CONSENT_PIPE
-    pipeMode = argc == 2 && !lstrcmpW(argv[1], L"--consent-pipe");
+    fixture.coldConsentPipe = argc == 2 && !lstrcmpW(argv[1], L"--consent-pipe-cold");
+    pipeMode = fixture.coldConsentPipe || (argc == 2 && !lstrcmpW(argv[1], L"--consent-pipe"));
 #endif
     if (argc != 2 || (!pipeMode && lstrcmpW(argv[1], L"--expect-untrusted") && lstrcmpW(argv[1], L"--trusted"))) {
         fputs("T07_FIXTURE_MODE_INVALID\n", stderr); goto done;
