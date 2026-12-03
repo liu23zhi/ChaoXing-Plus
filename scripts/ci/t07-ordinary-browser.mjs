@@ -1,6 +1,6 @@
 // First-party unsigned extension exercised against a disposable real provider.
-// Stdin is private: one configuration line, then OPEN_TARGET. Stdout carries
-// only the fixed stage markers understood by the Go provider test.
+// Stdin is private: one configuration line, then OPEN_TARGET and REFRESH_TARGET.
+// Stdout carries only the fixed stage markers understood by the Go test.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -130,26 +130,61 @@ async function confirmAgreement(page, stage) {
   return accepted.scope;
 }
 
-async function receiveTarget(browser, internal, device, {previous = null, sameLaunch = false} = {}) {
+function inspectReceipt(popup, device) {
+  return popup.evaluate(async ({outboxKey, launchKey, device}) => {
+    const result = await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
+    const [outbox, session] = await Promise.all([chrome.storage.local.get(outboxKey), chrome.storage.session.get(launchKey)]);
+    const launchId = session[launchKey];
+    const streams = outbox[outboxKey]?.streams ?? [];
+    const current = streams.find(s => s.snapshot?.scope?.launch_id === launchId)?.snapshot;
+    if (!launchId || current?.scope.mode !== 'extension' || current.scope.device_id !== device ||
+      !Number.isSafeInteger(current.next_seq) || current.batch !== null ||
+      streams.some(s => s.snapshot.entries.length !== 0)) return null;
+    return {state: result?.state, launchId, nextSeq: current.next_seq};
+  }, {outboxKey: outboxSetting, launchKey: launchSetting, device});
+}
+
+async function receiveTarget(browser, internal, device, {
+  previous = null, sameLaunch = false, existingPage = null, retainPage = false
+} = {}) {
   const popup = await browser.newPage();
-  await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
-  const page = await openDiagnosticPage(browser);
+  let page = existingPage, keep = false;
   try {
-    return await eventually(() => popup.evaluate(async ({outboxKey, launchKey, device, previous, sameLaunch}) => {
-      const result = await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
-      if (result?.state !== 'received') return null;
-      const [outbox, session] = await Promise.all([chrome.storage.local.get(outboxKey), chrome.storage.session.get(launchKey)]);
-      const launch = session[launchKey];
-      const streams = outbox[outboxKey]?.streams ?? [];
-      const current = streams.find(s => s.snapshot?.scope?.launch_id === launch)?.snapshot;
-      if (!launch || (sameLaunch ? launch !== previous?.launchId : launch === previous?.launchId) ||
-        current?.scope.mode !== 'extension' || current.scope.device_id !== device ||
-        !Number.isSafeInteger(current.next_seq) || current.next_seq <= (sameLaunch ? previous.nextSeq : 1) ||
-        current.batch !== null || streams.some(s => s.snapshot.entries.length !== 0)) return null;
-      return {launchId: launch, nextSeq: current.next_seq};
-    }, {outboxKey: outboxSetting, launchKey: launchSetting, device, previous, sameLaunch}), 'target-receipt');
+    await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
+    if (page) await page.reload({waitUntil: 'domcontentloaded', timeout: 10000});
+    else page = await openDiagnosticPage(browser);
+    const receipt = await eventually(async () => {
+      const state = await inspectReceipt(popup, device);
+      if (!state || state.state !== 'received' ||
+        (sameLaunch ? state.launchId !== previous?.launchId : state.launchId === previous?.launchId) ||
+        state.nextSeq <= (sameLaunch ? previous.nextSeq : 1)) return null;
+      return {launchId: state.launchId, nextSeq: state.nextSeq};
+    }, 'target-receipt');
+    keep = retainPage;
+    return {receipt, page: keep ? page : null};
   } finally {
-    await page.close();
+    if (!keep) await page?.close();
+    await popup.close();
+  }
+}
+
+async function restartOwnedWorker(browser, workerURL, internal, device, previous) {
+  const ownedWorker = target => target.type() === 'service_worker' && target.url() === workerURL;
+  const stopped = await browser.waitForTarget(ownedWorker, {timeout: 10000});
+  const worker = await stopped.worker();
+  requireFixture(worker, 'owned-worker-attached');
+  await worker.close();
+  await eventually(() => !browser.targets().some(ownedWorker), 'owned-worker-stopped', 10000);
+  const popup = await browser.newPage();
+  try {
+    // The popup performs a real policy inspection, but is not a producer.
+    // Only after Chrome has run a distinct worker target do we release the reload.
+    await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
+    await browser.waitForTarget(target => target !== stopped && ownedWorker(target), {timeout: 10000});
+    const awakened = await inspectReceipt(popup, device);
+    requireFixture(awakened?.state === 'enabled' && awakened.launchId === previous.launchId &&
+      awakened.nextSeq === previous.nextSeq, 'owned-worker-wake-kept-scope');
+  } finally {
     await popup.close();
   }
 }
@@ -231,14 +266,28 @@ async function main() {
     await marker('T07_CHROME_BEFORE_TARGET');
     requireFixture(await readLine(iter, 20000, 'target-permission-line') === 'OPEN_TARGET', 'target-permission');
     stage = 'first-launch-target';
-    const firstReceipt = await receiveTarget(browser, internal, candidate);
+    const {receipt: firstReceipt} = await receiveTarget(browser, internal, candidate);
     requireFixture(uuid.test(firstReceipt.launchId), 'first-launch');
     // Opening a second top-level page in the same process must not recycle the
     // previous receipt or allocate a new launch. Require the next durable seq.
     stage = 'same-launch-second-target';
-    const repeated = await receiveTarget(browser, internal, candidate, {previous: firstReceipt, sameLaunch: true});
+    const {receipt: repeated, page: targetToRefresh} = await receiveTarget(browser, internal, candidate, {
+      previous: firstReceipt, sameLaunch: true, retainPage: true
+    });
     requireFixture(repeated.launchId === firstReceipt.launchId && repeated.nextSeq > firstReceipt.nextSeq,
       'same-launch-next-sequence');
+    stage = 'same-launch-worker-wake';
+    await second.reader.close();
+    await restartOwnedWorker(browser, workerURL, internal, candidate, repeated);
+    requireFixture(browser.process()?.pid === second.pid, 'worker-wake-same-browser-pid');
+    await marker('T07_CHROME_AFTER_WORKER_WAKE');
+    requireFixture(await readLine(iter, 20000, 'refresh-permission-line') === 'REFRESH_TARGET', 'refresh-permission');
+    stage = 'same-launch-refresh';
+    const {receipt: refreshed} = await receiveTarget(browser, internal, candidate, {
+      previous: repeated, sameLaunch: true, existingPage: targetToRefresh
+    });
+    requireFixture(refreshed.launchId === repeated.launchId && refreshed.nextSeq > repeated.nextSeq,
+      'refreshed-page-kept-launch');
     await close();
 
     stage = 'retained-admission';
@@ -249,8 +298,8 @@ async function main() {
       retained.clientInstance !== assigned.clientInstance && matchCommitted(await currentDevice(third.reader), candidate),
     'retained-receipt');
     stage = 'cold-launch-target';
-    const coldReceipt = await receiveTarget(browser, internal, candidate, {previous: repeated});
-    requireFixture(uuid.test(coldReceipt.launchId) && coldReceipt.launchId !== repeated.launchId, 'cold-launch');
+    const {receipt: coldReceipt} = await receiveTarget(browser, internal, candidate, {previous: refreshed});
+    requireFixture(uuid.test(coldReceipt.launchId) && coldReceipt.launchId !== refreshed.launchId, 'cold-launch');
     await close();
     stage = 'cleanup';
     await rm(root, {recursive: true, force: true, maxRetries: 3});
