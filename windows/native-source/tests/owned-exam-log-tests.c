@@ -128,6 +128,8 @@ static void test(const CX_OWNED_RUN_GRANT *g,const CX_OWNED_EXAM_READY *a,int mo
         batchCount==writes && !unexpected,name);
 }
 
+#include "owned-exam-consent-fixtures.h"
+
 int wmain(void) {
     CX_OWNED_RUN_GRANT g, invalid;
     CX_OWNED_EXAM_READY a = {provider,proof,identity,device,launch,batch,event,{0}}, bad;
@@ -166,6 +168,9 @@ int wmain(void) {
     test(&g,&a,DENIED,FALSE,1,1,"server consent denial is terminal");
     test(&g,&a,WRONG_ACK,FALSE,2,2,"another event receipt never acknowledges our event");
     test(&g,&a,EMPTY_ACK,FALSE,2,2,"empty success never acknowledges a durable event");
+#ifndef CX_EXAM_RECEIPT_BASELINE
+    xf_run(&g,&a);
+#endif
     SecureZeroMemory(&g,sizeof(g)); SecureZeroMemory(&invalid,sizeof(invalid));
     puts(failures ? "NATIVE EXAM RECEIPT FAIL" : "NATIVE EXAM RECEIPT PASS");
     return failures ? 1 : 0;
