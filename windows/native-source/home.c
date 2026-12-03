@@ -127,6 +127,7 @@ typedef struct HA_NATIVE_OWNER {
 typedef struct HOME_NATIVE_READY {
     WCHAR instance[CX_DEVICE_INSTANCE_CAP], version[64];
     FILETIME observed;
+    LONG epoch, scope; /* Local generations only; no credential copies. */
 } HOME_NATIVE_READY;
 
 typedef struct HOME_STATE {
@@ -145,6 +146,7 @@ typedef struct HOME_STATE {
     volatile LONG agreementCancelled;
     volatile LONG agreementWithdrawalHold;
     volatile LONG diagnosticEpoch;
+    volatile LONG diagnosticScope; /* changes only when the admitted proof scope changes */
     volatile LONG statusGeneration; /* D04 only; cancelling a status must not purge the receipt queue */
     volatile LONG readyGeneration; /* invalidates a bounded local no-event observation */
     HOME_NATIVE_READY diagnosticReady[HOME_MAX_SESSIONS];
@@ -211,6 +213,22 @@ typedef struct HOME_RECEIPT_GUARD {
 } HOME_RECEIPT_GUARD;
 static LONG home_diagnostic_epoch(HOME_STATE *state) {
     return InterlockedCompareExchange(&state->diagnosticEpoch, 0, 0);
+}
+static LONG home_diagnostic_scope(HOME_STATE *state) {
+    return InterlockedCompareExchange(&state->diagnosticScope, 0, 0);
+}
+static BOOL home_ready_is_current(const HOME_NATIVE_READY *ready, LONG epoch, LONG scope) {
+    return ready->instance[0] && ready->epoch == epoch && ready->scope == scope;
+}
+static DWORD home_ready_compact(HOME_NATIVE_READY *queue, DWORD count, LONG epoch, LONG scope) {
+    DWORD i, kept = 0;
+    for (i = 0; i < count; ++i) {
+        if (!home_ready_is_current(&queue[i], epoch, scope)) continue;
+        if (kept != i) queue[kept] = queue[i];
+        ++kept;
+    }
+    if (kept < count) ZeroMemory(queue + kept, (count - kept) * sizeof(*queue));
+    return kept;
 }
 static BOOL home_agreement_withdrawal_held(HOME_STATE *state) {
     return InterlockedCompareExchange(&state->agreementWithdrawalHold, 0, 0) != 0;
@@ -1263,12 +1281,17 @@ static DWORD WINAPI home_device_work(LPVOID context) {
         if (decision == HOME_NATIVE_DENIED && home_diagnostic_current(&job->diagnosticGuard)) home_diagnostic_revoke(state);
         else if (decision == HOME_NATIVE_CURRENT && job->owner.epoch[0] && home_diagnostic_current(&job->diagnosticGuard)) {
             WCHAR generation[82];
+            const HOME_NATIVE_READY *ready;
+            BOOL d04Bound = job->owner.d04Bound && home_diagnostic_status_current(&job->diagnosticGuard)
+                && home_ordinary_d04_notice_current(&job->owner);
             wsprintfW(generation, L"%S:%S", job->owner.hash, job->owner.epoch);
+            /* The admitted scope can change while this worker is in flight. */
+            ready = home_ready_is_current(&job->ready, job->diagnosticGuard.epoch, home_diagnostic_scope(state))
+                && home_diagnostic_current(&job->diagnosticGuard) ? &job->ready : NULL;
             (void)cx_ordinary_receipts_pump_d04(state->options->dataDir, job->owner.base, job->owner.key,
-                job->owner.proof, job->owner.device, generation, job->ready.instance, job->ready.version,
-                job->ready.instance[0] ? &job->ready.observed : NULL, home_diagnostic_current, &job->diagnosticGuard,
-                job->owner.d04Bound && home_diagnostic_status_current(&job->diagnosticGuard)
-                    && home_ordinary_d04_notice_current(&job->owner),
+                job->owner.proof, job->owner.device, generation, ready ? ready->instance : NULL,
+                ready ? ready->version : NULL, ready ? &ready->observed : NULL,
+                home_diagnostic_current, &job->diagnosticGuard, d04Bound,
                 home_diagnostic_status_current, job->diagnosticGuard.observing ? home_diagnostic_no_event_current : NULL);
         }
     }
@@ -1313,11 +1336,16 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     }
     state->deviceOperation = 0;
     if ((state->deviceJob->operation & HOME_DEVICE_RECEIPTS) && state->diagnosticReadyCount) {
-        DWORD i;
-        state->deviceJob->ready = state->diagnosticReady[0];
-        for (i = 1; i < state->diagnosticReadyCount; ++i) state->diagnosticReady[i - 1] = state->diagnosticReady[i];
-        --state->diagnosticReadyCount;
-        if (state->diagnosticReadyCount) state->deviceOperation |= HOME_DEVICE_RECEIPTS;
+        state->diagnosticReadyCount = home_ready_compact(state->diagnosticReady, state->diagnosticReadyCount,
+            state->deviceJob->diagnosticGuard.epoch, home_diagnostic_scope(state));
+        if (state->diagnosticReadyCount) {
+            DWORD i;
+            state->deviceJob->ready = state->diagnosticReady[0];
+            for (i = 1; i < state->diagnosticReadyCount; ++i) state->diagnosticReady[i - 1] = state->diagnosticReady[i];
+            --state->diagnosticReadyCount;
+            ZeroMemory(&state->diagnosticReady[state->diagnosticReadyCount], sizeof(HOME_NATIVE_READY));
+            if (state->diagnosticReadyCount) state->deviceOperation |= HOME_DEVICE_RECEIPTS;
+        }
     }
     state->devicePending = TRUE;
     state->deviceWorker = CreateThread(NULL, 0, home_device_work, state, 0, NULL);
@@ -1692,6 +1720,38 @@ static void home_poll_sessions(HOME_STATE *state) {
 
 #include "home-agreement.inc"
 #include "home-native-admission.inc"
+
+static BOOL home_ready_same_wide(const WCHAR *a, const WCHAR *b) {
+    return CompareStringOrdinal(a, -1, b, -1, FALSE) == CSTR_EQUAL;
+}
+static BOOL home_ready_same_ascii(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+static BOOL home_ready_same_scope(const HA_NATIVE_OWNER *a, const HA_NATIVE_OWNER *b) {
+    return a->key[0] && b->key[0] && home_ready_same_wide(a->base, b->base) && home_ready_same_wide(a->key, b->key)
+        && home_ready_same_wide(a->device, b->device) && home_ready_same_wide(a->logicalDevice, b->logicalDevice)
+        && home_ready_same_wide(a->proof, b->proof) && home_ready_same_ascii(a->version, b->version)
+        && home_ready_same_ascii(a->hash, b->hash) && home_ready_same_ascii(a->epoch, b->epoch);
+}
+
+static BOOL home_ready_enqueue(HOME_STATE *state, const HOME_SESSION_SLOT *slot) {
+    LONG epoch = home_diagnostic_epoch(state), scope = home_diagnostic_scope(state);
+    HOME_NATIVE_READY *ready;
+    if (state->closing || !slot->native || !slot->instance[0]
+        || InterlockedCompareExchange(&slot->native->revoked, 0, 0)
+        || !home_ready_same_scope(&slot->native->owner, &state->admittedOwner)
+        || !cx_ordinary_receipts_local_enabled(state->options->dataDir)) return FALSE;
+    state->diagnosticReadyCount = home_ready_compact(state->diagnosticReady, state->diagnosticReadyCount, epoch, scope);
+    if (state->diagnosticReadyCount == ARRAYSIZE(state->diagnosticReady)) return FALSE;
+    ready = &state->diagnosticReady[state->diagnosticReadyCount++];
+    home_copy(ready->instance, ARRAYSIZE(ready->instance), slot->instance);
+    home_copy(ready->version, ARRAYSIZE(ready->version), slot->version);
+    ready->observed = state->pendingReadyAt;
+    ready->epoch = epoch;
+    ready->scope = scope;
+    return TRUE;
+}
 
 static DWORD WINAPI home_work(LPVOID context) {
     HOME_STATE *state = (HOME_STATE *)context;
@@ -2417,6 +2477,8 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (state->pendingAdmitted) {
             BOOL scopeChanged = !home_ordinary_same_owner(&state->admittedOwner, &state->pendingOwner);
             if (scopeChanged) ZeroMemory(&state->quota, sizeof(state->quota));
+            if (!home_ready_same_scope(&state->admittedOwner, &state->pendingOwner))
+                InterlockedIncrement(&state->diagnosticScope);
             CopyMemory(&state->admittedOwner, &state->pendingOwner, sizeof(state->admittedOwner));
             home_copy(state->deviceId, ARRAYSIZE(state->deviceId), state->admittedOwner.device);
             state->deviceInitialized = TRUE; state->pendingAdmitted = FALSE;
@@ -2431,14 +2493,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             home_copy(state->sessions[state->pendingSlot].version, 64, state->extensionVersion);
             /* 时机 1（141 §5.3）：cx_browser_start 成功 → 会话数 +1，立即上报。
                只有真拿到 session 才计数，失败路径不虚增。 */
-            if (!state->closing && state->sessions[state->pendingSlot].native
-                && cx_ordinary_receipts_local_enabled(state->options->dataDir)
-                && state->diagnosticReadyCount < ARRAYSIZE(state->diagnosticReady)) {
-                HOME_NATIVE_READY *ready = &state->diagnosticReady[state->diagnosticReadyCount++];
-                const HOME_SESSION_SLOT *slot = &state->sessions[state->pendingSlot];
-                home_copy(ready->instance, ARRAYSIZE(ready->instance), slot->instance);
-                home_copy(ready->version, ARRAYSIZE(ready->version), slot->version);
-                ready->observed = state->pendingReadyAt;
+            if (home_ready_enqueue(state, &state->sessions[state->pendingSlot])) {
                 home_device_kick(state, HOME_DEVICE_REPORT | HOME_DEVICE_RECEIPTS, home_open_sessions(state));
             } else home_device_report(state);
             ZeroMemory(&state->pendingReadyAt, sizeof(state->pendingReadyAt));

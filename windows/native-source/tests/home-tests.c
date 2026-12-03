@@ -1905,6 +1905,37 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     }
 }
 
+static void ready_provenance_tests(void) {
+    HOME_NATIVE_READY queue[] = {
+        {L"old lifecycle", L"1.0", {10, 0}, 11, 7},
+        {L"first current", L"1.0", {20, 0}, 12, 7},
+        {L"different local scope", L"1.0", {30, 0}, 12, 6},
+        {L"second current", L"1.0", {40, 0}, 12, 7},
+    };
+    DWORD count;
+    check(!home_ready_is_current(&queue[0], 12, 7) &&
+        home_ready_is_current(&queue[1], 12, 7) &&
+        !home_ready_is_current(&queue[2], 12, 7),
+        "ordinary ready records require matching local epoch and scope");
+    count = home_ready_compact(queue, ARRAYSIZE(queue), 12, 7);
+    check(count == 2 && !lstrcmpW(queue[0].instance, L"first current") &&
+        !lstrcmpW(queue[1].instance, L"second current") &&
+        queue[0].observed.dwLowDateTime == 20 && queue[1].observed.dwLowDateTime == 40 &&
+        !queue[2].instance[0] && !queue[3].instance[0],
+        "drop stale ready records without discarding or retiming current FIFO items");
+    check(!home_ready_is_current(&queue[0], 13, 7) && !home_ready_is_current(&queue[1], 12, 8),
+        "a ready record taken by the worker is not current after a local generation change");
+    check(home_ready_compact(queue, count, 13, 8) == 0 &&
+        !queue[0].instance[0] && !queue[1].instance[0],
+        "an all-stale local queue contains no ready observations to dispatch");
+}
+
+void HomeReadyProvenanceTestMain(void) {
+    ready_provenance_tests();
+    output(failures ? "ORDINARY READY PROVENANCE FAIL\n" : "ORDINARY READY PROVENANCE PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
 void OrdinaryHomeLayoutMain(void) {
     static const char legacy[] =
         "{\r\n  \"settings\": {\"common.settings.windows-panel-enabled\":false,"
@@ -1962,6 +1993,7 @@ void OrdinaryHomeLayoutMain(void) {
     exit_receipt_tests();
     script_edit_status_tests();
     script_oversize_tests();
+    ready_provenance_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
