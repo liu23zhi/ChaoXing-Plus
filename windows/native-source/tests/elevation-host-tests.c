@@ -59,7 +59,7 @@ static CX_DISCOVERY_SCAN_MODE firstScanMode, lastScanMode;
 static DWORD expectedRestartArgc = 5;
 static BOOL earlyRestartExpected, silentRestartExpected, tokenElevated, tokenAvailable = TRUE;
 static DWORD tokenQueries;
-static DWORD homeCalls, homeExamCalls;
+static DWORD homeCalls, homeExamCalls, defaultLoads, httpCalls;
 static BOOL homeInside, homeInvokesExam = TRUE, homeRepeatExam;
 static BOOL homeNoPreScan, homeNoPendingElevation, homeExamResult, homeSettingsPreserved;
 static const char *homeSettingsFixture;
@@ -72,7 +72,7 @@ static DWORD modeGetterCalls, carrierGetterCalls, portLaunches, proxyLaunches;
 static BOOL launchProxy[8], launchEnvironmentOK, homeFreshOptions, homeSelectedOptions;
 static const WCHAR *expectedDiagnosticScriptInput;
 static const WCHAR *expectedDiagnosticAPIKey;
-static BOOL homeExamPage;
+static BOOL homeExamPage, homeDiagnosticNoDisk;
 static BOOL fixtureClientAlive, destructOnProbe, expireLeaseOnProbe, leaseFixtureActive, leaseFixtureExpired;
 static DWORD destructTriggers;
 static DWORD clientLogClearCalls;
@@ -111,9 +111,12 @@ BOOL test_home(CX_OPTIONS *options, CX_HOME_CONFIG *config, CX_HOME_EXAM_RUN exa
     BOOL first;
     (void)config; ++homeCalls;
     homeNoPreScan = !scans && !selections && !launches && !restartCalls;
-    if (!examRun) return !lstrcmpW(config->diagnosticScriptInput,
-        expectedDiagnosticScriptInput ? expectedDiagnosticScriptInput : L"")
-        && (!expectedDiagnosticAPIKey || !lstrcmpW(config->apiKey, expectedDiagnosticAPIKey));
+    if (!examRun) {
+        homeDiagnosticNoDisk = options->noDiskWrite;
+        return !lstrcmpW(config->diagnosticScriptInput,
+            expectedDiagnosticScriptInput ? expectedDiagnosticScriptInput : L"")
+            && (!expectedDiagnosticAPIKey || !lstrcmpW(config->apiKey, expectedDiagnosticAPIKey));
+    }
     homeExamPage = config->examTestPage && config->autoStartExam;
     if (expectedDiagnosticScriptInput && lstrcmpW(config->diagnosticScriptInput, expectedDiagnosticScriptInput)) return FALSE;
     homeInside = TRUE;
@@ -146,7 +149,7 @@ BOOL test_home(CX_OPTIONS *options, CX_HOME_CONFIG *config, CX_HOME_EXAM_RUN exa
 }
 
 BOOL test_load_default(CX_OPTIONS *options, const WCHAR *exePath, WCHAR *error, DWORD cap) {
-    (void)exePath;
+    (void)exePath; ++defaultLoads;
     options->logFileEnabled = FALSE;
     return !defaultJson || cx_options_apply_json_utf8(options, defaultJson, h_len(defaultJson), error, cap);
 }
@@ -342,7 +345,7 @@ BOOL test_report(CX_AUDIT *audit, const CX_AUDIT_REPORT *report, WCHAR *error, D
 }
 BOOL test_http_get_timeout(USHORT port, const char *path, char **body, DWORD *length,
                            DWORD timeoutMs, WCHAR *error, DWORD cap) {
-    (void)port; (void)path; (void)timeoutMs;
+    (void)port; (void)path; (void)timeoutMs; ++httpCalls;
     if (clientExitAfterPoll) {
         const char *reply = lstrcmpA(path, "/json/version") == 0 ? "{\"Browser\":\"Chrome/75.0.3770.100\"}" : "[]";
         *length = (DWORD)lstrlenA(reply); *body = HeapAlloc(GetProcessHeap(), 0, *length + 1);
@@ -370,10 +373,10 @@ static void reset(void) {
     firstScanMode = lastScanMode = CX_DISCOVERY_SCAN_FALLBACK_ALL;
     h_default_gui = FALSE;
     earlyRestartExpected = silentRestartExpected = tokenElevated = FALSE; tokenAvailable = TRUE; tokenQueries = 0;
-    homeCalls = homeExamCalls = 0; homeInside = homeRepeatExam = FALSE; homeInvokesExam = TRUE;
+    homeCalls = homeExamCalls = defaultLoads = httpCalls = 0; homeInside = homeRepeatExam = FALSE; homeInvokesExam = TRUE;
     expectedDiagnosticScriptInput = NULL;
     expectedDiagnosticAPIKey = NULL;
-    homeExamPage = FALSE;
+    homeExamPage = homeDiagnosticNoDisk = FALSE;
     fixtureClientAlive = destructOnProbe = expireLeaseOnProbe = leaseFixtureActive = leaseFixtureExpired = FALSE;
     destructTriggers = clientLogClearCalls = 0;
     useOwnedProcessFixture = FALSE;
@@ -386,6 +389,10 @@ static void reset(void) {
     launchEnvironmentOK = TRUE; homeFreshOptions = homeSelectedOptions = FALSE;
     h_needs_elevation = FALSE; h_exit_code = 0;
 }
+static BOOL script_address_no_operations(void) {
+    return !homeExamCalls && !resolveCalls && !httpCalls && !scans && !selections &&
+        !launches && !tokenQueries && !restartCalls && !reports;
+}
 static void script_address_diagnostics_tests(void) {
     reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script";
     expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
@@ -394,16 +401,26 @@ static void script_address_diagnostics_tests(void) {
         "\"common.settings.tiku-adapter.key\":\"tk_fixture\","
         "\"common.settings.tiku-adapter.script-activation-token\":\"must-not-be-activated\"}}";
     homeInvokesExam = FALSE;
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage && homeNoPreScan && !homeExamCalls && !resolveCalls && !scans && !launches && !tokenQueries,
-        "standalone script URL opens callback-free, read-only diagnostics");
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage && homeNoPreScan
+        && defaultLoads == 1 && script_address_no_operations(),
+        "standalone script URL opens callback-free diagnostics without a launch or network operation");
+    check(homeDiagnosticNoDisk, "standalone script URL sets noDiskWrite without a presentation flag");
+    reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script --no-disk-write";
+    expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
+    homeInvokesExam = FALSE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage && homeNoPreScan
+        && defaultLoads == 1 && script_address_no_operations(),
+        "explicit no-disk standalone URL opens the same callback-free diagnostics");
+    check(homeDiagnosticNoDisk, "standalone script URL preserves explicit noDiskWrite in the diagnostic view");
     reset(); commandLineFixture = L"host.exe --script-url";
     defaultJson = "{\"elevateOnStart\":true,\"noDiskWrite\":true}";
     homeInvokesExam = FALSE;
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage && !homeExamCalls && !resolveCalls && !scans && !launches && !tokenQueries && !restartCalls,
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage
+        && defaultLoads == 1 && script_address_no_operations(),
         "empty diagnostics neither opens the exam path nor inherits elevation from the default configuration");
     reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script --version";
     expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
-    check(HostWinMain(NULL, NULL, NULL, 0) == 2 && !homeCalls && !resolveCalls && !scans && !launches,
+    check(HostWinMain(NULL, NULL, NULL, 0) == 2 && !homeCalls && !defaultLoads && script_address_no_operations(),
         "mixing a status selector with read-only URL diagnostics is rejected before either action");
 }
 void __stdcall ElevationScriptInputTestMain(void) {

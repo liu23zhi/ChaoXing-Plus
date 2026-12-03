@@ -3594,6 +3594,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
         }
         LocalFree(argv);
         h_base_options.quiet = h_cli_options.quiet;
+        h_base_options.noDiskWrite = TRUE;
         int result = h_script_address_diagnostics(h_script_test_input);
         SecureZeroMemory(h_script_test_input, sizeof(h_script_test_input));
         return result;
