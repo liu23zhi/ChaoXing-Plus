@@ -4,6 +4,11 @@
 #include "../ordinary-receipts.h"
 #include <shellapi.h>
 
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+static BOOL testNativeBrowserExport, testNativeBrowserBridge;
+#define TEST_NATIVE_BROWSER_EXPORT_HOST L"816f4f9b-4142-4f6a-8efc-666ccdd665b0"
+#endif
+
 static void test_text(const char *text) {
     DWORD used;
     (void)WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, (DWORD)lstrlenA(text), &used, NULL);
@@ -11,6 +16,13 @@ static void test_text(const char *text) {
 static void test_fail(int line) {
     char text[96];
     wsprintfA(text, "ordinary native receipts fixture failed at line %d\r\n", line);
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+    if (testNativeBrowserExport) {
+        DWORD written;
+        (void)WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, (DWORD)lstrlenA(text), &written, NULL);
+        ExitProcess((UINT)line);
+    }
+#endif
     test_text(text);
     ExitProcess((UINT)line);
 }
@@ -45,6 +57,12 @@ static volatile LONG testKeep = 1, testRevokeAfterPost;
 static void test_system_time(FILETIME *dst) {
     const SYSTEMTIME st = {2026, 11, 0, 28, 1, 2, 3, 456};
     ULARGE_INTEGER now;
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+    if (testNativeBrowserExport) {
+        GetSystemTimeAsFileTime(dst);
+        return;
+    }
+#endif
     CHECK(SystemTimeToFileTime(&st, dst));
     now.LowPart = dst->dwLowDateTime;
     now.HighPart = dst->dwHighDateTime;
@@ -75,11 +93,66 @@ static BOOL test_response(CX_ADAPTER_REPLY *reply, DWORD status, const char *bod
     }
     return TRUE;
 }
+
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+BOOL owned_receipts_product_uuid_v4(WCHAR *out, DWORD cap);
+
+/* device-quota.c is linked only for its UUID helpers. Fail closed on any
+   unexpected device request; there is no WinHTTP adapter in this binary. */
+BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
+    CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap) {
+    (void)base; (void)method; (void)path; (void)authorization; (void)json;
+    (void)timeout; (void)limit; (void)reply; (void)error; (void)cap;
+    CHECK(FALSE);
+    return FALSE;
+}
+
+static void test_emit_native_body(const char *body) {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD length = (DWORD)lstrlenA(body);
+    CHECK(testPosts <= 4 && cx_or_write_bytes(out, body, length) && cx_or_write_bytes(out, "\n", 1));
+}
+
+/* The parent sends one raw compact Gin JSON line or DROP per body. The
+   bounded private pipe carries only synthetic test receipts, never headers. */
+static BOOL test_read_native_reply(CX_ADAPTER_REPLY *reply, DWORD limit) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    ULONGLONG started = GetTickCount64();
+    BOOL sawCR = FALSE;
+    DWORD length = 0;
+    char line[CX_OR_REPLY_CAP];
+    CHECK(GetFileType(in) == FILE_TYPE_PIPE && limit <= sizeof(line));
+    while (GetTickCount64() - started < 30000) {
+        DWORD available, got;
+        unsigned char c;
+        CHECK(PeekNamedPipe(in, NULL, 0, NULL, &available, NULL));
+        if (!available) { Sleep(10); continue; }
+        CHECK(ReadFile(in, &c, 1, &got, NULL) && got == 1);
+        if (c == '\n') {
+            CHECK(length);
+            line[length] = 0;
+            if (!lstrcmpA(line, "DROP")) return FALSE;
+            return test_response(reply, 200, line, limit);
+        }
+        CHECK(!sawCR);
+        if (c == '\r') { sawCR = TRUE; continue; }
+        CHECK(c >= 0x20 && c <= 0x7e && length + 1 < limit);
+        line[length++] = (char)c;
+    }
+    CHECK(FALSE);
+    return FALSE;
+}
+#endif
+
 void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) {
     if (reply->body) HeapFree(GetProcessHeap(), 0, reply->body);
     ZeroMemory(reply, sizeof(*reply));
 }
 BOOL cx_device_uuid_v4(WCHAR *out, DWORD cap) {
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+    if (testNativeBrowserExport) return owned_receipts_product_uuid_v4(out, cap);
+#endif
     CHECK(cap >= 37);
     wsprintfW(out, L"00000000-0000-4000-8000-%012d", ++testUUID);
     return TRUE;
@@ -143,9 +216,19 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
     CHECK(tok[entry].type == '{' && tok[entry].count == 10);
     CHECK(jstr(json, tok, jkey(json, tok, entry, "event_id"), event, ARRAYSIZE(event)));
     CHECK((seq = jkey(json, tok, entry, "event_seq")) >= 0 && jint(json, tok, seq, 0) == 1);
-    CHECK((when = jkey(json, tok, entry, "time")) >= 0 && jeq(json, tok, when, "2026-11-28T01:02:03.456Z"));
+    CHECK((when = jkey(json, tok, entry, "time")) >= 0);
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+    if (!testNativeBrowserExport)
+#endif
+        CHECK(jeq(json, tok, when, "2026-11-28T01:02:03.456Z"));
     CHECK(jeq(json, tok, jkey(json, tok, entry, "event"), "extension.ready"));
     CHECK(jeq(json, tok, jkey(json, tok, entry, "level"), "info"));
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+    if (testNativeBrowserExport) {
+        test_emit_native_body(json);
+        if (testNativeBrowserBridge) return test_read_native_reply(reply, limit);
+    }
+#endif
     if (InterlockedCompareExchange(&testRevokeAfterPost, 0, 0)) InterlockedExchange(&testKeep, 0);
     if (testStopActorOnBatch) testActor = FALSE;
     switch (testReceipt) {
@@ -471,6 +554,47 @@ static void test_ready_clock(const WCHAR *dir) {
     testAdvance = 0; testReceipt = TEST_LOST;
 }
 
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+static BOOL test_native_browser_pump(const WCHAR *dir, const WCHAR *browser, const FILETIME *observed) {
+    return cx_ordinary_receipts_pump_d04(dir, TEST_BASE, TEST_KEY, TEST_PROOF, TEST_NATIVE_BROWSER_EXPORT_HOST,
+        testConsent4, browser, browser ? TEST_VERSION : NULL, observed, NULL, NULL, FALSE, NULL, NULL);
+}
+
+static void test_native_browser_export(const WCHAR *dir) {
+    WCHAR browsers[2][CX_DEVICE_INSTANCE_CAP];
+    char launches[2][37], expectedHost[CX_DEVICE_ID_CAP], expectedBrowser[129], observedBrowser[129];
+    DWORD i, bytes;
+    FILETIME ready;
+    JT tokens[48];
+    if (testNativeBrowserBridge) CHECK(GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE);
+    CHECK(cx_or_ascii(TEST_NATIVE_BROWSER_EXPORT_HOST, expectedHost, sizeof(expectedHost)) && cx_or_uuid(expectedHost));
+    CHECK(!test_native_browser_pump(dir, NULL, NULL) && !test_read(dir) && !testGets && !testPosts);
+    for (i = 0; i < ARRAYSIZE(browsers); ++i) {
+        CHECK(cx_device_instance_new(browsers[i], ARRAYSIZE(browsers[i])));
+        CHECK(cx_or_ascii(browsers[i], expectedBrowser, sizeof(expectedBrowser)) && cx_or_uuid(expectedBrowser));
+        testOriginal[0] = 0;
+        test_system_time(&ready);
+        testReceipt = TEST_LOST;
+        CHECK(!test_native_browser_pump(dir, browsers[i], &ready) && testPosts == (int)(2 * i + 1) && test_read(dir));
+        lstrcpyA(testOriginal, testLast);
+        bytes = (DWORD)lstrlenA(testOriginal);
+        testReceipt = TEST_MATCH;
+        CHECK(test_native_browser_pump(dir, NULL, NULL) && testPosts == (int)(2 * i + 2) && !test_read(dir)
+            && (DWORD)lstrlenA(testLast) == bytes && cx_or_equals(testLast, testOriginal, bytes));
+        CHECK(jparse(testLast, (int)bytes, tokens, ARRAYSIZE(tokens)) > 0);
+        CHECK(jeq(testLast, tokens, jkey(testLast, tokens, 0, "device_id"), expectedHost));
+        CHECK(jstr(testLast, tokens, jkey(testLast, tokens, 0, "browser_id"), observedBrowser, ARRAYSIZE(observedBrowser))
+            && !lstrcmpA(expectedBrowser, observedBrowser));
+        CHECK(jstr(testLast, tokens, jkey(testLast, tokens, 0, "launch_id"), launches[i], ARRAYSIZE(launches[i]))
+            && cx_or_uuid(launches[i]));
+        CHECK(!test_contains(testLast, "synthetic-ordinary-api-key") && !test_contains(testLast, "agd_")
+            && !test_contains(testLast, "ordinary-fixture.invalid"));
+    }
+    CHECK(lstrcmpW(browsers[0], browsers[1]) && lstrcmpA(launches[0], launches[1]));
+    CHECK(!test_native_browser_pump(dir, NULL, NULL) && !test_read(dir) && testGets == 4 && testPosts == 4);
+}
+#endif
+
 void WINAPI OrdinaryReceiptsTestMain(void) {
     WCHAR temp[MAX_PATH], dir[MAX_PATH];
     WCHAR **argv;
@@ -480,6 +604,12 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     CHECK(argv);
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+    testNativeBrowserBridge = argc > 1 && !lstrcmpW(argv[1], L"--bridge-native-browser-batches");
+    testNativeBrowserExport = testNativeBrowserBridge || (argc > 1 && !lstrcmpW(argv[1], L"--export-native-browser-batches"));
+    if (testNativeBrowserExport)
+        CHECK(argc == 3 && !lstrcmpW(argv[2], TEST_NATIVE_BROWSER_EXPORT_HOST));
+#endif
     if (argc == 3 && !lstrcmpW(argv[1], L"--cold")) {
         test_cold(argv[2]);
         LocalFree(argv);
@@ -508,11 +638,22 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
         ExitProcess(0);
     }
     readyClockOnly = argc == 2 && !lstrcmpW(argv[1], L"--ready-clock");
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+    CHECK(argc == 1 || readyClockOnly || testNativeBrowserExport);
+#else
     CHECK(argc == 1 || readyClockOnly);
+#endif
     LocalFree(argv);
     CHECK(GetTempPathW(ARRAYSIZE(temp), temp) > 0 && lstrlenW(temp) < MAX_PATH - 64);
     wsprintfW(dir, L"%sCX-ordinary-receipts-fixture-%u-%u", temp, GetCurrentProcessId(), GetTickCount());
     CHECK(CreateDirectoryW(dir, NULL));
+#ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
+    if (testNativeBrowserExport) {
+        test_native_browser_export(dir);
+        CHECK(RemoveDirectoryW(dir));
+        ExitProcess(0);
+    }
+#endif
     if (readyClockOnly) {
         test_ready_clock(dir);
         CHECK(RemoveDirectoryW(dir));
