@@ -2,6 +2,8 @@
 // Stdin is private: one configuration line, then OPEN_TARGET and REFRESH_TARGET.
 // The opt-in double-conflict mode uses fd 3 for the synthetic replacement ID
 // and one stdin acknowledgement instead; it never opens a target page.
+// Withdrawal mode acknowledges the initial receipt and opens one owned target
+// after the cold browser has observed the persisted withdrawal.
 // Stdout carries only the fixed stage markers understood by the Go test.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -12,7 +14,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { diagnosticBrowserArgs, openDiagnosticPage } from '../test-helpers/local-diagnostic-page.mjs';
+import { diagnosticBrowserArgs, diagnosticPageURL, openDiagnosticPage } from '../test-helpers/local-diagnostic-page.mjs';
 
 const keySetting = 'common.settings.tiku-adapter.key';
 const deviceSetting = 'common.settings.device-id';
@@ -134,6 +136,45 @@ async function confirmAgreement(page, stage) {
   return accepted.scope;
 }
 
+async function withdrawAgreement(page, scope) {
+  const accepted = await agreement(page, 'refresh', {online: true});
+  const {version, hash: digest} = accepted?.document ?? {};
+  requireFixture(accepted?.phase === 'accepted' && accepted.scope === scope && accepted.canWithdraw === true &&
+    typeof version === 'string' && typeof digest === 'string' && hash.test(digest), 'withdraw-current-agreement');
+  const prepared = await agreement(page, 'prepare-withdraw', {version, hash: digest});
+  requireFixture(prepared?.phase === 'accepted' && prepared.scope === scope && prepared.withdrawReady === true,
+    'withdraw-prepared');
+  const withdrawn = await agreement(page, 'withdraw', {version, hash: digest});
+  requireFixture(withdrawn?.phase === 'pending' && withdrawn.scope === scope && withdrawn.withdrawResult === 'withdrawn',
+    'withdraw-confirmed');
+}
+
+async function verifyWithdrawnTarget(browser, internal) {
+  const page = await openDiagnosticPage(browser);
+  const popup = await browser.newPage();
+  try {
+    requireFixture(await page.title() === 'Owned diagnostic page', 'cold-owned-document');
+    // The stock content script sets this marker after the top-level
+    // extension.ready call; merely reaching DOMContentLoaded proves less.
+    await page.waitForFunction(url => document.documentElement.dataset.cxPlusInjected === btoa(url).replace(/=+$/, ''),
+      {timeout: 12000}, diagnosticPageURL);
+    await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
+    await eventually(() => popup.evaluate(async ({outboxKey, launchKey, optOutKey}) => {
+      const result = await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
+      const [local, session] = await Promise.all([
+        chrome.storage.local.get([outboxKey, optOutKey]), chrome.storage.session.get(launchKey)
+      ]);
+      // A real policy denial, not a locally disabled preference or a new
+      // stream waiting to upload once the provider is restored.
+      return result?.state === 'policy-disabled' && local[optOutKey] !== false &&
+        !Object.hasOwn(local, outboxKey) && !Object.hasOwn(session, launchKey);
+    }, {outboxKey: outboxSetting, launchKey: launchSetting, optOutKey: diagnosticsEnabledSetting}), 'withdrawn-cold-policy');
+  } finally {
+    await popup.close();
+    await page.close();
+  }
+}
+
 function inspectReceipt(popup, device) {
   return popup.evaluate(async ({outboxKey, launchKey, device}) => {
     const result = await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
@@ -204,7 +245,8 @@ async function main() {
   const timeout = AbortSignal.timeout(125000);
   try {
     const doubleConflict = process.argv.length === 3 && process.argv[2] === '--double-conflict';
-    requireFixture(process.argv.length === 2 || doubleConflict, 'fixture-mode');
+    const withdrawal = process.argv.length === 3 && process.argv[2] === '--withdrawal';
+    requireFixture(process.argv.length === 2 || doubleConflict || withdrawal, 'fixture-mode');
     const cfg = parseConfig(await readLine(iter, 10000, 'configuration-line'));
     const executable = process.env.CX_BROWSER_EXECUTABLE;
     requireFixture(process.platform === 'linux' && executable && isAbsolute(executable), 'local-chromium-path');
@@ -312,6 +354,37 @@ async function main() {
     stage = 'first-launch-target';
     const {receipt: firstReceipt} = await receiveTarget(browser, internal, candidate);
     requireFixture(uuid.test(firstReceipt.launchId), 'first-launch');
+    if (withdrawal) {
+      stage = 'withdraw-agreement';
+      await marker('T07_CHROME_BEFORE_WITHDRAW');
+      requireFixture(await readLine(iter, 20000, 'withdraw-agreement-line') === 'WITHDRAW_AGREEMENT',
+        'withdraw-permission');
+      await withdrawAgreement(second.reader, newScope);
+      await close();
+
+      stage = 'cold-withdrawal';
+      const third = await launch();
+      requireFixture(Number.isSafeInteger(third.pid) && third.pid !== first.pid && third.pid !== second.pid,
+        'withdrawal-cold-browser');
+      const cold = await agreement(third.reader, 'refresh', {online: true});
+      requireFixture(cold?.phase === 'pending' && cold.scope === newScope && cold.canSign === true,
+        'withdrawal-persists-after-restart');
+      const retained = await admit(third.reader);
+      requireFixture(retained?.deviceId === candidate && uuid.test(retained.clientInstance) &&
+        retained.clientInstance !== assigned.clientInstance && matchCommitted(await currentDevice(third.reader), candidate),
+        'withdrawal-is-not-business-unbind');
+      await marker('T07_CHROME_COLD_WITHDRAWAL');
+      requireFixture(await readLine(iter, 20000, 'withdrawn-target-line') === 'OPEN_WITHDRAWN_TARGET',
+        'withdrawn-target-permission');
+      stage = 'withdrawn-cold-target';
+      await verifyWithdrawnTarget(browser, internal);
+      await close();
+      stage = 'cleanup';
+      await rm(root, {recursive: true, force: true, maxRetries: 3});
+      root = null;
+      await marker('T07_CHROME_WITHDRAWAL_COMPLETE');
+      return;
+    }
     // Opening a second top-level page in the same process must not recycle the
     // previous receipt or allocate a new launch. Require the next durable seq.
     stage = 'same-launch-second-target';
