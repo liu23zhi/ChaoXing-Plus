@@ -1,8 +1,11 @@
 // First-party unsigned extension exercised against a disposable real provider.
 // Stdin is private: one configuration line, then OPEN_TARGET and REFRESH_TARGET.
+// The opt-in double-conflict mode uses fd 3 for the synthetic replacement ID
+// and one stdin acknowledgement instead; it never opens a target page.
 // Stdout carries only the fixed stage markers understood by the Go test.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { closeSync, writeSync } from 'node:fs';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -15,6 +18,7 @@ const keySetting = 'common.settings.tiku-adapter.key';
 const deviceSetting = 'common.settings.device-id';
 const confirmedSetting = 'agreement.device-admission.v1';
 const pendingSetting = 'agreement.pending-device-admission.v1';
+const diagnosticsEnabledSetting = 'extension.diagnostics.enabled.v2';
 const outboxSetting = 'extension.diagnostics.outbox.v2';
 const launchSetting = 'extension.diagnostics.launch.receipt-v1';
 const agreementMessage = 'chaoxing-plus:agreement';
@@ -199,6 +203,8 @@ async function main() {
   const iter = input[Symbol.asyncIterator]();
   const timeout = AbortSignal.timeout(125000);
   try {
+    const doubleConflict = process.argv.length === 3 && process.argv[2] === '--double-conflict';
+    requireFixture(process.argv.length === 2 || doubleConflict, 'fixture-mode');
     const cfg = parseConfig(await readLine(iter, 10000, 'configuration-line'));
     const executable = process.env.CX_BROWSER_EXECUTABLE;
     requireFixture(process.platform === 'linux' && executable && isAbsolute(executable), 'local-chromium-path');
@@ -233,8 +239,11 @@ async function main() {
 
     stage = 'legacy-admission';
     const first = await launch();
-    await first.reader.evaluate(({deviceKey, device}) => chrome.storage.local.set({[deviceKey]: device}),
-      {deviceKey: deviceSetting, device: cfg.legacyDevice});
+    // Keep diagnostics explicitly off in the admission-only fixture. An
+    // agreement decision is not an instruction to exercise receipt transport.
+    await first.reader.evaluate(fields => chrome.storage.local.set(fields), {
+      [deviceSetting]: cfg.legacyDevice, ...(doubleConflict ? {[diagnosticsEnabledSetting]: false} : {})
+    });
     await agreement(first.reader, 'configure-source', {base: cfg.origin, key: cfg.accessToken});
     const oldScope = await confirmAgreement(first.reader, 'legacy-consent');
     requireFixture(await admit(first.reader) === null, 'legacy-conflict');
@@ -246,6 +255,15 @@ async function main() {
     const candidate = rejected.pending.device;
     requireFixture(uuid.test(candidate) && candidate !== cfg.legacyDevice, 'replacement-id');
     await close();
+    if (doubleConflict) {
+      stage = 'competing-admission';
+      const payload = Buffer.from(candidate, 'ascii');
+      requireFixture(writeSync(3, payload) === payload.length, 'private-candidate-write');
+      closeSync(3);
+      await marker('T07_CHROME_REPLACEMENT_STAGED');
+      requireFixture(await readLine(iter, 15000, 'competing-admission-line') === 'COMPETING_DEVICE_ADMITTED',
+        'competing-admission-confirmation');
+    }
 
     stage = 'replacement-admission';
     const second = await launch();
@@ -258,6 +276,32 @@ async function main() {
       blocked.confirmed === null, 'replacement-still-pending');
     const newScope = await confirmAgreement(second.reader, 'replacement-consent');
     requireFixture(newScope === pending.scope, 'replacement-consent-scope');
+    if (doubleConflict) {
+      stage = 'second-conflict';
+      requireFixture(await admit(second.reader) === null, 'second-conflict-denied');
+      const matchStopped = state => state.device === cfg.legacyDevice && state.confirmed === null &&
+        state.pending?.device === candidate && state.pending.previous === cfg.legacyDevice &&
+        state.pending.base === cfg.origin && state.pending.keyHash === keyHash &&
+        state.pending.rotated === true && state.pending.stopped === true &&
+        !Object.hasOwn(state.pending, 'clientInstance');
+      requireFixture(matchStopped(await currentDevice(second.reader)), 'second-conflict-persisted');
+      await close();
+
+      stage = 'stopped-cold-admission';
+      const third = await launch();
+      requireFixture(Number.isSafeInteger(third.pid) && third.pid !== first.pid && third.pid !== second.pid,
+        'stopped-cold-browser');
+      requireFixture(matchStopped(await currentDevice(third.reader)), 'cold-stopped-read');
+      requireFixture(await admit(third.reader) === null && await admit(third.reader) === null,
+        'cold-stopped-deny');
+      requireFixture(matchStopped(await currentDevice(third.reader)), 'cold-stopped-unchanged');
+      await close();
+      stage = 'cleanup';
+      await rm(root, {recursive: true, force: true, maxRetries: 3});
+      root = null;
+      await marker('T07_CHROME_DOUBLE_CONFLICT_COMPLETE');
+      return;
+    }
     const assigned = await admit(second.reader);
     requireFixture(assigned?.deviceId === candidate && uuid.test(assigned.clientInstance) &&
       matchCommitted(await currentDevice(second.reader), candidate), 'replacement-receipt');
