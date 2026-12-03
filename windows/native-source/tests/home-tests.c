@@ -1655,11 +1655,20 @@ void HomeOversizeScriptInputProbe(void) {
     ExitProcess(failures ? 1 : 0);
 }
 
+/* Exact safe body captured from the owned Gin paused/free fixture, including
+   its final LF. The UTC value describes the provider's next window, not now. */
+static const char inspectPausedWire[] =
+    "{\"maskedIdentity\":\"****002\",\"status\":\"paused\",\"expiresAt\":\"2026-12-03T10:35:27Z\",\"occupancy\":\"free\"}\n";
+static const WCHAR inspectPausedDisplay[] =
+    L"脚本 ****002：已暂停；未占用；到期 UTC 2026-12-03T10:35:27Z。此检查不授予启动权限。";
+
 static const struct {
     const char *name, *expiry;
     const WCHAR *display;
     BOOL valid;
+    const char *exactWire;
 } inspectDateCases[] = {
+    {"gin-paused-free", NULL, inspectPausedDisplay, TRUE, inspectPausedWire},
     {"valid-leap", "\"2096-02-29T12:34:56Z\"", L"2096-02-29T12:34:56Z", TRUE},
     {"valid-400-year", "\"2000-02-29T23:59:59Z\"", L"2000-02-29T23:59:59Z", TRUE},
     {"valid-no-deadline", "null", L"未占用", TRUE},
@@ -1692,16 +1701,19 @@ static void CALLBACK inspect_date_tick(HWND timerWindow, UINT message, UINT_PTR 
     if (inspectDatePending) {
         WCHAR text[512];
         char line[128];
-        BOOL masked;
+        BOOL masked, displayMatches;
+        const char *exactWire = inspectDateCases[inspectDateIndex].exactWire;
         GetWindowTextW(state->status, text, ARRAYSIZE(text));
-        masked = script_text_contains(text, L"****012");
+        masked = script_text_contains(text, exactWire ? L"****002" : L"****012");
+        displayMatches = exactWire ? !lstrcmpW(text, inspectDateCases[inspectDateIndex].display)
+            : script_text_contains(text, inspectDateCases[inspectDateIndex].display);
         wsprintfA(line, "INSPECT_UTC case=%s operation_ok=%d mask_visible=%d\n",
             inspectDateCases[inspectDateIndex].name, state->operationOK, masked);
         output(line);
         check(inspectCalls == inspectDateBefore + inspectDateIndex + 1 &&
             inspectWireOK && state->operationOK == inspectDateCases[inspectDateIndex].valid &&
             masked == inspectDateCases[inspectDateIndex].valid &&
-            script_text_contains(text, inspectDateCases[inspectDateIndex].display)
+            displayMatches
             && !GetDlgItem(window, HOME_EXAM_START), "standalone inspection reports only a valid date or a fixed failure");
         ++inspectDateIndex;
     }
@@ -1711,9 +1723,9 @@ static void CALLBACK inspect_date_tick(HWND timerWindow, UINT message, UINT_PTR 
         return;
     }
     SetDlgItemTextW(window, HOME_SCRIPT_URL, L"https://fixture.invalid/launch");
-    inspectStatus = inspectDateCases[inspectDateIndex].expiry ? 200 : 0;
-    inspectReply = NULL;
-    if (inspectStatus) {
+    inspectReply = inspectDateCases[inspectDateIndex].exactWire;
+    inspectStatus = inspectReply || inspectDateCases[inspectDateIndex].expiry ? 200 : 0;
+    if (inspectStatus && !inspectReply) {
         wsprintfA(inspectDateReply, "{\"maskedIdentity\":\"****012\",\"status\":\"active\","
             "\"expiresAt\":%s,\"occupancy\":\"free\"}", inspectDateCases[inspectDateIndex].expiry);
         inspectReply = inspectDateReply;
@@ -1727,7 +1739,12 @@ static void script_inspect_date_tests(void) {
     DWORD resolveBefore = resolveCalls, examBefore = resolveExamCalls, browserBefore = browserStarts;
     DWORD probeBefore = addressProbeCalls;
     BOOL oldNoDisk = options.noDiskWrite, oldShow = showWindows;
+    BOOL ready = TRUE;
+    WCHAR text[512];
+    CX_ADAPTER_REPLY paused = {200, (char *)inspectPausedWire, sizeof(inspectPausedWire) - 1};
     if (!saved) ExitProcess(7);
+    check(home_inspect_render(&paused, text, ARRAYSIZE(text), &ready) && !ready && !lstrcmpW(text, inspectPausedDisplay),
+        "captured paused/free result displays the exact provider window but never reports ready");
     CopyMemory(saved, &shared, sizeof(shared));
     cx_home_config_init(&shared); options.noDiskWrite = TRUE; showWindows = FALSE;
     home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
