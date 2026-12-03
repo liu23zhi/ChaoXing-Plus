@@ -51,6 +51,9 @@ static BOOL escrowNoticeFixed;
 static const char *activationReply;
 static DWORD windowCreateCalls;
 static int resolveMode;
+#ifdef CX_OWNED_COLD_HOST_LIFECYCLE
+static BOOL coldFault;
+#endif
 static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
     CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap);
@@ -200,10 +203,17 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #undef CreateWindowExW
 #undef cx_adapter_request
 #undef cx_adapter_script_address_check
+#undef cx_device_sessions_report
 
 static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
     CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap) {
+#ifdef CX_OWNED_COLD_HOST_LIFECYCLE
+    (void)base; (void)method; (void)path; (void)authorization; (void)json;
+    (void)timeout; (void)limit; (void)reply; (void)error; (void)cap;
+    coldFault = TRUE;
+    return FALSE;
+#else
     JT tokens[32]; WCHAR identity[128]; char ascii[128], body[2048]; int count, value;
     if (!lstrcmpW(path, L"/api/script-launch/inspect")) {
         ++inspectCalls;
@@ -251,6 +261,7 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
     reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
     if (!reply->body) return FALSE;
     CopyMemory(reply->body, body, reply->length + 1); return TRUE;
+#endif
 }
 
 /* ---- 设备槽位替身实现 ---------------------------------------------------- */
@@ -285,6 +296,10 @@ static BOOL test_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
 }
 static BOOL test_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
     const WCHAR *deviceId, int count, DWORD timeoutMs, WCHAR *error, DWORD errorCap) {
+#ifdef CX_OWNED_COLD_HOST_LIFECYCLE
+    /* Only the real device-quota adapter boundary is stubbed in this build. */
+    return cx_device_sessions_report(baseUrl, apiKey, deviceId, count, timeoutMs, error, errorCap);
+#else
     (void)baseUrl; (void)apiKey; (void)timeoutMs;
     ++reportCalls;
     home_copy(lastReportDeviceId, CX_DEVICE_ID_CAP, deviceId);
@@ -297,6 +312,7 @@ static BOOL test_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKe
     ++reportReceipts;
     if (error && errorCap) error[0] = 0;
     return TRUE;
+#endif
 }
 
 static CX_OPTIONS options;
@@ -1997,3 +2013,271 @@ void OrdinaryHomeLayoutMain(void) {
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
+
+#ifdef CX_OWNED_COLD_HOST_LIFECYCLE
+#include <shellapi.h>
+
+static const WCHAR coldProfileName[] = L"owned-cold-host";
+static const WCHAR coldConfig[] = L"fixture-config.json";
+static const WCHAR coldWitness[] = L"fixture-expected.bin";
+static const WCHAR coldOrigin[] = L"https://owned-cold.fixture.invalid";
+static const WCHAR coldKey[] = L"tk_owned_cold_fixture";
+static const char coldSeed[] = "{\"settings\":{\"common.settings.fixture-keep\":true}}";
+
+static struct {
+    DWORD pid, configLength;
+    WCHAR host[CX_DEVICE_ID_CAP];
+    WCHAR admissionInstance[CX_DEVICE_INSTANCE_CAP], seedInstance[CX_DEVICE_INSTANCE_CAP];
+    char configBytes[2048];
+} coldExpected;
+static BOOL coldSeedMode, coldReported;
+static DWORD coldAdmissionPosts, coldConsentCalls, coldSessionsPosts, coldZeroAcks, coldStartTick;
+static int coldCounts[2];
+static WCHAR coldCandidate[CX_DEVICE_ID_CAP];
+
+static BOOL cold_uuid4(const WCHAR *value) {
+    static const WCHAR hex[] = L"0123456789abcdef";
+    int i, j;
+    if (value[36] || value[14] != L'4' ||
+        (value[19] != L'8' && value[19] != L'9' && value[19] != L'a' && value[19] != L'b')) return FALSE;
+    for (i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (value[i] != L'-') return FALSE;
+            continue;
+        }
+        for (j = 0; j < 16 && value[i] != hex[j]; ++j) { }
+        if (j == 16) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL cold_consent(const WCHAR *candidate, void *ctx) {
+    (void)ctx;
+    if (!coldSeedMode || ++coldConsentCalls != 1 || !cold_uuid4(candidate)) return FALSE;
+    home_copy(coldCandidate, ARRAYSIZE(coldCandidate), candidate);
+    return TRUE;
+}
+
+/* The only adapter linked into device-quota.c for this fixture. No socket,
+   provider account, certificate or production consent is involved. */
+BOOL owned_cold_host_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *auth, const char *json, DWORD timeout, DWORD limit,
+    CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap) {
+    WCHAR id[CX_DEVICE_ID_CAP];
+    JT tokens[12];
+    (void)timeout; (void)error; (void)errorCap;
+    if (!base || lstrcmpW(base, coldOrigin) || !method || lstrcmpW(method, L"POST")
+        || !auth || lstrcmpW(auth, L"Bearer tk_owned_cold_fixture") || !reply || !json
+        || jparse(json, lstrlenA(json), tokens, ARRAYSIZE(tokens)) < 1
+        || tokens[0].type != '{' || tokens[0].count != 4
+        || !jwstr(json, tokens, jkey(json, tokens, 0, "deviceId"), id, ARRAYSIZE(id))
+        || !cold_uuid4(id)) goto unexpected;
+    ZeroMemory(reply, sizeof(*reply));
+    if (!lstrcmpW(path, L"/api/user/device-admission")) {
+        char body[128];
+        ++coldAdmissionPosts;
+        if (!coldSeedMode || coldAdmissionPosts != 1 || lstrcmpW(coldCandidate, id)
+            || !jwstr(json, tokens, jkey(json, tokens, 0, "clientInstance"),
+                coldExpected.admissionInstance, ARRAYSIZE(coldExpected.admissionInstance))
+            || !cold_uuid4(coldExpected.admissionInstance) || !lstrcmpW(id, coldExpected.admissionInstance)) goto unexpected;
+        wsprintfA(body, "{\"admitted\":true,\"deviceId\":\"%S\"}", id);
+        reply->length = lstrlenA(body);
+        if (reply->length > limit) goto unexpected;
+        reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
+        if (!reply->body) goto unexpected;
+        CopyMemory(reply->body, body, reply->length + 1);
+        reply->status = 200;
+        return TRUE;
+    }
+    if (!lstrcmpW(path, L"/api/user/device-sessions")) {
+        DWORD index = coldSessionsPosts++;
+        int count = jint(json, tokens, jkey(json, tokens, 0, "count"), -1);
+        if (coldSeedMode || index >= ARRAYSIZE(coldCounts) || lstrcmpW(id, coldExpected.host)
+            || count != (index == 0 ? 3 : 0)) goto unexpected;
+        coldCounts[index] = count;
+        if (!count) ++coldZeroAcks;
+        reply->status = 204;
+        return TRUE;
+    }
+unexpected:
+    coldFault = TRUE;
+    return FALSE;
+}
+
+static BOOL cold_write_new(const WCHAR *path, const void *data, DWORD length) {
+    DWORD written;
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    BOOL ok;
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ok = WriteFile(file, data, length, &written, NULL) && written == length;
+    return CloseHandle(file) && ok;
+}
+
+static BOOL cold_read_witness(void) {
+    HANDLE file = CreateFileW(coldWitness, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD got;
+    BYTE tail;
+    BOOL ok;
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    ok = ReadFile(file, &coldExpected, sizeof(coldExpected), &got, NULL) && got == sizeof(coldExpected)
+        && ReadFile(file, &tail, 1, &got, NULL) && !got;
+    return CloseHandle(file) && ok;
+}
+
+static BOOL cold_config_unchanged(void) {
+    char *data = NULL;
+    DWORD length = 0, i;
+    BOOL same;
+    if (!read_text_file(coldConfig, &data, &length)) return FALSE;
+    same = length == coldExpected.configLength;
+    for (i = 0; same && i < length; ++i) same = data[i] == coldExpected.configBytes[i];
+    HeapFree(GetProcessHeap(), 0, data);
+    return same;
+}
+
+static BOOL cold_browser_instance(HOME_STATE *state, WCHAR *actual) {
+    WCHAR host[CX_DEVICE_ID_CAP];
+    JT tokens[64];
+    DWORD length;
+    BOOL ok = home_device_begin_injection(state, coldExpected.host)
+        && home_build_settings(state, &shared, settingsOutput, ARRAYSIZE(settingsOutput), &length, NULL, 0)
+        && jparse(settingsOutput, (int)length, tokens, ARRAYSIZE(tokens)) > 0
+        && jwstr(settingsOutput, tokens, jkey(settingsOutput, tokens, 0, CX_DEVICE_ID_KEY), host, ARRAYSIZE(host))
+        && jwstr(settingsOutput, tokens, jkey(settingsOutput, tokens, 0, CX_DEVICE_INSTANCE_KEY),
+            actual, CX_DEVICE_INSTANCE_CAP)
+        && !lstrcmpW(host, coldExpected.host) && cold_uuid4(actual)
+        && lstrcmpW(actual, host) && lstrcmpW(actual, coldExpected.admissionInstance);
+    home_device_end_injection(state);
+    SecureZeroMemory(settingsOutput, sizeof(settingsOutput));
+    return ok && !state->injectDeviceKeys && !state->injectInstance[0];
+}
+
+static BOOL cold_seed(void) {
+    HOME_STATE *state;
+    char *data = NULL, line[120];
+    DWORD length = 0;
+    BOOL ok;
+    WCHAR confirmed[CX_DEVICE_ID_CAP];
+    if (!cold_write_new(coldConfig, coldSeed, sizeof(coldSeed) - 1)
+        || !cx_device_host_admit(coldConfig, coldOrigin, coldKey, CX_DEVICE_HOST_ORDINARY, FALSE,
+            2000, cold_consent, NULL, NULL, coldExpected.host, ARRAYSIZE(coldExpected.host), NULL, 0)
+        || coldFault || coldAdmissionPosts != 1 || coldConsentCalls != 1 || lstrcmpW(coldCandidate, coldExpected.host)
+        || !cx_device_host_confirmed(coldConfig, coldOrigin, coldKey, confirmed, ARRAYSIZE(confirmed))
+        || lstrcmpW(confirmed, coldExpected.host) || coldAdmissionPosts != 1
+        || !read_text_file(coldConfig, &data, &length)) return FALSE;
+    ok = length <= sizeof(coldExpected.configBytes) && contains(data, "common.settings.fixture-keep")
+        && !contains(data, CX_DEVICE_INSTANCE_KEY);
+    if (ok) {
+        coldExpected.configLength = length;
+        CopyMemory(coldExpected.configBytes, data, length);
+    }
+    HeapFree(GetProcessHeap(), 0, data);
+    if (!ok) return FALSE;
+    state = (HOME_STATE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
+    if (!state) return FALSE;
+    state->options = &options;
+    ok = cold_browser_instance(state, coldExpected.seedInstance);
+    HeapFree(GetProcessHeap(), 0, state);
+    if (!ok || !cold_config_unchanged() || coldSessionsPosts) return FALSE;
+    coldExpected.pid = GetCurrentProcessId();
+    if (!cold_write_new(coldWitness, &coldExpected, sizeof(coldExpected))) return FALSE;
+    wsprintfA(line, "SEED pid=%lu admission_posts=1 confirmed=1 uuid_v4_browser_instances=1", (unsigned long)coldExpected.pid);
+    output(line); output("\n");
+    return TRUE;
+}
+
+static void CALLBACK cold_close_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD at) {
+    HWND window = owned_window(HOME_CLASS);
+    HOME_STATE *state = window ? (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA) : NULL;
+    (void)timerWindow; (void)message; (void)at;
+    if (!state || !state->ordinaryLayout || GetTickCount() - coldStartTick >= 5000) {
+        coldFault = TRUE; KillTimer(NULL, timer);
+        if (window) SendMessageW(window, WM_CLOSE, 0, 0);
+        else PostQuitMessage(1);
+        return;
+    }
+    if (!coldReported) {
+        WCHAR instances[3][CX_DEVICE_INSTANCE_CAP];
+        DWORD i, j;
+        state->deviceInitialized = TRUE;
+        home_copy(state->admittedOwner.base, ARRAYSIZE(state->admittedOwner.base), coldOrigin);
+        home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), coldKey);
+        home_copy(state->admittedOwner.device, ARRAYSIZE(state->admittedOwner.device), coldExpected.host);
+        home_copy(state->deviceId, ARRAYSIZE(state->deviceId), coldExpected.host);
+        for (i = 0; i < ARRAYSIZE(instances); ++i) {
+            if (!cold_browser_instance(state, instances[i]) || !lstrcmpW(instances[i], coldExpected.seedInstance)) {
+                coldFault = TRUE; break;
+            }
+            for (j = 0; j < i; ++j) if (!lstrcmpW(instances[i], instances[j])) coldFault = TRUE;
+            state->sessions[i].session = (CX_BROWSER_SESSION *)(UINT_PTR)(i + 1);
+        }
+        if (!coldFault && home_open_sessions(state) == 3) {
+            coldReported = TRUE;
+            state->heartbeatAt = GetTickCount();
+            home_device_report(state);
+            return;
+        }
+        coldFault = TRUE;
+    }
+    if (state->devicePending) return;
+    if (coldSessionsPosts != 1 || coldCounts[0] != 3) coldFault = TRUE;
+    KillTimer(NULL, timer);
+    SendMessageW(window, WM_CLOSE, 0, 0);
+}
+
+static BOOL cold_unexpected_exam_callback(CX_OPTIONS *options, WCHAR *error, DWORD cap) {
+    (void)options; (void)error; (void)cap;
+    coldFault = TRUE;
+    return FALSE;
+}
+
+static BOOL cold_close(void) {
+    WCHAR confirmed[CX_DEVICE_ID_CAP], text[256];
+    CX_DEVICE_QUOTA quota = {0};
+    char line[200];
+    if (!cold_read_witness() || !coldExpected.pid || coldExpected.pid == GetCurrentProcessId()
+        || !coldExpected.configLength || coldExpected.configLength > sizeof(coldExpected.configBytes)
+        || !cold_uuid4(coldExpected.host) || !cold_uuid4(coldExpected.seedInstance)
+        || !cold_uuid4(coldExpected.admissionInstance) || !cold_config_unchanged()
+        || !cx_device_host_confirmed(coldConfig, coldOrigin, coldKey, confirmed, ARRAYSIZE(confirmed))
+        || lstrcmpW(confirmed, coldExpected.host) || coldAdmissionPosts || !cold_config_unchanged()) return FALSE;
+    coldStartTick = GetTickCount();
+    if (!SetTimer(NULL, 0, 20, cold_close_tick)) return FALSE;
+    if (!cx_home_run(&options, &shared, cold_unexpected_exam_callback, errorText, ARRAYSIZE(errorText))
+        || coldFault || !coldReported || owned_window(HOME_CLASS) || closedSessions != 3 || destroyedSessions != 3
+        || coldAdmissionPosts || coldSessionsPosts != 2 || coldCounts[0] != 3 || coldCounts[1] != 0 || coldZeroAcks != 1
+        || browserStarts || resolveExamCalls || networkCalls || !cold_config_unchanged()) return FALSE;
+    quota.known = TRUE;
+    if (!cx_device_status_text(&quota, coldCounts[0], text, ARRAYSIZE(text))
+        || !script_text_contains(text, L"本 exe 占用：3 个")
+        || !cx_device_status_text(&quota, coldCounts[1], text, ARRAYSIZE(text))
+        || !script_text_contains(text, L"本 exe 占用：1 个")) return FALSE;
+    wsprintfA(line, "COLD pid=%lu host_same=1 cold_admission_posts=0 config_unchanged=1 browser_instances_unique=4",
+        (unsigned long)GetCurrentProcessId());
+    output(line); output("\nSESSION reports=3,0 zero_204_acks=1 occupied_slots=3,1\n");
+    return TRUE;
+}
+
+void HomeOwnedColdHostLifecycleMain(void) {
+    WCHAR cwd[MAX_PATH];
+    WCHAR **argv;
+    DWORD length = GetCurrentDirectoryW(ARRAYSIZE(cwd), cwd), attr;
+    int argc;
+    BOOL ok;
+    if (length <= lstrlenW(coldProfileName) || length >= ARRAYSIZE(cwd)
+        || cwd[length - lstrlenW(coldProfileName) - 1] != L'\\'
+        || lstrcmpW(cwd + length - lstrlenW(coldProfileName), coldProfileName)) ExitProcess(2);
+    attr = GetFileAttributesW(cwd);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)
+        || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) ExitProcess(2);
+    argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv || argc != 2 || (lstrcmpW(argv[1], L"--seed") && lstrcmpW(argv[1], L"--cold-close"))) ExitProcess(2);
+    coldSeedMode = !lstrcmpW(argv[1], L"--seed");
+    LocalFree(argv);
+    cx_options_init(&options); cx_home_config_init(&shared);
+    options.noDiskWrite = options.noDiskWriteSet = TRUE; showWindows = FALSE;
+    ok = coldSeedMode ? cold_seed() : cold_close();
+    output(ok ? "OWNED COLD HOST PHASE PASS\n" : "OWNED COLD HOST PHASE FAIL\n");
+    ExitProcess(ok ? 0 : 1);
+}
+#endif

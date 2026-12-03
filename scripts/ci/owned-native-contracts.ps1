@@ -1,7 +1,7 @@
 #requires -Version 7.2
 # Windows x86 checks for owned components only. No launcher build or test discovery.
 [CmdletBinding()]
-param()
+param([switch]$ColdHostLifecycleOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,8 +20,10 @@ function Invoke-Checked([string]$Stage, [string]$Program, [string[]]$Arguments) 
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../..')).FullName
 $src = Join-Path $repo 'windows/native-source'
-$receiver = (Get-Item -LiteralPath (Join-Path $repo 'scripts/owned-exam-log-receiver.mjs')).FullName
-$node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+if (!$ColdHostLifecycleOnly) {
+    $receiver = (Get-Item -LiteralPath (Join-Path $repo 'scripts/owned-exam-log-receiver.mjs')).FullName
+    $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -45,6 +47,24 @@ $previousDirectory = [Environment]::CurrentDirectory
 $passed = $false
 Push-Location -LiteralPath $scratch.FullName
 try {
+    Build-OwnedFixture 'owned-cold-host-lifecycle' @(
+        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
+        'tests/owned-cold-host-quota.c', 'adapter-account.c', 'script-lease.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedColdHostLifecycleMain', 'kernel32.lib', 'shell32.lib',
+        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl', '/DCX_OWNED_COLD_HOST_LIFECYCLE')
+    $coldHost = Join-Path $scratch.FullName 'owned-cold-host-lifecycle.exe'
+    $coldProfile = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'owned-cold-host')
+    Push-Location -LiteralPath $coldProfile.FullName
+    try {
+        Invoke-Checked 'owned host first admission and browser instance' $coldHost @('--seed')
+        Invoke-Checked 'owned host cold identity and exact zero on HWND exit' $coldHost @('--cold-close')
+    } finally { Pop-Location }
+    if ($ColdHostLifecycleOnly) {
+        $passed = $true
+        Write-Host 'PASS: owned cold host lifecycle ran in two Windows x86 processes.'
+        return
+    }
+
     Build-OwnedFixture 'owned-quota' @('tests/owned-device-quota-tests.c', 'device-quota.c', 'config-store.c', 'json.c')
     Invoke-Checked 'device quota' (Join-Path $scratch.FullName 'owned-quota.exe') @()
 
