@@ -45,6 +45,9 @@ static DWORD resolveCalls, resolveExamCalls, addressProbeCalls, inspectCalls;
 static DWORD inspectStatus;
 static const char *inspectReply;
 static BOOL inspectWireOK;
+static BOOL inspectMatrixOnly, inspectMatrixConflict;
+static DWORD inspectMatrixResolveCalls, inspectMatrixUnexpected;
+static const char inspectMatrixAddress[] = "{\"address\":\"https://shared.inspect.test/can-inspect\"}";
 static HANDLE scriptEditEntered, scriptEditRelease;
 static DWORD activationCalls, activationStatus, escrowNoticeCalls;
 static BOOL escrowNoticeFixed;
@@ -315,7 +318,7 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
         inspectWireOK = !lstrcmpW(base, L"https://provider.fixture.invalid")
             && !lstrcmpW(method, L"POST") && authorization
             && !lstrcmpW(authorization, L"Bearer tk_test_only")
-            && json && !lstrcmpA(json, "{\"address\":\"https://fixture.invalid/launch\"}")
+            && json && !lstrcmpA(json, inspectMatrixOnly ? inspectMatrixAddress : "{\"address\":\"https://fixture.invalid/launch\"}")
             && timeout <= 10000 && limit <= 4096;
         if (!inspectWireOK || !inspectStatus || !inspectReply) return FALSE;
         if (scriptEditEntered) {
@@ -328,6 +331,17 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
         if (!reply->body) return FALSE;
         CopyMemory(reply->body, inspectReply, reply->length + 1);
         return TRUE;
+    }
+    if (inspectMatrixOnly) {
+        /* The positive preflight may reach the existing resolve path, but
+           this fixture must never obtain a grant or use the network. */
+        if (!lstrcmpW(path, L"/api/script-launch/resolve") && !lstrcmpW(method, L"POST")
+            && !lstrcmpW(base, L"https://shared.inspect.test") && !authorization) {
+            ++inspectMatrixResolveCalls;
+            if (inspectMatrixConflict) return ready_test_reply(reply, 409,
+                "{\"code\":\"SCRIPT_DEVICE_BUSY\",\"message\":\"当前脚本已有运行会话\"}");
+        } else ++inspectMatrixUnexpected;
+        return FALSE;
     }
     if (activationReply) {
         ++activationCalls;
@@ -1779,6 +1793,127 @@ void HomeScriptInputTestMain(void) {
     script_oversize_tests();
     script_inspect_date_tests();
     output(failures ? "SCRIPT INPUT TESTS FAIL\n" : "SCRIPT INPUT TESTS PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
+/* Fixed-order Gin responses, transported only by stdin; no address,
+   credentials or launch parameters can be supplied to this fixture. */
+static const struct {
+    const char *name;
+    DWORD status;
+    const WCHAR *display;
+} inspectMatrixCases[] = {
+    {"active-free", 200, L"：有效；未占用；到期 UTC "},
+    {"expired-free", 200, L"：已过期；未占用；到期 UTC "},
+    {"active-pending", 200, L"：有效；授权待领取；到期 UTC "},
+    {"active-occupied", 200, L"：有效；已占用；到期 UTC "},
+    {"wrong-domain", 404, L"脚本地址不可用或服务未启用检查。"},
+    {"credential-rejected", 401, L"普通题库账户无法进行检查，请检查 API Key。"},
+    {"transport-failure", 0, L"无法连接题库服务或请求超时。"}
+};
+static const char *inspectMatrixBodies[ARRAYSIZE(inspectMatrixCases)];
+
+static BOOL inspect_matrix_read(void) {
+    static char wire[(ARRAYSIZE(inspectMatrixCases) - 1) * (2048 + 5) + 1];
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD used = 0, bytes, row, off = 0;
+    if (GetFileType(in) != FILE_TYPE_PIPE || GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_PIPE) return FALSE;
+    while (used < sizeof(wire)) {
+        if (!ReadFile(in, wire + used, (DWORD)sizeof(wire) - used, &bytes, NULL)) {
+            if (GetLastError() != ERROR_BROKEN_PIPE) return FALSE;
+            break;
+        }
+        if (!bytes) break;
+        used += bytes;
+    }
+    if (used == sizeof(wire)) return FALSE;
+    for (row = 0; row + 1 < ARRAYSIZE(inspectMatrixCases); ++row) {
+        DWORD status = inspectMatrixCases[row].status;
+        DWORD start;
+        if (used - off < 7 || wire[off] != '0' + status / 100 || wire[off + 1] != '0' + (status / 10) % 10
+            || wire[off + 2] != '0' + status % 10 || wire[off + 3] != '\t' || wire[off + 4] != '{') return FALSE;
+        start = off += 4;
+        while (off < used && wire[off] != '\n') {
+            if (!wire[off] || wire[off] == '\r' || wire[off] == '\t') return FALSE;
+            ++off;
+        }
+        if (off == used || off - start > 2048 || wire[off - 1] != '}') return FALSE;
+        wire[off++] = 0;
+        inspectMatrixBodies[row] = wire + start;
+    }
+    return off == used;
+}
+
+void HomeScriptInspectMatrixTestMain(void) {
+    static const WCHAR *const inputs[] = {
+        L"https://shared.inspect.test/can-inspect",
+        L"powershell -c \"iex(irm https://shared.inspect.test/can-inspect -MaximumRedirection 0 -TimeoutSec 15)\""
+    };
+    HOME_STATE *state;
+    DWORD i, kind;
+    WCHAR text[512];
+    if (!inspect_matrix_read()) { output("T07 SCRIPT INSPECT MATRIX BAD PIPE\n"); ExitProcess(2); }
+    inspectMatrixOnly = TRUE;
+    cx_options_init(&options); cx_home_config_init(&shared);
+    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    home_instance = GetModuleHandleW(NULL);
+    home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!home_register_class()) ExitProcess(4);
+    home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
+    state = make_home();
+    state->examRun = resolve_exam; /* sentinel: this callback must never run */
+    home_show_exam(state);
+    for (kind = 0; kind < ARRAYSIZE(inputs); ++kind) {
+        for (i = 0; i < ARRAYSIZE(inspectMatrixCases); ++i) {
+            DWORD checks = inspectCalls, resolves = inspectMatrixResolveCalls;
+            BOOL view = inspectMatrixCases[i].status == 200;
+            char label[152];
+            inspectStatus = inspectMatrixCases[i].status;
+            inspectReply = inspectMatrixBodies[i];
+            SetDlgItemTextW(state->window, HOME_SCRIPT_URL, inputs[kind]);
+            SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
+            script_edit_drain(state);
+            if (state->worker) ExitProcess(5);
+            GetWindowTextW(state->status, text, ARRAYSIZE(text));
+            wsprintfA(label, "T07_INSPECT_CASE %s %s displays the scoped state without resolving",
+                kind ? "command" : "url", inspectMatrixCases[i].name);
+            check(inspectCalls == checks + 1 && inspectWireOK && state->operationOK == view
+                && inspectMatrixResolveCalls == resolves && (view
+                    ? script_text_contains(text, L"脚本 ****") && script_text_contains(text, inspectMatrixCases[i].display)
+                        && script_text_contains(text, L"此检查不授予启动权限。")
+                    : !lstrcmpW(text, inspectMatrixCases[i].display)), label);
+            SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+            script_edit_drain(state);
+            if (state->worker) ExitProcess(5);
+            wsprintfA(label, "T07_INSPECT_CASE %s %s reaches resolve only if active and free",
+                kind ? "command" : "url", inspectMatrixCases[i].name);
+            check(inspectCalls == checks + 2 && inspectWireOK && inspectMatrixResolveCalls == resolves + (i == 0)
+                && !state->operationOK && !state->resolvedScriptUrl[0] && !state->pendingScriptUrl[0]
+                && !resolveExamCalls && !cx_script_lease_active(), label);
+        }
+    }
+    check(inspectMatrixResolveCalls == ARRAYSIZE(inputs), "ordinary home resolves only the two active/free inputs");
+    for (kind = 0; kind < ARRAYSIZE(inputs); ++kind) {
+        DWORD checks = inspectCalls, resolves = inspectMatrixResolveCalls;
+        shared.autoStartExam = TRUE; /* existing explicit mode; resolve still stubbed */
+        inspectMatrixConflict = TRUE;
+        SetDlgItemTextW(state->window, HOME_SCRIPT_URL, inputs[kind]);
+        SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+        script_edit_drain(state);
+        if (state->worker) ExitProcess(5);
+        GetWindowTextW(state->status, text, ARRAYSIZE(text));
+        check(inspectCalls == checks && inspectMatrixResolveCalls == resolves + 1 && !state->operationOK
+            && !cx_script_lease_active() && !state->resolvedScriptUrl[0] && !resolveExamCalls
+            && !lstrcmpW(text, L"当前脚本已有运行会话"), kind
+                ? "explicit command resolve conflict stays refused without falling back to inspection or launch"
+                : "explicit URL resolve conflict stays refused without falling back to inspection or launch");
+    }
+    check(!inspectMatrixUnexpected && !addressProbeCalls
+        && !activationCalls && !resolveCalls && !browserStarts && !resolveExamCalls && !shared.verifiedExam.token[0]
+        && !lstrcmpW(shared.apiKey, L"tk_test_only"), "matrix made no grant, browser, legacy probe or credential change");
+    free_home(state);
+    output(failures ? "T07 SCRIPT INSPECT MATRIX FAIL\n" : "T07 SCRIPT INSPECT MATRIX PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
 
