@@ -31,11 +31,11 @@ test('Linux 资产构建不访问 Windows 工具，也不把原生打包判为�
     return { status: result.status, output };
   }
 
-  const full = run();
-  assert.equal(full.status, 2, full.output);
-  assert.match(full.output, /--assets-only/u);
-  assert.doesNotMatch(full.output, /fixture:assets/u);
-  const missing = run('--assets-only');
+  const unknown = run('--unknown');
+  assert.equal(unknown.status, 2, unknown.output);
+  assert.match(unknown.output, /未知参数：--unknown/u);
+  assert.doesNotMatch(unknown.output, /fixture:assets/u);
+  const missing = run();
   assert.equal(missing.status, 1, missing.output);
   assert.match(missing.output, /npm ci --include=dev --include=optional/u);
   assert.doesNotMatch(missing.output, /fixture:assets/u);
@@ -43,9 +43,11 @@ test('Linux 资产构建不访问 Windows 工具，也不把原生打包判为�
   await mkdir(binding, { recursive: true });
   await writeFile(path.join(binding, 'package.json'), '{"exports":{"./parseAst":"./parse.mjs"}}');
   await writeFile(path.join(binding, 'parse.mjs'), 'export {};\n');
-  const assets = run('--assets-only');
-  assert.equal(assets.status, 0, assets.output);
-  assert.match(assets.output, /fixture:assets/u);
-  assert.match(assets.output, /dist-windows/u);
-  assert.match(assets.output, /不会生成.*EXE/u);
+  for (const args of [[], ['--assets-only']]) {
+    const assets = run(...args);
+    assert.equal(assets.status, 0, assets.output);
+    assert.match(assets.output, /fixture:assets/u);
+    assert.match(assets.output, /dist-windows/u);
+    assert.match(assets.output, /不会生成.*EXE/u);
+  }
 });

@@ -19,9 +19,9 @@
 #   原生发布仅保留运行目录与校验清单，不复制文档、不生成 ZIP。
 #
 # 用法：
-#   bash windows/native-source/build-windows.sh
+#   bash windows/native-source/build-windows.sh  # Windows 原生打包；WSL/Linux 只输出 dist-windows/
 #   bash windows/native-source/build-windows.sh --skip-tests
-#   bash windows/native-source/build-windows.sh --assets-only  # WSL/Linux，输出 dist-windows/
+#   bash windows/native-source/build-windows.sh --assets-only  # WSL/Linux：等同无参数调用
 set -euo pipefail
 
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -48,10 +48,7 @@ done
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 case "$HOST_OS" in
   Linux)
-    if [ "$ASSETS_ONLY" -ne 1 ]; then
-      echo "[build-windows] WSL/Linux 不转交 Windows。请用 --assets-only 构建 Chrome 75 资源；此处不打包原生 EXE。" >&2
-      exit 2
-    fi
+    # WSL/Linux 默认只构建 Chrome 75 资源，不进入下方的 Windows 原生打包流程。
     if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.platform')" != linux ]; then
       echo "[build-windows] 请使用 WSL/Linux 内安装的 Node.js（不要使用 Windows 的 node.exe）。" >&2
       exit 2

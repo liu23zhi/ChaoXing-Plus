@@ -8,10 +8,10 @@
 
 ```bash
 npm ci --include=dev --include=optional  # 首次安装，或修复跨平台复用的依赖
-bash windows/native-source/build-windows.sh --assets-only
+bash windows/native-source/build-windows.sh
 ```
 
-产物只写入 `dist-windows/`，不调用 Windows 工具，也不生成 `.exe`/`.com`。不要让 Windows 和 WSL 共用同一份 `node_modules`；建议在 WSL 文件系统保留独立检出目录。
+脚本在 WSL/Linux 上默认只构建 Chrome 75 资源，显式传入 `--assets-only` 仍然兼容。产物只写入 `dist-windows/`，不调用 Windows 工具，也不生成 `.exe`/`.com`。不要让 Windows 和 WSL 共用同一份 `node_modules`；建议在 WSL 文件系统保留独立检出目录。
 
 Windows 原生构建使用原有工具链：
 
