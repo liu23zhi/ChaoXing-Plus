@@ -100,8 +100,14 @@
       && Boolean(event.metaKey) === shortcut.meta;
   }
 
+  // 按住显示是"面板默认隐藏"的模式：只要模式是 hold 就必须先藏起来，
+  // 即使按键没配好也不能退化成"一直显示"（考试期被拍进抓屏比没有面板更糟）。
+  function panelHoldMode() {
+    return Boolean(config) && config[PANEL_MODE_KEY] === 'hold';
+  }
+
   function panelHoldShortcut() {
-    if (!config || config[PANEL_MODE_KEY] !== 'hold') {
+    if (!panelHoldMode()) {
       return null;
     }
     return parseShortcut(config[PANEL_SHORTCUT_KEY]);
@@ -174,7 +180,7 @@
     if (!root) {
       return false;
     }
-    if (!panelHoldShortcut()) {
+    if (!panelHoldMode()) {
       try { root.removeAttribute(PANEL_HOLD_ATTR); } catch (error) { /* ignore */ }
       try { root.removeAttribute(PANEL_VISIBLE_ATTR); } catch (error2) { /* ignore */ }
       return false;
@@ -329,6 +335,15 @@
     }
     // 文档根可能还没建立；这里先试一次，DOMContentLoaded 时再补（见下方启动段）。
     applyPanelHoldMode();
+    // 一次性上报生效的面板模式与按键是否可用（不含具体按键值）：
+    // 页面侧看不到配置来源，这一行让宿主日志能直接判定“hold 到底有没有下发”。
+    if (isTopWindow()) {
+      send('panel-mode', {
+        mode: String((config && config[PANEL_MODE_KEY]) || ''),
+        hasShortcut: Boolean(config && config[PANEL_SHORTCUT_KEY]),
+        hasKey: Boolean(panelHoldShortcut())
+      });
+    }
   }
   // 供 DOM 就绪后重试：document_start 注入时 documentElement 通常为 null。
   function reapplyPanelHoldMode() {
@@ -1253,7 +1268,7 @@ function isExamRelatedUrl(url) {
   function isPanelEnabled() {
     // “按住显示”模式必须先挂上面板壳（再由按键决定是否可见），
     // 否则壳和业务面板都不会存在，按键就永远没有可显示的东西。
-    return config[PANEL_ENABLED_KEY] !== false || Boolean(panelHoldShortcut());
+    return config[PANEL_ENABLED_KEY] !== false || panelHoldMode();
   }
 
   function getPanelNumber(key, fallback, minimum, maximum) {

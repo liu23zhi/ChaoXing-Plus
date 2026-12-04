@@ -941,6 +941,44 @@ test('答题键补发到其它可访问文档，且不在当前文档重复放�
   assert.equal(topEvents.length, 1, '组合不完整时不得补发');
 });
 
+test('按住显示在按键缺失时仍然隐藏面板，不退化成一直显示', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-panel-enabled': true,
+      'script.ui.panelMode': 'hold'
+    }
+  });
+  await harness.run();
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-hold'), '1',
+    'hold 模式必须永远先藏面板，按键缺失也不能常显');
+  assert.ok(harness.document.getElementById('chaoxing-plus-windows-panel-hold-style'));
+
+  const report = harness.parseMessages().filter((message) => message.kind === 'panel-mode');
+  assert.equal(report.length, 1, '启动时必须上报生效的面板模式供宿主日志判定');
+  assert.deepEqual(report[0].detail, { mode: 'hold', hasShortcut: false, hasKey: false });
+
+  // 没有可用按键时，按键事件既不能打开面板，也不能报错。
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
+});
+
+test('面板模式上报包含可用按键时的三种取值', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-panel-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    }
+  });
+  await harness.run();
+  const report = harness.parseMessages().filter((message) => message.kind === 'panel-mode');
+  assert.deepEqual(report.map((message) => message.detail), [
+    { mode: 'hold', hasShortcut: true, hasKey: true }
+  ]);
+});
+
 test('非手动模式或未配置答题键时不安装答题键转发', async () => {
   const topEvents = [];
   const harness = createHarness({

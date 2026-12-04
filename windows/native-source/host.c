@@ -2488,6 +2488,26 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-hide"))
                     h_audit_event("info", "hotkey", "Panel hold key released");
             }
+        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-mode")) {
+            /* 页面报告它实际拿到的面板显示模式：hold 下发失败或按键缺失时，
+               这里能直接看出是哪一环（值只记模式名与布尔，不落按键）。 */
+            int panelDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            if (panelDetail >= 0 && h_page_message_tokens[panelDetail].type == '{'
+                && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
+                char mode[16];
+                int hasKey = jkey(h_page_message + i, h_page_message_tokens, panelDetail, "hasKey");
+                BOOL keyPresent = hasKey >= 0 && h_page_message_tokens[hasKey].type == 't'
+                    && h_page_message_tokens[hasKey].end - h_page_message_tokens[hasKey].start == 4;
+                if (!jstr(h_page_message + i, h_page_message_tokens,
+                          jkey(h_page_message + i, h_page_message_tokens, panelDetail, "mode"), mode, 16)) mode[0] = 0;
+                if (!lstrcmpA(mode, "hold"))
+                    h_audit_event(keyPresent ? "info" : "warn", "panel", keyPresent
+                        ? "Panel hold mode active with a display shortcut"
+                        : "Panel hold mode active without a usable shortcut; the panel stays hidden");
+                else if (!lstrcmpA(mode, "always")) h_audit_event("info", "panel", "Panel always-visible mode active");
+                else if (!lstrcmpA(mode, "never")) h_audit_event("info", "panel", "Panel hidden mode active");
+                else h_audit_event("warn", "panel", "No panel display mode was delivered; the panel follows the host default");
+            }
         } else if (h_silent_active
             && (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-hotkey")
                 || jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-fullscreen"))) {
