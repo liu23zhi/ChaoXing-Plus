@@ -3061,6 +3061,9 @@ static BOOL h_open_pending_script_session(WCHAR *error, DWORD errorCap) {
     h_script_session_pending = FALSE;
     if (!cx_home_config_apply_options(h_script_session_config, h_script_session_options, error, errorCap)) return FALSE;
     if (!cx_home_config_apply_session(h_script_session_config, h_script_session_options, error, errorCap)) return FALSE;
+    /* 注入给页面的设置来自 h_config 快照，它是在激活前算的：这里必须重算，
+       否则页面拿不到会话令牌与身份码（面板显示“缺少题库 key”）。 */
+    if (!h_config_refresh(h_script_session_options, error, errorCap)) return FALSE;
     h_audit_event("info", "script", "Script session activated after the client started");
     return TRUE;
 }

@@ -44,6 +44,17 @@ int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT typ
 #undef Sleep
 #undef AllocConsole
 
+/* 这个夹具不链接 CRT：不能直接用 strstr，自己写一个窄字符串查找。 */
+static BOOL h_contains_text(const char *haystack, const char *needle) {
+    int i, k;
+    if (!haystack || !needle || !*needle) return FALSE;
+    for (i = 0; haystack[i]; ++i) {
+        for (k = 0; needle[k] && haystack[i + k] == needle[k]; ++k) { }
+        if (!needle[k]) return TRUE;
+    }
+    return FALSE;
+}
+
 static CX_OPTIONS testOptions;
 static DWORD scans, selections, launches, reports, failures;
 static DWORD launchFailure = ERROR_ELEVATION_REQUIRED;
@@ -870,6 +881,44 @@ void __stdcall ElevationHostTestMain(void) {
             cx_home_config_clear(deferred);
             HeapFree(GetProcessHeap(), 0, deferred);
         }
+    }
+    {
+        /* 真实调用点：延后激活之后 h_open_pending_script_session 必须重算页面配置快照，
+           否则注入给页面的设置仍是激活前的（页面显示“缺少题库 key”）。 */
+        DWORD configLength = 0;
+        const char *snapshot;
+        CX_HOME_CONFIG *noop = (CX_HOME_CONFIG *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*noop));
+        reset();
+        testOptions.noDiskWrite = TRUE;
+        check(noop != NULL, "deferred session fixture is allocated for the snapshot check");
+        if (noop) cx_home_config_init(noop);
+        lstrcpyA(testOptions.sharedSettingsJson, "\"common.settings.tiku-adapter.key\":\"\"");
+        testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+        testOptions.sharedSettingsSet = TRUE;
+        check(h_config_begin(&testOptions, h_main_error, HOST_ERROR_CAP) && h_config != NULL,
+            "page configuration snapshot can be created for the deferred activation case");
+        if (noop && h_config) {
+            snapshot = h_config_json(&configLength);
+            check(snapshot != NULL && !h_contains_text(snapshot, "sr_fixture"),
+                "the snapshot taken before activation carries no session credential");
+            /* 模拟激活把会话令牌合并进 options，然后走真实调用点。 */
+            lstrcpyA(testOptions.sharedSettingsJson,
+                "\"common.settings.tiku-adapter.key\":\"sr_fixture\",\"common.settings.tiku-adapter.script-identity\":\"fixture-identity\"");
+            testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+            h_script_session_config = noop;
+            h_script_session_options = &testOptions;
+            h_script_session_pending = TRUE;
+            check(h_open_pending_script_session(h_main_error, HOST_ERROR_CAP) && !h_script_session_pending,
+                "opening a deferred script session succeeds and clears the pending flag");
+            snapshot = h_config_json(&configLength);
+            check(snapshot != NULL && h_contains_text(snapshot, "sr_fixture")
+                && h_contains_text(snapshot, "fixture-identity"),
+                "the deferred activation refreshes the page snapshot with the session credential and identity");
+            h_script_session_config = NULL;
+            h_script_session_options = NULL;
+        }
+        h_config_close();
+        if (noop) { cx_home_config_clear(noop); HeapFree(GetProcessHeap(), 0, noop); }
     }
     {
         /* 构建关掉了栈探测：大缓冲区只能放静态区（见 host.c 顶部注释）。 */

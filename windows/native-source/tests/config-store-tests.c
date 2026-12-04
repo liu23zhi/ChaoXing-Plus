@@ -65,6 +65,9 @@ static void test_merge(void) {
     check("shared prefixes include every host namespace and exclude per-question state",
         merge("{}", "{\"common.settings.x\":1,\"cx.new.study.x\":2,\"cx.new.work.x\":3,\"cx.new.auto-read.x\":4,\"cx.new.study-dispatcher.x\":5,\"common.apps.question-caches\":6,\"common.work-results.results\":7,\"common.apps.question-caches.item\":8,\"cx.new.unknown.x\":9}", out, &length)
         && lstrcmpA(out, "{\"common.settings.x\":1,\"cx.new.study.x\":2,\"cx.new.work.x\":3,\"cx.new.auto-read.x\":4,\"cx.new.study-dispatcher.x\":5,\"common.apps.question-caches\":6}") == 0);
+    check("shared settings keep the script page panel preferences",
+        merge("{}", "{\"script.ui.panelMode\":\"hold\",\"script.ui.panelShortcut\":\"Ctrl+Alt+H\",\"script.ui.debugMode\":true}", out, &length)
+        && lstrcmpA(out, "{\"script.ui.panelMode\":\"hold\",\"script.ui.panelShortcut\":\"Ctrl+Alt+H\"}") == 0);
     check("embedded null in decoded keys is rejected without aliasing",
         !merge("{}", "{\"common.apps.question-caches\\u0000hidden\":1,\"common.settings.x\":3}", out, &length));
     check("escaped literal backslash-u is a valid key suffix",

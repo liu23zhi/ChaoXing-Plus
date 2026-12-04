@@ -76,7 +76,10 @@ static BOOL shared_key(const WCHAR *name) {
     return equal_key(name, L"common.apps.question-caches")
         || prefix(name, L"common.settings.") || prefix(name, L"cx.new.study.")
         || prefix(name, L"cx.new.work.") || prefix(name, L"cx.new.auto-read.")
-        || prefix(name, L"cx.new.study-dispatcher.");
+        || prefix(name, L"cx.new.study-dispatcher.")
+        /* 脚本交互的页面偏好（面板显示模式与显示面板按键）由 bootstrap 直接读取；
+           不在这里放行的话，宿主会把它们从下发设置里静默丢掉，按住显示永远不生效。 */
+        || equal_key(name, L"script.ui.panelMode") || equal_key(name, L"script.ui.panelShortcut");
 }
 static void release_map(CONFIG_MAP *map) {
     DWORD i;

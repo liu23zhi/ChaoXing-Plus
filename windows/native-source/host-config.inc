@@ -56,6 +56,19 @@ static const char *h_config_json(DWORD *length) {
     if (length) *length = h_config->currentLength;
     return h_config->current;
 }
+/* 延后激活会把会话令牌与身份码补进 options，页面读取的是这里的快照；
+   不刷新就会继续下发激活前的设置，页面表现为“缺少题库 key”。 */
+static BOOL h_config_refresh(const CX_OPTIONS *options, WCHAR *error, DWORD cap) {
+    DWORD size = 0;
+    if (!h_config) return TRUE;
+    if (!options) return FALSE;
+    if (!cx_options_effective_settings_json_utf8(options, h_config->serialized, sizeof(h_config->serialized), &size)) {
+        h_error(error, cap, L"cannot serialize native settings after activation");
+        return FALSE;
+    }
+    return cx_config_merge_settings("{}", 2, h_config->serialized, size, h_config->current,
+        sizeof(h_config->current), &h_config->currentLength, error, cap);
+}
 static BOOL h_config_enabled(const CX_OPTIONS *options) {
     return h_config ? h_config->enabled : options->extensionEnabled;
 }
