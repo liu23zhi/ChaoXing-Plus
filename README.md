@@ -27,9 +27,14 @@
 
 ## 构建
 
-```bash
-npm ci
-npm run build
-```
+安装当前系统的 Node.js（22.12 或更新）与 npm，在仓库根目录运行：
+
+| 环境 | 浏览器扩展构建命令 |
+| --- | --- |
+| Windows · 命令提示符 | `build-browser.cmd` |
+| Windows · PowerShell | `.\build-browser.ps1` |
+| Linux / WSL | `./build-browser.sh` |
+
+三个入口都会安装依赖、检查 TypeScript 并构建到 `dist/`。Windows 不需要 WSL，Linux/WSL 不调用 Windows 工具；不要跨系统共用 `node_modules`。在 Chrome 或 Edge 中选择“加载已解压的扩展程序”后，打开 `dist/` 即可。这里不构建原生 EXE；原生宿主入口见 [Windows 构建说明](windows/native-source/README.md)。
 
 `windows/node-source/build-windows-node.sh` 为已弃用的历史入口，不在此维护。

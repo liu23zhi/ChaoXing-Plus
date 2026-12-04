@@ -222,14 +222,21 @@ test('缺失宿主的发布入口不会回退调用仓库开发文件', { skip: 
   }
 });
 
-test('扩展构建脚本已改名为 build-browser.sh，Windows 入口保持独立', async () => {
+test('浏览器扩展入口按本机平台构建，保持和原生宿主入口独立', async () => {
   const browser = await readFile(path.join(root, 'build-browser.sh'), 'utf8');
+  const browserCmd = await readFile(path.join(root, 'build-browser.cmd'), 'utf8');
+  const browserPs = await readFile(path.join(root, 'build-browser.ps1'), 'utf8');
   assert.match(browser, /^#!\/usr\/bin\/env bash\n/u);
   assert.match(browser, /npm run build/u);
   assert.match(browser, /dist/u);
-  assert.match(browser, /Vite 8 需要 Node\.js 20\.19\+ 或 22\.12\+/u);
+  assert.match(browser, /22\.12/u);
   assert.match(browser, /WSL\/Linux Node\.js/u);
   assert.match(browser, /NPM_PATH=/u);
+  assert.match(browserCmd, /powershell\.exe.*"%~dp0build-browser\.ps1"/iu);
+  assert.match(browserPs, /process\.platform.*win32/su);
+  assert.match(browserPs, /npm\.cmd/u);
+  assert.match(browserPs, /dist\/manifest\.json/u);
+  assert.doesNotMatch(browserCmd + browserPs, /\bwsl\.exe\b|\bbash\.exe\b/u);
   const entries = await readdir(root);
   assert.equal(entries.includes('build.sh'), false, 'build.sh 应改名为 build-browser.sh');
   assert.equal(entries.includes('build-browser.sh'), true);
@@ -255,7 +262,7 @@ test('Windows 专用文件归入三目录，插件构建继续使用原位共享
   }
   const browserBuild = await readFile(path.join(root, 'build.mjs'), 'utf8');
   assert.match(browserBuild, /src\/index\.ts/u);
-  assert.match(browserBuild, /outDir:\s*['"]dist['"]/u);
+  assert.match(browserBuild, /const outDir\s*=\s*ordinaryNative\s*\?\s*'dist-native-ordinary'\s*:\s*'dist'/u);
   assert.doesNotMatch(browserBuild, /windows\/(?:node-source|native-source|share-file)/u);
   assert.equal((await readFile(path.join(root, 'src/index.ts'))).length > 0, true);
   const packageJson = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
