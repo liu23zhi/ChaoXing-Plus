@@ -9,6 +9,8 @@
 // （否则第二次冲突会被吞掉、或陷入换 ID 循环）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { registerAgreement } from '../src/extension-agreement-worker.js';
 import { register } from 'node:module';
 
 register('./scripts/ci/ts-source-hooks.mjs', new URL('../', import.meta.url));
@@ -257,150 +259,287 @@ test('a caller-owned explicit device header is not replayed or reidentified by t
   assert.equal(calls[0].headers[DEVICE_ID_HEADER], 'fixture-external-owner-device');
 });
 
-async function isolatedProfile(testBody) {
-  const key = 'common.settings.device-id', marker = 'agreement.last-device-replacement.v1', original = 'fixture-old-isolated-device';
+const provider = new URL(ADAPTER_URL).origin;
+const accessKey = 'tk-conflict-test';
+const hash = value => createHash('sha256').update(value).digest('hex');
+const keyHash = hash(accessKey);
+const deviceKey = 'common.settings.device-id';
+const sourceKey = 'common.settings.tiku-adapter.baseurl';
+const replacementKey = 'agreement.last-device-replacement.v1';
+const pendingKey = 'agreement.pending-device-admission.v1';
+const receiptKey = 'agreement.device-admission.v1';
+const original = 'fixture-old-isolated-device';
+const replacement = '4dff6f99-ce5c-4f45-82b3-d39d14eaf342';
+const newer = 'fixture-newer-cross-tab-id';
+const conflict = { status: 409 };
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(settle => { resolve = settle; });
+  return { promise, resolve };
+}
+
+async function isolatedProfile(dispatch, testBody) {
   const names = ['window', 'navigator', 'localStorage', 'chrome', '__CXPLUS_BROWSER_AGREEMENT_GATE__', '__CXPLUS_PRIVATE_SETTINGS__'];
   const descriptors = names.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
-  const listeners = new Set(), writes = [], authorizations = [];
-  let shared = original, stored = original, storedMarker, allowed = true, firstWrite, firstAuthorization, heldAuthorization;
-  const writing = new Promise(resolve => { firstWrite = resolve; });
-  const checking = new Promise(resolve => { firstAuthorization = resolve; });
-  const runtime = { id: 'fixture-extension', sendMessage: async msg => {
-    assert.equal(msg.operation, 'authorize');
-    authorizations.push(allowed);
-    firstAuthorization();
-    return { allowed: heldAuthorization ? await heldAuthorization : allowed };
-  }};
-  const local = {
-    set: (values, done) => { writes.push({ id: values[key], marker: values[marker], done }); firstWrite(); },
-    get: (_keys, done) => { queueMicrotask(() => done({ [key]: stored, [marker]: storedMarker })); }
-  };
-  const publish = (id, notify = true) => {
-    shared = id;
-    if (notify) for (const listener of listeners) listener({ [key]: { newValue: id } }, 'local');
-  };
-  const chrome = { runtime, storage: { local, onChanged: {
-    addListener: listener => listeners.add(listener), removeListener: listener => listeners.delete(listener)
-  }} };
-  const privateSettings = {
-    has: k => k === key, get: () => shared,
-    set: (k, value) => { shared = value; local.set({ [k]: value }, () => { void runtime.lastError; }); }
-  };
+  let mirror = original;
+  const messages = [], contentWrites = [], eventTarget = new EventTarget();
   for (const [name, value] of Object.entries({
-    window: new EventTarget(), navigator: { onLine: true }, localStorage: { getItem: () => null },
-    chrome, __CXPLUS_BROWSER_AGREEMENT_GATE__: true, __CXPLUS_PRIVATE_SETTINGS__: privateSettings,
+    window: eventTarget, navigator: { onLine: true }, localStorage: { getItem: () => null },
+    chrome: { runtime: { id: 'owned-fixture', sendMessage(message) {
+      messages.push(message);
+      return dispatch(message);
+    } }, storage: { local: { set: values => { contentWrites.push(values); } } } },
+    __CXPLUS_BROWSER_AGREEMENT_GATE__: true,
+    __CXPLUS_PRIVATE_SETTINGS__: {
+      has: k => k === deviceKey || k === sourceKey, get: k => k === sourceKey ? provider : mirror, revision: () => 1,
+      set: (k, value) => { contentWrites.push({ [k]: value }); }
+    }
   })) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
-  const { __resetDeviceIdentityCacheForTests: reset } = await import('../src/runtime/device-identity.js');
+  const { getDeviceIdentity, __resetDeviceIdentityCacheForTests: reset } = await import('../src/runtime/device-identity.js');
   reset();
   try {
     await testBody({
-      original, writes, writing, checking, authorizations, shared: () => shared, stored: () => stored,
-      authorize: value => { allowed = value; },
-      holdAuthorization() {
-        let release;
-        heldAuthorization = new Promise(resolve => { release = resolve; });
-        return release;
-      },
-      publish, commit: (id, durableMarker = id) => { stored = id; storedMarker = durableMarker; },
-      fail() {
-        runtime.lastError = { message: 'fixture storage rejected the write' };
-        try { for (const item of writes) item.done(); } finally { delete runtime.lastError; }
-      },
+      messages, passiveId: () => getDeviceIdentity().deviceId,
+      publish: id => { mirror = id; }
     });
   } finally {
+    eventTarget.dispatchEvent(new Event('pagehide'));
     for (const [name, descriptor] of descriptors) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);
       else delete globalThis[name];
     }
     reset();
   }
+  assert.deepEqual(contentWrites, [], 'the content script must never persist or rotate the device');
+  for (const message of messages) {
+    assert.deepEqual(message, { kind: 'chaoxing-plus:agreement', operation: message.operation, base: provider, keyHash,
+      ...(Object.hasOwn(message, 'rejectedId') ? { rejectedId: original } : {}) });
+    assert.ok(['admit-device', 'authorize'].includes(message.operation));
+  }
 }
 
-test('isolated ordinary recovery requires a successful Chrome write AND an updated shared mirror', async () => {
-  await isolatedProfile(async f => {
-    const sent = [], operation = () => request(ADAPTER_URL, { headers: AUTH, timeoutMs: 3000 });
-    await withFetch(async (_url, init) => {
-      const id = init.headers[DEVICE_ID_HEADER]; sent.push(id);
-      return id === f.original ? conflictResponse() : Response.json({ accepted:true });
-    }, async () => {
-      const inFlight = Promise.all([operation(), operation()]);
-      await f.writing;
-      assert.equal(f.shared(), f.original, 'dispatching the write is not confirmation');
-      assert.equal(f.writes.length, 1);
-      const { id, marker, done } = f.writes[0];
-      f.commit(id, marker ?? null); done();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(sent, [f.original, f.original], 'Chrome receipt without synchronized mirror is not a retry');
-      f.publish(id);
-      const results = await inFlight;
-      assert.deepEqual(results, [{ accepted:true }, { accepted:true }]);
-      assert.deepEqual(sent, [f.original, f.original, id, id]);
-      assert.equal(f.writes.length, 1);
-      assert.equal(f.stored(), id);
-      assert.equal(f.shared(), id);
-      assert.equal(marker, id, 'the new ID and private rotation marker are sent in the same write');
-    });
-  });
-});
+const receipt = deviceId => ({ base: provider, keyHash, deviceId });
+const operations = f => f.messages.map(m => m.rejectedId ? 'recover' : m.operation);
+const authorizeOps = f => f.messages.filter(m => m.operation === 'authorize');
+const grant = { version: 'v1', body: 'Owned conflict fixture agreement.', summary: 'Owned conflict fixture',
+  publishedAt: '2026-01-01T00:00:00Z' };
 
-test('isolated ordinary recovery on Chrome storage failure retains the previous ID and surfaces the original 409', async () => {
-  await isolatedProfile(async f => {
-    const sent = [];
-    await withFetch(async (_url, init) => {
-      sent.push(init.headers[DEVICE_ID_HEADER]); return conflictResponse();
-    }, async () => {
-      const rejected = assert.rejects(request(ADAPTER_URL, { headers: AUTH }), e => e.status === 409);
-      await f.writing; f.fail();
-      await rejected;
-    });
-    assert.deepEqual(sent, [f.original]);
-    assert.equal(f.shared(), f.original);
-    assert.equal(f.stored(), f.original);
-  });
-});
+async function workerProfile(testBody) {
+  const memory = {
+    [sourceKey]: provider, 'common.settings.tiku-adapter.key': accessKey,
+    'agreement.approved-provider.v1': { base: provider, rawBase: provider, key: accessKey },
+    [deviceKey]: original, [receiptKey]: receipt(original)
+  };
+  // The server has a signed decision for each fixture subject. Stage is seeded
+  // only after the initial business dispatch, simulating a concurrent tab
+  // already having consumed its admission conflict and accepted the new subject.
+  const credentials = new Map([original, replacement, newer].map((id, i) => {
+    const deviceId = '00000000-0000-4000-8000-00000000000' + (i + 1);
+    const deviceCredential = 'agd_' + String(i + 1).repeat(43);
+    const scope = hash(JSON.stringify([provider, id]));
+    memory['agreement.device.' + scope] = { deviceId, deviceCredential };
+    memory['agreement.cache.' + scope] = { deviceId, acceptedVersion: grant.version,
+      document: { ...grant, hash: hash(grant.body) } };
+    return [deviceCredential, deviceId];
+  }));
+  const writing = deferred(), write = deferred(), checking = deferred(), decision = deferred();
+  const replayChecking = deferred(), replayReply = deferred();
+  const writes = [], admissions = [], workerReplies = new Set(), workerFailures = [];
+  let listener, holdDecision = false, holdReplay = false, allow = true;
+  const noListener = { addListener() {} };
+  const workerChrome = {
+    runtime: { id: 'owned-fixture', getURL: name => 'chrome-extension://owned-fixture/' + name,
+      onMessage: { addListener: fn => { listener = fn; } }, onInstalled: noListener },
+    storage: { local: {
+      get: async keys => Object.fromEntries(keys.map(k => [k, structuredClone(memory[k])])),
+      async set(values) {
+        if (Object.hasOwn(values, deviceKey)) {
+          writes.push(structuredClone(values));
+          writing.resolve();
+          if (!(await write.promise)) throw new Error('fixture storage rejected the write');
+        }
+        Object.assign(memory, structuredClone(values));
+      },
+      async remove(keys) { for (const k of keys) delete memory[k]; }
+    }, onChanged: noListener },
+    tabs: { onRemoved: noListener }
+  };
+  await withFetch(async (url, init) => {
+    try {
+      assert.equal(init.headers.Authorization, AUTH.Authorization);
+      if (url === provider + '/api/user/device-admission') {
+        assert.equal(init.method, 'POST');
+        const packet = JSON.parse(init.body);
+        admissions.push(packet);
+        if (packet.deviceId !== replacement) return Response.json({ code: 'UNAVAILABLE' }, { status: 503 });
+        return Response.json({ admitted: true, deviceId: replacement });
+      }
+      assert.equal(url, provider + '/api/agreements/status');
+      const deviceId = credentials.get(init.headers['X-Agreement-Device']);
+      assert.ok(deviceId, 'status must use a signed fixture subject');
+      if (holdDecision) {
+        checking.resolve();
+        await decision.promise;
+      }
+      return Response.json({ deviceId, version: grant.version, content_hash: hash(grant.body), needsAcceptance: !allow });
+    } catch (error) {
+      workerFailures.push(error); // Worker operations fail closed; surface unexpected fixture traffic in the test.
+      throw error;
+    }
+  }, () => registerAgreement(workerChrome, provider));
 
-test('isolated ordinary recovery does not resend after trusted authorization is withdrawn', async () => {
-  await isolatedProfile(async f => {
-    const sent = [];
-    await withFetch(async (_url, init) => {
-      sent.push(init.headers[DEVICE_ID_HEADER]); return conflictResponse();
-    }, async () => {
-      const rejected = assert.rejects(request(ADAPTER_URL, { headers: AUTH }), e => e.status === 409);
-      await f.writing;
-      const { id, done } = f.writes[0];
-      f.authorize(false);
-      f.commit(id); f.publish(id); done();
-      await rejected;
-      assert.equal(f.stored(), id);
+  const sender = { id: workerChrome.runtime.id, tab: { id: 1 }, frameId: 0, documentId: 'fixture',
+    documentLifecycle: 'active', origin: 'https://fixture.chaoxing.com', url: 'https://fixture.chaoxing.com/class' };
+  const dispatch = message => {
+    const task = new Promise(resolve => {
+      if (!listener(message, sender, resolve)) {
+        workerFailures.push(new Error('Worker rejected fixture message: ' + JSON.stringify(message)));
+        resolve(null);
+      }
+    }).then(async reply => {
+      if (holdReplay && message.operation === 'admit-device' && !message.rejectedId) {
+        replayChecking.resolve();
+        await replayReply.promise;
+      }
+      return reply;
     });
-    assert.deepEqual(sent, [f.original]);
-    assert.deepEqual(f.authorizations, [false]);
-  });
-});
-
-test('isolated ordinary recovery reuses a cross-tab replacement only if Chrome already persisted it', async () => {
-  for (const storage of ['missing-id', 'missing-marker', 'wrong-marker', 'confirmed']) {
-    await isolatedProfile(async f => {
-      const durable = storage === 'confirmed';
-      const sharedReplacement = 'fixture-cross-tab-updated-id', calls = [];
-      await withFetch(async (_url, init) => {
-        calls.push(init.headers[DEVICE_ID_HEADER]);
-        if (calls.length > 1) return Response.json({ accepted:true });
-        if (storage !== 'missing-id') f.commit(sharedReplacement,
-          durable ? sharedReplacement : storage === 'wrong-marker' ? 'other-id' : null);
-        f.publish(sharedReplacement);
-        return conflictResponse();
-      }, async () => {
-        const result = request(ADAPTER_URL, { headers: AUTH });
-        if (durable) assert.deepEqual(await result, { accepted:true });
-        else await assert.rejects(result, e => e.status === 409);
+    workerReplies.add(task);
+    void task.finally(() => workerReplies.delete(task));
+    return task;
+  };
+  await isolatedProfile(dispatch, async f => {
+    try {
+      await testBody({ ...f, writes, admissions, writing: writing.promise, checking: checking.promise,
+        workerIdle: () => Promise.all([...workerReplies]),
+        stage() { memory[pendingKey] = { base: provider, keyHash, previous: original,
+          device: replacement, rotated: true, stopped: false }; },
+        commit: () => write.resolve(true),
+        fail: () => write.resolve(false),
+        holdDecision() { holdDecision = true; },
+        holdReplayAdmission() { holdReplay = true; },
+        replayChecking: replayChecking.promise,
+        releaseReplayAdmission: replayReply.resolve,
+        releaseDecision(allowed) { allow = allowed; decision.resolve(); },
+        stored: () => memory[deviceKey],
+        crossTab({ id, confirmedId, marker }) {
+          memory[deviceKey] = id;
+          memory[receiptKey] = confirmedId ? receipt(confirmedId) : undefined;
+          memory[replacementKey] = marker;
+        }
       });
-      assert.deepEqual(calls, durable ? [f.original, sharedReplacement] : [f.original]);
-      assert.deepEqual(f.writes, [], 'an observed replacement is verified, not regenerated');
+    } finally {
+      write.resolve(false);
+      decision.resolve();
+      replayReply.resolve();
+      await Promise.all([...workerReplies]);
+    }
+  });
+  assert.deepEqual(workerFailures, []);
+}
+
+function conflictThenAnswer(f, calls, action = () => f.stage(), signals = []) {
+  return async (_url, init) => {
+    const id = init.headers[DEVICE_ID_HEADER];
+    calls.push(id);
+    signals.push(init.signal);
+    if (id !== original) return Response.json({ accepted: true });
+    await action();
+    return conflictResponse();
+  };
+}
+
+test('parallel recoveries wait for the Worker write and replay one confirmed pair without relying on mirror hydration', async () => {
+  await workerProfile(async f => {
+    const calls = [], firstPair = deferred(), instances = [];
+    await withFetch(async (url, init) => {
+      instances.push(init.headers[DEVICE_INSTANCE_HEADER]);
+      return conflictThenAnswer(f, calls, async () => {
+        if (calls.length === 2) { f.stage(); firstPair.resolve(); }
+        await firstPair.promise;
+      })(url, init);
+    }, async () => {
+      const inFlight = Promise.all([
+        request(ADAPTER_URL, { headers: AUTH, timeoutMs: 3000 }),
+        request(ADAPTER_URL, { headers: AUTH, timeoutMs: 3000 })
+      ]);
+      await f.writing;
+      assert.deepEqual(calls, [original, original]);
+      assert.equal(f.stored(), original, 'an in-flight write or HTTP admission receipt is not durable confirmation');
+      assert.equal(f.passiveId(), original);
+      f.commit();
+      assert.deepEqual(await inFlight, [{ accepted: true }, { accepted: true }]);
+      assert.deepEqual(calls, [original, original, replacement, replacement]);
+      assert.equal(f.messages.filter(m => m.rejectedId === original).length, 2);
+      assert.deepEqual(f.admissions, [{ deviceId: replacement, clientInstance: instances[0] }]);
+      assert.match(instances[0], /^[a-f0-9-]{36}$/);
+      assert.deepEqual(instances, Array(4).fill(instances[0]));
+      assert.deepEqual(f.writes, [{ [deviceKey]: replacement, [receiptKey]: receipt(replacement),
+        [pendingKey]: null, [replacementKey]: replacement }]);
+      assert.equal(f.stored(), replacement);
+      assert.equal(f.passiveId(), '', 'the stale content mirror must not advertise the admitted device');
+      f.publish(replacement);
+      assert.equal(f.passiveId(), replacement, 'passive identity is available only after the mirror catches up');
+    });
+  });
+});
+
+test('a rejected Worker storage write retains the previous device and surfaces the original 409', async () => {
+  await workerProfile(async f => {
+    const calls = [];
+    await withFetch(conflictThenAnswer(f, calls), async () => {
+      const rejected = assert.rejects(request(ADAPTER_URL, { headers: AUTH }), conflict);
+      await f.writing;
+      f.fail();
+      await rejected;
+    });
+    assert.deepEqual(calls, [original]);
+    assert.equal(f.stored(), original);
+    assert.deepEqual(authorizeOps(f), []);
+  });
+});
+
+test('recovery does not resend when the Worker no longer sees agreement consent after committing the replacement', async () => {
+  await workerProfile(async f => {
+    const calls = [];
+    await withFetch(conflictThenAnswer(f, calls), async () => {
+      const rejected = assert.rejects(request(ADAPTER_URL, { headers: AUTH }), conflict);
+      await f.writing;
+      f.holdDecision();
+      f.releaseDecision(false);
+      f.commit();
+      await rejected;
+      assert.equal(f.stored(), replacement);
+      assert.deepEqual(operations(f), ['admit-device', 'recover', 'admit-device', 'authorize']);
+    });
+    assert.deepEqual(calls, [original]);
+  });
+});
+
+test('an observed cross-tab device is reusable only with a matching durable Worker admission', async () => {
+  for (const [scenario, state, replay] of [
+    ['mirror-only', { id: original, confirmedId: original }, false],
+    ['missing-receipt', { id: replacement, marker: replacement }, false],
+    ['wrong-receipt', { id: replacement, confirmedId: original, marker: replacement }, false],
+    ['confirmed', { id: replacement, confirmedId: replacement, marker: replacement }, true]
+  ]) {
+    await workerProfile(async f => {
+      const calls = [];
+      await withFetch(conflictThenAnswer(f, calls, () => {
+        f.crossTab(state);
+        f.publish(replacement);
+      }), async () => {
+        const result = request(ADAPTER_URL, { headers: AUTH });
+        if (replay) assert.deepEqual(await result, { accepted: true });
+        else await assert.rejects(result, conflict);
+      });
+      assert.deepEqual(calls, replay ? [original, replacement] : [original], scenario);
+      assert.deepEqual(f.writes, [], 'the Worker must not overwrite a shared ID to adopt a mirror');
+      if (scenario !== 'mirror-only') assert.deepEqual(f.admissions, []);
     });
   }
 });
-
 
 const timedRecovery = { headers: AUTH, timeoutMs: 4500, retry: { maxAttempts: 3, delayMs: 0 } };
 
@@ -418,197 +557,202 @@ function observeRequest(opts = timedRecovery) {
   return observed;
 }
 
-test('slow confirmed-conflict storage failure preserves 409 despite available transport attempts', async t => {
+test('slow Worker storage failure preserves the confirmed 409 despite available transport attempts', async t => {
   const clock = recoveryClock(t);
-  await isolatedProfile(async f => {
+  await workerProfile(async f => {
     const calls = [];
-    await withFetch(async (_url, req) => {
-      calls.push(req.headers[DEVICE_ID_HEADER]);
-      return calls.length === 1 ? conflictResponse() : Response.json({ unexpected:true });
-    }, async () => {
+    await withFetch(conflictThenAnswer(f, calls), async () => {
       const observed = observeRequest();
       await f.writing;
-      clock.tick(1600); // past the 1500 ms transport slice, still inside the 4500 ms request
+      clock.tick(1600); // Past the 1500 ms transport slice, still within the 4500 ms overall budget.
       f.fail();
       await observed.finished;
       assert.equal(observed.error?.status, 409);
-      assert.deepEqual(calls, [f.original]);
-      assert.equal(f.shared(), f.original);
+      assert.deepEqual(calls, [original]);
+      assert.equal(f.stored(), original);
     });
   });
 });
 
-test('slow confirmed-conflict storage success can still replay exactly once before the overall deadline', async t => {
+test('slow Worker confirmation can replay once past the transport slice but within the overall deadline', async t => {
   const clock = recoveryClock(t);
-  await isolatedProfile(async f => {
+  await workerProfile(async f => {
     const calls = [], signals = [];
-    await withFetch(async (_url, req) => {
-      calls.push(req.headers[DEVICE_ID_HEADER]); signals.push(req.signal);
-      return calls.length === 1 ? conflictResponse() : Response.json({ accepted:true });
-    }, async () => {
+    await withFetch(conflictThenAnswer(f, calls, undefined, signals), async () => {
       const observed = observeRequest();
       await f.writing;
       clock.tick(1600);
-      const { id, done } = f.writes[0]; f.commit(id); f.publish(id); done();
+      f.commit();
       await observed.finished;
-      assert.equal(signals[0].aborted, false, 'the completed fetch body is no longer under a transport timer');
-      assert.deepEqual(observed.result, { accepted:true });
-      assert.deepEqual(calls, [f.original, id]);
-      assert.equal(f.writes.length, 1);
-      assert.deepEqual(f.authorizations, [true]);
+      assert.equal(signals[0].aborted, false, 'the completed fetch body has no remaining transport timer');
+      assert.deepEqual(observed.result, { accepted: true });
+      assert.deepEqual(calls, [original, replacement]);
+      assert.deepEqual(operations(f), ['admit-device', 'recover', 'admit-device', 'authorize']);
     });
   });
 });
 
-test('slow trusted refusal after a confirmed conflict preserves 409 and forbids replay', async t => {
+test('slow trusted refusal after a confirmed conflict preserves 409 without a replay', async t => {
   const clock = recoveryClock(t);
-  await isolatedProfile(async f => {
-    const calls = [], release = f.holdAuthorization();
-    await withFetch(async (_url, req) => {
-      calls.push(req.headers[DEVICE_ID_HEADER]);
-      return calls.length === 1 ? conflictResponse() : Response.json({ unexpected:true });
-    }, async () => {
+  await workerProfile(async f => {
+    const calls = [];
+    await withFetch(conflictThenAnswer(f, calls), async () => {
       const observed = observeRequest();
       await f.writing;
-      const { id, done } = f.writes[0]; f.commit(id); f.publish(id); done();
+      f.holdDecision();
+      f.commit();
       await f.checking;
       clock.tick(1600);
-      release(false);
+      f.releaseDecision(false);
       await observed.finished;
       assert.equal(observed.error?.status, 409);
-      assert.deepEqual(calls, [f.original]);
+      assert.deepEqual(calls, [original]);
     });
   });
 });
 
-test('overall deadline stops a confirmed conflict waiting for consent without losing its 409', async t => {
-  const clock = recoveryClock(t);
-  await isolatedProfile(async f => {
-    const calls = [], release = f.holdAuthorization();
-    await withFetch(async (_url, req) => {
-      calls.push(req.headers[DEVICE_ID_HEADER]);
-      return calls.length === 1 ? conflictResponse() : Response.json({ unexpected:true });
-    }, async () => {
-      const observed = observeRequest({ ...timedRecovery, timeoutMs:1200 });
-      await f.writing;
-      const { id, done } = f.writes[0]; f.commit(id); f.publish(id); done();
-      await f.checking;
-      clock.tick(1200);
-      await new Promise(resolve => setImmediate(resolve));
-      const settledAtDeadline = observed.error;
-      release(true);
-      await observed.finished;
-      assert.equal(settledAtDeadline?.status, 409);
-      assert.equal(observed.error?.status, 409);
-      assert.deepEqual(calls, [f.original]);
+for (const stage of ['admission', 'consent']) {
+  test(`overall deadline stops waiting for replay ${stage} without losing the confirmed 409`, async t => {
+    const clock = recoveryClock(t);
+    await workerProfile(async f => {
+      const calls = [];
+      await withFetch(conflictThenAnswer(f, calls), async () => {
+        const observed = observeRequest({ ...timedRecovery, timeoutMs: 1200 });
+        await f.writing;
+        if (stage === 'admission') f.holdReplayAdmission();
+        else f.holdDecision();
+        f.commit();
+        await (stage === 'admission' ? f.replayChecking : f.checking);
+        clock.tick(1200);
+        await flush();
+        const settledAtDeadline = observed.error;
+        if (stage === 'admission') f.releaseReplayAdmission();
+        else f.releaseDecision(true);
+        await f.workerIdle();
+        await observed.finished;
+        await flush();
+        assert.equal(settledAtDeadline?.status, 409);
+        assert.equal(settledAtDeadline, observed.error);
+        assert.deepEqual(calls, [original]);
+        assert.deepEqual(operations(f), ['admit-device', 'recover', 'admit-device',
+          ...(stage === 'consent' ? ['authorize'] : [])]);
+      });
     });
   });
-});
+}
 
-test('external cancellation interrupts confirmed-conflict storage wait without any replay', async t => {
+test('external cancellation interrupts the pending Worker receipt without authorizing or replaying', async t => {
   recoveryClock(t);
-  await isolatedProfile(async f => {
+  await workerProfile(async f => {
     const calls = [], caller = new AbortController(), reason = new DOMException('fixture canceled', 'AbortError');
-    await withFetch(async (_url, req) => {
-      calls.push(req.headers[DEVICE_ID_HEADER]); return conflictResponse();
-    }, async () => {
-      const observed = observeRequest({ ...timedRecovery, signal:caller.signal });
+    await withFetch(conflictThenAnswer(f, calls), async () => {
+      const observed = observeRequest({ ...timedRecovery, signal: caller.signal });
       await f.writing;
       caller.abort(reason);
-      await new Promise(resolve => setImmediate(resolve));
-      const settledAtAbort = observed.error;
-      const { id, done } = f.writes[0]; f.commit(id); f.publish(id); done();
       await observed.finished;
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(settledAtAbort, reason);
       assert.equal(observed.error, reason);
-      assert.deepEqual(calls, [f.original]);
-      assert.deepEqual(f.authorizations, []);
+      f.commit();
+      await f.workerIdle();
+      await flush();
+      assert.equal(f.stored(), replacement, 'a dispatched Worker write can independently complete');
+      assert.deepEqual(calls, [original]);
+      assert.deepEqual(operations(f), ['admit-device', 'recover']);
     });
   });
 });
 
-
-test('late storage success after the overall deadline cannot start consent or replay', async t => {
+test('late Worker persistence after the overall deadline cannot start consent or replay', async t => {
   const clock = recoveryClock(t);
-  await isolatedProfile(async f => {
+  await workerProfile(async f => {
     const calls = [];
-    await withFetch(async (_url, req) => {
-      calls.push(req.headers[DEVICE_ID_HEADER]); return conflictResponse();
-    }, async () => {
-      const observed = observeRequest({ ...timedRecovery, timeoutMs:1200 });
+    await withFetch(conflictThenAnswer(f, calls), async () => {
+      const observed = observeRequest({ ...timedRecovery, timeoutMs: 1200 });
       await f.writing;
       clock.tick(1200);
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(observed.error?.status, 409);
-      const { id, done } = f.writes[0]; f.commit(id); f.publish(id); done();
       await observed.finished;
-      await new Promise(resolve => setImmediate(resolve));
-      assert.deepEqual(calls, [f.original]);
-      assert.deepEqual(f.authorizations, []);
+      assert.equal(observed.error?.status, 409);
+      f.commit();
+      await f.workerIdle();
+      await flush();
+      assert.equal(f.stored(), replacement);
+      assert.deepEqual(calls, [original]);
+      assert.deepEqual(operations(f), ['admit-device', 'recover']);
     });
   });
 });
 
-test('a device changed again during consent cannot replace the identity confirmed for the only replay', async () => {
-  await isolatedProfile(async f => {
-    const calls = [], release = f.holdAuthorization();
-    await withFetch(async (_url, req) => {
-      calls.push(req.headers[DEVICE_ID_HEADER]);
-      return calls.length === 1 ? conflictResponse() : Response.json({ unexpected:true });
-    }, async () => {
+test('a device changed again during the live consent check cannot authorize the only replay', async () => {
+  await workerProfile(async f => {
+    const calls = [];
+    await withFetch(conflictThenAnswer(f, calls), async () => {
       const observed = observeRequest();
       await f.writing;
-      const { id, done } = f.writes[0]; f.commit(id); f.publish(id); done();
+      f.holdDecision();
+      f.commit();
       await f.checking;
-      f.commit('fixture-newer-cross-tab-id'); f.publish('fixture-newer-cross-tab-id');
-      release(true);
+      f.crossTab({ id: newer, confirmedId: newer, marker: newer });
+      f.publish(newer);
+      f.releaseDecision(true);
       await observed.finished;
       assert.equal(observed.error?.status, 409);
-      assert.deepEqual(calls, [f.original]);
+      assert.deepEqual(calls, [original]);
     });
   });
 });
 
 for (const end of ['caller abort', 'overall deadline']) {
-  test(`recovery digest completing after ${end} never dispatches worker authorization`, async t => {
-    const clock = recoveryClock(t), controller = new AbortController();
+  test(`the content digest completing after ${end} cannot dispatch conflict recovery or replay consent`, async t => {
+    const clock = recoveryClock(t);
     const reason = new DOMException('fixture canceled during digest', 'AbortError');
-    const originalCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto'), realCrypto = globalThis.crypto;
-    let startDigest, finishDigest;
-    const digestStarted = new Promise(resolve => { startDigest = resolve; });
-    const digestResult = new Promise(resolve => { finishDigest = resolve; });
-    try {
-      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: {
-        getRandomValues: array => realCrypto.getRandomValues(array),
-        subtle: { digest: () => { startDigest(); return digestResult; } }
-      } });
-      await isolatedProfile(async f => {
-        const calls = [];
-        await withFetch(async (_url, req) => {
-          calls.push(req.headers[DEVICE_ID_HEADER]);
-          return calls.length === 1 ? conflictResponse() : Response.json({ unexpected:true });
-        }, async () => {
-          const observed = observeRequest({ ...timedRecovery, timeoutMs:1200, signal:controller.signal });
-          await f.writing;
-          const { id, done } = f.writes[0]; f.commit(id); f.publish(id); done();
-          await digestStarted;
-          assert.deepEqual(f.authorizations, [], 'digest is pending and no worker message is in flight');
-          if (end === 'caller abort') controller.abort(reason);
-          else clock.tick(1200);
-          await observed.finished;
-          if (end === 'caller abort') assert.equal(observed.error, reason);
-          else assert.equal(observed.error?.status, 409);
-
-          finishDigest(new ArrayBuffer(32));
-          await new Promise(resolve => setImmediate(resolve));
-          assert.deepEqual(f.authorizations, [], 'a late digest must not dispatch authorize');
-          assert.deepEqual(calls, [f.original], 'no further business fetch');
+    const originalCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto'), real = globalThis.crypto;
+    for (const stage of ['recover', 'admit-device', 'authorize']) {
+      let number = 0;
+      const started = deferred(), digest = deferred();
+      const validDigest = Buffer.from(keyHash, 'hex');
+      const stopAt = { recover: 2, 'admit-device': 3, authorize: 4 }[stage];
+      const controller = new AbortController();
+      try {
+        Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { subtle: {
+          digest(algorithm, input) {
+            assert.equal(algorithm, 'SHA-256');
+            assert.equal(new TextDecoder().decode(input), accessKey);
+            number++;
+            if (number === stopAt) { started.resolve(); return digest.promise; }
+            return real.subtle.digest(algorithm, input);
+          }
+        } } });
+        let id = original;
+        await isolatedProfile(async msg => {
+          if (msg.operation === 'authorize') return { allowed: true };
+          if (msg.rejectedId) id = replacement;
+          return { deviceId: id, clientInstance: 'f7752f77-d8d3-4484-9865-50169c46b8b7' };
+        }, async f => {
+          const calls = [];
+          await withFetch(conflictThenAnswer(f, calls, () => {}), async () => {
+            const observed = observeRequest({ ...timedRecovery, timeoutMs: 1200, signal: controller.signal });
+            await started.promise;
+            const expected = ['admit-device', 'recover', 'admit-device'].slice(0, stopAt - 1);
+            assert.deepEqual(operations(f), expected);
+            if (end === 'caller abort') controller.abort(reason);
+            else clock.tick(1200);
+            await flush();
+            const settled = observed.error;
+            digest.resolve(validDigest);
+            await observed.finished;
+            await flush();
+            // The completed 409 is surfaced after a deadline; a caller abort always wins.
+            if (end === 'caller abort') assert.equal(observed.error, reason);
+            else assert.equal(observed.error?.status, 409);
+            assert.equal(settled, observed.error, stage + ' must stop waiting immediately');
+            assert.deepEqual(operations(f), expected, 'a late digest must not send a new privileged Worker operation');
+            assert.deepEqual(calls, [original]);
+          });
         });
-      });
-    } finally {
-      if (originalCrypto) Object.defineProperty(globalThis, 'crypto', originalCrypto);
-      else delete globalThis.crypto;
+      } finally {
+        digest.resolve(validDigest);
+        if (originalCrypto) Object.defineProperty(globalThis, 'crypto', originalCrypto);
+        else delete globalThis.crypto;
+      }
     }
   });
 }

@@ -89,10 +89,14 @@ export async function request<T extends 'json' | 'text'>(
     try {
       // Never start a protected ordinary request with an unconfirmed ID.
       const mayDispatch = () => currentProvider() && !controller.signal.aborted && Date.now() < deadlineAt;
-      const scopedHeaders = isTikuAdapterRequest
-        ? await tikuAdapterAdmittedDeviceHeaders(tikuIdentity ?? { baseurl: '', key: '' },
-          { mayDispatch })
-        : {};
+      const admissionHeaders = () => tikuAdapterAdmittedDeviceHeaders(tikuIdentity ?? { baseurl: '', key: '' }, { mayDispatch });
+      // The replay's admission and live consent are still preparation for the
+      // original conflict, not a new transport attempt.
+      observedConflict = conflictReplay?.error;
+      const scopedHeaders = !isTikuAdapterRequest ? {} : conflictReplay
+        ? await beforeConflictDeadline(deadlineAt, opts?.signal, admissionHeaders)
+        : await admissionHeaders();
+      if (!scopedHeaders) throw observedConflict ?? new Error(DEVICE_ADMISSION_REQUIRED_MESSAGE);
       if (isTikuAdapterRequest && ordinary && Object.entries(headers).some(([name, value]) => {
         switch (name.toLowerCase()) {
           case 'x-script-identity': return true;
@@ -108,12 +112,14 @@ export async function request<T extends 'json' | 'text'>(
       if (conflictReplay) {
         if (attemptHeaders[DEVICE_ID_HEADER] !== conflictReplay.deviceId
           || (ordinary && (!tikuIdentity || !mayDispatch()
-            || !(await hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key, mayDispatch))))) throw conflictReplay.error;
-        if (controller.signal.aborted) throw controller.signal.reason;
+            || !(await beforeConflictDeadline(deadlineAt, opts?.signal,
+              () => hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key, mayDispatch)))))) throw conflictReplay.error;
+        if (!mayDispatch()) throw conflictReplay.error;
       }
       // Consent and admission are asynchronous. A reply for the prior source
       // cannot authorize dispatch after the browser has hydrated new settings.
       if (!currentProvider()) throw conflictReplay?.error ?? new Error(DEVICE_ADMISSION_REQUIRED_MESSAGE);
+      observedConflict = undefined; // Preserve the outcome of the actual replay once it dispatches.
       const response = await fetch(url, {
         method: upperMethod,
         headers: Object.keys(attemptHeaders).length ? attemptHeaders : undefined,
