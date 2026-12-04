@@ -120,16 +120,19 @@
     return 'html[' + PANEL_HOLD_ATTR + ']:not([' + PANEL_VISIBLE_ATTR + ']) [id^="panel-"]{display:none !important}';
   }
 
-  function ensurePanelHoldStyle() {
-    if (doc.getElementById(PANEL_HOLD_STYLE_ID)) {
+  function ensurePanelHoldStyleFor(targetDocument) {
+    if (!targetDocument) {
       return;
     }
     try {
-      var style = doc.createElement('style');
+      if (targetDocument.getElementById(PANEL_HOLD_STYLE_ID)) {
+        return;
+      }
+      var style = targetDocument.createElement('style');
       style.id = PANEL_HOLD_STYLE_ID;
       style.setAttribute('data-source', 'chaoxing-plus-windows');
-      style.appendChild(doc.createTextNode(panelHoldStyleText()));
-      var parent = doc.head || doc.documentElement;
+      style.appendChild(targetDocument.createTextNode(panelHoldStyleText()));
+      var parent = targetDocument.head || targetDocument.documentElement;
       if (parent && typeof parent.appendChild === 'function') {
         parent.appendChild(style);
       }
@@ -138,29 +141,82 @@
     }
   }
 
-  function applyPanelHoldMode() {
-    if (!isTopWindow()) {
-      return;
+  // 面板可能挂在顶层文档，也可能挂在被注入的 frame 里；按下/松开都要对所有可访问文档生效。
+  function panelDocuments() {
+    var documents = [doc];
+    function add(target) {
+      if (!target || documents.indexOf(target) !== -1) {
+        return;
+      }
+      documents.push(target);
     }
-    var root = doc.documentElement;
+    try {
+      if (win.top && win.top !== win) {
+        add(win.top.document);
+      }
+    } catch (error) {
+      // 跨源顶层文档不可访问时跳过。
+    }
+    try {
+      if (win.parent && win.parent !== win) {
+        add(win.parent.document);
+      }
+    } catch (error2) {
+      // ignore
+    }
+    return documents;
+  }
+
+  // document_start 注入时 documentElement 往往还不存在，必须允许稍后重试；
+  // 只在顶层文档标记会让 frame 里的面板永远拿不到隐藏规则。
+  function applyPanelHoldModeIn(targetDocument) {
+    var root = targetDocument && targetDocument.documentElement;
     if (!root) {
-      return;
+      return false;
     }
     if (!panelHoldShortcut()) {
       try { root.removeAttribute(PANEL_HOLD_ATTR); } catch (error) { /* ignore */ }
       try { root.removeAttribute(PANEL_VISIBLE_ATTR); } catch (error2) { /* ignore */ }
-      return;
+      return false;
     }
     try { root.setAttribute(PANEL_HOLD_ATTR, '1'); } catch (error3) { /* ignore */ }
-    ensurePanelHoldStyle();
+    ensurePanelHoldStyleFor(targetDocument);
+    return true;
+  }
+
+  function applyPanelHoldMode() {
+    var documents = panelDocuments();
+    for (var index = 0; index < documents.length; index += 1) {
+      applyPanelHoldModeIn(documents[index]);
+    }
+  }
+
+  function setHeldPanelVisible(visible) {
+    var documents = panelDocuments();
+    for (var index = 0; index < documents.length; index += 1) {
+      var target = documents[index];
+      if (visible) {
+        // 显示前先补一次标记与样式：按住时文档结构可能刚建立。
+        applyPanelHoldModeIn(target);
+      }
+      var root = target && target.documentElement;
+      if (!root) {
+        continue;
+      }
+      try {
+        if (visible) {
+          root.setAttribute(PANEL_VISIBLE_ATTR, '1');
+        } else {
+          root.removeAttribute(PANEL_VISIBLE_ATTR);
+        }
+      } catch (error) {
+        // ignore
+      }
+    }
   }
 
   function hideHeldPanel() {
-    try {
-      doc.documentElement.removeAttribute(PANEL_VISIBLE_ATTR);
-    } catch (error) {
-      // ignore
-    }
+    setHeldPanelVisible(false);
   }
 
   function syntheticAnswerEvent(source) {
@@ -234,7 +290,7 @@
         }
         var hold = panelHoldShortcut();
         if (hold && shortcutMatches(event, hold)) {
-          try { doc.documentElement.setAttribute(PANEL_VISIBLE_ATTR, '1'); } catch (error) { /* ignore */ }
+          setHeldPanelVisible(true);
           try { event.preventDefault(); } catch (error2) { /* ignore */ }
           try { event.stopPropagation(); } catch (error3) { /* ignore */ }
           send('hotkey', { action: 'panel-show' });
@@ -271,6 +327,11 @@
     } catch (error) {
       send('bootstrap-error', { stage: 'hotkey-bridge', message: String((error && error.message) || error) });
     }
+    // 文档根可能还没建立；这里先试一次，DOMContentLoaded 时再补（见下方启动段）。
+    applyPanelHoldMode();
+  }
+  // 供 DOM 就绪后重试：document_start 注入时 documentElement 通常为 null。
+  function reapplyPanelHoldMode() {
     applyPanelHoldMode();
   }
 
@@ -1041,6 +1102,8 @@ function isExamRelatedUrl(url) {
         return;
       }
       parent.appendChild(root);
+      // 挂着壳的文档必须已经有 hold 标记与隐藏规则，否则按住模式会先闪成常显。
+      applyPanelHoldModeIn(doc);
       // 如果宿主已经在拍照窗口期，新挂载的壳也要立刻隐藏。
       applyCaptureGuard();
     } catch (error) {
@@ -1374,6 +1437,7 @@ function isExamRelatedUrl(url) {
       win[HOST_KEY].adoptInstance(instance, config);
     }
     whenDomReady(function () {
+      reapplyPanelHoldMode();
       mountPanelShell();
       send('ready', { origin: locationInfo.origin, path: locationInfo.path, version: BOOTSTRAP_VERSION });
     });
@@ -1450,6 +1514,7 @@ function isExamRelatedUrl(url) {
     }
     ensureStyle();
     installPanelLifecycleObserver();
+    reapplyPanelHoldMode();
     mountPanelShell();
     send('ready', { origin: locationInfo.origin, path: locationInfo.path, version: BOOTSTRAP_VERSION, top: isTopWindow() });
   });

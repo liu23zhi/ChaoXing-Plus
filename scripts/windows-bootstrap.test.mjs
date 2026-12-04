@@ -831,7 +831,10 @@ test('客户端取证抓屏窗口期可以隐藏面板（__CX_WIN_CAPTURE_GUARD_
   assert.match(source, /data-cx-win-capture/u, '必须给文档根留一个可观测标记');
   assert.match(source, /shell\.style\.display = hidden \? 'none' : ''/u, '隐藏要真正作用在已挂载的面板壳上');
   // 壳后挂载（SPA 换 body）时不能忘记当前状态。
-  assert.match(source, /parent\.appendChild\(root\);\s*\n\s*\/\/[^\n]*\n\s*applyCaptureGuard\(\);/u);
+  assert.match(source, /parent\.appendChild\(root\);\s*\n\s*\/\/[^\n]*\n\s*applyPanelHoldModeIn\(doc\);/u,
+    '壳挂载后必须立刻套用按住隐藏，否则先闪成常显');
+  assert.match(source, /applyPanelHoldModeIn\(doc\);[\s\S]{0,200}?applyCaptureGuard\(\);/u,
+    '挂载后仍要在拍照窗口期隐藏');
   const cdp = await readFile(resolve(process.cwd(), 'scripts', 'windows-client-cdp.ps1'), 'utf8');
   assert.match(cdp, /function Set-CdpCaptureGuard/u);
   assert.match(cdp, /__CX_WIN_APPLY_CAPTURE_GUARD__\(\)/u, 'CDP 侧必须调用隐藏函数，只改全局变量不会立刻生效');
@@ -949,5 +952,61 @@ test('非手动模式或未配置答题键时不安装答题键转发', async ()
   harness.fireWindowEvent({ type: 'keydown', key: 'F8' });
   assert.equal(topEvents.length, 0);
   assert.deepEqual(harness.parseMessages().filter((message) => message.kind === 'hotkey'), []);
+});
+
+test('按住显示在 documentElement 尚未建立时于 DOM 就绪后补应用', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-panel-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    },
+    withDocumentElement: false,
+    readyState: 'loading'
+  });
+  await harness.run();
+  // document_start 注入时根节点还不存在：此时什么都不能写，但按键桥必须已经装好。
+  assert.equal(harness.document.documentElement, null);
+  assert.equal(harness.document.getElementById('chaoxing-plus-windows-panel-hold-style'), null);
+
+  harness.document.documentElement = new FakeElement('html');
+  harness.fireDomContentLoaded();
+
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-hold'), '1',
+    'DOM 就绪后必须补上按住模式标记，否则面板会一直可见');
+  assert.ok(harness.document.getElementById('chaoxing-plus-windows-panel-hold-style'), '隐藏规则必须补注入');
+  assert.ok(harness.document.body.children.some((child) => child.id === 'panel-common-work-results'),
+    '面板壳在 DOM 就绪后才挂载，必须同时已处于隐藏状态');
+});
+
+test('焦点在子 frame 时按住显示作用于顶层文档里的面板', async () => {
+  const topDocument = {
+    documentElement: new FakeElement('html'),
+    head: null,
+    createElement(tagName) { return new FakeElement(tagName); },
+    createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+    getElementById() { return null; },
+    addEventListener() {},
+    querySelectorAll() { return []; }
+  };
+  topDocument.head = new FakeElement('head');
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-panel-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    },
+    isTopFrame: false,
+    topDocument
+  });
+  await harness.run();
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(topDocument.documentElement.getAttribute('data-cx-win-panel-visible'), '1',
+    '面板挂在顶层文档时，子 frame 里的按键也要把它显示出来');
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(topDocument.documentElement.getAttribute('data-cx-win-panel-visible'), null);
 });
 
