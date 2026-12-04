@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import test from 'node:test';
+import vm from 'node:vm';
 import {createReceiptDiagnostics, registerReceiptDiagnostics, OUTBOX_KEY, DIAGNOSTICS_OPT_OUT} from '../src/extension-diagnostic-receipt.js';
 
 const sessionKey = 'extension.diagnostics.launch.receipt-v1', kind = 'chaoxing-plus:extension-diagnostics';
@@ -127,6 +129,67 @@ test('a trusted popup can prove a new, bounded no-source interval; no tab metada
   assert.doesNotMatch(JSON.stringify([b.store.values,b.session.values]),/queued_batches|last_error|extension-agreement\.html/);
   for(const e of lifecycle)assert.equal(b.tabs[e].listeners.size,0,'observation listeners must be removed');
 });
+test('actual content and worker preserve the event clock across delayed delivery and exact retry',async t=>{
+  const b=browser(t);
+  const occurred=Date.now()-5_123;
+  const messages=[], hooks=new Map();
+  const window={addEventListener:(name,fn)=>hooks.set(name,fn)};
+  window.top=window;
+  // Run the actual bootstrap but keep its DOM in loading state. Only the
+  // owned offline event is produced; no page application or remote site runs.
+  vm.runInNewContext(await readFile(new URL('../src/extension-entry.js',import.meta.url),'utf8'), {
+    window, document:{documentElement:{},readyState:'loading',addEventListener(){},querySelectorAll:()=>[]},
+    location:{href:b.content.url},btoa,Date:{now:()=>occurred},
+    chrome:{runtime:{id:b.content.id,sendMessage:message=>messages.push(structuredClone(message))}},
+  });
+  hooks.get('offline')();
+  assert.equal(messages.length,1);
+  const {op,kind:messageKind,...wire}=messages[0];
+  assert.equal(messageKind,kind);
+  assert.deepEqual(wire,{event:'network.offline',duration_ms:undefined,event_at:occurred});
+  await b.message(op,b.content,wire);
+  b.env.response=()=>({status:429});
+  await b.message('online',b.content);
+  assert.equal(b.entries.length,1);
+  assert.equal(b.entries[0].entries[0].time,new Date(occurred).toISOString());
+  b.env.response=()=>({status:503});
+  await b.message('online',b.content);
+  b.env.response=undefined;
+  await b.message('online',b.content);
+  assert.equal(b.entries.length,3);
+  assert.equal(JSON.stringify(b.entries[1]),JSON.stringify(b.entries[0]));
+  assert.equal(JSON.stringify(b.entries[2]),JSON.stringify(b.entries[0]));
+  assert.equal(b.store.values[OUTBOX_KEY].streams[0].snapshot.entries.length,0);
+});
+test('worker does not substitute receipt time for invalid or missing producer time',async t=>{
+  const b=browser(t);
+  for(const invalid of [undefined,null,NaN,Infinity,1.5,'123',-1,Number.MAX_SAFE_INTEGER]) {
+    await b.message('record',b.content,{event:'extension.ready',event_at:invalid});
+  }
+  // A delayed old message must not extend the 24-hour storage window.
+  await b.message('record',b.content,{event:'extension.ready',event_at:Date.now()-ttl-1000});
+  await b.message('online',b.content);
+  assert.deepEqual(b.entries,[]);
+  assert.equal(b.store.values[OUTBOX_KEY],undefined);
+});
+test('a backward clock change before worker delivery keeps occurrence time without extending queue age',async t=>{
+  const b=browser(t);
+  const before=Date.now(), occurred=before+1500;
+  await b.message('record',b.content,{event:'runtime.error',event_at:occurred});
+  const parked=b.store.values[OUTBOX_KEY].streams[0];
+  assert.ok(parked.firstAt>=before && parked.firstAt<occurred);
+  await b.message('online',b.content);
+  assert.equal(b.entries[0].entries[0].time,new Date(occurred).toISOString());
+  assert.equal(Object.hasOwn(b.entries[0].entries[0],'event_at'),false);
+});
+test('a late older event cannot inherit a newer pending stream deadline',async()=>{
+  const {env,entries,start}=setup(), d=start();
+  await d.record('extension.ready');
+  await d.record('runtime.error',undefined,env.now-ttl+200);
+  env.now+=200;
+  await d.wake();
+  assert.deepEqual(entries,[]);
+});
 test('redacted, incomplete, navigating, foreign or producer tab or unstable enumeration does not prove zero',async t=>{
   const b=browser(t); await b.message('online',b.content);
   for (const tab of [{id:9,status:'complete',incognito:false}, {...ownedTab,status:'loading'}, {...ownedTab,pendingUrl:'https://school.chaoxing.com/'},
@@ -143,7 +206,7 @@ test('a producer arriving during observation or tab change at final dispatch inv
   const b=browser(t); await b.message('online',b.content);
   b.env.beforeSend=()=>b.tabs.onCreated.emit(); await b.message('inspect');
   assert.deepEqual(b.reports,[]); delete b.env.beforeSend;
-  let work; b.observe(()=>{if(!work)work=b.message('record',b.content,{event:'extension.ready'});});
+  let work; b.observe(()=>{if(!work)work=b.message('record',b.content,{event:'extension.ready',event_at:Date.now()});});
   await b.message('inspect'); await work;
   assert.deepEqual(b.reports,[{queued_batches:1}]);
   b.observe(()=>{}); await b.message('inspect'); await b.message('inspect');
@@ -166,7 +229,7 @@ test('a record begun offline cannot replay its status when the link returns befo
   assert.deepEqual(reports,[{queued_batches:1,last_error:'sync.failed'}], 'a new upload failure is fresh evidence');
 });
 test('owned online signal during a pending wake evaluates again and does not replay the earlier status',async t=>{
-  const b=browser(t);await b.message('online',b.content); await b.message('record',b.content,{event:'sync.success'});
+  const b=browser(t);await b.message('online',b.content); await b.message('record',b.content,{event:'sync.success',event_at:Date.now()});
   t.after(async()=>{b.env.policy=false; await b.message('online',b.content);});
   let enter,resume; const started=new Promise(r=>enter=r),block=new Promise(r=>resume=r);
   b.env.response=async()=>{enter();await block;return {status:503};};

@@ -6,6 +6,8 @@ export const OUTBOX_KEY = 'extension.diagnostics.outbox.v2';
 const LAUNCH_KEY = 'extension.diagnostics.launch.receipt-v1';
 const KIND = 'chaoxing-plus:extension-diagnostics';
 const DAY = 24 * 60 * 60 * 1000;
+const EVENT_TIME_MIN = Date.UTC(2000, 0, 1);
+const EVENT_TIME_MAX = Date.UTC(10_000, 0, 1);
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const LEVELS = new Map([
   ['extension.ready','info'], ['settings.saved','info'], ['sync.success','info'], ['sync.failed','warn'],
@@ -199,7 +201,11 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
         if (snapshot !== saved) {
           if (i < 0) data.streams.push({firstAt, snapshot});
           else {
-            if (!saved.entries.length && snapshot.entries.length) data.streams[i].firstAt = firstAt;
+            if (snapshot.entries.length > saved.entries.length) {
+              // Delivery order can differ from occurrence order. A late older
+              // event must not borrow the later deadline of the existing queue.
+              data.streams[i].firstAt = saved.entries.length ? Math.min(data.streams[i].firstAt, firstAt) : firstAt;
+            }
             data.streams[i].snapshot = snapshot;
           }
           await save(data);
@@ -244,30 +250,35 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
     const report = lastError ? {queued_batches:n, last_error:lastError} : {queued_batches:n};
     await postStatus(a, report, live, () => data.streams.every(s => !s.snapshot.entries.length || fresh(s.firstAt)));
   }
-  function record(event, duration) {
-    const level = LEVELS.get(event), at = now(), network = networkWindow();
+  function record(event, duration, at = now()) {
+    const level = LEVELS.get(event), network = networkWindow();
     if (level) producerVersion++; // Include filtered/overflowed events in a concurrent no-source observation.
-    if (!level || queuedRecords >= DIAGNOSTIC_OUTBOX_PENDING_LIMIT) return Promise.resolve(inspect());
+    if (!level || !Number.isSafeInteger(at) || at < EVENT_TIME_MIN || at >= EVENT_TIME_MAX ||
+      queuedRecords >= DIAGNOSTIC_OUTBOX_PENDING_LIMIT) return Promise.resolve(inspect());
+    // Age starts no later than the Worker saw the message. A backward clock
+    // jump before delivery must neither extend retention nor rewrite event time.
+    const firstAt = Math.min(at, now());
     queuedRecords++;
     return ordered(async live => {
+      if (!fresh(firstAt)) return;
       const a = await authorityOrDeny(live);
       // Reconfirm the live server policy before collecting any new event.
       // An unavailable check may delay an existing batch but cannot admit new data.
       if (!a || !await policy(a, live)) return;
       const data = await load(a, live);
-      if (!data || count(data) >= DIAGNOSTIC_OUTBOX_PENDING_LIMIT || !live() || !fresh(at)) return;
+      if (!data || count(data) >= DIAGNOSTIC_OUTBOX_PENDING_LIMIT || !live() || !fresh(firstAt)) return;
       let launch_id = await setting(session, LAUNCH_KEY);
       if (!live()) return;
       if (!UUID.test(launch_id ?? '')) {
         launch_id = crypto.randomUUID();
         await session.set({[LAUNCH_KEY]: launch_id});
       }
-      if (!live() || !fresh(at)) return;
+      if (!live() || !fresh(firstAt)) return;
       const before = typeof a.sendStatus === 'function' ? batches(data, a) : undefined;
       const scope = {mode: 'extension', version, device_id: a.deviceId, launch_id};
       const entry = {time: new Date(at).toISOString(), event, level};
       if (Number.isSafeInteger(duration) && duration >= 0 && duration <= 60000) entry.duration_ms = duration;
-      const added = await outbox(data, scope, live, at).enqueue(entry);
+      const added = await outbox(data, scope, live, firstAt).enqueue(entry);
       if (!live()) return;
       state = 'pending';
       later();
@@ -377,7 +388,7 @@ export function registerReceiptDiagnostics(api, authority) {
     if (msg.op === 'inspect' && sender.url === api.runtime.getURL('popup.html') && Object.keys(msg).length === 2) work = d.inspectPopup();
     else if (sender.frameId === 0 && Number.isInteger(sender.tab?.id)
       && /^https?:\/\/(?:[a-z0-9-]+\.)*chaoxing\.com(?::[0-9]+)?(?:\/|$)/i.test(sender.url ?? '')) {
-      if (msg.op === 'record') work = d.record(msg.event, msg.duration_ms).then(() => null);
+      if (msg.op === 'record') work = d.record(msg.event, msg.duration_ms, msg.event_at ?? null).then(() => null);
       else if (msg.op === 'online') work = d.reconnect().then(() => null);
     }
     if (!work) return false;

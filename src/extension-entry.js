@@ -15,7 +15,8 @@
   const diagnostic = (event, duration_ms) => {
     if (!chrome.runtime?.id || !chrome.runtime.sendMessage || window !== window.top) return;
     try {
-      chrome.runtime.sendMessage({ kind: 'chaoxing-plus:extension-diagnostics', op: 'record', event, duration_ms },
+      chrome.runtime.sendMessage({ kind: 'chaoxing-plus:extension-diagnostics', op: 'record', event, duration_ms,
+        event_at: Date.now() },
         () => { void chrome.runtime.lastError; });
     } catch { /* A suspended/reloaded extension must not interrupt normal use. */ }
   };
