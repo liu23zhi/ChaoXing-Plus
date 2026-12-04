@@ -71,6 +71,8 @@ function fixture(storage = {}, buildBase = defaultBase, fetchFails = false) {
         taskId: 'owned', statusUrl: '/api/search/status?taskId=owned',
         deviceAccess: { allowed: true, reason: 'already-registered', limit: 2, used: 3 } });
       if (operation === 'devices') return Response.json({ deviceId: proofId, deviceCredential: 'agd_' + 'x'.repeat(43) }, { status: 201 });
+      if (operation === 'status' && storage.rejectStatus) return new Response('', { status: 401 });
+      if (operation === 'current' && !u.search && Object.keys(init.headers).length !== 0) throw Error('unwanted proof');
       if (operation === 'decisions') return new Response('', { status: 404 });
       if (operation === 'consents') storage.accepted = true;
       const status = { version: 'v1', deviceId: proofId, needsAcceptance: !storage.accepted, content_hash: hash(body) };
@@ -250,6 +252,24 @@ test('the approved provider can be explicitly diagnosed or cleared without a loo
   assert.equal((await f.run('diagnose')).state, 'missing-key');
   await f.run('refresh');
   assert.equal(f.requests.filter(r => r.auth).length, count);
+});
+
+test('removing the local token preserves an explicitly confirmed loopback agreement source', async () => {
+  const loopback = 'http://127.0.0.1:8060';
+  const f = fixture();
+  assert.equal((await f.run('configure-source', { base: loopback, key })).phase, 'pending');
+  assert.equal((await f.run('clear-source-key')).cleared, true);
+  const from = f.requests.length;
+  const view = await f.run('refresh');
+  assert.equal(view.phase, 'pending');
+  assert.ok(view.document);
+  assert.deepEqual(f.requests.slice(from).map(r => [r.origin, r.operation, r.auth]), [[loopback, 'status', false]]);
+  f.storage.rejectStatus = true;
+  const readOnly = await f.run('refresh');
+  assert.equal(readOnly.publicReadOnly, true);
+  assert.equal(readOnly.document?.body, body);
+  assert.equal(readOnly.canSign, false);
+  assert.deepEqual(f.requests.at(-1), { origin: loopback, operation: 'current', auth: false });
 });
 
 test('clearing an old local token from invalid configuration still performs no request', async () => {

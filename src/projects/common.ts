@@ -2481,8 +2481,6 @@ function createStudySettingsPanel() {
 }
 
 function createTikuAdapterConfigSection() {
-  const stored = getStoredTikuAdapterConfig();
-
   const container = createElement('div');
   applySectionCardStyle(container, {
     padding: '14px',
@@ -2493,18 +2491,34 @@ function createTikuAdapterConfigSection() {
   container.style.gap = '12px';
 
   if (usesBrowserAgreementGate()) {
-    const heading = createElement('div', { text: '题库配置' });
-    const open = createElement('button', { text: '打开扩展题库设置' });
-    open.type = 'button';
-    applyActionButtonStyle(open, 'primary');
-    open.onclick = event => {
-      if (event.isTrusted) void browserExtensionRuntime()?.sendMessage?.({
-        kind: 'chaoxing-plus:agreement', operation: 'open-settings'
-      }).catch(() => {});
-    };
-    container.append(heading, open);
+    container.dataset.cxBrowserTikuSettings = 'true';
+    const runtime = browserExtensionRuntime();
+    const hostManaged = runtime?.getManifest?.().version_name === '普通 Windows 原生通道 v1';
+    const settingsUrl = !hostManaged && runtime?.getURL?.('extension-tiku-settings.html');
+    if (!settingsUrl) {
+      container.append(createElement('div', {
+        text: hostManaged ? '题库设置由 Windows 宿主管理。' : '暂时无法加载扩展题库设置，请重新加载页面。'
+      }));
+      return container;
+    }
+
+    // Password entry must stay in the extension origin. An isolated content
+    // script shares the website's DOM and cannot protect a password input there.
+    const frame = document.createElement('iframe');
+    frame.src = settingsUrl;
+    frame.title = '题库设置';
+    frame.loading = 'lazy';
+    frame.dataset.cxTikuSettingsFrame = 'true';
+    frame.style.display = 'block';
+    frame.style.width = '100%';
+    frame.style.height = '280px';
+    frame.style.border = '0';
+    frame.style.borderRadius = '12px';
+    container.append(frame);
     return container;
   }
+
+  const stored = getStoredTikuAdapterConfig();
 
   const header = createElement('div');
   header.style.display = 'grid';
@@ -3220,7 +3234,8 @@ function createWorkResultsPanel() {
   }
 
   container.append(resultsSection);
-  container.append(createTikuAdapterConfigSection());
+  const tikuSettings = createTikuAdapterConfigSection();
+  if (tikuSettings.dataset.cxBrowserTikuSettings !== 'true') container.append(createTikuAdapterConfigSection());
 
   const cacheSection = createElement('div');
   applySectionCardStyle(cacheSection, {
@@ -3357,7 +3372,7 @@ function createWorkResultsPanel() {
   resultsPanel.append(resultsSection);
 
   const tikuPanel = createPanelTabPanel('tiku', activeTab);
-  tikuPanel.append(createTikuAdapterConfigSection());
+  tikuPanel.append(tikuSettings);
 
   // 状态页签两端都有（Windows 端更需要）。内容由 status-panel.ts 渲染。
   //
@@ -3477,7 +3492,22 @@ function renderWorkResultsPanel() {
     renderError = error;
   }
   if (rendered) {
-    panel.body.replaceChildren(rendered);
+    const current = panel.body.firstElementChild;
+    const oldTab = current?.querySelector<HTMLElement>('[data-cx-panel-tab-panel="tiku"]');
+    const newTab = rendered.querySelector<HTMLElement>('[data-cx-panel-tab-panel="tiku"]');
+    if (current && oldTab?.parentElement === current && newTab?.parentElement === rendered
+      && oldTab.querySelector('[data-cx-tiku-settings-frame]') && newTab.querySelector('[data-cx-tiku-settings-frame]')) {
+      // Keep the iframe mounted while answers/settings rerender the other
+      // tabs. Detaching it also destroys the extension-owned input state.
+      const children = Array.from(rendered.children);
+      const index = children.indexOf(newTab);
+      for (const child of Array.from(current.children)) if (child !== oldTab) child.remove();
+      oldTab.before(...children.slice(0, index));
+      oldTab.after(...children.slice(index + 1));
+      oldTab.style.display = newTab.style.display;
+    } else {
+      panel.body.replaceChildren(rendered);
+    }
   } else {
     panel.body.replaceChildren(createPanelRenderFailureView(renderError));
     // 坏数据留在存储里会每次渲染都失败，直接清掉，让用户下次正常使用。

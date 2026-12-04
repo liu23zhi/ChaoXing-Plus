@@ -20,9 +20,10 @@ const sha256Spki = certPath => {
   const der = execFileSync('openssl', ['pkey', '-pubin', '-outform', 'DER'], { input: pem });
   return createHash('sha256').update(der).digest('base64');
 };
-const waitUi = (page, text) => page.waitForFunction(value =>
-  document.getElementById('cx-plus-agreement')?.shadowRoot.querySelector('.status').textContent.includes(value),
-  { timeout: 12000 }, text);
+const waitUi = (page, text) => page.waitForFunction(values => {
+  const status = document.getElementById('cx-plus-agreement')?.shadowRoot.querySelector('.status').textContent;
+  return values.some(value => status?.includes(value));
+}, { timeout: 12000 }, Array.isArray(text) ? text : [text]);
 const visibleReader = page => page.waitForFunction(() => {
   const host = document.getElementById('cx-plus-agreement');
   return !!host && !host.hidden && !host.shadowRoot.querySelector('.card').hidden;
@@ -47,7 +48,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
     '-keyout', keyPath, '-out', certPath], { stdio: 'ignore' });
 
   const fixtureSpki = sha256Spki(certPath);
-  let version = 'v1', signed = '', reads = 0, enrollments = 0, consents = 0;
+  let version = 'v1', signed = '', reads = 0, publicReads = 0, enrollments = 0, consents = 0;
   let searches = 0, broken = false, unavailable = true, healthHits = 0, holdLookup = false, agreementStatusHits = 0;
   let denyAgreementStatus = false;
   const statusHits = [];
@@ -114,6 +115,14 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
       enrollments++;
       return reply({ deviceId, deviceCredential: credential }, 201);
     }
+    if (path === '/api/agreements/current' && !url.searchParams.has('version')) {
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(req.headers['x-agreement-device'], undefined);
+      assert.equal(req.headers.cookie, undefined);
+      publicReads++;
+      return reply({ version, content_hash: sha(body(version)), type: 'user_agreement', summary: '测试专用正文',
+        body: body(version), publishedAt: '2026-11-01T00:00:00Z' });
+    }
     if (!path.startsWith('/api/agreements/') || req.headers['x-agreement-device'] !== credential
       || (req.headers.authorization && !authorized)) return reply({ code: 'proof_required' }, 401);
     const state = { version, content_hash: sha(body(version)), needsAcceptance: signed !== version };
@@ -146,7 +155,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
   const base = 'https://localhost:' + port;
   writeFileSync(join(extensionPath, 'extension-agreement-config.js'), 'export const defaultBase = ' + JSON.stringify(base));
   const browser = await puppeteer.launch({
-    headless: true, userDataDir: profile, executablePath: process.env.CX_BROWSER_EXECUTABLE,
+    headless: true, defaultViewport: { width: 1200, height: 900 },
+    userDataDir: profile, executablePath: process.env.CX_BROWSER_EXECUTABLE,
     enableExtensions: [extensionPath],
     args: ['--no-sandbox', '--ignore-certificate-errors-spki-list=' + fixtureSpki, '--disable-background-networking', '--no-proxy-server',
       '--host-resolver-rules=MAP owned.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1']
@@ -174,8 +184,12 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
   await page.bringToFront();
   denyAgreementStatus = true;
   await click(page, 'retry');
-  await waitUi(page, '无法验证当前题库配置或设备。请核对配置并重试。');
+  await waitUi(page, '已获取当前协议正文');
   assert.equal(await deniedButton(page), true);
+  assert.match(await page.$eval('pierce/.body', node => node.textContent), /测试专用.*v1/);
+  assert.equal(publicReads, 1, 'tokenless public fallback reads the body without signing');
+  assert.equal(await page.$('pierce/.source-base'), null, 'protocol page has no address input');
+  assert.equal(await page.$('pierce/.source-key'), null, 'protocol page has no access-token input');
   assert.deepEqual({ agreementStatusHits, reads, enrollments, consents }, { agreementStatusHits: 1, reads: 0, enrollments: 1, consents: 0 });
   denyAgreementStatus = false;
   // The one explicit click must refetch even while the automatic retry remains in backoff.
@@ -231,7 +245,9 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
       }));
       assert.deepEqual(leaked, { stored: null, attr: null, privilegedBootstrap: 'undefined' });
       if (!expectSearch) {
-        await waitUi(work, unavailable ? '暂时无法确认' : signed && signed !== version && broken ? '摘要未通过校验'
+        // CDP's shared-origin offline state can apply to the newly-opened
+        // tab as well. Either offline or unreachable must remain fail-closed.
+        await waitUi(work, unavailable ? ['暂时无法确认', '当前离线'] : signed && signed !== version && broken ? '摘要未通过校验'
           : signed && signed !== version ? '协议已更新' : '完整阅读并同意');
         assert.equal(await work.$('.swal2-confirm'), null);
       } else {
@@ -386,41 +402,70 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
   await byText(first, '题库状态');
   for (let n = 0; n < 60 && statusHits.length < beforeStatus + 2; n++) await new Promise(resolve => setTimeout(resolve, 75));
   assert.deepEqual(statusHits.slice(beforeStatus), Array(2).fill({ second: false, authorized: true, hasAuthorization: true }));
-  const settings = await browser.newPage();
-  await settings.goto(new URL('extension-agreement.html', setup.url()).href);
-  await waitUi(settings, '协议已更新');
+  await click(first, 'dismiss');
+  await byText(first, '题库配置');
+  const iframe = await first.waitForSelector('iframe[data-cx-tiku-settings-frame]', { visible: true });
+  const settings = await iframe.contentFrame();
+  assert.equal(settings.url(), new URL('extension-tiku-settings.html', setup.url()).href);
+  assert.equal(await iframe.evaluate(frame => frame.contentDocument), null, 'website cannot read the extension-origin form');
+  assert.equal(await first.$('pierce/.source-base'), null, 'website DOM has no credential inputs');
+  const clickSetting = async (name, keyboard = false) => {
+    const button = await settings.waitForSelector('.' + name + ':enabled', { visible: true, timeout: 12000 });
+    await button.scrollIntoView();
+    // OOPIF click hit testing can lag one compositor frame after scrolling the parent panel.
+    await first.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    if (keyboard) await button.press('Space');
+    else await button.click();
+  };
+  await settings.waitForSelector('.source-save:enabled');
+  assert.equal(await settings.$eval('.source-key', input => input.value), '', 'stored token is never pre-filled');
+  await settings.type('.source-key', 'unsubmitted-draft');
+  await byText(first, '结果');
+  await byText(first, '题库配置');
+  assert.equal(await settings.$eval('.source-key', input => input.value), 'unsubmitted-draft', 'unrelated panel re-render retains the iframe');
+  await settings.$eval('.source-key', input => { input.value = ''; });
   const beforeDiagnosis = healthHits;
-  await click(settings, 'source-probe');
-  const sourceMessage = (tab, text) => tab.waitForFunction(value => document.getElementById('cx-plus-agreement')
-    ?.shadowRoot.querySelector('.source-status')?.textContent.includes(value), {}, text);
+  await clickSetting('source-probe');
+  const sourceMessage = (tab, text) => tab.waitForFunction(value =>
+    document.querySelector('.source-status')?.textContent.includes(value), { timeout: 12000 }, text)
+    .catch(async cause => {
+      const observed = await tab.$eval('.source-status', node => node.textContent);
+      throw new Error('题库配置状态：期望 ' + text + '，实际 ' + JSON.stringify(observed), { cause });
+    });
   await sourceMessage(settings, '已用 3/2 台');
   assert.equal(healthHits, beforeDiagnosis + 1);
   const beforeSwitch = statusHits.length;
-  await settings.$eval('pierce/.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port + '/');
-  await click(settings, 'source-probe');
+  await settings.$eval('.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port + '/');
+  await clickSetting('source-probe');
   await sourceMessage(settings, '请先确认并保存当前输入');
   assert.equal(healthHits, beforeDiagnosis + 1, 'unsaved address does not test the old address');
-  await settings.$eval('pierce/.source-base', (el, value) => { el.value = value; }, base);
-  await settings.$eval('pierce/.source-key', (el, value) => { el.value = value; }, secondAccess);
-  await click(settings, 'source-probe');
+  await settings.$eval('.source-base', (el, value) => { el.value = value; }, base);
+  await settings.$eval('.source-key', (el, value) => { el.value = value; }, secondAccess);
+  await clickSetting('source-probe');
   await sourceMessage(settings, '请先确认并保存当前输入');
   assert.equal(healthHits, beforeDiagnosis + 1, 'unsaved token does not test the old token');
-  await settings.$eval('pierce/.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port + '/');
-  await click(settings, 'source-save');
+  await settings.$eval('.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port + '/');
+  await clickSetting('source-save');
   await sourceMessage(settings, '题库地址已确认');
   await first.bringToFront();
-  await byText(first, '立即刷新'); // Do not reload the already-mounted consumer.
+  await byText(first, '题库状态'); // Keep the already-mounted status consumer.
+
   for (let n = 0; n < 60 && statusHits.length < beforeSwitch + 2; n++) await new Promise(resolve => setTimeout(resolve, 75));
   assert.deepEqual(statusHits.slice(beforeSwitch), Array(2).fill({ second: true, authorized: true, hasAuthorization: true }));
-  await settings.bringToFront();
-  await click(settings, 'source-clear');
+  await byText(first, '题库配置');
+  await clickSetting('source-clear', true);
+  await sourceMessage(settings, '再次确认');
+  await settings.$eval('.source-clear', button => button.click());
+  assert.equal((await setup.evaluate(async () => (await chrome.storage.local.get('common.settings.tiku-adapter.key'))['common.settings.tiku-adapter.key'])), secondAccess,
+    'synthetic confirmation does not clear a local token');
+  await clickSetting('source-clear', true);
   await sourceMessage(settings, '已移除本地令牌');
-  await click(settings, 'source-probe');
+  await clickSetting('source-probe', true);
   await sourceMessage(settings, '请先配置访问令牌');
   assert.equal(healthHits, beforeDiagnosis + 1, 'revoked key does not create a new health request');
   const beforeClearRefresh = statusHits.length;
   await first.bringToFront();
-  await byText(first, '立即刷新');
+  await byText(first, '题库状态');
   await first.waitForFunction(() => document.body.textContent.includes('状态数据需要通过访问令牌读取'));
   assert.equal(statusHits.length, beforeClearRefresh);
 

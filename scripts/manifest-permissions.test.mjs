@@ -64,3 +64,14 @@ test('dist includes the zh_CN locale messages required by the manifest locale se
 
   assert.deepEqual(messages, {});
 });
+
+test('the inline settings document is web-accessible only on the existing Chaoxing hosts', async () => {
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const settings = manifest.web_accessible_resources.filter(entry =>
+    entry.resources.some(resource => resource.startsWith('extension-tiku-settings')));
+  assert.deepEqual(settings, [{ matches: expectedChaoxingHosts, resources: ['extension-tiku-settings.html'] }]);
+  for (const ext of ['html', 'js', 'css']) {
+    const name = 'extension-tiku-settings.' + ext;
+    assert.equal(await readFile(resolve('dist', name), 'utf8'), await readFile(resolve('src', name), 'utf8'));
+  }
+});

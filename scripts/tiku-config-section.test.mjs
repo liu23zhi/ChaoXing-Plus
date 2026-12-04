@@ -25,7 +25,7 @@ function createSection(document, probe, browserMode = false) {
     applyControlChrome() {}, applyActionButtonStyle() {},
     isWindowsHostRuntime: () => false,
     usesBrowserAgreementGate: () => browserMode,
-    browserExtensionRuntime: () => ({ sendMessage: async value => events.push(value.operation) }),
+    browserExtensionRuntime: () => ({ getURL: path => 'chrome-extension://owned-fixture/' + path }),
     DEFAULT_TIKU_BASE_URL: 'https://adapter.example',
     resolveTikuAdapterBaseUrl: (raw, fallback) => String(raw ?? '').trim() || fallback,
     testTikuAdapterConfig: probe,
@@ -219,15 +219,16 @@ test('题库配置修改后废弃旧测试结果，测试期间不重复发送�
 });
 
 
-test('普通扩展只在独立扩展内部页处理题库地址和密钥', async () => {
+test('普通扩展在题库配置区内嵌扩展源设置，不用网站 DOM 输入或跳页', async () => {
   await withMinimalDom(async document => {
-    const section = createSection(document, async () => { throw new Error('no network'); }, true);
-    assert.deepEqual(section.root.querySelectorAll('input'), []);
-    const button = section.root.querySelectorAll('button').find(node => node.textContent === '打开扩展题库设置');
-    assert.ok(button);
-    button.onclick({ isTrusted: false });
-    assert.deepEqual(section.events, []);
-    button.onclick({ isTrusted: true });
-    assert.deepEqual(section.events, ['open-settings']);
+    const { root, saved, events } = createSection(document, async () => { throw new Error('no network'); }, true);
+    assert.deepEqual(root.querySelectorAll('input'), []);
+    const frame = root.querySelector('iframe');
+    assert.ok(frame, 'the floating panel needs the full in-place form');
+    assert.equal(frame.src, 'chrome-extension://owned-fixture/extension-tiku-settings.html');
+    assert.equal(frame.title, '题库设置');
+    assert.equal(root.querySelectorAll('button').length, 0);
+    assert.deepEqual(saved, {});
+    assert.deepEqual(events, []);
   });
 });

@@ -114,7 +114,7 @@ export function createAgreementController({
     if (!lastView || view.document !== lastView.document || view.phase !== lastView.phase || view.scope !== lastView.scope
       || view.pendingVersion !== lastView.pendingVersion || view.acceptedVersion !== lastView.acceptedVersion
       || view.installState !== lastView.installState || view.serviceBase !== lastView.serviceBase
-      || view.canWithdraw !== lastView.canWithdraw) {
+      || view.canWithdraw !== lastView.canWithdraw || view.publicReadOnly !== lastView.publicReadOnly) {
       await write({ [AGREEMENT_VIEW_KEY]: view });
       lastView = view;
     }
@@ -558,6 +558,7 @@ export function createAgreementController({
       acceptedVersion: data?.acceptedVersion ?? null,
       // A first install must fetch a verified provider document; the bundle has no agreement.
       document: data?.document ?? null,
+      ...(data?.publicReadOnly ? { publicReadOnly: true } : {}),
       canSign: phase === 'pending' && pendingVersion !== null,
       canWithdraw: phase === 'accepted' && cfg?.mode === 'extension',
       // View state is never an authorization grant; callers require a live proof.
@@ -573,6 +574,14 @@ export function createAgreementController({
       if (reader.scope !== cfg.scope || reader.version !== document.version || reader.hash !== document.hash) readers.delete(id);
     }
   }
+  async function readPublicDocument(cfg, previous) {
+    const value = await api(cfg, 'current', { max: MAX_DOCUMENT_JSON });
+    const doc = { version: value?.version, hash: value?.content_hash, summary: value?.summary,
+      body: value?.body, publishedAt: value?.publishedAt };
+    if (value?.type !== 'user_agreement' || !validDocument(doc) || await digest(doc.body) !== doc.hash
+      || (previous?.version === doc.version && previous.hash !== doc.hash)) return null;
+    return doc;
+  }
   async function refresh(cfg, online = false) {
     if (cfg.mode !== 'extension') return display(null, null, cfg.mode);
     if (!cfg.scope) return display(cfg, null, cfg.base ? 'device-unavailable' : 'configuration');
@@ -581,11 +590,18 @@ export function createAgreementController({
     const { retryKey } = names(cfg);
     const lastFailure = (await read([retryKey]))[retryKey];
     if (lastFailure && now() < lastFailure.until && (!online || lastFailure.limited)) {
+      if (lastFailure.phase === 'configuration' && lastView?.publicReadOnly
+        && lastView.scope === cfg.scope && lastViewContext?.revision === cfg.revision
+        && lastViewContext?.keyHash === cfg.keyHash && lastView.document) {
+        return display(cfg, lastView, lastFailure.phase);
+      }
       return display(cfg, previous, lastFailure.phase);
     }
+    let sourceReady = false;
     try {
       await ensureCurrent(cfg);
       await bindKey(cfg);
+      sourceReady = true;
       const credential = await credentials(cfg);
       await ensureCurrent(cfg);
       const status = await api(cfg, 'status', { headers: credential.headers });
@@ -637,6 +653,13 @@ export function createAgreementController({
       const failures = (lastFailure?.failures ?? 0) + 1;
       await write({ [retryKey]: { failures, phase, limited: error?.status === 429 || Boolean(error?.wait),
         until: now() + Math.max(error?.wait ?? 0, Math.min(300000, 5000 * 2 ** Math.min(failures - 1, 6))) } }).catch(() => {});
+      // Published text is public. A rejected device proof or token must not hide it,
+      // but this view never updates the device-scoped cache or permits signing.
+      if (sourceReady && phase === 'configuration') {
+        await ensureCurrent(cfg);
+        const document = await readPublicDocument(cfg, previous.document).catch(() => null);
+        if (document) return display(cfg, { document, publicReadOnly: true }, phase);
+      }
       return display(cfg, previous, phase);
     }
   }
@@ -740,12 +763,18 @@ export function createAgreementController({
       lastViewContext = undefined;
       return null;
     }
+    if (operation === 'source-settings') {
+      const cfg = await configuration();
+      return { serviceBase: cfg.base || cfg.rawBase.trim(), editable: cfg.mode === 'extension' };
+    }
     const cfg = await context();
     if (operation === 'diagnose') return diagnose(cfg);
     if (operation === 'clear-source-key' && cfg.mode !== 'host') {
       const latest = await configuration();
       if (latest.rawBase !== cfg.rawBase || latest.mode !== cfg.mode || latest.key !== cfg.key || latest.sharedDevice !== cfg.sharedDevice || latest.scopeDevice !== cfg.scopeDevice) return { cleared: false };
-      await write({ [KEY]: '', [APPROVED_SOURCE]: null });
+      const approved = latest.approved;
+      const confirmedBase = latest.base && approved?.base === latest.base && approved?.rawBase === latest.rawBase;
+      await write({ [KEY]: '', [APPROVED_SOURCE]: confirmedBase ? { base: latest.base, rawBase: latest.rawBase, key: '' } : null });
       changed();
       return { cleared: true }; // The worker storage listener refreshes without the removed key.
     }
@@ -770,7 +799,8 @@ export function createAgreementController({
       changed();
       const configured = await context();
       if (configured.scope) await remove([names(configured).retryKey]).catch(() => {});
-      return refresh(configured);
+      const view = await refresh(configured).catch(() => null);
+      return { ...view, serviceBase: newBase, sourceSaved: true };
     }
     if (operation === 'authorize') {
       if (!cfg.scope || !cfg.key || normalizeAgreementBase(data.base) !== cfg.base || data.keyHash !== cfg.keyHash) return { allowed: false };
