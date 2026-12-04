@@ -1840,7 +1840,7 @@ static BOOL h_read_proxy_carrier(const WCHAR *markerPath, WCHAR *carrier, DWORD 
 
 /* 载体名 → "winmm.dll"，用于核对客户端是否真的导入该 DLL。 */
 static BOOL h_carrier_dll_name(const WCHAR *carrier, WCHAR *out, DWORD cap) {
-    int at = 0;
+    DWORD at = 0;
     if (!carrier || !*carrier || !out || cap < 8) return FALSE;
     while (carrier[at] && at + 5 < cap) { out[at] = carrier[at]; ++at; }
     out[at++] = L'.'; out[at++] = L'd'; out[at++] = L'l'; out[at++] = L'l'; out[at] = 0;

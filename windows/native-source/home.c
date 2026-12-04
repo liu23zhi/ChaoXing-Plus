@@ -1615,7 +1615,7 @@ static BOOL home_prompt_register(void) {
 static BOOL home_device_prompt_modal(HOME_STATE *state) {
     HOME_PROMPT_STATE *prompt;
     WCHAR heading[128], body[768], line[256];
-    MSG message;
+    MSG message = {0};
     int got = 1;
     if (!state || !cx_device_over_limit(&state->quota)) return TRUE;
     prompt = (HOME_PROMPT_STATE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*prompt));

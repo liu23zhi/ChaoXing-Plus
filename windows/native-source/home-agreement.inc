@@ -216,7 +216,7 @@ static BOOL ha_enroll(const WCHAR *base, HA_RECORD *out) {
 static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
     const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus, HANDLE stop) {
     CX_ADAPTER_REPLY reply = {0}; JT t[64]; WCHAR device[37]; HA_STATUS status = {0};
-    BOOL ok, accepted, legacy = FALSE;
+    BOOL ok, accepted = FALSE, legacy = FALSE;
     ok = ha_get(home, budget, base, L"api/agreements/decisions", auth, proof, HA_SMALL_LIMIT, &reply, stop);
     if (ok && reply.status == 404) {
         /* Older servers may still prove existing acceptance. Never fall back
