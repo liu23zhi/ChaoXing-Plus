@@ -3857,6 +3857,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             h_needs_elevation = FALSE; ok = FALSE;
             h_error(h_main_error, HOST_ERROR_CAP, L"请以管理员权限重新运行脚本命令。");
         }
+        if (cx_script_lease_active() && (!ok || !h_report.clientPid
+            || (h_report.stopReason && !lstrcmpA(h_report.stopReason, "client-exit"))))
+            (void)cx_script_lease_end(&homeConfig->verifiedExam);
+        if (!ok && h_base_options.debugMode && !homeConfig->debugNoticeShown) {
+            MessageBoxW(NULL,
+                h_main_error[0] ? h_main_error : L"客户端启动未完成，原生宿主未返回具体错误原因。",
+                L"超星学习助手 - 启动调试", MB_OK | MB_ICONERROR);
+            homeConfig->debugNoticeShown = TRUE;
+        }
         cx_script_lease_stop();
         cx_home_config_clear(homeConfig); HeapFree(GetProcessHeap(), 0, homeConfig);
     }

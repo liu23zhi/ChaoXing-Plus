@@ -523,12 +523,41 @@ static void test_data_lifecycle(void) {
         "JSON deleteConfig finalizes with explicit CLI config");
 }
 
+static void test_silent_script_settings_override_defaults(void) {
+    static const char managed[] =
+        "{\"silentScenario\":true,\"scanMode\":\"fallback-all\",\"clientFirst\":true,"
+        "\"executionMode\":\"memory\",\"noDiskWrite\":true,\"logFileEnabled\":false,"
+        "\"quiet\":true,\"panel\":false,\"selfDestructKeys\":[\"Ctrl+Alt+Shift+E\",\"F8\"],"
+        "\"selfDestructConfirm\":false,\"answerMode\":\"manual\",\"answerKey\":\"Ctrl+Alt+Shift+S\","
+        "\"answerThreads\":1,\"showAnswerDialog\":false,"
+        "\"settings\":{\"common.settings.windows-answer-mode\":\"manual\","
+        "\"common.settings.windows-answer-key\":\"Ctrl+Alt+A\","
+        "\"common.settings.windows-panel-enabled\":true}}";
+    reset();
+    check(apply(managed), "managed silent script bootstrap accepts the silent scenario profile");
+    check(cx_options_finalize(&baseOptions, errorText, 512), "managed silent script profile finalizes");
+    check(baseOptions.silentScenario && baseOptions.executionModeMemory && baseOptions.noDiskWrite
+        && baseOptions.quiet && !baseOptions.debugMode && !baseOptions.logFileEnabled && !baseOptions.showAnswerDialog,
+        "managed script keeps the silent startup behavior");
+    check(!baseOptions.answerModeAuto && wide_equal(baseOptions.answerKey, L"Ctrl+Alt+A")
+        && baseOptions.answerThreads == 1 && baseOptions.panelEnabled,
+        "script interaction settings override silent answer and panel defaults");
+    check(baseOptions.selfDestructKeyCount == 2 && !baseOptions.selfDestructConfirm,
+        "managed script retains the silent launcher self-destruct defaults");
+    reset();
+    check(apply("{\"silentScenario\":true,\"debugMode\":true,\"quiet\":false}"),
+        "managed script debug mode config parses");
+    check(cx_options_finalize(&baseOptions, errorText, 512) && baseOptions.debugMode && !baseOptions.quiet,
+        "debug mode keeps native diagnostics available in the attached PowerShell console");
+}
+
 void WINAPI WinMainCRTStartup(void) {
     test_layer_priority(); test_strings_and_no_disk_write(); test_shared_settings(); test_diagnostic_switches(); test_bounded_shared_merges(); test_shortcuts();
     test_invalid_inputs(); test_nested_unsupported_options(); test_selection_conflicts(); test_scan_aliases(); test_selection_layer_priority();
     test_elevation_options();
     test_dpi_options();
     test_data_lifecycle();
+    test_silent_script_settings_override_defaults();
     test_launch_ports();
     output(failures ? "RESULT FAIL\r\n" : "RESULT PASS\r\n");
     (void)assertions;

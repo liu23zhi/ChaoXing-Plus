@@ -21,6 +21,7 @@ typedef struct CX_HOME_CONFIG {
     WCHAR diagnosticScriptInput[CX_HOME_ADAPTER_URL_CAP]; /* in memory only */
     BOOL examTestPage; /* local startup UI state, never serialized */
     BOOL autoStartExam;
+    BOOL debugNoticeShown; /* avoids a duplicate modal after a script denial */
 } CX_HOME_CONFIG;
 
 typedef BOOL (*CX_HOME_EXAM_RUN)(CX_OPTIONS *options, WCHAR *error, DWORD errorCap);

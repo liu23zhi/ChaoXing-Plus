@@ -516,14 +516,14 @@ BOOL cx_options_parse_cli(CX_OPTIONS *o, int argc, WCHAR **argv,
         o->injectModeSet = TRUE;
         continue;
     }
-    if (cx_streq(name, L"--silent-scenario")) { o->silentScenario = TRUE; continue; }
+    if (cx_streq(name, L"--silent-scenario")) { o->silentScenario = TRUE; o->silentScenarioSet = TRUE; continue; }
     if (cx_streq(name, L"--console")) { o->consoleWindow = TRUE; continue; }
     /* 默认不解释灰化原因；只有显式传这个开关时选择窗口才显示原因行。 */
     if (cx_streq(name, L"--show-inject-reasons")) { o->explainInject = TRUE; continue; }
-    if (cx_streq(name, L"--stage-boot")) { o->stageRequest = TRUE; o->silentScenario = TRUE; continue; }
-    if (cx_streq(name, L"--staged-boot")) { o->stagedBoot = TRUE; o->silentScenario = TRUE; continue; }
-        if (cx_streq(name, L"--silent-delete-simulate")) { o->silentDeleteSimulate = TRUE; o->silentScenario = TRUE; continue; }
-        if (cx_streq(name, L"--silent-client")) { if (!cx_take_value(inlineValue, argc, argv, &i, &raw, error, errorCap)) return FALSE; if (!cx_copy_arg(o, o->clientPath, CX_OPTIONS_PATH_CAP, raw, error, errorCap)) return FALSE; o->clientPathSet = TRUE; o->silentClientPathSet = TRUE; o->silentScenario = TRUE; continue; }
+    if (cx_streq(name, L"--stage-boot")) { o->stageRequest = TRUE; o->silentScenario = TRUE; o->silentScenarioSet = TRUE; continue; }
+    if (cx_streq(name, L"--staged-boot")) { o->stagedBoot = TRUE; o->silentScenario = TRUE; o->silentScenarioSet = TRUE; continue; }
+    if (cx_streq(name, L"--silent-delete-simulate")) { o->silentDeleteSimulate = TRUE; o->silentScenario = TRUE; o->silentScenarioSet = TRUE; continue; }
+    if (cx_streq(name, L"--silent-client")) { if (!cx_take_value(inlineValue, argc, argv, &i, &raw, error, errorCap)) return FALSE; if (!cx_copy_arg(o, o->clientPath, CX_OPTIONS_PATH_CAP, raw, error, errorCap)) return FALSE; o->clientPathSet = TRUE; o->silentClientPathSet = TRUE; o->silentScenario = TRUE; o->silentScenarioSet = TRUE; continue; }
         if (cx_streq(name, L"--delete-suspend") || cx_streq(name, L"--execution-mode-delete-suspend")) { o->executionModeNormal = TRUE; o->executionModeMemory = FALSE; o->deleteSuspend = TRUE; o->deleteSuspendSet = TRUE; o->executionModeSet = TRUE; continue; }
         if (cx_streq(name, L"--wipe-owned-files-on-start")) { o->wipeOwnedFilesOnStart = TRUE; o->wipeOwnedFilesOnStartSet = TRUE; continue; }
         if (cx_streq(name, L"--wipe-failure-policy")) { if (!cx_take_value(inlineValue, argc, argv, &i, &raw, error, errorCap)) return FALSE; if (!(cx_streq(raw, L"retry") || cx_streq(raw, L"background") || cx_streq(raw, L"ignore") || cx_streq(raw, L"abort"))) { cx_error(error, errorCap, L"--wipe-failure-policy must be retry, background, ignore or abort"); return FALSE; } cx_wcopy(o->wipeFailurePolicy, 16, raw); o->wipeFailurePolicySet = TRUE; continue; }
@@ -747,7 +747,7 @@ static BOOL cx_known_top_key(const char *s, const JT *t, int key) {
         "debugEndpointTimeoutMs", "targetPollIntervalMs", "bundleTimeoutMs",
         "dpiAwareness", "dpiAware", "dataDir", "diagnosticsDir", "reportPath",
         "assetsDir", "noDiskWrite", "retainData", "deleteConfig", "diagnose",
-        "noDiagnose", "quiet", "log", "logFileEnabled", "panel", "panelEnabled",
+        "noDiagnose", "quiet", "debugMode", "log", "logFileEnabled", "panel", "panelEnabled",
         "panelCollapsed", "panelTop", "panelRight", "panelWidth", "panelTheme",
         "answerMode", "answerKey", "showAnswerDialog", "answerThreads",
         "answerCountdown", "answerRetry", "autoSubmit", "clientIndex", "clientFirst",
@@ -755,7 +755,7 @@ static BOOL cx_known_top_key(const char *s, const JT *t, int key) {
         "noScanCache", "ui", "settings", "executionMode", "memoryExec", "elevateOnStart", "injectMode", "panelAllPages",
         "deleteSuspend", "wipeOwnedFilesOnStart", "wipeFailurePolicy", "wipeRetries", "wipeRetryDelayMs",
         "wipeRuntimeRetry", "wipeRuntimeIntervalSec", "selfDestructKeys", "selfDestructOnFullscreenExit",
-        "selfDestructDelayMs", "selfDestructConfirm"
+        "selfDestructDelayMs", "selfDestructConfirm", "silentScenario"
     };
     char name[CX_OPTIONS_SHORT_CAP * 4]; int i;
     if (key < 0 || t[key].type != 's' || !jstr(s, t, key, name, sizeof(name))) return FALSE;
@@ -857,6 +857,8 @@ static BOOL cx_options_apply_object(CX_OPTIONS *o, const char *json,
     if (!cx_reject_unknown_top(json, tokens, object, error, errorCap) ||
         !cx_json_execution_mode(o, json, tokens, object, error, errorCap)
         || !cx_json_dpi_mode(o, json, tokens, object, error, errorCap)) return FALSE;
+    if (!cx_json_bool_field(json, tokens, object, "silentScenario",
+        &o->silentScenario, &o->silentScenarioSet, error, errorCap)) return FALSE;
     if (!cx_json_wstr_field(json, tokens, object, "clientPath", o->clientPath, CX_OPTIONS_PATH_CAP, &o->clientPathSet, error, errorCap) ||
         !cx_json_wstr_field(json, tokens, object, "dataDir", o->dataDir, CX_OPTIONS_PATH_CAP, &o->dataDirSet, error, errorCap) ||
         !cx_json_wstr_field(json, tokens, object, "expectedBrowser", o->expectedBrowser, CX_OPTIONS_SHORT_CAP, &o->expectedBrowserSet, error, errorCap) ||
@@ -885,6 +887,7 @@ static BOOL cx_options_apply_object(CX_OPTIONS *o, const char *json,
         !cx_json_bool_field(json, tokens, object, "diagnose", &o->diagnose, &o->diagnoseSet, error, errorCap) ||
         !cx_json_bool_field(json, tokens, object, "noDiagnose", &o->noDiagnose, &o->noDiagnoseSet, error, errorCap) ||
         !cx_json_bool_field(json, tokens, object, "quiet", &o->quiet, &o->quietSet, error, errorCap) ||
+        !cx_json_bool_field(json, tokens, object, "debugMode", &o->debugMode, &o->debugModeSet, error, errorCap) ||
         !cx_json_bool_field(json, tokens, object, "logFileEnabled", &o->logFileEnabled, &o->logFileEnabledSet, error, errorCap) ||
         !cx_json_bool_field(json, tokens, object, "log", &o->logFileEnabled, &o->logFileEnabledSet, error, errorCap) ||
         !cx_json_bool_field(json, tokens, object, "panel", &o->panelEnabled, &o->panelEnabledSet, error, errorCap) ||
@@ -1088,7 +1091,7 @@ BOOL cx_options_merge(CX_OPTIONS *destination, const CX_OPTIONS *layer,
     CX_BOOL_IF(injectBlankFramesSet, injectBlankFrames); CX_BOOL_IF(captureConsoleSet, captureConsole);
     CX_BOOL_IF(noDiskWriteSet, noDiskWrite); CX_BOOL_IF(retainDataSet, retainData);
     CX_BOOL_IF(deleteConfigSet, deleteConfig); CX_BOOL_IF(diagnoseSet, diagnose); CX_BOOL_IF(noDiagnoseSet, noDiagnose);
-    CX_BOOL_IF(quietSet, quiet); CX_BOOL_IF(logFileEnabledSet, logFileEnabled);
+    CX_BOOL_IF(quietSet, quiet); CX_BOOL_IF(debugModeSet, debugMode); CX_BOOL_IF(logFileEnabledSet, logFileEnabled);
     CX_BOOL_IF(elevateOnStartSet, elevateOnStart);
     CX_BOOL_IF(panelEnabledSet, panelEnabled); CX_BOOL_IF(panelCollapsedSet, panelCollapsed);
     CX_BOOL_IF(answerModeSet, answerModeAuto); CX_BOOL_IF(showAnswerDialogSet, showAnswerDialog);
@@ -1116,8 +1119,11 @@ BOOL cx_options_merge(CX_OPTIONS *destination, const CX_OPTIONS *layer,
         destination->selfDestructKeysSet = TRUE;
     }
     if (layer->extensionEnabledSet) { destination->extensionEnabled = layer->extensionEnabled; destination->extensionEnabledSet = TRUE; }
-    /* 静默场景只来自命令行：合并层必须显式搬运，否则 finalize 看到的永远是 FALSE。 */
-    if (layer->silentScenario) destination->silentScenario = TRUE;
+    /* 显式静默场景在所有配置层合并时都要保留。 */
+    if (layer->silentScenarioSet) {
+        destination->silentScenario = layer->silentScenario;
+        destination->silentScenarioSet = TRUE;
+    }
     if (layer->injectProxyDirSet) { cx_wcopy(destination->injectProxyDir, CX_OPTIONS_PATH_CAP, layer->injectProxyDir); destination->injectProxyDirSet = TRUE; }
     if (layer->injectModeSet) { cx_wcopy(destination->injectMode, CX_OPTIONS_SHORT_CAP, layer->injectMode); destination->injectModeSet = TRUE; }
     if (layer->panelAllPages) destination->panelAllPages = TRUE;
@@ -1176,16 +1182,16 @@ static void cx_apply_silent_scenario(CX_OPTIONS *o) {
     o->executionModeMemory = TRUE;
     o->noDiskWrite = TRUE;
     o->logFileEnabled = FALSE;
-    o->quiet = o->silentDeleteSimulate ? FALSE : TRUE;
-    o->panelEnabled = FALSE;
+    o->quiet = (o->silentDeleteSimulate || o->debugMode) ? FALSE : TRUE;
+    if (!o->panelEnabledSet) o->panelEnabled = FALSE;
     o->diagnose = FALSE;
     o->noDiagnose = TRUE;
     o->reportPath[0] = 0;
     o->noScanCache = TRUE;
-    o->answerModeAuto = FALSE;
-    o->showAnswerDialog = FALSE;
-    cx_wcopy(o->answerKey, CX_OPTIONS_SHORT_CAP, L"Ctrl+Alt+Shift+S");
-    o->answerThreads = 1;
+    if (!o->answerModeSet) o->answerModeAuto = FALSE;
+    if (!o->showAnswerDialogSet) o->showAnswerDialog = FALSE;
+    if (!o->answerKeySet) cx_wcopy(o->answerKey, CX_OPTIONS_SHORT_CAP, L"Ctrl+Alt+Shift+S");
+    if (!o->answerThreadsSet) o->answerThreads = 1;
 }
 BOOL cx_options_finalize(CX_OPTIONS *o, WCHAR *error, DWORD errorCap) {
     if (!o) { cx_error(error, errorCap, L"options are missing"); return FALSE; }

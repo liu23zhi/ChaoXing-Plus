@@ -71,7 +71,7 @@ static BOOL test_script_address_check(const WCHAR *input, WCHAR *error, DWORD ca
 static int WINAPI test_script_denial_notice(HWND owner, LPCWSTR text, LPCWSTR title, UINT type) {
     ++denialNoticeCalls;
     denialNoticeMatchesExpected = !owner && type == (MB_OK | MB_ICONWARNING)
-        && !lstrcmpW(title, L"超星学习助手")
+        && !lstrcmpW(title, options.debugMode ? L"超星学习助手 - 启动调试" : L"超星学习助手")
         && expectedNoticeText && text && !lstrcmpW(text, expectedNoticeText);
     return IDOK;
 }
@@ -603,12 +603,26 @@ static void script_denial_notice_tests(void) {
         activationCalls = denialNoticeCalls = 0; denialNoticeMatchesExpected = FALSE; errorText[0] = 0;
         expectedNoticeText = cases[i].expectedNotice;
         applied = cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText));
-        check(!applied
-            && activationCalls == 1 && denialNoticeCalls == cases[i].expectedNotices
-            && (!denialNoticeCalls || denialNoticeMatchesExpected)
-            && ((errorText[0] == 0) == cases[i].expectedErrorCleared)
-            && !shared.apiKey[0] && !shared.scriptIdentity[0] && !cx_script_lease_active(), cases[i].label);
+        check(!applied, cases[i].label);
+        check(activationCalls == 1, "activation denial calls the API once");
+        check(denialNoticeCalls == cases[i].expectedNotices
+            && (!denialNoticeCalls || denialNoticeMatchesExpected), "activation notice matches preference and API reason");
+        check((errorText[0] == 0) == cases[i].expectedErrorCleared, "activation error is cleared only after an opted-in notice");
+        check(!shared.apiKey[0] && !shared.scriptIdentity[0] && !cx_script_lease_active(),
+            "rejected activation leaves runtime credentials and lease empty");
     }
+    cx_options_init(&options); cx_home_config_init(&shared);
+    options.debugMode = TRUE;
+    wsprintfA(options.sharedSettingsJson, "%s", bootstrap);
+    options.sharedSettingsLength = (DWORD)lstrlenA(options.sharedSettingsJson);
+    options.sharedSettingsSet = TRUE;
+    activationReply = denied; activationStatus = 409;
+    activationCalls = denialNoticeCalls = 0; denialNoticeMatchesExpected = FALSE; errorText[0] = 0;
+    expectedNoticeText = L"脚本激活资格不可用或已使用";
+    check(!cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText))
+        && activationCalls == 1 && denialNoticeCalls == 1 && denialNoticeMatchesExpected
+        && shared.debugNoticeShown && errorText[0],
+        "debug mode shows activation failure once and preserves the reason for the PowerShell window");
     activationReply = NULL; errorText[0] = 0;
     cx_options_init(&options); cx_home_config_init(&shared);
 }

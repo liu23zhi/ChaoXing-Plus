@@ -95,6 +95,7 @@ typedef struct CX_OPTIONS {
     BOOL noDiagnoseSet;
     BOOL diagnosticsDirSet;
     BOOL quietSet;
+    BOOL debugModeSet;
     BOOL logFileEnabledSet;
     BOOL panelEnabledSet;
     BOOL panelCollapsedSet;
@@ -128,6 +129,7 @@ typedef struct CX_OPTIONS {
     BOOL diagnose;
     BOOL noDiagnose;
     BOOL quiet;
+    BOOL debugMode;
     BOOL logFileEnabled;
     BOOL panelEnabled;
     BOOL panelCollapsed;
@@ -174,6 +176,7 @@ typedef struct CX_OPTIONS {
     BOOL consoleWindow;
     BOOL stagedBoot;
     BOOL stageRequest;
+    BOOL silentScenarioSet;
     BOOL unsupportedRequested;
     BOOL help;
     BOOL version;

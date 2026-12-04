@@ -364,25 +364,44 @@ static BOOL home_script_escrow_denied(const CX_ADAPTER_REPLY *reply) {
         && jeq(reply->body, tokens, code, "SCRIPT_ESCROW_INSUFFICIENT");
 }
 
+typedef struct HOME_SCRIPT_ACTIVATION_WORK {
+    WCHAR path[CX_OPTIONS_PATH_CAP];
+    WCHAR identity[CX_HOME_SCRIPT_IDENTITY_CAP];
+    WCHAR sessionToken[CX_HOME_API_KEY_CAP];
+    WCHAR message[512];
+    WCHAR expiresAt[64];
+    WCHAR heartbeatUrl[CX_OPTIONS_PATH_CAP];
+} HOME_SCRIPT_ACTIVATION_WORK;
+
 static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activationToken,
                                  const WCHAR *sessionUrl, BOOL *activationDenied,
                                  WCHAR *error, DWORD errorCap) {
-    WCHAR path[CX_OPTIONS_PATH_CAP], identity[CX_HOME_SCRIPT_IDENTITY_CAP];
-    WCHAR sessionToken[CX_HOME_API_KEY_CAP], message[512];
-    WCHAR expiresAt[64], heartbeatUrl[CX_OPTIONS_PATH_CAP];
+    HOME_SCRIPT_ACTIVATION_WORK *work;
+    WCHAR *path, *identity, *sessionToken, *message, *expiresAt, *heartbeatUrl;
     char *json = NULL;
     DWORD jsonLength = 0, used = 0, i;
     BOOL ok = FALSE;
     CX_ADAPTER_REPLY reply = {0};
     if (!config || !activationToken || !activationToken[0] || !sessionUrl || !sessionUrl[0]) return TRUE;
+    work = (HOME_SCRIPT_ACTIVATION_WORK *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*work));
+    if (!work) {
+        home_copy(error, errorCap, L"脚本会话激活内存不足。");
+        return FALSE;
+    }
+    path = work->path;
+    identity = work->identity;
+    sessionToken = work->sessionToken;
+    message = work->message;
+    expiresAt = work->expiresAt;
+    heartbeatUrl = work->heartbeatUrl;
     if (!cx_adapter_same_origin_path(config->adapterBaseUrl, sessionUrl, path, CX_OPTIONS_PATH_CAP)) {
-        home_copy(error, errorCap, L"脚本会话地址无效，无法激活。"); return FALSE;
+        home_copy(error, errorCap, L"脚本会话地址无效，无法激活。"); goto done;
     }
     if (!home_build_script_identity(identity, CX_HOME_SCRIPT_IDENTITY_CAP)) {
-        home_copy(error, errorCap, L"无法生成安全的脚本身份码，未继续启动。"); return FALSE;
+        home_copy(error, errorCap, L"无法生成安全的脚本身份码，未继续启动。"); goto done;
     }
     json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 65536);
-    if (!json) { home_copy(error, errorCap, L"脚本会话激活内存不足。"); return FALSE; }
+    if (!json) { home_copy(error, errorCap, L"脚本会话激活内存不足。"); goto done; }
     json[used++] = '{';
     if (!home_json_append_char(json, 65536, &used, '"')) goto done;
     for (i = 0; L"activationToken"[i]; ++i)
@@ -405,9 +424,9 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
     if (!ok || reply.status < 200 || reply.status >= 300) {
         if (ok) {
             if (activationDenied) *activationDenied = TRUE;
-            if (!home_response_string(&reply, "message", message, ARRAYSIZE(message)) || !message[0]) {
+            if (!home_response_string(&reply, "message", message, ARRAYSIZE(work->message)) || !message[0]) {
                 if (home_script_escrow_denied(&reply)) {
-                    home_copy(message, ARRAYSIZE(message),
+                    home_copy(message, ARRAYSIZE(work->message),
                         L"脚本冻结金不足，未启动。请联系脚本所有者补足冻结金额后重试。");
                 } else {
                     wsprintfW(message, L"脚本启动授权被拒绝（HTTP %u）。", (UINT)reply.status);
@@ -435,8 +454,8 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
 done:
     cx_adapter_reply_free(&reply);
     if (json) { SecureZeroMemory(json, 65536); HeapFree(GetProcessHeap(), 0, json); }
-    SecureZeroMemory(sessionToken, sizeof(sessionToken));
-    SecureZeroMemory(identity, sizeof(identity));
+    SecureZeroMemory(work, sizeof(*work));
+    HeapFree(GetProcessHeap(), 0, work);
     (void)jsonLength;
     return ok;
 }
@@ -461,7 +480,7 @@ static BOOL home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *
     WCHAR *error, DWORD errorCap, BOOL inspectOnly) {
     char *json; JT *tokens; DWORD length; int count, base, key, activation, sessionUrl, notify;
     BOOL ok = FALSE, activationDenied = FALSE, notifyOnDenied = FALSE;
-    WCHAR activationText[CX_HOME_API_KEY_CAP], sessionUrlText[CX_OPTIONS_PATH_CAP];
+    WCHAR *activationText = NULL, *sessionUrlText = NULL;
     CX_HOME_CONFIG *copy;
     if (!config || !options) return FALSE;
     length = options->sharedSettingsLength;
@@ -480,6 +499,11 @@ static BOOL home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *
     if (base >= 0 && !jwstr(json, tokens, base, copy->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP)) goto done;
     if (key >= 0 && !jwstr(json, tokens, key, copy->apiKey, CX_HOME_API_KEY_CAP)) goto done;
     if (!inspectOnly) {
+        activationText = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            (SIZE_T)CX_HOME_API_KEY_CAP * sizeof(WCHAR));
+        sessionUrlText = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            (SIZE_T)CX_OPTIONS_PATH_CAP * sizeof(WCHAR));
+        if (!activationText || !sessionUrlText) goto done;
         activation = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-activation-token");
         sessionUrl = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-session-url");
         notify = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-notify-on-denied");
@@ -497,16 +521,23 @@ done:
     if (copy) { SecureZeroMemory(copy, sizeof(*copy)); HeapFree(GetProcessHeap(), 0, copy); }
     if (json) { SecureZeroMemory(json, length + 3); HeapFree(GetProcessHeap(), 0, json); }
     if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
-    SecureZeroMemory(activationText, sizeof(activationText));
-    SecureZeroMemory(sessionUrlText, sizeof(sessionUrlText));
-    if (!ok && activationDenied && notifyOnDenied) {
-        /* This is an explicit script-owner opt-in, so it overrides quiet/silent flags.
-           The request reason is retained until the box is shown, then cleared to avoid
-           printing the same denial again from the host startup error path. */
+    if (activationText) {
+        SecureZeroMemory(activationText, (SIZE_T)CX_HOME_API_KEY_CAP * sizeof(WCHAR));
+        HeapFree(GetProcessHeap(), 0, activationText);
+    }
+    if (sessionUrlText) {
+        SecureZeroMemory(sessionUrlText, (SIZE_T)CX_OPTIONS_PATH_CAP * sizeof(WCHAR));
+        HeapFree(GetProcessHeap(), 0, sessionUrlText);
+    }
+    if (!ok && activationDenied && (notifyOnDenied || options->debugMode)) {
+        /* Explicit notification and debug mode both override quiet/silent flags.
+           Keep the reason for the original PowerShell console in debug mode. */
         MessageBoxW(NULL,
             error && errorCap && error[0] ? error : L"脚本启动授权被拒绝，未继续启动。",
-            L"超星学习助手", MB_OK | MB_ICONWARNING);
-        if (error && errorCap) error[0] = 0;
+            options->debugMode ? L"超星学习助手 - 启动调试" : L"超星学习助手",
+            MB_OK | MB_ICONWARNING);
+        config->debugNoticeShown = TRUE;
+        if (!options->debugMode && error && errorCap) error[0] = 0;
     } else if (!ok && error && errorCap && !error[0]) {
         home_copy(error, errorCap, L"已有题库服务设置无效，无法初始化首页。");
     }

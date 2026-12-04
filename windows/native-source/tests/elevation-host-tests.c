@@ -5,8 +5,10 @@ DWORD WINAPI test_attributes(LPCWSTR path);
 LPWSTR WINAPI test_command_line(void);
 static void WINAPI test_sleep(DWORD duration);
 static BOOL WINAPI test_alloc_console(void);
+int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT type);
 #define Sleep test_sleep
 #define AllocConsole test_alloc_console
+#define MessageBoxW test_message_box
 #define cx_discovery_scan test_discovery_scan
 #define proc_check_instances test_check_instances
 #define proc_launch test_launch
@@ -16,6 +18,7 @@ static BOOL WINAPI test_alloc_console(void);
 #define proc_port_owner_ex test_port_owner_ex
 #define cx_script_lease_active test_lease_active
 #define cx_script_lease_valid test_lease_valid
+#define cx_script_lease_end test_lease_end
 #define cx_wipe_clear_file test_clear_file
 #define proc_port_bindable test_bindable
 #define cx_elevation_can_restart test_can_restart
@@ -75,6 +78,9 @@ static const WCHAR *expectedDiagnosticAPIKey;
 static BOOL homeExamPage, homeDiagnosticNoDisk;
 static BOOL fixtureClientAlive, destructOnProbe, expireLeaseOnProbe, leaseFixtureActive, leaseFixtureExpired;
 static DWORD destructTriggers;
+static DWORD leaseEnds;
+static DWORD messageBoxCalls;
+static WCHAR messageBoxText[HOST_ERROR_CAP];
 static DWORD clientLogClearCalls;
 static BOOL useOwnedProcessFixture;
 static HANDLE ownedProcessFixture;
@@ -183,6 +189,17 @@ BOOL test_proc_alive(DWORD pid) {
 }
 BOOL test_lease_active(void) { return leaseFixtureActive; }
 BOOL test_lease_valid(void) { return !leaseFixtureExpired; }
+BOOL test_lease_end(const CX_OWNED_RUN_GRANT *grant) {
+    (void)grant;
+    if (!leaseFixtureActive) return FALSE;
+    ++leaseEnds; leaseFixtureActive = FALSE; return TRUE;
+}
+int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT type) {
+    (void)window; (void)caption; (void)type;
+    ++messageBoxCalls;
+    lstrcpynW(messageBoxText, text ? text : L"", HOST_ERROR_CAP);
+    return IDOK;
+}
 BOOL test_clear_file(const WCHAR *path) { (void)path; ++clientLogClearCalls; return TRUE; }
 BOOL test_port_owner_ex(USHORT port, DWORD rootPid, DWORD *owner,
                        CX_PORT_OWNER_REASON *reason, WCHAR *error, DWORD cap) {
@@ -378,7 +395,8 @@ static void reset(void) {
     expectedDiagnosticAPIKey = NULL;
     homeExamPage = homeDiagnosticNoDisk = FALSE;
     fixtureClientAlive = destructOnProbe = expireLeaseOnProbe = leaseFixtureActive = leaseFixtureExpired = FALSE;
-    destructTriggers = clientLogClearCalls = 0;
+    destructTriggers = clientLogClearCalls = leaseEnds = messageBoxCalls = 0;
+    messageBoxText[0] = 0;
     useOwnedProcessFixture = FALSE;
     clientExitAfterPoll = resolveDenied = FALSE; resolveCalls = consoleAllocCalls = 0; expectedResolveInput = NULL;
     homeNoPreScan = homeNoPendingElevation = homeExamResult = homeSettingsPreserved = FALSE; homeSettingsFixture = NULL;
@@ -650,6 +668,18 @@ void __stdcall ElevationHostTestMain(void) {
     check(HostWinMain(NULL, NULL, NULL, 0) == 1 && resolveCalls == 1 && !homeCalls
         && scans == 1 && launches == 1 && !restartCalls && !h_needs_elevation,
         "silent authorized UAC failure never replays its one-use script redemption in a new host");
+    reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
+    commandLineFixture = L"host.exe --exam-test --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm --script-url https://fixture.invalid/launch";
+    expectedResolveInput = L"https://fixture.invalid/launch"; emptyCandidates = TRUE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && resolveCalls == 1 && scans == 1
+        && !launches && leaseEnds == 1 && !leaseFixtureActive && !messageBoxCalls,
+        "managed launch with no discovered client releases its activated run session");
+    reset(); defaultJson = "{\"debugMode\":true,\"quiet\":true,\"noDiskWrite\":true}";
+    commandLineFixture = L"host.exe --exam-test --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm --script-url https://fixture.invalid/launch";
+    expectedResolveInput = L"https://fixture.invalid/launch"; launchFailure = ERROR_ACCESS_DENIED;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && resolveCalls == 1 && scans == 1 && launches == 1
+        && leaseEnds == 1 && messageBoxCalls == 1 && !lstrcmpW(messageBoxText, L"fixture launch failed"),
+        "debug mode prints native output and shows the actual launch failure in one modal");
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --quiet --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
     launchFailure = ERROR_ACCESS_DENIED;
