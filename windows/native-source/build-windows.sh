@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Windows x86 打包入口（Git Bash / MSYS2 / Cygwin）；WSL/Linux 仅构建资源。
+# Windows x86 打包入口（WSL2 / Git Bash / MSYS2 / Cygwin）；普通 Linux 仅构建资源。
 #
 # 设计决策（2026-12-06）：
 #   - Windows 发布包默认使用单份 x86 无 CRT、无第三方/外部 DLL 依赖（仅链接 Windows 系统 DLL）的原生 EXE；
@@ -19,9 +19,9 @@
 #   原生发布仅保留运行目录与校验清单，不复制文档、不生成 ZIP。
 #
 # 用法：
-#   bash windows/native-source/build-windows.sh  # Windows 原生打包；WSL/Linux 只输出 dist-windows/
+#   bash windows/native-source/build-windows.sh  # WSL2（Windows 盘上的仓库）/ Windows 原生打包
 #   bash windows/native-source/build-windows.sh --skip-tests
-#   bash windows/native-source/build-windows.sh --assets-only  # WSL/Linux：等同无参数调用
+#   bash windows/native-source/build-windows.sh --assets-only  # WSL/Linux：只生成 dist-windows/
 set -euo pipefail
 
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -45,10 +45,49 @@ for arg in "$@"; do
   esac
 done
 
+build_through_windows() {
+  local windows_root windows_cmd cmd_args='' rc
+  if ! windows_root="$(wslpath -w "$ROOT" 2>/dev/null)" || [[ ! "$windows_root" =~ ^[A-Za-z]:\\ ]]; then
+    echo "[build-windows] WSL 原生打包需要 Windows 盘上的仓库（例如 /mnt/c/...）；如只需资源，请用 --assets-only。" >&2
+    return 2
+  fi
+  windows_cmd="$(command -v cmd.exe || true)"
+  if [[ -z "$windows_cmd" ]]; then
+    windows_cmd="$(wslpath -u 'C:\Windows\System32\cmd.exe' 2>/dev/null || true)"
+  fi
+  if [[ ! -x "$windows_cmd" ]]; then
+    echo "[build-windows] 找不到 Windows cmd.exe；请检查 WSL Windows 互操作，或使用 --assets-only。" >&2
+    return 2
+  fi
+  if [[ "$SKIP_TESTS" -eq 1 ]]; then cmd_args=' --skip-tests'; fi
+  echo "[build-windows] WSL：使用 Windows 工具链生成原生 EXE 和 .com。"
+  # CMD inherits the drive-backed cwd; never interpolate a repository path into CMD.
+  if CX_CI_SKIP_BUILD_PAUSE=1 WSLENV="CX_CI_SKIP_BUILD_PAUSE/w${WSLENV:+:$WSLENV}" \
+      "$windows_cmd" /d /c "call windows\native-source\build-windows.cmd${cmd_args} < NUL"; then
+    return 0
+  else
+    rc=$?
+    if [[ "$rc" -eq 126 || "$rc" -eq 127 ]]; then
+      echo "[build-windows] 无法调用 Windows cmd.exe；请确认 WSL Windows 互操作已启用。" >&2
+    fi
+    return "$rc"
+  fi
+}
+
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 case "$HOST_OS" in
   Linux)
-    # WSL/Linux 默认只构建 Chrome 75 资源，不进入下方的 Windows 原生打包流程。
+    if [[ "$ASSETS_ONLY" -eq 0 ]]; then
+      kernel_release="$(uname -r 2>/dev/null || true)"
+      # Some non-interactive WSL sessions do not export either WSL variable.
+      if [[ -n "${WSL_DISTRO_NAME:-}" || -n "${WSL_INTEROP:-}" ]] ||
+        { [[ "${kernel_release,,}" == *microsoft-standard* || "${kernel_release,,}" == *wsl2* ]] &&
+          command -v wslpath >/dev/null 2>&1; }; then
+        build_through_windows
+        exit 0
+      fi
+    fi
+    # Ordinary Linux and explicit --assets-only use only the Linux toolchain.
     if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.platform')" != linux ]; then
       echo "[build-windows] 请使用 WSL/Linux 内安装的 Node.js（不要使用 Windows 的 node.exe）。" >&2
       exit 2
