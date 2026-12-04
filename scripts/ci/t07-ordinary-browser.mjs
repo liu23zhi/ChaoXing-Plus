@@ -210,9 +210,9 @@ async function verifyWithdrawnTarget(browser, internal) {
   }
 }
 
-function inspectReceipt(popup, device) {
-  return popup.evaluate(async ({outboxKey, launchKey, device}) => {
-    const result = await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
+function inspectReceipt(page, device, passive = false) {
+  return page.evaluate(async ({outboxKey, launchKey, device, passive}) => {
+    const result = passive ? null : await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
     const [outbox, session] = await Promise.all([chrome.storage.local.get(outboxKey), chrome.storage.session.get(launchKey)]);
     const launchId = session[launchKey];
     const streams = outbox[outboxKey]?.streams ?? [];
@@ -221,30 +221,30 @@ function inspectReceipt(popup, device) {
       !Number.isSafeInteger(current.next_seq) || current.batch !== null ||
       streams.some(s => s.snapshot.entries.length !== 0)) return null;
     return {state: result?.state, launchId, nextSeq: current.next_seq};
-  }, {outboxKey: outboxSetting, launchKey: launchSetting, device});
+  }, {outboxKey: outboxSetting, launchKey: launchSetting, device, passive});
 }
 
 async function receiveTarget(browser, internal, device, {
-  previous = null, sameLaunch = false, existingPage = null, retainPage = false
+  previous = null, sameLaunch = false, existingPage = null, retainPage = false, passivePage = null
 } = {}) {
-  const popup = await browser.newPage();
+  const popup = passivePage ?? await browser.newPage();
   let page = existingPage, keep = false;
   try {
-    await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
+    if (!passivePage) await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
     if (page) await page.reload({waitUntil: 'domcontentloaded', timeout: 10000});
     else page = await openDiagnosticPage(browser);
     const receipt = await eventually(async () => {
-      const state = await inspectReceipt(popup, device);
-      if (!state || state.state !== 'received' ||
+      const state = await inspectReceipt(popup, device, Boolean(passivePage));
+      if (!state || (!passivePage && state.state !== 'received') ||
         (sameLaunch ? state.launchId !== previous?.launchId : state.launchId === previous?.launchId) ||
         state.nextSeq <= (sameLaunch ? previous.nextSeq : 1)) return null;
       return {launchId: state.launchId, nextSeq: state.nextSeq};
-    }, 'target-receipt');
+    }, 'target-receipt', passivePage ? 28000 : 14000);
     keep = retainPage;
     return {receipt, page: keep ? page : null};
   } finally {
     if (!keep) await page?.close();
-    await popup.close();
+    if (!passivePage) await popup.close();
   }
 }
 
@@ -302,13 +302,15 @@ async function main() {
     let workerURL;
     const internal = path => new URL(path, workerURL).href;
     const launch = async () => {
-      browser = await puppeteer.launch({headless: true, pipe: true, acceptInsecureCerts: false, enableExtensions: true, signal: timeout,
+      browser = await puppeteer.launch({headless: true, pipe: true, acceptInsecureCerts: false, enableExtensions: [extension], signal: timeout,
         userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 25000, protocolTimeout: 18000,
-        args: [...diagnosticBrowserArgs, '--load-extension=' + extension]});
+        args: diagnosticBrowserArgs});
       if (!workerURL) {
         const worker = await browser.waitForTarget(t => t.type() === 'service_worker' &&
           /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(t.url()), {timeout: 15000});
         workerURL = worker.url();
+        const service = await worker.worker();
+        requireFixture(await service?.evaluate(() => navigator.onLine === true), 'browser-network-offline');
       }
       const reader = await browser.newPage();
       await reader.goto(internal('extension-agreement.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
@@ -449,7 +451,11 @@ async function main() {
     await marker('T07_CHROME_BEFORE_TARGET');
     requireFixture(await readLine(iter, 20000, 'target-permission-line') === 'OPEN_TARGET', 'target-permission');
     stage = 'first-launch-target';
-    const {receipt: firstReceipt} = await receiveTarget(browser, internal, candidate);
+    // In the retry exercise, a popup inspection can itself wake the sender.
+    // Read only storage from the already-open agreement page until the real
+    // gateway test confirms the exact receipt; leave retry timing to the worker.
+    const passivePage = process.env.T08_ORDINARY_BROWSER_RETRY === '1' ? second.reader : null;
+    const {receipt: firstReceipt} = await receiveTarget(browser, internal, candidate, {passivePage});
     requireFixture(uuid.test(firstReceipt.launchId), 'first-launch');
     if (withdrawal) {
       stage = 'withdraw-agreement';

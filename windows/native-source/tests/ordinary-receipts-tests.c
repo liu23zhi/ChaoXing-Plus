@@ -78,7 +78,7 @@ static void test_system_time(FILETIME *dst) {
 typedef enum TEST_RESULT {
     TEST_MATCH, TEST_LOST, TEST_OTHER_SCOPE, TEST_COUNT_ONLY, TEST_EXTRA_ID,
     TEST_WRONG_BATCH, TEST_WRONG_EVENT, TEST_DENIED, TEST_DISABLED,
-    TEST_UNKNOWN, TEST_BAD_POLICY, TEST_UNAVAILABLE, TEST_THROTTLED
+    TEST_UNKNOWN, TEST_BAD_POLICY, TEST_UNAVAILABLE, TEST_THROTTLED, TEST_POLICY_FORBIDDEN
 } TEST_RESULT;
 static TEST_RESULT testPolicy = TEST_MATCH, testReceipt = TEST_LOST;
 
@@ -175,6 +175,7 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
     CHECK(!lstrcmpW(authorization, testAuth));
     CHECK(!lstrcmpW(proof, testProof));
     if (!lstrcmpW(method, L"GET")) {
+        static const char enabledPolicy[] = "{\"enabled\":true,\"transport\":\"receipt-v1\"}";
         CHECK(!lstrcmpW(path, L"api/extension-logs/receipt-policy?mode=native_browser") && !json);
         ++testGets;
         if (testInvalidateWitness) testWitness = FALSE;
@@ -191,7 +192,11 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
         case TEST_DENIED: return test_response(reply, 401, NULL, limit);
         case TEST_DISABLED: return test_response(reply, 200, "{\"enabled\":false,\"transport\":\"receipt-v1\"}", limit);
         case TEST_BAD_POLICY: return test_response(reply, 200, "{\"enabled\":\"true\",\"transport\":\"receipt-v1\"}", limit);
-        default: return test_response(reply, 200, "{\"enabled\":true,\"transport\":\"receipt-v1\"}", limit);
+        /* A plausible body must never override a non-200 HTTP status. */
+        case TEST_THROTTLED: return test_response(reply, 429, enabledPolicy, limit);
+        case TEST_UNAVAILABLE: return test_response(reply, 503, enabledPolicy, limit);
+        case TEST_POLICY_FORBIDDEN: return test_response(reply, 403, enabledPolicy, limit);
+        default: return test_response(reply, 200, enabledPolicy, limit);
         }
     }
     if (!lstrcmpW(method, L"POST") && !lstrcmpW(path, L"api/extension-logs/status?mode=native_browser&device_id=" TEST_D04_DEVICE)) {
@@ -320,6 +325,49 @@ static void test_cold_process(const WCHAR *dir, const WCHAR *operation) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CHECK(!test_read(dir));
+}
+
+static void test_policy_http(const WCHAR *dir) {
+    static const TEST_RESULT statuses[] = {TEST_THROTTLED, TEST_UNAVAILABLE, TEST_POLICY_FORBIDDEN};
+    char snapshot[CX_OR_PACKET_CAP + 128];
+    DWORD length, i;
+    int gets, posts, uuids;
+    CHECK(!test_read(dir));
+    for (i = 0; i < ARRAYSIZE(statuses); ++i) {
+        gets = testGets; posts = testPosts; uuids = testUUID;
+        testPolicy = statuses[i];
+        CHECK(!test_run(dir, TRUE) && testGets == gets + 1 && testPosts == posts &&
+            testUUID == uuids && !test_read(dir));
+    }
+    test_text("policy GET 429/503/403 with enabled-looking bodies: no new UUID, outbox or POST\r\n");
+
+    testPolicy = TEST_MATCH; testReceipt = TEST_LOST;
+    gets = testGets;
+    CHECK(!test_run(dir, FALSE) && testGets == gets && testPosts == posts && !test_read(dir));
+    CHECK(!test_run(dir, TRUE) && testPosts == posts + 1 && test_read(dir));
+    length = (DWORD)lstrlenA(testDisk) + 1;
+    CHECK(length <= sizeof(snapshot));
+    CopyMemory(snapshot, testDisk, length);
+    posts = testPosts; uuids = testUUID;
+    for (i = 0; i < ARRAYSIZE(statuses) - 1; ++i) {
+        gets = testGets;
+        testPolicy = statuses[i];
+        CHECK(!test_run(dir, TRUE) && testGets == gets + 1 && testPosts == posts &&
+            testUUID == uuids && test_read(dir) && (DWORD)lstrlenA(testDisk) + 1 == length &&
+            cx_or_equals(testDisk, snapshot, length));
+    }
+    test_cold_process(dir, L"--cold");
+    test_text("policy GET 429/503 preserved the exact outbox; cold recovery acknowledged it once\r\n");
+
+    testPolicy = TEST_MATCH;
+    CHECK(!test_run(dir, TRUE) && testPosts == posts + 1 && test_read(dir));
+    gets = testGets; posts = testPosts; uuids = testUUID;
+    testPolicy = TEST_POLICY_FORBIDDEN;
+    CHECK(!test_run(dir, TRUE) && testGets == gets + 1 && testPosts == posts &&
+        testUUID == uuids && !test_read(dir));
+    testPolicy = TEST_MATCH;
+    CHECK(!test_run(dir, FALSE) && testGets == gets + 1 && testPosts == posts && !test_read(dir));
+    test_text("policy GET 403 purged pending work without POST; recovery did not resurrect it\r\n");
 }
 
 static BOOL test_keep(void *context) {
@@ -599,7 +647,7 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
     WCHAR temp[MAX_PATH], dir[MAX_PATH];
     WCHAR **argv;
     int argc, posts, i;
-    BOOL readyClockOnly;
+    BOOL readyClockOnly, policyHTTPOnly;
     static const TEST_RESULT mismatched[] = {TEST_OTHER_SCOPE, TEST_COUNT_ONLY, TEST_EXTRA_ID, TEST_WRONG_BATCH, TEST_WRONG_EVENT};
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -638,10 +686,11 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
         ExitProcess(0);
     }
     readyClockOnly = argc == 2 && !lstrcmpW(argv[1], L"--ready-clock");
+    policyHTTPOnly = argc == 2 && !lstrcmpW(argv[1], L"--policy-http");
 #ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
-    CHECK(argc == 1 || readyClockOnly || testNativeBrowserExport);
+    CHECK(argc == 1 || readyClockOnly || policyHTTPOnly || testNativeBrowserExport);
 #else
-    CHECK(argc == 1 || readyClockOnly);
+    CHECK(argc == 1 || readyClockOnly || policyHTTPOnly);
 #endif
     LocalFree(argv);
     CHECK(GetTempPathW(ARRAYSIZE(temp), temp) > 0 && lstrlenW(temp) < MAX_PATH - 64);
@@ -656,6 +705,11 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
 #endif
     if (readyClockOnly) {
         test_ready_clock(dir);
+        CHECK(RemoveDirectoryW(dir));
+        ExitProcess(0);
+    }
+    if (policyHTTPOnly) {
+        test_policy_http(dir);
         CHECK(RemoveDirectoryW(dir));
         ExitProcess(0);
     }
@@ -752,6 +806,7 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
     test_cold_process(dir, L"--new-consent");
     test_d04_status(dir);
     test_ready_clock(dir);
+    test_policy_http(dir);
     CHECK(RemoveDirectoryW(dir));
     test_text("ordinary native receipts: policy, fixed safe data, exact receipts, cold retry, denial, scope, 24h and cap passed\r\n");
     ExitProcess(0);
