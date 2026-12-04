@@ -143,6 +143,14 @@ static WCHAR h_scan_cache_path[CX_OPTIONS_PATH_CAP + 64];
 static WCHAR h_script_bootstrap_b64[CX_OPTIONS_JSON_CAP * 2];
 static char h_script_bootstrap_json[CX_OPTIONS_JSON_CAP + 1];
 static BOOL h_script_bootstrap_present;
+/* 提权重启必须让子进程拿到同一份启动配置：父进程一加载就把它从环境里删掉了，
+   所以这里保留原始编码值，重启前按原样回写一次（子进程继承环境）。 */
+static WCHAR h_script_bootstrap_reexport[CX_OPTIONS_JSON_CAP * 2];
+/* 静默脚本会话延后激活：一次性票据只在客户端真的启动成功之后才消费。
+   740 提权重启和启动失败都不该吃掉一次性资格，也不该把票据变成不可转交的已消费票据。 */
+static BOOL h_script_session_pending;
+static CX_OPTIONS *h_script_session_options;
+static struct CX_HOME_CONFIG *h_script_session_config;
 static BOOL h_exam_test;
 static WCHAR h_script_test_input[CX_HOME_ADAPTER_URL_CAP];
 /* Artifacts created by this run, captured so --no-retain-data can remove only
@@ -203,11 +211,19 @@ static BOOL h_load_script_bootstrap(CX_OPTIONS *options, WCHAR *error, DWORD err
         if (error && errorCap && !error[0]) lstrcpynW(error, L"脚本启动配置无效。", (int)errorCap);
         return FALSE;
     }
+    /* Keep the encoded value for a possible UAC restart, then clear it. */
+    lstrcpynW(h_script_bootstrap_reexport, h_script_bootstrap_b64,
+              (int)(sizeof(h_script_bootstrap_reexport) / sizeof(h_script_bootstrap_reexport[0])));
     h_zero(h_script_bootstrap_b64, sizeof(h_script_bootstrap_b64));
     h_zero(h_script_bootstrap_json, sizeof(h_script_bootstrap_json));
     h_script_bootstrap_present = TRUE;
     options->noDiskWrite = options->noDiskWriteSet = TRUE;
     return TRUE;
+}
+/* 提权重启前把启动配置写回环境变量；只有确实带脚本启动配置时才动环境。 */
+static void h_export_script_bootstrap(void) {
+    if (!h_script_bootstrap_present || !h_script_bootstrap_reexport[0]) return;
+    SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", h_script_bootstrap_reexport);
 }
 static const char *h_inject_mode_name(const WCHAR *mode) {
     if (!mode) return "auto";
@@ -2458,6 +2474,20 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 && cx_session_can_sync_config(h_current_page->state, jint(json, tokens, jkey(json, tokens, params, "executionContextId"), -1)))
                 h_config_queue(h_page_message + i + h_page_message_tokens[detail].start,
                     (DWORD)(h_page_message_tokens[detail].end - h_page_message_tokens[detail].start));
+        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "hotkey")) {
+            /* 页面侧按键命中上报：用来区分「客户端钩子吞了键」与「页面没装监听」，
+               日志里只记动作类别，不落具体按键与页面内容。 */
+            int hotkeyDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            if (hotkeyDetail >= 0 && h_page_message_tokens[hotkeyDetail].type == '{'
+                && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
+                int action = jkey(h_page_message + i, h_page_message_tokens, hotkeyDetail, "action");
+                if (jeq(h_page_message + i, h_page_message_tokens, action, "answer"))
+                    h_audit_event("info", "hotkey", "Manual answer key reached the page");
+                else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-show"))
+                    h_audit_event("info", "hotkey", "Panel hold key pressed");
+                else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-hide"))
+                    h_audit_event("info", "hotkey", "Panel hold key released");
+            }
         } else if (h_silent_active
             && (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-hotkey")
                 || jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-fullscreen"))) {
@@ -3024,6 +3054,16 @@ static void h_capture_window_diagnostics(void) {
     }
 }
 
+/* 打开延后的脚本会话：激活（消费一次性票据）并把会话设置合并进 options。
+   只在客户端已经成功启动之后调用，这样启动失败/提权重启都不会消耗一次性资格。 */
+static BOOL h_open_pending_script_session(WCHAR *error, DWORD errorCap) {
+    if (!h_script_session_pending || !h_script_session_config || !h_script_session_options) return TRUE;
+    h_script_session_pending = FALSE;
+    if (!cx_home_config_apply_options(h_script_session_config, h_script_session_options, error, errorCap)) return FALSE;
+    if (!cx_home_config_apply_session(h_script_session_config, h_script_session_options, error, errorCap)) return FALSE;
+    h_audit_event("info", "script", "Script session activated after the client started");
+    return TRUE;
+}
 static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     CX_DISCOVERY_OPTIONS discover; CX_DISCOVERY_RESULT result; HANDLE client = NULL; USHORT port = 0;
     char *bootstrap = NULL, *bundle = NULL, *style = NULL, *trampoline = NULL;
@@ -3366,6 +3406,11 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_audit_event("info", "delete-suspend", "Client launched; program cleanup started");
     }
     h_audit_event("info", "launch", options->attachPortSet ? "Using explicitly attached debug endpoint" : "Owned client started");
+    /* 客户端确实启动了才消费一次性资格：这之前的失败（找不到客户端、740 需要提权、
+       启动被拒绝）都不该计次，也不该让票据变成“已消费、不可转交”。 */
+    if (!h_open_pending_script_session(error, errorCap)) {
+        h_report.stopReason = "script-activation-failed"; ok = FALSE; goto done;
+    }
 
     /* Window DPI/snapshot sampling runs once the CDP endpoint is ready (owned launch only). */
     h_started = GetTickCount(); h_duration = options->durationSet ? (DWORD)options->durationMs : 0;
@@ -3566,6 +3611,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     /* UI-only switches are stripped before the ordinary options parser. URL
        input is one argv value, never a shell expression to execute. */
     h_exam_test = FALSE; h_script_test_input[0] = 0; h_script_bootstrap_present = FALSE;
+    h_script_session_pending = FALSE; h_script_session_options = NULL; h_script_session_config = NULL;
+    h_script_bootstrap_reexport[0] = 0;
     for (argument = 1; argument < argc;) {
         int take = 0, next;
         if (h_equal(argv[argument], L"--exam-test")) { explicitExamTest = h_exam_test = TRUE; take = 1; }
@@ -3821,11 +3868,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             return 1;
         }
         if (!elevated) {
-            if (h_script_bootstrap_present) {
-                if (!h_base_options.quiet) h_print(L"请以管理员权限重新运行脚本命令。"); return 1;
-            }
+            /* 脚本会话在这里还**没有**激活（票据未消费），可以安全地重启：
+               先把启动配置回写环境，子进程才会拿到同一份 ticket 与设置。 */
             argv = CommandLineToArgvW(GetCommandLineW(), &argc);
             if (!argv) { if (!h_base_options.quiet) h_print(L"Cannot preserve administrator restart arguments"); return 1; }
+            h_export_script_bootstrap();
             ok = cx_elevation_restart(h_restart_path, argc - 1, argv + 1, NULL, &childCode, h_main_error, HOST_ERROR_CAP);
             LocalFree(argv);
             if (!ok && !h_base_options.quiet) h_print(h_main_error);
@@ -3844,11 +3891,22 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             homeConfig->examTestPage = TRUE; homeConfig->autoStartExam = TRUE;
             h_copy(homeConfig->diagnosticScriptInput, CX_HOME_ADAPTER_URL_CAP, h_script_test_input);
         }
-        ok = cx_home_config_apply_options(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
-        if (ok && h_base_options.silentScenario && h_script_test_input[0])
+        ok = TRUE;
+        if (h_base_options.silentScenario && h_script_test_input[0])
             ok = cx_home_config_resolve_script(homeConfig, h_script_test_input, h_main_error, HOST_ERROR_CAP);
         SecureZeroMemory(h_script_test_input, sizeof(h_script_test_input));
-        if (ok) ok = cx_home_config_apply_session(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
+        if (ok) {
+            /* 静默场景（托管脚本）把激活推到客户端启动成功之后：740 提权重启与
+               任何一种启动失败都不该消费一次性资格，也不该让票据变成不可转交。 */
+            if (h_base_options.silentScenario) {
+                h_script_session_pending = TRUE;
+                h_script_session_config = homeConfig;
+                h_script_session_options = &h_base_options;
+            } else {
+                ok = cx_home_config_apply_options(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
+                if (ok) ok = cx_home_config_apply_session(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
+            }
+        }
         if (ok) {
             if (!h_base_options.silentScenario && (h_default_gui || h_exam_test)
                 && !h_base_options.attachPortSet && !h_base_options.listClients)
@@ -3872,6 +3930,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
                 L"超星学习助手 - 启动调试", MB_OK | MB_ICONERROR);
             homeConfig->debugNoticeShown = TRUE;
         }
+        h_script_session_pending = FALSE;
+        h_script_session_config = NULL;
+        h_script_session_options = NULL;
         cx_script_lease_stop();
         cx_home_config_clear(homeConfig); HeapFree(GetProcessHeap(), 0, homeConfig);
     }
@@ -3880,6 +3941,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
         DWORD childCode = 1;
         argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (!argv) { if (!h_base_options.quiet) h_print(L"Cannot preserve administrator restart arguments"); return 1; }
+        /* 票据还没被消费：把同一份启动配置交给提权后的子进程。 */
+        h_export_script_bootstrap();
         ok = cx_elevation_restart(h_restart_path, argc - 1, argv + 1, h_selected_path,
                                   &childCode, h_main_error, HOST_ERROR_CAP);
         LocalFree(argv);

@@ -51,7 +51,7 @@ class FakeElement {
   }
 }
 
-function createHarness({ config = {}, instance = 'test-instance', styleText = '/*swal*/', readyState = 'complete', withDocumentElement = true, silent = null, isTopFrame = true, screen = null, viewport = null, href = 'https://mooc1.chaoxing.com/exam-ans/exam/test/examcode/examlist?secret=1' } = {}) {
+function createHarness({ config = {}, instance = 'test-instance', styleText = '/*swal*/', readyState = 'complete', withDocumentElement = true, silent = null, isTopFrame = true, screen = null, viewport = null, topDocument = null, href = 'https://mooc1.chaoxing.com/exam-ans/exam/test/examcode/examlist?secret=1' } = {}) {
   const messages = [];
   const storage = new Map();
   const storageCalls = [];
@@ -150,8 +150,24 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
   windowObject.window = windowObject;
   windowObject.self = windowObject;
   // 子 frame 用独立对象模拟 top，以区分键盘监听和顶层全屏上报。
-  windowObject.top = isTopFrame ? windowObject : {};
+  windowObject.top = isTopFrame ? windowObject : (topDocument ? { document: topDocument } : {});
   windowObject.Element = FakeElement;
+  windowObject.KeyboardEvent = class FakeKeyboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.key = init.key;
+      this.code = init.code;
+      this.ctrlKey = Boolean(init.ctrlKey);
+      this.altKey = Boolean(init.altKey);
+      this.shiftKey = Boolean(init.shiftKey);
+      this.metaKey = Boolean(init.metaKey);
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+      this.defaultPrevented = false;
+    }
+    preventDefault() { this.defaultPrevented = true; }
+    stopPropagation() {}
+  };
   windowObject.MutationObserver = class FakeMutationObserver {
     constructor(callback) { this.callback = callback; }
     observe() {}
@@ -830,5 +846,108 @@ test('客户端取证抓屏窗口期可以隐藏面板（__CX_WIN_CAPTURE_GUARD_
   assert.doesNotMatch(injection, /Start-Process[^\n]*(powershell|pwsh|cmd\.exe|node\.exe|wscript)/iu,
     '不得用子进程绕过不加进程的约束');
   assert.doesNotMatch(injection, /WriteAllBytes\([^)]*\.(exe|dll)/iu, '不得在客户端目录落盘可执行文件');
+});
+
+test('按住显示面板：未按下隐藏、按下显示、松开/失焦收起', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-panel-enabled': false,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    }
+  });
+  await harness.run();
+
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-hold'), '1',
+    '按住显示模式必须给文档根打标记，CSS 才有作用对象');
+  assert.ok(harness.document.body.children.some((child) => child.id === 'panel-common-work-results'),
+    '按住显示模式必须先挂面板壳，否则按键没有可显示的东西');
+  const style = harness.document.getElementById('chaoxing-plus-windows-panel-hold-style');
+  assert.ok(style, '必须注入隐藏规则');
+  const css = style.children.map((node) => node.textContent).join('');
+  assert.match(css, /data-cx-win-panel-hold/u);
+  assert.match(css, /data-cx-win-panel-visible/u);
+  assert.match(css, /display:none !important/u);
+  assert.doesNotMatch(css, /display:block/u, '显示时不能覆写业务面板自己的 display');
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), '1',
+    '按下显示面板按键要让它可见');
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null,
+    '松开必须收起');
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  harness.fireWindowEvent({ type: 'blur' });
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null,
+    '失焦必须收起，避免面板卡在屏幕上');
+
+  const hotkeys = harness.parseMessages().filter((message) => message.kind === 'hotkey');
+  assert.deepEqual(hotkeys.map((message) => message.detail.action), ['panel-show', 'panel-hide', 'panel-show', 'panel-hide']);
+});
+
+test('按键只匹配完整组合：缺修饰键或被按住重复都不算', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    }
+  });
+  await harness.run();
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: false, shiftKey: false });
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: true });
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), '1');
+});
+
+test('答题键补发到其它可访问文档，且不在当前文档重复放行', async () => {
+  const topEvents = [];
+  const topDocument = {
+    dispatchEvent(event) { topEvents.push(event); return true; }
+  };
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-answer-mode': 'manual',
+      'common.settings.windows-answer-key': 'Ctrl+Alt+Shift+S'
+    },
+    isTopFrame: false,
+    topDocument
+  });
+  await harness.run();
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'S', ctrlKey: true, altKey: true, shiftKey: true });
+  assert.equal(topEvents.length, 1, '焦点文档之外必须收到一次合成按键');
+  assert.equal(topEvents[0].type, 'keydown');
+  assert.equal(topEvents[0].key, 'S');
+  assert.equal(topEvents[0].ctrlKey, true);
+  assert.equal(topEvents[0].altKey, true);
+  assert.equal(topEvents[0].shiftKey, true);
+  assert.equal(topEvents[0].__cxWinSyntheticKey, true, '合成事件必须可识别，避免无限转发');
+  assert.equal(harness.dispatched.filter((event) => event.type === 'keydown').length, 0,
+    '同一文档不能再补发一次，否则一次按键会放行两道题');
+  const hotkeys = harness.parseMessages().filter((message) => message.kind === 'hotkey');
+  assert.equal(hotkeys.length, 1);
+  assert.equal(hotkeys[0].detail.action, 'answer');
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'S', ctrlKey: true, altKey: false, shiftKey: true });
+  assert.equal(topEvents.length, 1, '组合不完整时不得补发');
+});
+
+test('非手动模式或未配置答题键时不安装答题键转发', async () => {
+  const topEvents = [];
+  const harness = createHarness({
+    config: { 'common.settings.extension-enabled': true, 'common.settings.windows-answer-mode': 'auto' },
+    isTopFrame: false,
+    topDocument: { dispatchEvent(event) { topEvents.push(event); return true; } }
+  });
+  await harness.run();
+  harness.fireWindowEvent({ type: 'keydown', key: 'F8' });
+  assert.equal(topEvents.length, 0);
+  assert.deepEqual(harness.parseMessages().filter((message) => message.kind === 'hotkey'), []);
 });
 

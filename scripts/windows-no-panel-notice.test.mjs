@@ -16,6 +16,7 @@ before(async () => {
   const names = [
     'isWindowsHostRuntime', 'getWindowsRuntimeSetting', 'normalizeWindowsAnswerKey',
     'matchesWindowsAnswerKey', 'formatWindowsAnswerKey', 'isWindowsManualAnswerMode',
+    'collectWindowsAnswerDocuments',
     'createWindowsManualAnswerGate', 'clearTopCenterNotice', 'showTopCenterNotice'
   ];
   const functions = names.map((name) => {

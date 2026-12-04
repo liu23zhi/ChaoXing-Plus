@@ -51,6 +51,229 @@
   var SHARED_STORE_EXCLUDED_KEYS = ['common.work-results.results'];
   var SHARED_STORE_EXACT_KEYS = ['common.apps.question-caches'];
 
+  // ---- 按键：手动答题键与“按住显示面板”键 ----
+  // 面板显示模式与显示面板按键是脚本所有者设置的 script.ui.* 偏好，由宿主原样下发；
+  // 答题键沿用 common.settings.windows-answer-*，与业务 runtimeStore 同源。
+  var ANSWER_MODE_KEY = 'common.settings.windows-answer-mode';
+  var ANSWER_KEY_KEY = 'common.settings.windows-answer-key';
+  var PANEL_MODE_KEY = 'script.ui.panelMode';
+  var PANEL_SHORTCUT_KEY = 'script.ui.panelShortcut';
+  var PANEL_HOLD_ATTR = 'data-cx-win-panel-hold';
+  var PANEL_VISIBLE_ATTR = 'data-cx-win-panel-visible';
+  var PANEL_HOLD_STYLE_ID = 'chaoxing-plus-windows-panel-hold-style';
+  // 合成的键盘事件带这个标记，避免本文件的监听把自家派发的事件当成真实按键（会重复放行）。
+  var SYNTHETIC_FLAG = '__cxWinSyntheticKey';
+  var MODIFIER_ALIASES = { ctrl: 'ctrl', control: 'ctrl', alt: 'alt', shift: 'shift', meta: 'meta', win: 'meta', windows: 'meta', command: 'meta' };
+  var KEY_ALIASES = { space: ' ', esc: 'escape', up: 'arrowup', down: 'arrowdown', left: 'arrowleft', right: 'arrowright' };
+
+  function parseShortcut(value) {
+    if (typeof value !== 'string' || !value) {
+      return null;
+    }
+    var parts = value.split('+');
+    var shortcut = { key: '', ctrl: false, alt: false, shift: false, meta: false };
+    var index;
+    for (index = 0; index < parts.length; index += 1) {
+      var part = String(parts[index] || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+      if (!part) {
+        continue;
+      }
+      var modifier = MODIFIER_ALIASES[part];
+      if (modifier) {
+        shortcut[modifier] = true;
+        continue;
+      }
+      shortcut.key = KEY_ALIASES[part] || part;
+    }
+    return shortcut.key ? shortcut : null;
+  }
+
+  function shortcutMatches(event, shortcut) {
+    if (!event || event[SYNTHETIC_FLAG] || !shortcut || !shortcut.key) {
+      return false;
+    }
+    var key = String(event.key || '').toLowerCase();
+    return key === shortcut.key
+      && Boolean(event.ctrlKey) === shortcut.ctrl
+      && Boolean(event.altKey) === shortcut.alt
+      && Boolean(event.shiftKey) === shortcut.shift
+      && Boolean(event.metaKey) === shortcut.meta;
+  }
+
+  function panelHoldShortcut() {
+    if (!config || config[PANEL_MODE_KEY] !== 'hold') {
+      return null;
+    }
+    return parseShortcut(config[PANEL_SHORTCUT_KEY]);
+  }
+
+  function answerShortcut() {
+    if (!config || config[ANSWER_MODE_KEY] !== 'manual') {
+      return null;
+    }
+    return parseShortcut(config[ANSWER_KEY_KEY] || 'F8');
+  }
+
+  function panelHoldStyleText() {
+    // 只在“按住显示”模式且未按下时隐藏；显示时不写任何 display 规则，
+    // 免得把业务面板自己的布局（flex/grid）改坏。
+    return 'html[' + PANEL_HOLD_ATTR + ']:not([' + PANEL_VISIBLE_ATTR + ']) [id^="panel-"]{display:none !important}';
+  }
+
+  function ensurePanelHoldStyle() {
+    if (doc.getElementById(PANEL_HOLD_STYLE_ID)) {
+      return;
+    }
+    try {
+      var style = doc.createElement('style');
+      style.id = PANEL_HOLD_STYLE_ID;
+      style.setAttribute('data-source', 'chaoxing-plus-windows');
+      style.appendChild(doc.createTextNode(panelHoldStyleText()));
+      var parent = doc.head || doc.documentElement;
+      if (parent && typeof parent.appendChild === 'function') {
+        parent.appendChild(style);
+      }
+    } catch (error) {
+      // 样式失败不阻塞面板，最坏情况是面板常显。
+    }
+  }
+
+  function applyPanelHoldMode() {
+    if (!isTopWindow()) {
+      return;
+    }
+    var root = doc.documentElement;
+    if (!root) {
+      return;
+    }
+    if (!panelHoldShortcut()) {
+      try { root.removeAttribute(PANEL_HOLD_ATTR); } catch (error) { /* ignore */ }
+      try { root.removeAttribute(PANEL_VISIBLE_ATTR); } catch (error2) { /* ignore */ }
+      return;
+    }
+    try { root.setAttribute(PANEL_HOLD_ATTR, '1'); } catch (error3) { /* ignore */ }
+    ensurePanelHoldStyle();
+  }
+
+  function hideHeldPanel() {
+    try {
+      doc.documentElement.removeAttribute(PANEL_VISIBLE_ATTR);
+    } catch (error) {
+      // ignore
+    }
+  }
+
+  function syntheticAnswerEvent(source) {
+    var Ctor = win.KeyboardEvent;
+    if (typeof Ctor !== 'function') {
+      return null;
+    }
+    var event;
+    try {
+      event = new Ctor('keydown', {
+        key: source.key,
+        code: source.code || '',
+        ctrlKey: Boolean(source.ctrlKey),
+        altKey: Boolean(source.altKey),
+        shiftKey: Boolean(source.shiftKey),
+        metaKey: Boolean(source.metaKey),
+        bubbles: true,
+        cancelable: true
+      });
+    } catch (error) {
+      return null;
+    }
+    try { event[SYNTHETIC_FLAG] = true; } catch (error2) { /* ignore */ }
+    return event;
+  }
+
+  // 键盘事件不跨文档冒泡：焦点在顶层文档而答题 gate 挂在 iframe 文档（或相反）时，
+  // 业务自己的 keydown 永远收不到。这里把命中的按键补发到**其它可访问文档**。
+  // 不补发到当前文档，避免同一按键在同一文档被 real + synthetic 各放行一次。
+  function relayAnswerKey(source) {
+    var targets = [];
+    function add(target) {
+      if (!target || target === doc) {
+        return;
+      }
+      for (var index = 0; index < targets.length; index += 1) {
+        if (targets[index] === target) {
+          return;
+        }
+      }
+      targets.push(target);
+    }
+    try {
+      if (win.top && win.top !== win) {
+        add(win.top.document);
+      }
+    } catch (error) {
+      // 跨源顶层文档不可访问时跳过。
+    }
+    try {
+      if (win.parent && win.parent !== win) {
+        add(win.parent.document);
+      }
+    } catch (error2) {
+      // ignore
+    }
+    for (var index = 0; index < targets.length; index += 1) {
+      var clone = syntheticAnswerEvent(source);
+      if (!clone) {
+        continue;
+      }
+      try { targets[index].dispatchEvent(clone); } catch (error3) { /* ignore */ }
+    }
+  }
+
+  function installHotkeyBridge() {
+    try {
+      win.addEventListener('keydown', function (event) {
+        if (!event || event[SYNTHETIC_FLAG]) {
+          return;
+        }
+        var hold = panelHoldShortcut();
+        if (hold && shortcutMatches(event, hold)) {
+          try { doc.documentElement.setAttribute(PANEL_VISIBLE_ATTR, '1'); } catch (error) { /* ignore */ }
+          try { event.preventDefault(); } catch (error2) { /* ignore */ }
+          try { event.stopPropagation(); } catch (error3) { /* ignore */ }
+          send('hotkey', { action: 'panel-show' });
+          return;
+        }
+        if (shortcutMatches(event, answerShortcut())) {
+          // 即使业务 gate 挂在别的文档，也不吞掉原按键：照常放过，只补发副本。
+          relayAnswerKey(event);
+          send('hotkey', { action: 'answer' });
+        }
+      }, true);
+      win.addEventListener('keyup', function (event) {
+        var hold = panelHoldShortcut();
+        if (!hold || !shortcutMatches(event, hold)) {
+          return;
+        }
+        hideHeldPanel();
+        send('hotkey', { action: 'panel-hide' });
+      }, true);
+      // 失焦/切页必须收起：否则面板会一直留在屏幕上（抓屏时尤其危险）。
+      win.addEventListener('blur', function () {
+        if (!panelHoldShortcut()) {
+          return;
+        }
+        hideHeldPanel();
+        send('hotkey', { action: 'panel-hide' });
+      });
+      doc.addEventListener('visibilitychange', function () {
+        if (!panelHoldShortcut()) {
+          return;
+        }
+        hideHeldPanel();
+      });
+    } catch (error) {
+      send('bootstrap-error', { stage: 'hotkey-bridge', message: String((error && error.message) || error) });
+    }
+    applyPanelHoldMode();
+  }
+
   function safeStringify(value) {
     try {
       return JSON.stringify(value);
@@ -965,7 +1188,9 @@ function isExamRelatedUrl(url) {
   }
 
   function isPanelEnabled() {
-    return config[PANEL_ENABLED_KEY] !== false;
+    // “按住显示”模式必须先挂上面板壳（再由按键决定是否可见），
+    // 否则壳和业务面板都不会存在，按键就永远没有可显示的东西。
+    return config[PANEL_ENABLED_KEY] !== false || Boolean(panelHoldShortcut());
   }
 
   function getPanelNumber(key, fallback, minimum, maximum) {
@@ -1062,6 +1287,9 @@ function isExamRelatedUrl(url) {
       // Hydrate the current write policy before runtimeStore handles removals.
       applySharedValues(values, true);
       removeSharedValues(removedKeys);
+      // 面板显示模式/按键可能被宿主热更新：重算属性，必要时补挂面板壳。
+      applyPanelHoldMode();
+      mountPanelShell();
       // 已挂载的折叠壳同步刷新主题；业务包尚未加载时也能立即跟随 --panel-theme。
       try {
         applyPanelShellTheme(findPanelById(PANEL_SHELL_ID));
@@ -1189,6 +1417,7 @@ function isExamRelatedUrl(url) {
   };
 
   installSilentControl();
+  installHotkeyBridge();
 
   // 初始配置水合：先落 localStorage（业务 runtimeStore 读取主路径），属性在 documentElement 可用后补写。
   applySharedValues(config, false);

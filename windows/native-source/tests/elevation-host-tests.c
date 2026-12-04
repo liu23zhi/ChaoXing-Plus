@@ -848,6 +848,50 @@ void __stdcall ElevationHostTestMain(void) {
         }
         check(noEarlyUac, "read-only and explicit attach actions never request early elevation");
     }
+    /* 静默脚本会话的激活被推到客户端启动之后：先验证「打开一次」与「不重复打开」，
+       再验证提权重启会把同一份启动配置交给子进程。 */
+    {
+        CX_HOME_CONFIG *deferred = (CX_HOME_CONFIG *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*deferred));
+        check(deferred != NULL, "deferred script session fixture is allocated");
+        if (deferred) {
+            cx_home_config_init(deferred);
+            reset();
+            h_script_session_config = deferred;
+            h_script_session_options = &testOptions;
+            h_script_session_pending = TRUE;
+            check(h_open_pending_script_session(h_main_error, HOST_ERROR_CAP) && !h_script_session_pending,
+                "a deferred script session opens once the client has already started");
+            check(h_open_pending_script_session(h_main_error, HOST_ERROR_CAP) && !h_script_session_pending,
+                "an opened script session is never activated a second time");
+            h_script_session_config = NULL;
+            h_script_session_options = NULL;
+            check(h_open_pending_script_session(h_main_error, HOST_ERROR_CAP),
+                "without a pending session the host performs no activation");
+            cx_home_config_clear(deferred);
+            HeapFree(GetProcessHeap(), 0, deferred);
+        }
+    }
+    {
+        /* 构建关掉了栈探测：大缓冲区只能放静态区（见 host.c 顶部注释）。 */
+        static WCHAR value[CX_OPTIONS_JSON_CAP * 2];
+        SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
+        reset();
+        h_export_script_bootstrap();
+        check(!GetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", value,
+                  (DWORD)(sizeof(value) / sizeof(value[0]))),
+            "a handoff without a script bootstrap never writes the environment");
+        h_script_bootstrap_present = TRUE;
+        lstrcpynW(h_script_bootstrap_reexport, L"eyJxdWlldCI6dHJ1ZX0=",
+                  (int)(sizeof(h_script_bootstrap_reexport) / sizeof(h_script_bootstrap_reexport[0])));
+        h_export_script_bootstrap();
+        check(GetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", value,
+                  (DWORD)(sizeof(value) / sizeof(value[0]))) > 0
+              && !lstrcmpW(value, L"eyJxdWlldCI6dHJ1ZX0="),
+            "the elevation handoff re-exports the exact bootstrap so the elevated child keeps its one-time ticket");
+        SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
+        h_script_bootstrap_present = FALSE;
+        h_script_bootstrap_reexport[0] = 0;
+    }
     h_print_utf8(failures ? "NATIVE ELEVATION HOST TESTS FAIL\n" : "NATIVE ELEVATION HOST TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

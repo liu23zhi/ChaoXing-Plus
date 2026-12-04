@@ -180,6 +180,34 @@ function isWindowsManualAnswerMode() {
   return isWindowsHostRuntime() && getWindowsRuntimeSetting<'manual' | 'auto'>('answer-mode', 'auto') === 'manual';
 }
 
+// 键盘事件不跨文档冒泡：焦点可能在顶层文档，而答题流程挂在 iframe（或相反）。
+// 把同源可访问的顶层/父级/子 frame 文档一起纳入监听，按一次键在任何一处都能放行。
+function collectWindowsAnswerDocuments(seeds: Document[]) {
+  const documents: Document[] = [];
+  const queue: Document[] = [];
+  const add = (target: Document | null | undefined) => {
+    if (!target || documents.includes(target)) return;
+    documents.push(target);
+    queue.push(target);
+  };
+  seeds.forEach(add);
+  while (queue.length) {
+    const target = queue.shift() as Document;
+    try { add(target.defaultView?.top?.document); } catch { /* cross-origin */ }
+    try { add(target.defaultView?.parent?.document); } catch { /* cross-origin */ }
+    let frames: HTMLIFrameElement[] = [];
+    try {
+      frames = Array.from(target.querySelectorAll('iframe, frame')) as HTMLIFrameElement[];
+    } catch {
+      frames = [];
+    }
+    frames.forEach((frame) => {
+      try { add(frame.contentDocument); } catch { /* cross-origin */ }
+    });
+  }
+  return documents;
+}
+
 function createWindowsManualAnswerGate(targetDocuments: Document[]) {
   if (!isWindowsManualAnswerMode()) return undefined;
 
@@ -192,7 +220,7 @@ function createWindowsManualAnswerGate(targetDocuments: Document[]) {
   const waiters: Array<{ permit: () => void; cancel: () => void }> = [];
   let pendingTokens = 0;
   let closed = false;
-  const documents = [...new Set(targetDocuments.filter(Boolean))];
+  const documents = collectWindowsAnswerDocuments(targetDocuments);
   const onKeyDown = (event: KeyboardEvent) => {
     if (!matchesWindowsAnswerKey(event, configuredKey)) return;
     event.preventDefault();
