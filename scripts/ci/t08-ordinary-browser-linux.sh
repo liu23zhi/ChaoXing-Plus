@@ -6,12 +6,13 @@ umask 077
 # host interface, outside route, or installed browser profile is used.
 cx=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 provider=$(CDPATH='' cd -- "$cx/../TiKuHelper" && pwd)
-unset T08_ORDINARY_BROWSER_RETRY T07_ORDINARY_BROWSER_WITHDRAWAL
+unset T08_ORDINARY_BROWSER_RETRY T07_ORDINARY_BROWSER_WITHDRAWAL T08_ORDINARY_BROWSER_DENIAL
 case "${1-}:$#" in
   :0) test_name=TestOrdinaryBrowserGinLoopbackFixture ;;
   --retry:1) test_name=TestOrdinaryBrowserGinLoopbackFixture; export T08_ORDINARY_BROWSER_RETRY=1 ;;
   --withdrawal:1) test_name=TestOrdinaryBrowserGinWithdrawalFixture; export T07_ORDINARY_BROWSER_WITHDRAWAL=1 ;;
-  *) echo "Usage: $0 [--retry|--withdrawal]" >&2; exit 2 ;;
+  --deny-401:1|--deny-403:1) test_name=TestOrdinaryBrowserGinLoopbackFixture; export T08_ORDINARY_BROWSER_DENIAL=${1#--deny-} ;;
+  *) echo "Usage: $0 [--retry|--withdrawal|--deny-401|--deny-403]" >&2; exit 2 ;;
 esac
 case ${CX_BROWSER_EXECUTABLE-} in
   /*) ;;

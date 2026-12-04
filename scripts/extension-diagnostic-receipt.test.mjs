@@ -37,15 +37,76 @@ function environment(mod) {
       return packet === null ? policyResponse() : reply(packet, signal);
     }
   };
-  const start = (session = memory()) => mod.createReceiptDiagnostics({
+  const start = (session = memory(), lifecycle = {}) => mod.createReceiptDiagnostics({
     storage: store, session, version: '6.3.0', authority, now: () => now,
-    schedule: () => Symbol('pending timer; explicit wake in fixture'), cancel: () => {}
+    schedule: () => Symbol('pending timer; explicit wake in fixture'), cancel: () => {}, ...lifecycle
   });
   const packets = () => requests.filter(Boolean);
   return { start, store, requests, packets, setPolicy(v) {policy=v;}, setReply(v) {reply=v;}, setBinding(v) {binding=v;},
     setAllowed(v) {allowed=v;}, advance(v) {now+=v;}, correct: reply,
     setPolicyResponse(v) {policyResponse=v;}, setBeforeBatch(v) {beforeBatch=v;} };
 }
+
+test('durable retry deadline survives popup, reconnect and worker restart, caps and resets', async () => {
+  const mod = await get(), e = environment(mod);
+  e.setPolicy(true);
+  e.setReply(() => ({status: 429}));
+  let d = e.start();
+  await d.record('extension.ready');
+  await d.wake();
+  const first = e.packets()[0];
+  for (const [index, delay] of [2000, 4000, 8000, 16000, 20000, 20000].entries()) {
+    e.advance(delay-1);
+    await d.inspectPopup();
+    await d.reconnect();
+    d = e.start(); // only durable state survives
+    await d.wake();
+    assert.equal(e.packets().length,index+1,'all wake sources honour the same earlier deadline');
+    e.advance(1);
+    if (index === 5) e.setReply(e.correct);
+    await d.wake();
+    assert.equal(e.packets().length,index+2);
+    assert.deepEqual(e.packets().at(-1),first);
+  }
+  assert.equal((await e.store.get(mod.OUTBOX_KEY))[mod.OUTBOX_KEY].retry,undefined);
+  await d.record('runtime.error');
+  await d.wake();
+  assert.equal(e.packets().length,8,'a new confirmed run does not inherit prior failures');
+});
+
+test('alarm fallback only follows durable authorised work and clears on denial, receipt or expiry', async () => {
+  const mod = await get(), e = environment(mod);
+  let armed = false;
+  const alarm = {async ensure() { armed = true; }, async clear() { armed = false; }};
+  let d = e.start(memory(), {alarm});
+  await d.resume();
+  assert.equal(armed,false);
+  await d.record('extension.ready');
+  assert.equal(armed,false,'no policy means no alarm or pending record');
+  e.setPolicy(true);
+  e.setReply(() => ({status: 503}));
+  await d.record('extension.ready');
+  assert.equal(armed,true);
+  await d.wake();
+  assert.equal(armed,true);
+  e.advance(2000);
+  e.setReply(e.correct);
+  d = e.start(memory(), {alarm});
+  await d.resume();
+  assert.equal(armed,false);
+  await d.record('runtime.error');
+  assert.equal(armed,true);
+  e.setPolicy(false);
+  await d.resume();
+  assert.equal(armed,false);
+  assert.equal((await e.store.get(mod.OUTBOX_KEY))[mod.OUTBOX_KEY],undefined);
+  e.setPolicy(true);
+  await d.record('extension.ready');
+  e.advance(86400000);
+  await d.resume();
+  assert.equal(armed,false);
+  assert.equal(e.packets().length,2,'expired or denied data did not cause another submit');
+});
 
 test('default is authorized only after fresh policy; forged display or startup never stages a log', async () => {
   const mod = await get(), e = environment(mod), d = e.start();
@@ -78,7 +139,7 @@ test('unknown receipt retains the same original launch, ids and time across work
   assert.equal((await d.wake()).state, 'unconfirmed');
   const [initial] = e.packets();
   assert.equal(initial.entries[0].duration_ms,43);
-  e.advance(1000);
+  e.advance(2000);
   e.setReply(e.correct);
   assert.equal((await e.start(firstSession).wake()).state, 'received');
   assert.deepEqual(e.packets()[1], initial);
@@ -88,7 +149,7 @@ test('unknown receipt retains the same original launch, ids and time across work
   e.setReply(() => {throw new Error('fixture transport timeout');});
   assert.equal((await wakeAgain.wake()).state, 'pending');
   const oldest = e.packets().at(-1);
-  e.advance(1000);
+  e.advance(2000);
   e.setReply(e.correct);
   const nextBrowser = e.start();
   await nextBrowser.record('extension.ready');

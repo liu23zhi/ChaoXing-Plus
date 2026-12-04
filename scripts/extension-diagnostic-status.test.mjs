@@ -50,10 +50,13 @@ test('only actual classified upload failures carry an error; no exception or res
   const {env,reports,start}=setup(), d=start(); await d.record('sync.success');
   env.response=()=>{throw new DOMException('sensitive message','TimeoutError');}; await d.wake();
   assert.deepEqual(reports.at(-1),{queued_batches:1,last_error:'network.timeout'});
+  env.now+=2000;
   env.response=()=>({status:503}); await d.wake();
   assert.deepEqual(reports.at(-1),{queued_batches:1,last_error:'sync.failed'});
+  env.now+=4000;
   env.response=()=>{throw Error('network.timeout sensitive message');}; await d.wake();
   assert.deepEqual(reports.at(-1),{queued_batches:1});
+  env.now+=8000;
   env.response=()=>({status:200,body:{sensitive:'not a receipt'}}); await d.wake();
   assert.deepEqual(reports.at(-1),{queued_batches:1});
 });
@@ -112,6 +115,7 @@ function browser(t) {
   const previous=Object.getOwnPropertyDescriptor(navigator,'onLine');
   Object.defineProperty(navigator,'onLine',{configurable:true,get:()=>f.env.online});
   t.after(()=>{if(previous)Object.defineProperty(navigator,'onLine',previous);else delete navigator.onLine;});
+  t.mock.method(Date,'now',()=>f.env.now);
   registerReceiptDiagnostics(api,f.authority);
   const popup={id:'fixture',url:runtime.getURL('popup.html')},content={id:'fixture',tab:{id:8},frameId:0,url:'https://school.chaoxing.com/'};
   const message=(op,sender=popup,extra={})=>new Promise(resolve=>{
@@ -152,9 +156,11 @@ test('actual content and worker preserve the event clock across delayed delivery
   await b.message('online',b.content);
   assert.equal(b.entries.length,1);
   assert.equal(b.entries[0].entries[0].time,new Date(occurred).toISOString());
+  b.env.now+=2000;
   b.env.response=()=>({status:503});
   await b.message('online',b.content);
   b.env.response=undefined;
+  b.env.now+=4000;
   await b.message('online',b.content);
   assert.equal(b.entries.length,3);
   assert.equal(JSON.stringify(b.entries[1]),JSON.stringify(b.entries[0]));
@@ -236,7 +242,11 @@ test('owned online signal during a pending wake evaluates again and does not rep
   b.env.online=false; const old=b.message('online',b.content);
   await started; b.env.online=true;
   const fresh=b.message('online',b.content); resume(); await Promise.all([old,fresh]);
-  assert.equal(b.entries.length,2,'reconnect must not share an earlier offline observation');
+  assert.equal(b.entries.length,1,'reconnect must respect the pending upload deadline');
+  assert.deepEqual(b.reports,[{queued_batches:1}], 'reconnect cannot replay the earlier offline failure as a new observation');
+  b.env.now+=2000;
+  await b.message('online',b.content);
+  assert.equal(b.entries.length,2);
   assert.deepEqual(b.reports,[{queued_batches:1},{queued_batches:1,last_error:'sync.failed'}]);
 });
 test('redacted tab URLs are provable only by matching distinct active owned top documents for EVERY enumerated tab',async t=>{

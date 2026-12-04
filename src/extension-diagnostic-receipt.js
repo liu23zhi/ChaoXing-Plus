@@ -4,10 +4,13 @@ import { createDiagnosticOutbox, diagnosticPendingBatches, DIAGNOSTIC_OUTBOX_PEN
 export { DIAGNOSTICS_OPT_OUT };
 export const OUTBOX_KEY = 'extension.diagnostics.outbox.v2';
 const LAUNCH_KEY = 'extension.diagnostics.launch.receipt-v1';
+const PENDING_ALARM = 'extension.diagnostics.pending.receipt-v1';
 const KIND = 'chaoxing-plus:extension-diagnostics';
 const DAY = 24 * 60 * 60 * 1000;
 const EVENT_TIME_MIN = Date.UTC(2000, 0, 1);
 const EVENT_TIME_MAX = Date.UTC(10_000, 0, 1);
+const MAX_RETRY_STEP = 5;
+const retryDelay = step => Math.min(20_000, 1000 * 2 ** step);
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const LEVELS = new Map([
   ['extension.ready','info'], ['settings.saved','info'], ['sync.success','info'], ['sync.failed','warn'],
@@ -77,8 +80,8 @@ function noProducerObservation(api) {
 }
 
 export function createReceiptDiagnostics({storage, session, version, authority, now = Date.now,
-  observeNoProducer, online = () => globalThis.navigator?.onLine === true, schedule = setTimeout, cancel = clearTimeout}) {
-  let queue = Promise.resolve(), timer, epoch = 0, inFlight, state = 'checking', failures = 0, queuedRecords = 0, producerVersion = 0, wakeFlight;
+  observeNoProducer, alarm, online = () => globalThis.navigator?.onLine === true, schedule = setTimeout, cancel = clearTimeout}) {
+  let queue = Promise.resolve(), timer, epoch = 0, inFlight, state = 'checking', queuedRecords = 0, producerVersion = 0, wakeFlight;
   let linkVersion = 0, statusController;
   const networkWindow = () => {
     const startedOnline = online(), initial = linkVersion;
@@ -106,12 +109,33 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
     stream.snapshot = {...stream.snapshot, entries: [], batch: null};
   }
   function stopTimer() { if (timer !== undefined) cancel(timer); timer = undefined; }
-  function later(retrying = false) {
+  function later(wait = 750) {
     if (timer !== undefined) return;
-    const wait = retrying ? Math.min(20_000, 1000 * 2 ** Math.min(++failures, 5)) : 750;
-    timer = schedule(() => { timer = undefined; void wake(); }, wait);
+    timer = schedule(() => {
+      timer = undefined;
+      // A status report or another awaited operation can outlast the timer.
+      // Resuming after that wake prevents the callback being absorbed by it.
+      if (wakeFlight) void wakeFlight.work.then(resume);
+      else void wake();
+    }, wait);
+  }
+  async function syncAlarm(pending) {
+    try { await (pending ? alarm?.ensure() : alarm?.clear()); }
+    catch { /* The live Worker timer and ordinary lifecycle wakes still apply. */ }
+  }
+  const retryRemaining = data => data.retry ? Math.max(0, retryDelay(data.retry.step) - Math.max(0, now() - data.retry.at)) : 0;
+  async function backoff(data, live) {
+    let remaining = retryRemaining(data);
+    if (!remaining && live()) {
+      data.retry = {step: Math.min((data.retry?.step ?? 0) + 1, MAX_RETRY_STEP), at: now()};
+      remaining = retryDelay(data.retry.step);
+      await save(data);
+    }
+    if (live() && remaining) later(remaining);
   }
   async function discard() {
+    stopTimer();
+    await syncAlarm(false);
     if (await setting(storage, OUTBOX_KEY) !== undefined) {
       // A revoked collection epoch must never reuse sequence numbers with a
       // previous launch that the server may have committed before revocation.
@@ -119,7 +143,7 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
       await storage.remove(OUTBOX_KEY);
     }
   }
-  async function deny(reason) { failures = 0; state = reason; await discard(); }
+  async function deny(reason) { state = reason; await discard(); }
   async function authorityOrDeny(live) {
     if (await optedOut()) {
       if (live()) await deny('opted-out');
@@ -182,13 +206,28 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
       if (!keep) changed = true;
       return keep;
     });
+    if (Object.hasOwn(result, 'retry')) {
+      const r = result.retry;
+      if (!count(result) || !Number.isSafeInteger(r?.at) || r.at < 0 ||
+        !Number.isSafeInteger(r.step) || r.step < 1 || r.step > MAX_RETRY_STEP) {
+        delete result.retry;
+        changed = true;
+      } else if (r.at > now()) {
+        // A backward wall clock change cannot park the queue indefinitely.
+        result.retry = {step: r.step, at: now()};
+        changed = true;
+      }
+    }
     if (changed && live()) await save(result);
     return live() ? result : null;
   }
   const count = data => data.streams.reduce((n, s) => n + s.snapshot.entries.length, 0);
   async function save(data) {
+    const pending = count(data) !== 0;
+    if (!pending) delete data.retry;
     if (data.streams.length) await storage.set({[OUTBOX_KEY]: data});
     else await storage.remove(OUTBOX_KEY);
+    await syncAlarm(pending);
   }
   function outbox(data, scope, live, firstAt = 0) {
     return createDiagnosticOutbox({scope, storage: {
@@ -281,7 +320,7 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
       const added = await outbox(data, scope, live, firstAt).enqueue(entry);
       if (!live()) return;
       state = 'pending';
-      later();
+      later(retryRemaining(data) || 750);
       if (added.state === 'queued') await reportPending(a, data, () => live() && network(), undefined, before);
     }).finally(() => { queuedRecords--; });
   }
@@ -303,13 +342,17 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
         (await setting(storage, OUTBOX_KEY)) === undefined;
       const data = await load(a, live);
       if (!data) return;
+      const next = data.streams.find(s => s.snapshot.entries.length);
       if (!enabled) {
-        if (count(data)) later(true);
+        if (next) {
+          await syncAlarm(true);
+          await backoff(data, live);
+        } else await syncAlarm(false);
         return;
       }
-      const next = data.streams.find(s => s.snapshot.entries.length);
       if (!next) {
-        failures = 0; if (state !== 'received') state = 'enabled';
+        await syncAlarm(false);
+        if (state !== 'received') state = 'enabled';
         if (probe && !data.streams.length && clean() && live()) {
           await observeNoProducer(() => live() && clean(), async current => {
             if ((await setting(storage, OUTBOX_KEY)) === undefined && current()) {
@@ -321,6 +364,16 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
       }
       const scope = next.snapshot.scope;
       if (scope.device_id !== a.deviceId || scope.mode !== 'extension') { await deny('waiting-agreement'); return; }
+      // Arm before attempting a POST: a stopped worker can lose the response
+      // and its JS timer, but not both its pending work and browser wake-up.
+      await syncAlarm(true);
+      if (!live()) return;
+      const hold = retryRemaining(data);
+      if (hold) {
+        if (state !== 'unconfirmed') state = 'pending';
+        later(hold);
+        return;
+      }
       let expired = false, uploadError;
       const canDispatch = () => {
         expired ||= !fresh(next.firstAt);
@@ -345,15 +398,19 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
         // The durable staging write or last trusted credential read may have
         // crossed the deadline. Drop this parked batch, never post a partial one.
         clearEntries(next);
+        delete data.retry;
         await save(data);
-        failures = 0;
         state = count(data) ? 'pending' : 'enabled';
         if (count(data)) later();
       } else if (r.state === 'accepted') {
-        failures = 0; state = 'received';
+        state = 'received';
+        if (data.retry) { delete data.retry; await save(data); }
         if (count(data)) later();
       } else if (r.state === 'unauthorized' || r.state === 'forbidden') await deny('waiting-agreement');
-      else { state = r.state === 'unconfirmed' ? 'unconfirmed' : 'pending'; later(true); }
+      else {
+        state = r.state === 'unconfirmed' ? 'unconfirmed' : 'pending';
+        await backoff(data, live);
+      }
       if (!expired && r.state !== 'unauthorized' && r.state !== 'forbidden') await reportPending(a, data, () => live() && network(), uploadError);
     }).finally(() => { if (wakeFlight === flight) wakeFlight = undefined; });
     wakeFlight = flight;
@@ -363,7 +420,7 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
     if (area !== 'local') return;
     if ([...AGREEMENT_CONFIG_KEYS, 'agreement.approved-provider.v1', 'agreement.last-device-replacement.v1', DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]
       .some(key => Object.hasOwn(changes, key))) {
-      epoch++; failures = 0; inFlight?.abort(); stopTimer();
+      epoch++; inFlight?.abort(); stopTimer();
       void ordered(async live => { if (live()) await discard(); });
       void wake();
     } else if (Object.hasOwn(changes, AGREEMENT_VIEW_KEY)) {
@@ -371,17 +428,36 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
       void wake();
     }
   }
-  return {record, wake: () => wake(), inspectPopup: () => wake(true), reconnect: () => wake(false, true), changed, linkChanged};
+  function resume() {
+    let pending = false;
+    return ordered(async live => {
+      const data = await setting(storage, OUTBOX_KEY);
+      if (!live()) return;
+      pending = Array.isArray(data?.streams) && data.streams.some(s => s?.snapshot?.entries?.length);
+      if (!pending) await syncAlarm(false);
+    }).then(() => pending ? wake() : inspect());
+  }
+  return {record, wake: () => wake(), resume, inspectPopup: () => wake(true), reconnect: () => wake(false, true), changed, linkChanged};
 }
 
 export function registerReceiptDiagnostics(api, authority) {
+  const alarms = api.alarms;
+  const alarm = alarms?.onAlarm && {
+    async ensure() {
+      if (!await alarms.get(PENDING_ALARM)) await alarms.create(PENDING_ALARM, {delayInMinutes: 1});
+    },
+    clear: () => alarms.clear(PENDING_ALARM)
+  };
   const d = createReceiptDiagnostics({storage: api.storage.local, session: api.storage.session,
-    version: api.runtime.getManifest().version, authority, observeNoProducer:noProducerObservation(api)});
+    version: api.runtime.getManifest().version, authority, alarm, observeNoProducer:noProducerObservation(api)});
+  if (alarm) alarms.onAlarm.addListener(event => {
+    if (event.name === PENDING_ALARM) void d.resume();
+  });
   globalThis.addEventListener?.('offline', d.linkChanged);
   globalThis.addEventListener?.('online', () => { d.linkChanged(); void d.reconnect(); });
   api.storage.onChanged.addListener(d.changed);
-  api.runtime.onStartup.addListener(() => void d.wake());
-  api.runtime.onInstalled.addListener(() => void d.wake());
+  api.runtime.onStartup.addListener(() => void d.resume());
+  api.runtime.onInstalled.addListener(() => void d.resume());
   api.runtime.onMessage.addListener((msg, sender, reply) => {
     if (sender.id !== api.runtime.id || msg?.kind !== KIND) return false;
     let work;
@@ -395,5 +471,5 @@ export function registerReceiptDiagnostics(api, authority) {
     void work.then(reply, () => reply(null));
     return true;
   });
-  void d.wake();
+  void d.resume();
 }

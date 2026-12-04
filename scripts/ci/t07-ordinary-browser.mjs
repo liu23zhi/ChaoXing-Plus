@@ -451,6 +451,28 @@ async function main() {
     await marker('T07_CHROME_BEFORE_TARGET');
     requireFixture(await readLine(iter, 20000, 'target-permission-line') === 'OPEN_TARGET', 'target-permission');
     stage = 'first-launch-target';
+    if (['401', '403'].includes(process.env.T08_ORDINARY_BROWSER_DENIAL)) {
+      stage = 'denied-first-post';
+      const target = await openDiagnosticPage(browser);
+      const queued = () => second.reader.evaluate(async ({outboxKey, launchKey}) => {
+        const [local, session] = await Promise.all([chrome.storage.local.get(outboxKey), chrome.storage.session.get(launchKey)]);
+        return {
+          staged: local[outboxKey]?.streams?.some(({snapshot}) => snapshot?.batch && snapshot.entries.length > 0),
+          purged: !Object.hasOwn(local, outboxKey) && !Object.hasOwn(session, launchKey)
+        };
+      }, {outboxKey: outboxSetting, launchKey: launchSetting});
+      await eventually(async () => (await queued()).staged, 'denial-stage-exact-pending-batch');
+      await marker('T08_CHROME_DENIAL_QUEUED');
+      await eventually(async () => (await queued()).purged, 'denial-must-purge-local-queue');
+      await sleep(4500); // allow a would-be 2s retry; never wake the worker here
+      requireFixture((await queued()).purged, 'denial-must-not-requeue');
+      await target.close();
+      await close();
+      await rm(root, {recursive: true, force: true, maxRetries: 3});
+      root = null;
+      await marker('T08_CHROME_DENIAL_COMPLETE');
+      return;
+    }
     // In the retry exercise, a popup inspection can itself wake the sender.
     // Read only storage from the already-open agreement page until the real
     // gateway test confirms the exact receipt; leave retry timing to the worker.

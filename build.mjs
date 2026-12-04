@@ -37,7 +37,7 @@ function copyStaticFiles() {
       '512': 'icon_512X512.png'
     },
     ...(ordinaryNative ? { version_name: '普通 Windows 原生通道 v1' } : {}),
-    permissions: ordinaryNative ? ['storage', 'nativeMessaging'] : ['storage'],
+    permissions: ordinaryNative ? ['storage', 'nativeMessaging'] : ['storage', 'alarms'],
     background: { service_worker: 'extension-worker.js', type: 'module' },
     host_permissions: chaoxingHosts,
     action: {

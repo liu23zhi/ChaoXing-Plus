@@ -62,7 +62,7 @@ export async function startOwnedPage() {
 export async function readStockFiles(dist) {
   const manifest = JSON.parse(await readFile(join(dist, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['storage']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms']);
   assert.deepEqual(manifest.background, { service_worker: 'extension-worker.js', type: 'module' });
   return {
     manifest,
@@ -80,7 +80,7 @@ export async function makeExtension(directory, stock, identity, owned, hostName)
     name: 'Owned ordinary Windows agreement test (unpacked fixture only)',
     version: stock.manifest.version,
     key: identity.key,
-    permissions: hostName ? [...stock.manifest.permissions, 'nativeMessaging'] : stock.manifest.permissions,
+    permissions: hostName ? [...stock.manifest.permissions.filter(p => p !== 'alarms'), 'nativeMessaging'] : stock.manifest.permissions,
     host_permissions: [match],
     background: { service_worker: 'fixture-worker.js', type: 'module' },
     content_scripts: [{ matches: [match], all_frames: false, world: 'ISOLATED', run_at: 'document_idle', js: ['probe.js'] }]

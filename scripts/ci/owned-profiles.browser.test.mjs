@@ -15,7 +15,7 @@ const signalKey = 'common.settings.owned-profile-signal';
 test('three live native-owned profiles keep their distinct identities without an authorized diagnostic path', { timeout: 150_000 }, async t => {
   const dist = resolveTestPath('dist'), manifest = JSON.parse(await readFile(join(dist,'manifest.json'),'utf8'));
   assert.equal(manifest.manifest_version,3);
-  assert.deepEqual(manifest.permissions,['storage']);
+  assert.deepEqual(manifest.permissions,['storage','alarms']);
   assert.equal(manifest.background?.service_worker,'extension-worker.js');
   const root = createTestDirectory('owned-managed-profiles'), ext = join(root,'owned-scratch-ext');
   await cp(dist, ext, {recursive: true});
