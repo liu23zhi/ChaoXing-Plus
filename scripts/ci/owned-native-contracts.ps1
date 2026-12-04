@@ -1,7 +1,7 @@
 #requires -Version 7.2
 # Windows x86 checks for owned components only. No launcher build or test discovery.
 [CmdletBinding()]
-param([switch]$ColdHostLifecycleOnly)
+param([switch]$ColdHostLifecycleOnly, [switch]$IsolatedLauncherDiagnosticOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,7 +20,8 @@ function Invoke-Checked([string]$Stage, [string]$Program, [string[]]$Arguments) 
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../..')).FullName
 $src = Join-Path $repo 'windows/native-source'
-if (!$ColdHostLifecycleOnly) {
+if ($ColdHostLifecycleOnly -and $IsolatedLauncherDiagnosticOnly) { throw 'Select only one isolated fixture.' }
+if (!$ColdHostLifecycleOnly -and !$IsolatedLauncherDiagnosticOnly) {
     $receiver = (Get-Item -LiteralPath (Join-Path $repo 'scripts/owned-exam-log-receiver.mjs')).FullName
     $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 }
@@ -47,6 +48,13 @@ $previousDirectory = [Environment]::CurrentDirectory
 $passed = $false
 Push-Location -LiteralPath $scratch.FullName
 try {
+    if ($IsolatedLauncherDiagnosticOnly) {
+        Build-OwnedFixture 'owned-launcher-diagnostic' @('tests/owned-exam-launcher-diagnostic-tests.c', 'json.c') @() @('/DCX_OWNED_ISOLATED_LAUNCHER_TEST')
+        Invoke-Checked 'isolated owned launcher diagnostic (WinHTTP I/O substituted)' (Join-Path $scratch.FullName 'owned-launcher-diagnostic.exe') @()
+        $passed = $true
+        return
+    }
+
     Build-OwnedFixture 'owned-cold-host-lifecycle' @(
         'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
         'tests/owned-cold-host-quota.c', 'adapter-account.c', 'script-lease.c'

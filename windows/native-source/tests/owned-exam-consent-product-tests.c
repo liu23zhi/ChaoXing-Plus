@@ -42,6 +42,57 @@ static CX_OWNED_EXAM_CONSENT *windowConsent;
 static enum { ENROLL, STATUS, REVIEW, DECIDE, POLICY, BATCH } endpoint;
 static const char *response;
 static DWORD statusCode, offset;
+#ifdef CX_OWNED_LAUNCHER_WIRE_FIXTURE
+static BOOL launcherWire,launcherAccepted,launcherLoseReceipt,launcherBadDecision,launcherMismatch;
+static int launcherPolicies;
+static char launcherFirstPacket[1024],launcherPreviousPacket[1024],launcherReply[512];
+
+static BOOL launcher_decision(const char *body) {
+    JT fields[16]; char id[37],expect[16];
+    BOOL accept=strstr(body,"\"action\":\"accept\"")!=NULL;
+    BOOL withdraw=strstr(body,"\"action\":\"withdraw\"")!=NULL;
+    if (accept==withdraw || launcherAccepted==accept || !strstr(body,"\"content_hash\":\"" DIGEST "\"") ||
+        jparse(body,(int)strlen(body),fields,ARRAYSIZE(fields))<=0 || fields[0].count!=10 ||
+        !xco_ascii(body,fields,"request_id",id,ARRAYSIZE(id)) || strlen(id)!=36) return FALSE;
+    wsprintfA(expect,"\"epoch\":%u",accept?0:1);
+    if (!strstr(body,expect)) return FALSE;
+    ++decisions;launcherAccepted=accept;
+    wsprintfA(launcherReply,"{\"deviceId\":\"" SCOPE_ID "\",\"version\":\"v1.0\",\"content_hash\":\"" DIGEST
+        "\",\"epoch\":%u,\"accepted\":%s,\"request_id\":\"%s\",\"decidedAt\":\"2026-12-03T00:00:00Z\"}",
+        accept?1:2,accept?"true":"false",accept&&launcherBadDecision?ACCEPT_REQ:id);
+    response=launcherReply;
+    return TRUE;
+}
+
+static BOOL launcher_batch(const char *body) {
+    JT fields[32]; int entries,n;
+    WCHAR checked[37]; FILETIME observed;
+    char device[37],launch[37],batch[37],event[37];
+    if (!launcherAccepted || jparse(body,(int)strlen(body),fields,ARRAYSIZE(fields))<=0 || fields[0].count!=12 ||
+        !cx_exam_field(body,fields,0,"mode","native_exam") || !cx_exam_field(body,fields,0,"version","6.3.0") ||
+        !xco_ascii(body,fields,"device_id",device,ARRAYSIZE(device)) || strcmp(device,SCOPE_ID) ||
+        !xco_uuid(body,fields,"launch_id",checked) || !xco_ascii(body,fields,"launch_id",launch,ARRAYSIZE(launch)) ||
+        !xco_uuid(body,fields,"batch_id",checked) || !xco_ascii(body,fields,"batch_id",batch,ARRAYSIZE(batch)) ||
+        (entries=jkey(body,fields,0,"entries"))<0 || fields[entries].type!='[' || fields[entries].count!=1 ||
+        fields[entries+1].type!='{' || fields[entries+1].count!=10 ||
+        !jwstr(body,fields,jkey(body,fields,entries+1,"event_id"),checked,ARRAYSIZE(checked)) ||
+        !cx_exam_uuid(checked,event) ||
+        (n=jkey(body,fields,entries+1,"event_seq"))<0 || fields[n].type!='p' || !jeq(body,fields,n,"1") ||
+        (n=jkey(body,fields,entries+1,"time"))<0 || !jwstr(body,fields,n,checked,ARRAYSIZE(checked)) ||
+        !cx_grant_time(checked,&observed) ||
+        !cx_exam_field(body,fields,entries+1,"event","sync.success") ||
+        !cx_exam_field(body,fields,entries+1,"level","info")) return FALSE;
+    ++batches;
+    if (!launcherFirstPacket[0]) {
+        strcpy(launcherFirstPacket,body);
+        if (launcherLoseReceipt) {response="{}";return TRUE;}
+    } else if (strcmp(launcherFirstPacket,body)) launcherMismatch=TRUE;
+    wsprintfA(launcherReply,"{\"scope\":{\"mode\":\"native_exam\",\"version\":\"6.3.0\",\"device_id\":\"%s\","
+        "\"launch_id\":\"%s\"},\"batch_id\":\"%s\",\"accepted_event_ids\":[\"%s\"]}",device,launch,batch,event);
+    response=launcherReply;
+    return TRUE;
+}
+#endif
 static void check(BOOL ok,const char *name) {
     printf("%s %s\n",ok?"PASS":"FAIL",name);
     if (!ok) ++failures;
@@ -53,6 +104,9 @@ static HINTERNET WINAPI open_http(LPCWSTR agent,DWORD mode,LPCWSTR proxy,LPCWSTR
 }
 static HINTERNET WINAPI connect_http(HINTERNET open,LPCWSTR host,INTERNET_PORT port,DWORD reserved) {
     (void)open;(void)reserved;
+#ifdef CX_OWNED_LAUNCHER_WIRE_FIXTURE
+    if (launcherWire) return !lstrcmpW(host,L"127.0.0.1")&&port==18443?(HINTERNET)2:NULL;
+#endif
     return !lstrcmpW(host,L"owned.fixture.test")&&port==443?(HINTERNET)2:NULL;
 }
 static HINTERNET WINAPI request_http(HINTERNET conn,LPCWSTR method,LPCWSTR path,LPCWSTR ver,LPCWSTR ref,LPCWSTR *types,DWORD flags) {
@@ -96,13 +150,23 @@ static BOOL WINAPI send_http(HINTERNET h,LPCWSTR headers,DWORD hl,LPVOID payload
     case STATUS: response=foreignNotice?unapproved:state;break;
     case REVIEW: response=reviewedNotice;break;
     case DECIDE:
+#ifdef CX_OWNED_LAUNCHER_WIRE_FIXTURE
+        if (launcherWire) return launcher_decision(body);
+#endif
         if (!strstr(body,"\"content_hash\":\"" DIGEST "\"")) return FALSE;
         if (strstr(body,"\"action\":\"accept\"")&&strstr(body,"\"epoch\":0")&&strstr(body,ACCEPT_REQ)) response=acceptance;
         else if (strstr(body,"\"action\":\"withdraw\"")&&strstr(body,"\"epoch\":1")&&strstr(body,WITHDRAW_REQ)) response=withdrawal;
         else return FALSE;
         ++decisions;break;
-    case POLICY: response="{\"enabled\":true,\"transport\":\"receipt-v1\"}";break;
+    case POLICY:
+#ifdef CX_OWNED_LAUNCHER_WIRE_FIXTURE
+        if (launcherWire) ++launcherPolicies;
+#endif
+        response="{\"enabled\":true,\"transport\":\"receipt-v1\"}";break;
     case BATCH:
+#ifdef CX_OWNED_LAUNCHER_WIRE_FIXTURE
+        if (launcherWire) return launcher_batch(body);
+#endif
         if (!strstr(body,"\"device_id\":\"" SCOPE_ID "\"")||!strstr(body,"\"event\":\"sync.success\"")||
             !strstr(body,EVENT_ID)||strstr(body,"browser_id")) return FALSE;
         response=receipt;++batches;break;
