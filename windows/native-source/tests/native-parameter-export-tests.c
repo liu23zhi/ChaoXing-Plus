@@ -44,7 +44,7 @@ static BOOL panel_handoff(const CX_OPTIONS *o) {
     WCHAR msg[128];
     DWORD written;
     static const char custom[] = "{\"common.settings.windows-panel-width\":777}";
-    if (!cx_options_merge_ordinary_panel_settings(o, "{}", 2, custom, (DWORD)sizeof(custom) - 1,
+    if (!cx_options_merge_ordinary_browser_settings(o, "{}", 2, custom, (DWORD)sizeof(custom) - 1,
         merged, ARRAYSIZE(merged), &written, msg, ARRAYSIZE(msg))) return FALSE;
     if (sprintf_s(wrapped, sizeof(wrapped), "{\"settings\":%s}", merged) < 0) return FALSE;
     cx_options_init(&projected);
@@ -55,7 +55,50 @@ static BOOL panel_handoff(const CX_OPTIONS *o) {
         && projected.panelRightSet && projected.panelRight == 41
         && projected.panelWidthSet && projected.panelWidth == 777
         && projected.panelThemeSet && lstrcmpW(projected.panelTheme, L"blue") == 0
+        && !projected.extensionEnabledSet && !projected.answerThreadsSet
         && !projected.dataDirSet && projected.sharedSettingsLength == 0;
+}
+
+static BOOL ordinary_preferences_match(const char *settings, BOOL extension, int threads, BOOL cache) {
+    char wrapped[2100]; WCHAR error[128];
+    if (sprintf_s(wrapped, sizeof(wrapped), "{\"settings\":%s}", settings) < 0) return FALSE;
+    cx_options_init(&projected);
+    return cx_options_apply_json_utf8(&projected, wrapped, (int)strlen(wrapped), error, ARRAYSIZE(error))
+        && projected.extensionEnabledSet && projected.extensionEnabled == extension
+        && projected.answerThreadsSet && projected.answerThreads == threads
+        && strstr(projected.sharedSettingsJson, "\"cx.new.study.enableAnswer\":false")
+        && strstr(projected.sharedSettingsJson, "\"cx.new.study.enableAIFallbackAnswer\":false")
+        && strstr(projected.sharedSettingsJson, "\"cx.new.study.useAsyncTikuSearch\":false")
+        && strstr(projected.sharedSettingsJson, "\"cx.new.study.aiFallbackFailureAction\":\"skip\"")
+        && strstr(projected.sharedSettingsJson, cache ? "\"cx.new.study.enableLocalQuestionCache\":true"
+            : "\"cx.new.study.enableLocalQuestionCache\":false");
+}
+
+static BOOL ordinary_preferences_handoff(void) {
+    static CX_OPTIONS extended;
+    static const char runtime[] = "{\"dataDir\":\".data\",\"settings\":{"
+        "\"common.settings.extension-enabled\":false,\"common.settings.windows-answer-threads\":2,"
+        "\"cx.new.study.enableAnswer\":false,\"cx.new.study.enableAIFallbackAnswer\":false,"
+        "\"cx.new.study.useAsyncTikuSearch\":false,\"cx.new.study.aiFallbackFailureAction\":\"skip\","
+        "\"cx.new.study.enableLocalQuestionCache\":false}}";
+    static const char session[] = "{\"common.settings.extension-enabled\":true,"
+        "\"common.settings.windows-answer-threads\":3,\"cx.new.study.enableLocalQuestionCache\":true}";
+    char base[1024], merged[2048]; WCHAR error[128]; DWORD written; int baseLength;
+    cx_options_init(&extended);
+    if (!cx_options_apply_json_utf8(&extended, runtime, (int)sizeof(runtime) - 1, error, ARRAYSIZE(error))
+        || !cx_options_finalize(&extended, error, ARRAYSIZE(error))
+        || !cx_options_ordinary_export_config_ok(&extended)) return FALSE;
+    // The caller's generic settings are already in the base. Make typed base
+    // values differ so the fixed projection's precedence is also observable.
+    baseLength = sprintf_s(base, sizeof(base), "{%s,\"common.settings.extension-enabled\":true,"
+        "\"common.settings.windows-answer-threads\":4}", extended.sharedSettingsJson);
+    return baseLength > 0
+        && cx_options_merge_ordinary_browser_settings(&extended, base, (DWORD)baseLength, "{}", 2,
+            merged, ARRAYSIZE(merged), &written, error, ARRAYSIZE(error))
+        && ordinary_preferences_match(merged, FALSE, 2, FALSE)
+        && cx_options_merge_ordinary_browser_settings(&extended, base, (DWORD)baseLength, session, (DWORD)sizeof(session) - 1,
+            merged, ARRAYSIZE(merged), &written, error, ARRAYSIZE(error))
+        && ordinary_preferences_match(merged, TRUE, 3, TRUE);
 }
 
 int wmain(int argc, WCHAR **argv) {
@@ -123,6 +166,10 @@ int wmain(int argc, WCHAR **argv) {
         return 0;
     }
     if (!panel_handoff(&cli) || !panel_handoff(&json) || !panel_handoff(&defaults)) return 12;
+    if (!ordinary_preferences_handoff()) {
+        fputs("ORDINARY_BROWSER_PREFERENCES_FAILED typed options or shared/session precedence were not preserved.\n", stderr);
+        return 19;
+    }
     if (!cx_options_ordinary_export_config_ok(&cli) || !cx_options_ordinary_export_config_ok(&defaults)) return 16;
     cx_options_init(&invalid);
     if (!cx_options_apply_json_utf8(&invalid, incompatibleConfig, (int)sizeof(incompatibleConfig) - 1,
@@ -133,6 +180,7 @@ int wmain(int argc, WCHAR **argv) {
     puts("ORDINARY_CONFIG_SCOPE_OK exported CLI does not admit background/activation defaults.");
 
     puts("HOME_EXPORT_SCOPE_OK exact CLI is ordinary; incomplete/unknown argv are not; default JSON resolves beside the host; six panel settings reach the browser layer and session width wins.");
+    puts("ORDINARY_BROWSER_PREFERENCES_OK legacy omissions, two typed options, five shared study settings, and session precedence.");
     puts("WIN32_NATIVE_EXPORT_OK CLI/JSON agree in all seven fields; Unicode, apostrophe and trailing backslash preserved.");
     puts("INVALID_EXPORT_REJECTED width 801 in CLI/JSON, unknown CLI flag; parsed as data, no generated command executed.");
     return 0;

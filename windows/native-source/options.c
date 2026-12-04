@@ -1317,7 +1317,7 @@ static void cx_panel_fields(CX_JSON_OUT *out, BOOL *first, const CX_OPTIONS *o, 
     if (!explicitOnly || o->panelThemeSet) cx_setting_str(out, first, "common.settings.windows-panel-theme", o->panelTheme);
 }
 
-BOOL cx_options_merge_ordinary_panel_settings(const CX_OPTIONS *o,
+BOOL cx_options_merge_ordinary_browser_settings(const CX_OPTIONS *o,
     const char *base, DWORD baseLength, const char *session, DWORD sessionLength,
     char *out, DWORD capacity, DWORD *length, WCHAR *error, DWORD errorCap) {
     char patch[2048];
@@ -1328,10 +1328,14 @@ BOOL cx_options_merge_ordinary_panel_settings(const CX_OPTIONS *o,
     result.out = patch; result.cap = ARRAYSIZE(patch); result.n = 0; result.ok = TRUE;
     cx_putc(&result, '{');
     cx_panel_fields(&result, &first, o, TRUE);
+    // Managed values are stripped from sharedSettingsJson. Project only the
+    // explicit preferences that this browser runtime consumes, not host defaults.
+    if (o->extensionEnabledSet) cx_setting_bool(&result, &first, "common.settings.extension-enabled", o->extensionEnabled);
+    if (o->answerThreadsSet) cx_setting_int(&result, &first, "common.settings.windows-answer-threads", o->answerThreads);
     cx_putc(&result, '}');
     if (!result.ok || !cx_config_merge_settings(base, baseLength, patch, result.n, out, capacity, &merged, error, errorCap))
         return FALSE;
-    // A user edit for this browser session has the final word on appearance.
+    // A user edit for this browser session has the final word.
     return cx_config_merge_settings(out, merged, session, sessionLength, out, capacity, length, error, errorCap);
 }
 

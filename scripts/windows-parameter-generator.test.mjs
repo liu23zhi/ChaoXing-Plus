@@ -13,7 +13,9 @@ const safeRoot = process.env.CX_NATIVE_PARAMETER_FIXTURES_DIR || createTestDirec
 const prefix = 'common.settings.windows-panel-';
 const exe = 'C:\\普通窗口\\chaoxing_plus.exe';
 const dir = "C:\\Owned-T22-261129\\资料 O'Neil\\";
-const fields = ['nativePath', 'dataDir', 'panelEnabled', 'panelCollapsed', 'panelTop', 'panelRight', 'panelWidth', 'panelTheme'];
+const fields = ['nativePath', 'dataDir', 'panelEnabled', 'panelCollapsed', 'panelTop', 'panelRight', 'panelWidth', 'panelTheme',
+  'extensionEnabled', 'answerThreads', 'enableAnswer', 'enableAIFallbackAnswer', 'useAsyncTikuSearch',
+  'aiFallbackFailureAction', 'enableLocalQuestionCache'];
 let browser;
 
 before(async () => {
@@ -208,8 +210,79 @@ const selectPreset = async (page, path, status) => {
   const input = await page.$('#presetFile');
   assert.ok(input, 'the offline generator needs a user-selected preset file input');
   await input.uploadFile(path);
-  await page.waitForFunction(status => document.getElementById('presetStatus').textContent.startsWith(status), {}, status);
+  await page.waitForFunction(() => /^(已读取|未载入)/u.test(document.getElementById('presetStatus').textContent));
+  assert.ok((await presetStatus(page)).startsWith(status), await presetStatus(page));
 };
+
+test('v2 ordinary preferences are editable JSON-only, with v1 import restoring an inherited state', async () => {
+  const v1 = JSON.parse(await readProvider());
+  const prefs = {
+    'common.settings.extension-enabled': false,
+    'common.settings.windows-answer-threads': 2,
+    'cx.new.study.enableAnswer': false,
+    'cx.new.study.enableAIFallbackAnswer': true,
+    'cx.new.study.useAsyncTikuSearch': false,
+    'cx.new.study.aiFallbackFailureAction': 'skip',
+    'cx.new.study.enableLocalQuestionCache': false,
+  };
+  const v2 = { ...v1, schema: 'ordinary-native-options/v2', config: {
+    ...v1.config, settings: { ...v1.config.settings, ...prefs }
+  } };
+  const oldFile = join(safeRoot, 'prefs-v1.json');
+  const newFile = join(safeRoot, 'prefs-v2.json');
+  const invalidFile = join(safeRoot, 'prefs-invalid.json');
+  await writeFile(oldFile, JSON.stringify(v1));
+  await writeFile(newFile, JSON.stringify(v2));
+  await inGenerator(async page => {
+    await selectPreset(page, newFile, '已读取');
+    assert.deepEqual(JSON.parse(await page.$eval('#presetConfig', el => el.textContent)), v2.config);
+    assert.equal(await page.$eval('#extensionEnabled', el => el.value), '');
+    assert.equal((await result(page)).json, '', 'file selection does not apply any change');
+    await page.click('#applyPreset');
+    assert.equal(await page.$eval('#nativePath', el => el.value), '');
+    const applied = await result(page);
+    assert.deepEqual(JSON.parse(applied.json), v2.config, 'JSON-only settings do not require the EXE path');
+    assert.equal(applied.cli, '');
+    assert.match(await page.$eval('#cliAvailability', el => el.textContent), /仅支持 JSON/u);
+    assert.equal(await page.$eval('[data-copy="cli"]', el => el.disabled), true);
+    assert.equal(await page.$eval('[data-copy="json"]', el => el.disabled), false);
+    assert.equal(await page.$eval('#downloadJson', el => el.disabled), false);
+    await set(page, { nativePath: exe, answerThreads: '4', enableAIFallbackAnswer: '' });
+    const edited = await result(page);
+    assert.equal(edited.cli, '');
+    const settings = JSON.parse(edited.json).settings;
+    assert.equal(settings['common.settings.windows-answer-threads'], 4);
+    assert.equal(Object.hasOwn(settings, 'cx.new.study.enableAIFallbackAnswer'), false);
+    assert.equal(settings['common.settings.extension-enabled'], false);
+
+    for (const invalid of [
+      { ...v2, schema: v1.schema },
+      { ...v2, config: v1.config },
+      JSON.stringify(v2).replace('"common.settings.windows-answer-threads":2', '"common.settings.windows-answer-threads":2.0'),
+      JSON.stringify(v2).replace('"common.settings.windows-answer-threads":2', '"common.settings.windows-answer-threads":5'),
+      JSON.stringify(v2).replace('"common.settings.extension-enabled":false', '"common.settings.extension-enabled":null'),
+      JSON.stringify(v2).replace('"common.settings.extension-enabled":false', '"common.settings.extension-enabled":false,"common.settings.extension-enabled":true'),
+      JSON.stringify(v2).replace('"cx.new.study.aiFallbackFailureAction":"skip"', '"cx.new.study.aiFallbackFailureAction":"other"'),
+      { ...v2, config: { ...v2.config, settings: { ...v2.config.settings, unknown: true } } },
+    ]) {
+      await writeFile(invalidFile, typeof invalid === 'string' ? invalid : JSON.stringify(invalid));
+      await selectPreset(page, invalidFile, '未载入');
+      assert.equal(await page.$eval('#applyPreset', el => el.disabled), true);
+      assert.deepEqual(await result(page), edited, 'invalid preset does not change applied options');
+    }
+    await selectPreset(page, oldFile, '已读取');
+    assert.deepEqual(await result(page), edited, 'v1 preview does not reset applied v2 settings');
+    await page.click('#applyPreset');
+    const restored = await result(page);
+    assert.deepEqual(JSON.parse(restored.json), v1.config);
+    assert.match(restored.cli, /--data-dir/u);
+    await set(page, { enableAnswer: 'true' });
+    assert.equal((await result(page)).cli, '');
+    await page.$eval('#advancedSettings', el => { el.open = true; });
+    await page.click('#clearAdvanced');
+    assert.deepEqual(await result(page), restored);
+  });
+});
 
 test('provider preset: preview and note are read-only; explicit use exports only the native config', async () => {
   const source = await readProvider();

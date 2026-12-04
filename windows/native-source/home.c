@@ -1110,7 +1110,7 @@ static BOOL home_build_settings(const HOME_STATE *state, const CX_HOME_CONFIG *c
     converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, config->settingsJson, -1, custom, CX_OPTIONS_JSON_CAP, NULL, NULL);
     if (!converted) goto done;
     if (state->injectDeviceKeys) {
-        if (!cx_options_merge_ordinary_panel_settings(state->options, base, shared + 2, custom,
+        if (!cx_options_merge_ordinary_browser_settings(state->options, base, shared + 2, custom,
             (DWORD)converted - 1, out, cap, &merged, error, errorCap)) goto done;
     } else if (!cx_config_merge_settings(base, shared + 2, custom, (DWORD)converted - 1,
         out, cap, &merged, error, errorCap)) goto done;

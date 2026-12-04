@@ -30,6 +30,8 @@
     .preset { border-bottom: 1px solid #d9dfed; margin-bottom: 16px; padding-bottom: 14px; }
     .preset h3 { margin: 0; font-size: 1rem; }
     .preset pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .84rem; }
+    #advancedSettings summary { cursor: pointer; font-weight: 600; }
+    #advancedFields { display: grid; column-gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); }
     @media (max-width: 720px) { body { padding: 14px; } .layout { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -48,7 +50,7 @@
         <label class="field">选择预置 JSON 文件
           <input id="presetFile" type="file" accept=".json,application/json">
         </label>
-        <p class="muted">先离线预览，再手动载入数据目录和面板设置。本机 EXE 路径仍由你填写，附加说明不进入任何输出。</p>
+        <p class="muted">先离线预览，再手动载入设置。预置不会替换本机 EXE 路径，附加说明不进入任何输出。</p>
         <p id="presetStatus" role="status" aria-live="polite"></p>
         <div id="presetPreview" hidden>
           <h3>预置配置（只读）</h3>
@@ -63,6 +65,7 @@
       <label class="field">原生 EXE 绝对路径
         <input id="nativePath" type="text" autocomplete="off" maxlength="1023" placeholder="C:\Tools\chaoxing_plus.exe">
       </label>
+      <p class="muted">生成 CLI 时需要填写；仅导出含进阶选项的 JSON 时可留空。</p>
       <label class="field">数据目录
         <input id="dataDir" type="text" autocomplete="off" maxlength="1023" value=".data">
       </label>
@@ -76,12 +79,19 @@
       <label class="field">主题
         <select id="panelTheme"><option value="pink">粉色</option><option value="blue">蓝色</option><option value="green">绿色</option></select>
       </label>
+      <details id="advancedSettings">
+        <summary>普通会话进阶选项（仅 JSON）</summary>
+        <p id="advancedHelp" class="muted">选择「沿用客户端设置」不覆盖该项。有任一进阶设置时，仅生成 JSON，避免 CLI 丢失设置。</p>
+        <div id="advancedFields"></div>
+        <button type="button" id="clearAdvanced">全部沿用客户端设置</button>
+      </details>
       <p id="status" role="status" aria-live="polite"></p>
     </section>
     <section class="outputs" aria-label="纯文本导出">
       <div class="card">
         <h2><label for="cli">原生 CLI</label></h2>
-        <textarea id="cli" readonly spellcheck="false"></textarea>
+        <textarea id="cli" readonly spellcheck="false" aria-describedby="cliAvailability"></textarea>
+        <p id="cliAvailability" class="muted" role="status"></p>
         <button type="button" data-copy="cli" disabled>复制 CLI 文本</button>
       </div>
       <div class="card">
@@ -98,8 +108,32 @@
   const byId = id => document.getElementById(id);
   const setting = 'common.settings.windows-panel-';
   const themes = new Set(['pink', 'blue', 'green']);
-  const fields = ['nativePath', 'dataDir', 'panelEnabled', 'panelCollapsed', 'panelTop', 'panelRight', 'panelWidth', 'panelTheme'];
+  const toggles = [[true, '开启'], [false, '关闭']];
+  // Keep this versioned allowlist aligned with TiKuHelper's preset endpoint.
+  const advancedFields = [
+    ['extensionEnabled', 'common.settings.extension-enabled', '启用扩展', toggles],
+    ['answerThreads', 'common.settings.windows-answer-threads', '搜题线程数', [1, 2, 3, 4].map(value => [value, String(value)])],
+    ['enableAnswer', 'cx.new.study.enableAnswer', '自动答题', toggles],
+    ['enableAIFallbackAnswer', 'cx.new.study.enableAIFallbackAnswer', 'AI 兜底搜题', toggles],
+    ['useAsyncTikuSearch', 'cx.new.study.useAsyncTikuSearch', '搜题方式', [[true, '异步'], [false, '同步']]],
+    ['aiFallbackFailureAction', 'cx.new.study.aiFallbackFailureAction', 'AI 搜题失败后', [['pause', '停留当前页'], ['skip', '继续后续流程']]],
+    ['enableLocalQuestionCache', 'cx.new.study.enableLocalQuestionCache', '本地题库缓存', toggles],
+  ];
+  const fields = ['nativePath', 'dataDir', 'panelEnabled', 'panelCollapsed', 'panelTop', 'panelRight', 'panelWidth', 'panelTheme',
+    ...advancedFields.map(([id]) => id)];
   const buttons = [...document.querySelectorAll('[data-copy]'), byId('downloadJson')];
+  for (const [id, , title, choices] of advancedFields) {
+    const label = document.createElement('label');
+    label.className = 'field';
+    label.textContent = title;
+    const select = document.createElement('select');
+    select.id = id;
+    select.setAttribute('aria-describedby', 'advancedHelp');
+    select.add(new Option('沿用客户端设置', ''));
+    for (const [value, name] of choices) select.add(new Option(name, String(value)));
+    label.append(select);
+    byId('advancedFields').append(label);
+  }
 
   function winPath(text, label, isExe) {
     if (!text || text.length >= 1024 || text.trim() !== text || /[\u0000-\u001f\u007f\uD800-\uDFFF"<>|?*!%^&;$]/u.test(text)) {
@@ -141,7 +175,6 @@
   }
 
   function exportsForForm() {
-    const exe = winPath(byId('nativePath').value, '原生 EXE 路径', true);
     const dataDir = winPath(byId('dataDir').value, '数据目录', false);
     const panelEnabled = byId('panelEnabled').checked;
     const panelCollapsed = byId('panelCollapsed').checked;
@@ -151,17 +184,23 @@
     const panelTheme = byId('panelTheme').value;
     if (!themes.has(panelTheme)) throw new Error('请选择支持的面板主题。');
 
-    const cli = [
-      quoteWindowsArgument(exe), '--data-dir', quoteWindowsArgument(dataDir),
+    const advanced = Object.fromEntries(advancedFields.flatMap(([id, key, , choices]) => {
+      const selected = choices.find(([value]) => String(value) === byId(id).value);
+      return selected ? [[key, selected[0]]] : [];
+    }));
+    const jsonOnly = Object.keys(advanced).length > 0;
+    const cli = jsonOnly ? '' : [
+      quoteWindowsArgument(winPath(byId('nativePath').value, '原生 EXE 路径', true)), '--data-dir', quoteWindowsArgument(dataDir),
       panelEnabled ? '--panel' : '--no-panel', panelCollapsed ? '--panel-collapsed' : '--panel-expanded',
       '--panel-top', panelTop, '--panel-right', panelRight, '--panel-width', panelWidth, '--panel-theme', panelTheme
     ].join(' ');
     const json = JSON.stringify({ dataDir, settings: {
       [setting + 'enabled']: panelEnabled, [setting + 'collapsed']: panelCollapsed,
       [setting + 'top']: panelTop, [setting + 'right']: panelRight,
-      [setting + 'width']: panelWidth, [setting + 'theme']: panelTheme
+      [setting + 'width']: panelWidth, [setting + 'theme']: panelTheme,
+      ...advanced,
     } }, null, 2);
-    return { cli, json };
+    return { cli, json, jsonOnly };
   }
 
   function status(text, bad) {
@@ -174,21 +213,27 @@
       const out = exportsForForm();
       byId('cli').value = out.cli;
       byId('json').value = out.json;
-      for (const button of buttons) button.disabled = false;
-      status('参数有效，已生成文本。', false);
+      byId('cliAvailability').textContent = out.jsonOnly ? '进阶设置仅支持 JSON，未生成 CLI。' : '';
+      for (const button of buttons) button.disabled = button.dataset.copy === 'cli' && out.jsonOnly;
+      status(out.jsonOnly ? '参数有效，已生成原生 JSON。' : '参数有效，已生成文本。', false);
     } catch (error) {
       byId('cli').value = '';
       byId('json').value = '';
+      byId('cliAvailability').textContent = '';
       for (const button of buttons) button.disabled = true;
       status(error.message, true);
     }
   }
-  const presetSchema = 'ordinary-native-options/v1';
+  const presetV1 = 'ordinary-native-options/v1';
+  const presetV2 = 'ordinary-native-options/v2';
   const presetPanelFields = ['enabled', 'collapsed', 'top', 'right', 'width', 'theme'];
   const presetNumeric = { top: [0, 10000], right: [0, 10000], width: [320, 800] };
-  const presetNumericKeys = new Set(Object.keys(presetNumeric).map(key => setting + key));
-  const exactKeys = (object, keys) => object && typeof object === 'object' && !Array.isArray(object)
-    && Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key));
+  const presetNumericKeys = new Set([
+    ...Object.keys(presetNumeric).map(key => setting + key), 'common.settings.windows-answer-threads',
+  ]);
+  const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const exactKeys = (object, keys) => isObject(object) && Object.keys(object).length === keys.length
+    && keys.every(key => Object.hasOwn(object, key));
 
   // JSON.parse validates the syntax. Inspect its tokens separately to reject
   // duplicate names and alternate encodings of the provider's integer values.
@@ -206,7 +251,7 @@
         if (keys.has(key)) throw new Error('预置包含重复字段。');
         keys.add(key);
         if (presetNumericKeys.has(key) && !/^-?(?:0|[1-9]\d*)$/u.test(tokens[i + 2])) {
-          throw new Error('面板位置和宽度必须为整数。');
+          throw new Error('面板位置、宽度和搜题线程数必须为整数。');
         }
       }
     }
@@ -215,10 +260,18 @@
   function readPreset(text) {
     let data;
     try { data = JSON.parse(text); } catch { throw new Error('请使用有效的预置 JSON 文件。'); }
-    if (!exactKeys(data, ['schema', 'config', 'note']) || data.schema !== presetSchema
-      || !exactKeys(data.config, ['dataDir', 'settings'])
-      || !exactKeys(data.config.settings, presetPanelFields.map(key => setting + key))) {
+    if (!exactKeys(data, ['schema', 'config', 'note']) || ![presetV1, presetV2].includes(data.schema)
+      || !exactKeys(data.config, ['dataDir', 'settings']) || !isObject(data.config.settings)) {
       throw new Error('预置版本或字段不符合普通原生配置。');
+    }
+    const settings = data.config.settings;
+    const advanced = advancedFields.filter(([, key]) => Object.hasOwn(settings, key));
+    const keys = presetPanelFields.map(key => setting + key);
+    if (data.schema === presetV2 && advanced.length) keys.push(...advanced.map(([, key]) => key));
+    else if (data.schema === presetV2) throw new Error('v2 预置至少需要一项进阶设置。');
+    if (!exactKeys(settings, keys)) throw new Error('预置字段不符合普通原生配置。');
+    for (const [, key, label, choices] of advanced) {
+      if (!choices.some(([value]) => value === settings[key])) throw new Error(label + '设置无效。');
     }
     verifyPresetTokens(text);
     if (typeof data.note !== 'string' || data.note.length > 2048 || /[\u0000\uD800-\uDFFF]/u.test(data.note)) {
@@ -226,7 +279,7 @@
     }
     if (typeof data.config.dataDir !== 'string') throw new Error('预置数据目录必须是字符串。');
     winPath(data.config.dataDir, '预置数据目录', false);
-    const panel = data.config.settings;
+    const panel = settings;
     if (typeof panel[setting + 'enabled'] !== 'boolean' || typeof panel[setting + 'collapsed'] !== 'boolean'
       || !themes.has(panel[setting + 'theme'])) throw new Error('预置面板开关或主题无效。');
     for (const [name, [min, max]] of Object.entries(presetNumeric)) {
@@ -280,7 +333,15 @@
       if (typeof value === 'boolean') field.checked = value;
       else field.value = value;
     }
+    for (const [id, key] of advancedFields) {
+      byId(id).value = Object.hasOwn(settings, key) ? String(settings[key]) : '';
+    }
+    if (pendingPreset.schema === presetV2) byId('advancedSettings').open = true;
     showPreset(pendingPreset, '已载入本页设置；没有执行或写入宿主配置。');
+    render();
+  });
+  byId('clearAdvanced').addEventListener('click', () => {
+    for (const [id] of advancedFields) byId(id).value = '';
     render();
   });
   for (const id of fields) {
