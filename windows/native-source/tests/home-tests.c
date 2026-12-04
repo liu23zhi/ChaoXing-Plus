@@ -50,8 +50,9 @@ static BOOL inspectMatrixOnly, inspectMatrixConflict;
 static DWORD inspectMatrixResolveCalls, inspectMatrixUnexpected;
 static const char inspectMatrixAddress[] = "{\"address\":\"https://shared.inspect.test/can-inspect\"}";
 static HANDLE scriptEditEntered, scriptEditRelease;
-static DWORD activationCalls, activationStatus, escrowNoticeCalls;
-static BOOL escrowNoticeFixed;
+static DWORD activationCalls, activationStatus, denialNoticeCalls;
+static BOOL denialNoticeMatchesExpected;
+static const WCHAR *expectedNoticeText;
 static const char *activationReply;
 static DWORD windowCreateCalls;
 static int resolveMode;
@@ -67,11 +68,11 @@ static BOOL test_script_address_check(const WCHAR *input, WCHAR *error, DWORD ca
     return FALSE;
 }
 
-static int WINAPI test_escrow_notice(HWND owner, LPCWSTR text, LPCWSTR title, UINT type) {
-    ++escrowNoticeCalls;
-    escrowNoticeFixed = !owner && type == (MB_OK | MB_ICONWARNING)
+static int WINAPI test_script_denial_notice(HWND owner, LPCWSTR text, LPCWSTR title, UINT type) {
+    ++denialNoticeCalls;
+    denialNoticeMatchesExpected = !owner && type == (MB_OK | MB_ICONWARNING)
         && !lstrcmpW(title, L"超星学习助手")
-        && !lstrcmpW(text, L"脚本冻结金不足，未启动。请联系脚本所有者补足冻结金额后重试。");
+        && expectedNoticeText && text && !lstrcmpW(text, expectedNoticeText);
     return IDOK;
 }
 
@@ -199,7 +200,7 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 /* 设备槽位：网络一律不真的发出去，只记录「该发的都发了」。 */
 #define cx_device_quota_fetch test_device_quota_fetch
 #define cx_device_sessions_report test_device_sessions_report
-#define MessageBoxW test_escrow_notice
+#define MessageBoxW test_script_denial_notice
 static HANDLE WINAPI test_create_thread(LPSECURITY_ATTRIBUTES attributes, SIZE_T stack,
     LPTHREAD_START_ROUTINE start, LPVOID argument, DWORD flags, LPDWORD threadId);
 static BOOL test_ready_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
@@ -565,33 +566,33 @@ static void free_home(HOME_STATE *state) {
     clear_messages(); SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
 }
 
-static void script_escrow_notice_tests(void) {
+static void script_denial_notice_tests(void) {
     static const char bootstrap[] =
         "\"common.settings.tiku-adapter.baseurl\":\"https://activation.example.invalid/\","
         "\"common.settings.tiku-adapter.script-activation-token\":\"fixture-once\","
         "\"common.settings.tiku-adapter.script-session-url\":\"https://activation.example.invalid/api/script-command/fixture/activate\"";
     static const char setting[] = ",\"common.settings.tiku-adapter.script-notify-on-denied\":";
-    static const char denied[] = "{\"code\":\"SCRIPT_ESCROW_INSUFFICIENT\",\"message\":\"fixture-never-shown\"}";
+    static const char denied[] = "{\"code\":\"SCRIPT_ACTIVATION_UNAVAILABLE\",\"message\":\"脚本激活资格不可用或已使用\"}";
     static const struct {
         const char *preference;
         const char *response;
         DWORD status;
-        BOOL quiet, silent, recognized;
+        BOOL quiet, silent, expectedErrorCleared;
         DWORD expectedNotices;
+        const WCHAR *expectedNotice;
         const char *label;
     } cases[] = {
-        { "true", denied, 402, FALSE, FALSE, TRUE, 1, "explicit Boolean true shows only one fixed escrow warning" },
-        { "false", denied, 402, FALSE, FALSE, TRUE, 0, "Boolean false refuses silently" },
-        { NULL, denied, 402, FALSE, FALSE, TRUE, 0, "missing reminder preference refuses silently" },
-        { "\"true\"", denied, 402, FALSE, FALSE, TRUE, 0, "string true cannot opt into a warning" },
-        { "true", denied, 402, TRUE, FALSE, TRUE, 0, "quiet mode takes precedence over escrow warning preference" },
-        { "true", denied, 402, FALSE, TRUE, TRUE, 0, "silent startup never opens an escrow warning" },
-        { "true", denied, 403, FALSE, FALSE, FALSE, 0, "wrong HTTP status retains the existing error" },
-        { "true", "{\"code\":\"OTHER_PAYMENT_ERROR\"}", 402, FALSE, FALSE, FALSE, 0, "other payment errors never open an escrow warning" },
-        { "true", "{\"code\":\"SCRIPT_ESCROW_INSUFFICIENT\\u0000tail\"}", 402, FALSE, FALSE, FALSE, 0, "escrow error code must match completely" }
+        { "true", denied, 409, FALSE, FALSE, TRUE, 1, L"脚本激活资格不可用或已使用", "explicit opt-in shows the actual activation-code rejection reason" },
+        { "false", denied, 409, FALSE, FALSE, FALSE, 0, NULL, "Boolean false keeps the actual reason without a box" },
+        { NULL, denied, 409, FALSE, FALSE, FALSE, 0, NULL, "missing preference keeps the actual reason without a box" },
+        { "\"true\"", denied, 409, FALSE, FALSE, FALSE, 0, NULL, "string true cannot opt into a warning" },
+        { "true", denied, 409, TRUE, FALSE, TRUE, 1, L"脚本激活资格不可用或已使用", "explicit opt-in overrides quiet mode" },
+        { "true", denied, 409, FALSE, TRUE, TRUE, 1, L"脚本激活资格不可用或已使用", "explicit opt-in overrides silent mode" },
+        { "true", "{\"code\":\"SCRIPT_REJECTED\",\"message\":\"fixture generic rejection reason\"}", 402, FALSE, FALSE, TRUE, 1, L"fixture generic rejection reason", "generic API rejection shows its actual reason" }
     };
     DWORD i;
     for (i = 0; i < ARRAYSIZE(cases); ++i) {
+        BOOL applied;
         cx_options_init(&options); cx_home_config_init(&shared);
         options.quiet = cases[i].quiet; options.silentScenario = cases[i].silent;
         wsprintfA(options.sharedSettingsJson, "%s%s%s", bootstrap,
@@ -599,11 +600,13 @@ static void script_escrow_notice_tests(void) {
         options.sharedSettingsLength = (DWORD)lstrlenA(options.sharedSettingsJson);
         options.sharedSettingsSet = TRUE;
         activationReply = cases[i].response; activationStatus = cases[i].status;
-        activationCalls = escrowNoticeCalls = 0; escrowNoticeFixed = FALSE; errorText[0] = 0;
-        check(!cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText))
-            && activationCalls == 1 && escrowNoticeCalls == cases[i].expectedNotices
-            && (!escrowNoticeCalls || escrowNoticeFixed)
-            && ((errorText[0] == 0) == cases[i].recognized)
+        activationCalls = denialNoticeCalls = 0; denialNoticeMatchesExpected = FALSE; errorText[0] = 0;
+        expectedNoticeText = cases[i].expectedNotice;
+        applied = cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText));
+        check(!applied
+            && activationCalls == 1 && denialNoticeCalls == cases[i].expectedNotices
+            && (!denialNoticeCalls || denialNoticeMatchesExpected)
+            && ((errorText[0] == 0) == cases[i].expectedErrorCleared)
             && !shared.apiKey[0] && !shared.scriptIdentity[0] && !cx_script_lease_active(), cases[i].label);
     }
     activationReply = NULL; errorText[0] = 0;
@@ -2039,7 +2042,7 @@ void HomeTestMain(void) {
     settings_tests(); dialog_tests(); browser_selection_tests(); worker_tests();
     device_key_tests(); device_injection_tests(); device_report_tests();
     device_status_tests(); device_over_limit_tests(); device_config_path_tests(); device_id_tests();
-    script_escrow_notice_tests();
+    script_denial_notice_tests();
     script_session_tests();
     no_window_script_resolve_tests();
     script_resolve_tests();

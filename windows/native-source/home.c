@@ -365,7 +365,7 @@ static BOOL home_script_escrow_denied(const CX_ADAPTER_REPLY *reply) {
 }
 
 static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activationToken,
-                                 const WCHAR *sessionUrl, BOOL *escrowDenied,
+                                 const WCHAR *sessionUrl, BOOL *activationDenied,
                                  WCHAR *error, DWORD errorCap) {
     WCHAR path[CX_OPTIONS_PATH_CAP], identity[CX_HOME_SCRIPT_IDENTITY_CAP];
     WCHAR sessionToken[CX_HOME_API_KEY_CAP], message[512];
@@ -403,9 +403,18 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
     ok = cx_adapter_request(config->adapterBaseUrl, L"POST", path, NULL, json,
         10000, 65536, &reply, error, errorCap);
     if (!ok || reply.status < 200 || reply.status >= 300) {
-        if (ok && home_script_escrow_denied(&reply)) *escrowDenied = TRUE;
-        else if (ok && home_response_string(&reply, "message", message, 512) && message[0])
+        if (ok) {
+            if (activationDenied) *activationDenied = TRUE;
+            if (!home_response_string(&reply, "message", message, ARRAYSIZE(message)) || !message[0]) {
+                if (home_script_escrow_denied(&reply)) {
+                    home_copy(message, ARRAYSIZE(message),
+                        L"脚本冻结金不足，未启动。请联系脚本所有者补足冻结金额后重试。");
+                } else {
+                    wsprintfW(message, L"脚本启动授权被拒绝（HTTP %u）。", (UINT)reply.status);
+                }
+            }
             home_copy(error, errorCap, message);
+        }
         ok = FALSE; goto done;
     }
     if (!home_response_string(&reply, "token", sessionToken, CX_HOME_API_KEY_CAP)
@@ -451,7 +460,7 @@ void cx_home_config_clear(CX_HOME_CONFIG *config) {
 static BOOL home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options,
     WCHAR *error, DWORD errorCap, BOOL inspectOnly) {
     char *json; JT *tokens; DWORD length; int count, base, key, activation, sessionUrl, notify;
-    BOOL ok = FALSE, escrowDenied = FALSE, notifyOnDenied = FALSE;
+    BOOL ok = FALSE, activationDenied = FALSE, notifyOnDenied = FALSE;
     WCHAR activationText[CX_HOME_API_KEY_CAP], sessionUrlText[CX_OPTIONS_PATH_CAP];
     CX_HOME_CONFIG *copy;
     if (!config || !options) return FALSE;
@@ -480,7 +489,7 @@ static BOOL home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *
             || (sessionUrl >= 0 && !jwstr(json, tokens, sessionUrl, sessionUrlText, CX_OPTIONS_PATH_CAP))) goto done;
         if (activationText[0] || sessionUrlText[0]) {
             if (!activationText[0] || !sessionUrlText[0]
-                || !home_activate_script(copy, activationText, sessionUrlText, &escrowDenied, error, errorCap)) goto done;
+                || !home_activate_script(copy, activationText, sessionUrlText, &activationDenied, error, errorCap)) goto done;
         }
     }
     CopyMemory(config, copy, sizeof(*copy)); ok = TRUE;
@@ -490,13 +499,14 @@ done:
     if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
     SecureZeroMemory(activationText, sizeof(activationText));
     SecureZeroMemory(sessionUrlText, sizeof(sessionUrlText));
-    if (!ok && escrowDenied) {
-        /* Startup has no owner window. Show only a fixed notice after cleaning up secrets,
-           and never interrupt a quiet or silent startup. */
+    if (!ok && activationDenied && notifyOnDenied) {
+        /* This is an explicit script-owner opt-in, so it overrides quiet/silent flags.
+           The request reason is retained until the box is shown, then cleared to avoid
+           printing the same denial again from the host startup error path. */
+        MessageBoxW(NULL,
+            error && errorCap && error[0] ? error : L"脚本启动授权被拒绝，未继续启动。",
+            L"超星学习助手", MB_OK | MB_ICONWARNING);
         if (error && errorCap) error[0] = 0;
-        if (notifyOnDenied && !options->quiet && !options->silentScenario)
-            MessageBoxW(NULL, L"脚本冻结金不足，未启动。请联系脚本所有者补足冻结金额后重试。",
-                L"超星学习助手", MB_OK | MB_ICONWARNING);
     } else if (!ok && error && errorCap && !error[0]) {
         home_copy(error, errorCap, L"已有题库服务设置无效，无法初始化首页。");
     }
