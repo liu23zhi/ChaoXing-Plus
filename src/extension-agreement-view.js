@@ -69,6 +69,8 @@ const mountCxAgreement = ({ internal, send }) => {
   const sourceSave = source ? create('button', 'source-save', '确认并保存题库地址', source) : undefined;
   const sourceProbe = source ? create('button', 'source-probe', '测试连接', source) : undefined;
   const sourceClear = source ? create('button', 'source-clear', '移除本地令牌', source) : undefined;
+  const deviceUnavailable = '无法读取本地协议设备状态。请重新加载扩展后重试。';
+  const connectionHint = '请检查网络、题库服务及 HTTPS 证书。';
   if (sourceProbe && sourceClear) sourceProbe.type = sourceClear.type = 'button';
   if (sourceBase && sourceKey) {
     sourceBase.type = 'url'; sourceBase.required = true;
@@ -222,9 +224,10 @@ const mountCxAgreement = ({ internal, send }) => {
       'version-changed': '服务端版本已变更。保留原正文只读，请重新获取。',
       'submit-failed': '未能确认签署。请重新获取，并在确认后主动重试。',
       contract: '正文或摘要未通过校验。保留原正文只读，请稍后重试。',
-      unavailable: nextDoc ? '暂时无法确认服务端状态。保留原正文只读，请稍后重试。' : onlineRequired,
+      unavailable: '暂时无法确认服务端状态。' + (nextDoc ? '保留原正文只读。' : '') + connectionHint,
       offline: offlineStatus,
       configuration: '无法验证当前题库配置或设备。请核对配置并重试。',
+      'device-unavailable': deviceUnavailable,
       'source-unconfirmed': '自定义题库地址尚未确认。请在扩展内部设置页核对并确认地址；尚未发送令牌。',
       disabled: '扩展已停用。',
       host: '此运行模式不使用普通扩展协议页。',
@@ -297,9 +300,13 @@ const mountCxAgreement = ({ internal, send }) => {
   }
   async function sourceAction(event) {
     if (!event.isTrusted || destroyed || sourceSave.disabled) return;
+    const clear = event.currentTarget === sourceClear;
+    if (!clear && (sourceBase.value.trim() !== (sourceBase.dataset.configured ?? '') || sourceKey.value.trim())) {
+      sourceMessage.textContent = '请先确认并保存当前输入，再测试连接。';
+      return;
+    }
     sourceSave.disabled = sourceProbe.disabled = sourceClear.disabled = true;
     sourceMessage.textContent = '';
-    const clear = event.currentTarget === sourceClear;
     try {
       const result = await send(clear ? 'clear-source-key' : 'diagnose');
       if (destroyed) return;
@@ -310,12 +317,14 @@ const mountCxAgreement = ({ internal, send }) => {
       }
       const used = Number.isSafeInteger(result?.deviceUsed) && Number.isSafeInteger(result?.deviceLimit)
         ? `（已用 ${result.deviceUsed}/${result.deviceLimit} 台）` : '';
-      const messages = { ok: '连接正常，访问令牌有效', 'missing-key': '请先配置访问令牌',
-        'invalid-config': '请先确认有效的题库地址：远程使用 HTTPS，本机 127.0.0.1 可用 HTTP',
-        'source-unconfirmed': '请先确认当前题库地址',
-        'invalid-key': '访问令牌未获服务器许可', 'rate-limited': '校验过于频繁，请稍后再试',
-        'device-limit-exceeded': '超出设备数量上限', 'server-error': '无法连接或验证服务器' };
-      sourceMessage.textContent = (messages[result?.state] ?? '无法完成连接测试') + used + '。';
+      const messages = { ok: '连接正常，访问令牌有效' + used + '。', 'missing-key': '请先配置访问令牌。',
+        'invalid-config': '已保存的题库地址无效：远程使用 HTTPS，本机 127.0.0.1 可用 HTTP。',
+        'device-unavailable': deviceUnavailable, 'mode-unavailable': '当前模式不能在此测试题库连接。',
+        'source-unconfirmed': '请先确认当前题库地址。',
+        'connection-failed': '无法连接题库。' + connectionHint,
+        'invalid-key': '访问令牌未获服务器许可。', 'rate-limited': '校验过于频繁，请稍后再试。',
+        'device-limit-exceeded': '超出设备数量上限' + used + '。', 'server-error': '无法验证题库服务响应。' };
+      sourceMessage.textContent = messages[result?.state] ?? '无法完成连接测试。';
     } finally {
       if (!destroyed) sourceSave.disabled = sourceProbe.disabled = sourceClear.disabled = false;
     }

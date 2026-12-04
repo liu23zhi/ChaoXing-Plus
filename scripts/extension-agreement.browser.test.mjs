@@ -157,6 +157,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
   const agreementViewKey = 'agreement.view.v1';
   await page.waitForFunction(async key => (await chrome.storage.local.get(key))[key]?.phase === 'unavailable',
     { timeout: 12000 }, agreementViewKey);
+  await waitUi(page, '请检查网络、题库服务及 HTTPS 证书。');
   const firstOffline = await page.evaluate(async key => {
     const current = (await chrome.storage.local.get(key))[key];
     const card = document.getElementById('cx-plus-agreement').shadowRoot;
@@ -395,8 +396,16 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
   await sourceMessage(settings, '已用 3/2 台');
   assert.equal(healthHits, beforeDiagnosis + 1);
   const beforeSwitch = statusHits.length;
-  await settings.$eval('pierce/.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port);
+  await settings.$eval('pierce/.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port + '/');
+  await click(settings, 'source-probe');
+  await sourceMessage(settings, '请先确认并保存当前输入');
+  assert.equal(healthHits, beforeDiagnosis + 1, 'unsaved address does not test the old address');
+  await settings.$eval('pierce/.source-base', (el, value) => { el.value = value; }, base);
   await settings.$eval('pierce/.source-key', (el, value) => { el.value = value; }, secondAccess);
+  await click(settings, 'source-probe');
+  await sourceMessage(settings, '请先确认并保存当前输入');
+  assert.equal(healthHits, beforeDiagnosis + 1, 'unsaved token does not test the old token');
+  await settings.$eval('pierce/.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port + '/');
   await click(settings, 'source-save');
   await sourceMessage(settings, '题库地址已确认');
   await first.bringToFront();

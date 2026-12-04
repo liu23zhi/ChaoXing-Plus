@@ -49,7 +49,7 @@ test('packaged ordinary runtime is an isolated content script and has no page au
   assert.doesNotMatch(content + gate, /chaoxing-plus:agreement-(check|result)/);
 });
 
-function fixture(storage = {}, buildBase = defaultBase) {
+function fixture(storage = {}, buildBase = defaultBase, fetchFails = false) {
   const requests = [];
   let time = 10000;
   const configBase = 'common.settings.tiku-adapter.baseurl';
@@ -66,6 +66,7 @@ function fixture(storage = {}, buildBase = defaultBase) {
       const u = new URL(url);
       const operation = u.pathname.split('/').at(-1);
       requests.push({ origin: u.origin, operation, auth: Boolean(init.headers.Authorization) });
+      if (fetchFails) throw new TypeError('Failed to fetch');
       if (operation === 'health') return Response.json({ success: true, status: 'succeeded',
         taskId: 'owned', statusUrl: '/api/search/status?taskId=owned',
         deviceAccess: { allowed: true, reason: 'already-registered', limit: 2, used: 3 } });
@@ -81,6 +82,36 @@ function fixture(storage = {}, buildBase = defaultBase) {
   return { storage, requests, diagnosticAuthority: controller.diagnosticAuthority,
     run: (op, data = {}) => controller.run(op, data, 'fixture:0:doc'), tick: by => { time += by; } };
 }
+
+test('HTTPS provider diagnostics distinguish address, device and transport failures', async () => {
+  const baseKey = 'common.settings.tiku-adapter.baseurl';
+  const url = 'https://guangzhou.zelly.cn:10086/';
+  const brokenDevice = fixture({ [baseKey]: url, 'agreement.local-device.v1': null });
+  delete brokenDevice.storage['common.settings.device-id'];
+  const brokenView = await brokenDevice.run('refresh');
+  const brokenProbe = await brokenDevice.run('diagnose');
+  assert.deepEqual([brokenView.phase, brokenView.serviceBase, brokenProbe.state, brokenDevice.requests.length],
+    ['device-unavailable', url, 'device-unavailable', 0]);
+
+  const invalid = fixture({ [baseKey]: 'http://remote.fixture.invalid' });
+  assert.equal((await invalid.run('diagnose')).state, 'invalid-config');
+  assert.deepEqual(invalid.requests, []);
+  const host = fixture({ [baseKey]: url, 'common.settings.device-instance': 'native-fixture' });
+  assert.equal((await host.run('diagnose')).state, 'mode-unavailable');
+  assert.deepEqual(host.requests, []);
+
+  const unreachable = fixture({ [baseKey]: url }, defaultBase, true);
+  assert.equal((await unreachable.run('diagnose')).state, 'source-unconfirmed');
+  assert.deepEqual(unreachable.requests, []);
+  const saved = await unreachable.run('configure-source', { base: url });
+  assert.deepEqual([saved.serviceBase, saved.phase, saved.canSign],
+    ['https://guangzhou.zelly.cn:10086', 'unavailable', false]);
+  assert.deepEqual(await unreachable.run('diagnose'), { state: 'connection-failed' });
+  assert.deepEqual(unreachable.requests, [
+    { origin: 'https://guangzhou.zelly.cn:10086', operation: 'devices', auth: false },
+    { origin: 'https://guangzhou.zelly.cn:10086', operation: 'health', auth: true }
+  ]);
+});
 
 test('legacy custom destination never receives a token before explicit extension-owned source confirmation', async () => {
   const f = fixture({ 'common.settings.tiku-adapter.baseurl': otherBase });

@@ -332,7 +332,9 @@ export function createAgreementController({
     }
   }
   async function diagnose(cfg) {
-    if (cfg.mode !== 'extension' || !cfg.scope) return { state: 'invalid-config' };
+    if (cfg.mode !== 'extension') return { state: 'mode-unavailable' };
+    if (!cfg.base) return { state: 'invalid-config' };
+    if (!cfg.scope) return { state: 'device-unavailable' };
     if (!cfg.key) return { state: 'missing-key' };
     if (offline()) return { state: 'server-error' };
     try {
@@ -344,8 +346,9 @@ export function createAgreementController({
         method: 'GET', headers: {
           Authorization: 'Bearer ' + cfg.key, 'X-Device-Id': cfg.device, 'X-Device-Instance': diagnosticInstance
         }, signal: AbortSignal.timeout(3000), redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
-      });
+      }).catch(() => null);
       await ensureCurrent(cfg);
+      if (!response) return { state: 'connection-failed' };
       if (response.status === 401) return { state: 'invalid-key' };
       if (response.status === 429) return { state: 'rate-limited' };
       if (response.status !== 403 && !response.ok) return { state: 'server-error' };
@@ -572,7 +575,7 @@ export function createAgreementController({
   }
   async function refresh(cfg, online = false) {
     if (cfg.mode !== 'extension') return display(null, null, cfg.mode);
-    if (!cfg.scope) return display(cfg, null, 'configuration');
+    if (!cfg.scope) return display(cfg, null, cfg.base ? 'device-unavailable' : 'configuration');
     const previous = await cache(cfg);
     if (offline()) return display(cfg, previous, 'offline');
     const { retryKey } = names(cfg);
