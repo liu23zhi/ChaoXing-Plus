@@ -10,7 +10,7 @@ const files = [
   'runtime-request-error-classification', 'runtime-request-retry', 'runtime-store',
   'status-panel', 'status-panel-http', 'test-temp-directories',
   'tiku-adapter-error-classification', 'tiku-adapter-errors', 'tiku-adapter-health', 'tiku-adapter-quota',
-  'tiku-config-section', 'windows-config-reload',
+  'tiku-config-section', 'windows-config-reload', 'windows-wsl-assets',
 ].map(name => 'scripts/' + name + '.test.mjs');
 files.push('scripts/ci/shared-syntax-contract.test.mjs');
 // Explicitly name the surfaces that this Node/V8 run can measure: it cannot observe

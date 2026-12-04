@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Windows x86 打包入口（Git Bash / MSYS2 / Cygwin）。
+# Windows x86 打包入口（Git Bash / MSYS2 / Cygwin）；WSL/Linux 仅构建资源。
 #
 # 设计决策（2026-12-06）：
 #   - Windows 发布包默认使用单份 x86 无 CRT、无第三方/外部 DLL 依赖（仅链接 Windows 系统 DLL）的原生 EXE；
@@ -21,6 +21,7 @@
 # 用法：
 #   bash windows/native-source/build-windows.sh
 #   bash windows/native-source/build-windows.sh --skip-tests
+#   bash windows/native-source/build-windows.sh --assets-only  # WSL/Linux，输出 dist-windows/
 set -euo pipefail
 
 SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -28,9 +29,11 @@ ROOT="$(cd "$(dirname "$SCRIPT_PATH")/../.." && pwd)"
 cd "$ROOT"
 
 SKIP_TESTS=0
+ASSETS_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --skip-tests) SKIP_TESTS=1 ;;
+    --assets-only) ASSETS_ONLY=1 ;;
     -h|--help)
       sed -n '1,40p' "$SCRIPT_PATH"
       exit 0
@@ -42,16 +45,38 @@ for arg in "$@"; do
   esac
 done
 
-case "$(uname -s 2>/dev/null || echo unknown)" in
-  MINGW*|MSYS*|CYGWIN*) ;;
-  *)
-    # 在 WSL / Linux bash 下：若能看到 Windows 命令解释器，直接委托给 .cmd 入口。
-    if command -v cmd.exe >/dev/null 2>&1; then
-      echo "[build-windows] 当前不是 Git Bash/MSYS2，转交 windows/native-source/build-windows.cmd 执行。" >&2
-      exec cmd.exe /c "windows\\native-source\\build-windows.cmd" "$@"
+HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
+case "$HOST_OS" in
+  Linux)
+    if [ "$ASSETS_ONLY" -ne 1 ]; then
+      echo "[build-windows] WSL/Linux 不转交 Windows。请用 --assets-only 构建 Chrome 75 资源；此处不打包原生 EXE。" >&2
+      exit 2
     fi
-    echo "[build-windows] 该脚本需在 Windows 的 Git Bash / MSYS2 / Cygwin 中运行（检测到 $(uname -s 2>/dev/null || echo unknown)）。" >&2
-    echo "[build-windows] 也可以直接运行：windows\\native-source\\build-windows.cmd" >&2
+    if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.platform')" != linux ]; then
+      echo "[build-windows] 请使用 WSL/Linux 内安装的 Node.js（不要使用 Windows 的 node.exe）。" >&2
+      exit 2
+    fi
+    if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 12) ? 0 : 1)'; then
+      echo "[build-windows] WSL/Linux 需要 Node.js 22.12 或更高版本，当前：$(node --version)" >&2
+      exit 2
+    fi
+    if ! node --input-type=module -e "await import('rolldown/parseAst')"; then
+      echo "[build-windows] 无法加载当前 Linux 平台的 Rolldown；请在仓库根目录用 Linux npm 执行 npm ci --include=dev --include=optional。" >&2
+      exit 1
+    fi
+    # 不走 npm script-shell，避免 Windows npm 或 cmd.exe 混入 WSL 构建。
+    node windows/share-file/build.windows.mjs --release
+    echo "[build-windows] 已生成 dist-windows/ 中的 Chrome 75 资源；不会生成原生 EXE 或 .com。"
+    exit 0
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    if [ "$ASSETS_ONLY" -eq 1 ]; then
+      echo "[build-windows] --assets-only 仅用于 WSL/Linux。" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "[build-windows] 不支持当前系统：$HOST_OS。" >&2
     exit 2
     ;;
 esac

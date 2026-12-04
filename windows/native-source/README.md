@@ -4,6 +4,17 @@
 
 ## 构建与只读检查
 
+在 WSL/Linux 使用 Linux 版 Node.js（22.12 或更新）和 npm，从仓库根目录运行：
+
+```bash
+npm ci --include=dev --include=optional  # 首次安装，或修复跨平台复用的依赖
+bash windows/native-source/build-windows.sh --assets-only
+```
+
+产物只写入 `dist-windows/`，不调用 Windows 工具，也不生成 `.exe`/`.com`。不要让 Windows 和 WSL 共用同一份 `node_modules`；建议在 WSL 文件系统保留独立检出目录。
+
+Windows 原生构建使用原有工具链：
+
 ```bash
 npm run build:windows -- --release
 npm run build:native
