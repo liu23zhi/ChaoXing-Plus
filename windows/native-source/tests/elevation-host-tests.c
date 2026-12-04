@@ -486,6 +486,12 @@ static void test_diagnostics_cleanup(void) {
 void __stdcall ElevationHostTestMain(void) {
     BOOL result;
     GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
+    reset(); commandLineFixture = L"host.exe --version";
+    check(!h_should_attach_parent_console(INVALID_HANDLE_VALUE),
+        "normal startup leaves the parent PowerShell console unattached");
+    reset(); commandLineFixture = L"host.exe --version --console";
+    check(h_should_attach_parent_console(INVALID_HANDLE_VALUE),
+        "explicit debug console startup attaches the parent PowerShell console");
     reset(); result = h_run(&testOptions, h_main_error, HOST_ERROR_CAP);
     check(result && h_needs_elevation && h_client_pid == 0 && !h_report.success,
         "740 requests host handoff without claiming client launch success");

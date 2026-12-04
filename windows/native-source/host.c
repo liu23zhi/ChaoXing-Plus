@@ -3521,6 +3521,12 @@ static BOOL h_wants_console(void) {
     }
     return FALSE;
 }
+/* 只有显式控制台调试入口才附加父控制台；GUI/静默启动保持无控制台。
+   有效句柄说明已经有人给了输出目标（重定向/父控制台），不要抢占。 */
+static BOOL h_should_attach_parent_console(HANDLE stdOut) {
+    if (stdOut && stdOut != INVALID_HANDLE_VALUE) return FALSE;
+    return h_wants_console();
+}
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, int show) {
     int nativeResult;
     if (cx_ordinary_channel_broker(&nativeResult)) return nativeResult;
@@ -3528,10 +3534,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
        否则 GetStdHandle 无效，h_print 的日志会被全部丢弃。 */
     {
         HANDLE stdOut = GetStdHandle(STD_OUTPUT_HANDLE);
-        if (!stdOut || stdOut == INVALID_HANDLE_VALUE) {
+        if (h_should_attach_parent_console(stdOut)) {
             if (!AttachConsole(ATTACH_PARENT_PROCESS)) {
                 /* 没有父控制台：--console 时自己开一个窗口（暂存副本尤其需要）。 */
-                if (h_wants_console() && AllocConsole()) {
+                if (AllocConsole()) {
                     HWND ownedConsole = GetConsoleWindow();
                     HICON icon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(CX_RESOURCE_APP_ICON));
                     if (ownedConsole && icon) {
