@@ -27,8 +27,13 @@ function fixture({ decisions = false } = {}) {
       redirect: init.redirect, credentials: init.credentials });
     if (disconnected) throw Error('offline');
     if (endpoint === 'devices') return new Response(JSON.stringify({ deviceId, deviceCredential: secret }), { status: 201 });
+    if (endpoint === 'current' && !u.search && Object.keys(init.headers).length === 0) {
+      return Response.json({ type: 'user_agreement', version: published, summary: 'test-only',
+        body: bodyMode === 'bad-hash' ? 'Replacement' : body(published), content_hash: hash(body(published)),
+        publishedAt: '2026-01-01T00:00:00Z', needsAcceptance: null });
+    }
     assert.equal(init.headers['X-Agreement-Device'], secret);
-    assert.equal(init.headers.Authorization, 'Bearer ' + key);
+    assert.equal(init.headers.Authorization, memory['common.settings.tiku-adapter.key'] ? 'Bearer ' + key : undefined);
     if (endpoint === 'status' && statusRejection) return Response.json({}, statusRejection);
     const out = {
       status: () => ({
@@ -152,6 +157,48 @@ test('new install remains incomplete until current content staged and a delibera
   assert.equal(again.canSign, false);
   assert.equal(JSON.stringify(again).includes(secret), false);
   assert.equal(JSON.stringify(again).includes(key), false);
+});
+
+test('a fresh profile fetches and can sign the current agreement without a question-bank token', async () => {
+  const f = fixture();
+  delete f.memory['common.settings.tiku-adapter.key'];
+  const view = await f.run('refresh');
+  assert.equal(view.phase, 'pending');
+  assert.equal(view.document.version, 'v1');
+  assert.equal(view.canSign, true);
+  assert.ok(f.reads.every(call => !('Authorization' in call.headers)));
+  await f.run('prepare', grip(view));
+  f.advance(5000);
+  assert.equal((await f.run('accept', grip(view))).phase, 'accepted');
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+});
+
+test('a rejected device or token does not prevent a public, read-only agreement fetch', async () => {
+  const f = fixture();
+  f.rejectStatus({ status: 401 });
+  const view = await f.run('refresh');
+  assert.equal(view.phase, 'configuration');
+  assert.equal(view.document?.body, 'Fixture only <script>not markup</script> v1');
+  assert.equal(view.publicReadOnly, true);
+  assert.equal(view.canSign, false);
+  assert.equal(view.canWithdraw, false);
+  assert.equal(view.acceptedVersion, null);
+  assert.deepEqual(f.reads.at(-1), { endpoint: 'current', url: base + '/api/agreements/current',
+    headers: {}, method: 'GET', body: undefined, redirect: 'error', credentials: 'omit' });
+  assert.deepEqual((await f.run('refresh')).document, view.document, 'background refresh during backoff preserves read-only text');
+  assert.equal((await f.run('prepare', grip(view))).canSign, false);
+  f.advance(5000);
+  assert.equal((await f.run('accept', grip(view))).acceptedVersion, null);
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+  assert.equal(f.reads.some(call => call.endpoint === 'consents' || call.endpoint === 'decisions'), false);
+  assert.ok(Object.keys(f.memory).every(name => !name.startsWith('agreement.cache.')));
+
+  const corrupt = fixture();
+  corrupt.rejectStatus({ status: 403 });
+  corrupt.corruptBody('bad-hash');
+  const denied = await corrupt.run('refresh');
+  assert.equal(denied.document, null, 'an unverified public body is not rendered');
+  assert.equal(denied.canSign, false);
 });
 
 test('same profile shares consent; tabs have their own timers, teardown and pending attempts are idempotent', async () => {
@@ -407,4 +454,42 @@ test('worker does not accept withdrawal messages from content, framed or wrong-o
     assert.equal(listener(key,sender,()=>assert.fail('untrusted caller got a result')),false);
   }
   assert.equal(listener({...key,epoch:2},trustedShape,()=>assert.fail('caller-supplied epoch accepted')),false);
+});
+
+test('worker only exposes non-secret source settings to the dedicated extension document', async () => {
+  const { registerAgreement } = await import('../src/extension-agreement-worker.js');
+  let listener;
+  const id = 'owned-fixture', origin = 'chrome-extension://' + id;
+  const courseUrl = 'https://owned.chaoxing.com/course';
+  const sender = { id, origin, url: origin + '/extension-tiku-settings.html', frameId: 1,
+    tab: { id: 2, url: courseUrl }, documentId: 'owned-settings-doc' };
+  const memory = {
+    'common.settings.tiku-adapter.baseurl': base + '/',
+    'common.settings.tiku-adapter.key': key
+  };
+  registerAgreement({
+    storage: { local: { get: names => Object.fromEntries(names.map(name => [name, memory[name]])) },
+      onChanged: { addListener() {} } },
+    tabs: { onRemoved: { addListener() {} } },
+    runtime: { id, getURL: path => origin + '/' + path, onMessage: { addListener(fn) { listener = fn; } },
+      onInstalled: { addListener() {} } }
+  }, base);
+  const message = { kind: 'chaoxing-plus:agreement', operation: 'source-settings' };
+  for (const notSettings of [
+    { ...sender, url: courseUrl, origin: 'https://owned.chaoxing.com', frameId: 0 },
+    { ...sender, url: origin + '/extension-agreement.html', frameId: 0 },
+    { ...sender, origin: 'null' },
+    { ...sender, tab: { id: 2, url: 'https://unrelated.invalid/' } },
+    { ...sender, documentId: undefined }
+  ]) {
+    for (const operation of ['source-settings', 'diagnose', 'configure-source', 'clear-source-key']) {
+      assert.equal(listener({ ...message, operation, base, key }, notSettings,
+        () => assert.fail('source settings rejected caller got a response')), false);
+    }
+  }
+  for (const settings of [sender, { ...sender, frameId: 0, tab: { id: 2, url: sender.url } }]) {
+    const safe = await new Promise(resolve => assert.equal(listener(message, settings, resolve), true));
+    assert.deepEqual(safe, { serviceBase: base, editable: true });
+  }
+  assert.equal(memory['common.settings.tiku-adapter.key'], key);
 });

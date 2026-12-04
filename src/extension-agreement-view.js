@@ -44,11 +44,9 @@ const mountCxAgreement = ({ internal, send }) => {
   const timing = create('p', 'timing', '', card);
   const controls = create('footer', '', '', card);
   const accept = create('button', 'accept', '读完并同意', controls);
-  const settings = create('button', 'settings', '打开扩展题库设置', controls);
   const retry = create('button', 'retry', '重新获取', controls);
   const dismiss = create('button', 'dismiss', '暂不同意', controls);
-  for (const node of [accept, settings, retry, dismiss, reopen]) node.type = 'button';
-  settings.hidden = internal;
+  for (const node of [accept, retry, dismiss, reopen]) node.type = 'button';
   dismiss.hidden = internal;
   // Optional controls exist only on the private extension reader; a website
   // or the content overlay must never be able to confirm a withdrawal.
@@ -61,21 +59,7 @@ const mountCxAgreement = ({ internal, send }) => {
   for (const button of [withdrawStart, withdrawConfirm, withdrawCancel]) if (button) button.type = 'button';
   const withdrawalStatus = internal ? create('p', 'withdraw-status', '', card) : undefined;
   withdrawalStatus?.setAttribute('role', 'status');
-  const source = internal ? create('form', 'source-settings', '', card) : undefined;
-  const sourceMessage = source ? create('p', 'source-status', '', source) : undefined;
-  sourceMessage?.setAttribute('role', 'status');
-  const sourceBase = source ? create('input', 'source-base', '', create('label', '', '题库地址（远程使用 HTTPS，本机 127.0.0.1 可用 HTTP） ', source)) : undefined;
-  const sourceKey = source ? create('input', 'source-key', '', create('label', '', '访问令牌（留空保留同地址令牌） ', source)) : undefined;
-  const sourceSave = source ? create('button', 'source-save', '确认并保存题库地址', source) : undefined;
-  const sourceProbe = source ? create('button', 'source-probe', '测试连接', source) : undefined;
-  const sourceClear = source ? create('button', 'source-clear', '移除本地令牌', source) : undefined;
-  const deviceUnavailable = '无法读取本地协议设备状态。请重新加载扩展后重试。';
   const connectionHint = '请检查网络、题库服务及 HTTPS 证书。';
-  if (sourceProbe && sourceClear) sourceProbe.type = sourceClear.type = 'button';
-  if (sourceBase && sourceKey) {
-    sourceBase.type = 'url'; sourceBase.required = true;
-    sourceKey.type = 'password'; sourceKey.autocomplete = 'off';
-  }
   let state, identity, readAt, timer, preparing = false, destroyed = false, collapsed = false, sending = false, serial = 0;
 
   let withdrawStep = 'idle', withdrawRevision = 0;
@@ -211,10 +195,6 @@ const mountCxAgreement = ({ internal, send }) => {
     accept.hidden = signed || !next?.canSign;
     retry.hidden = signed;
     dismiss.hidden = internal || signed;
-    if (sourceBase && next?.serviceBase && sourceBase !== shadow.activeElement && sourceBase.dataset.configured !== next.serviceBase) {
-      sourceBase.value = next.serviceBase;
-      sourceBase.dataset.configured = next.serviceBase;
-    }
     const onlineRequired = '首次必须联网获取并签署当前协议，确认前无法使用受限功能。';
     const offlineStatus = nextDoc ? '当前离线，已缓存的协议仅供阅读；无法签署或使用受限功能。' : onlineRequired;
     status.textContent = !navigator.onLine ? offlineStatus : ({
@@ -226,9 +206,11 @@ const mountCxAgreement = ({ internal, send }) => {
       contract: '正文或摘要未通过校验。保留原正文只读，请稍后重试。',
       unavailable: '暂时无法确认服务端状态。' + (nextDoc ? '保留原正文只读。' : '') + connectionHint,
       offline: offlineStatus,
-      configuration: '无法验证当前题库配置或设备。请核对配置并重试。',
-      'device-unavailable': deviceUnavailable,
-      'source-unconfirmed': '自定义题库地址尚未确认。请在扩展内部设置页核对并确认地址；尚未发送令牌。',
+      configuration: next?.publicReadOnly ? '已获取当前协议正文。暂不能确认签署状态；请核对悬浮窗中的题库配置后重试。'
+        : nextDoc ? '可阅读此前已校验的协议正文，但暂不能确认当前版本或签署状态。'
+          : '无法验证当前题库配置或设备。请核对配置并重试。',
+      'device-unavailable': '无法读取本地协议设备状态。请重新加载扩展后重试。',
+      'source-unconfirmed': '自定义题库地址尚未确认。请在超星页面悬浮窗的「题库配置」中核对并确认地址；尚未发送令牌。',
       disabled: '扩展已停用。',
       host: '此运行模式不使用普通扩展协议页。',
       'host-pending': 'Windows 宿主尚未确认当前授权。请返回 Windows 窗口检查。'
@@ -282,57 +264,6 @@ const mountCxAgreement = ({ internal, send }) => {
       if (!destroyed) retry.disabled = false;
     }
   }
-  const openSettings = event => { if (event.isTrusted) void send('open-settings'); };
-  async function saveSource(event) {
-    event.preventDefault();
-    if (!event.isTrusted || sourceSave.disabled || destroyed) return;
-    sourceSave.disabled = true;
-    sourceMessage.textContent = '';
-    const request = send('configure-source', { base: sourceBase.value.trim(), key: sourceKey.value.trim() });
-    sourceKey.value = '';
-    try {
-      const updated = await request;
-      if (!destroyed) {
-        if (updated?.sourceError || !updated) sourceMessage.textContent = updated?.sourceError ?? '无法保存配置，请重试。';
-        else if (updated.serviceBase === sourceBase.value.trim().replace(/\/+$/, '')) sourceMessage.textContent = '题库地址已确认。';
-      }
-    } finally { if (!destroyed) sourceSave.disabled = false; }
-  }
-  async function sourceAction(event) {
-    if (!event.isTrusted || destroyed || sourceSave.disabled) return;
-    const clear = event.currentTarget === sourceClear;
-    if (!clear && (sourceBase.value.trim() !== (sourceBase.dataset.configured ?? '') || sourceKey.value.trim())) {
-      sourceMessage.textContent = '请先确认并保存当前输入，再测试连接。';
-      return;
-    }
-    sourceSave.disabled = sourceProbe.disabled = sourceClear.disabled = true;
-    sourceMessage.textContent = '';
-    try {
-      const result = await send(clear ? 'clear-source-key' : 'diagnose');
-      if (destroyed) return;
-      if (clear) {
-        if (result?.cleared) sourceKey.value = '';
-        sourceMessage.textContent = result?.cleared ? '已移除本地令牌，未替你在服务器撤销该令牌。' : '无法移除当前令牌。';
-        return;
-      }
-      const used = Number.isSafeInteger(result?.deviceUsed) && Number.isSafeInteger(result?.deviceLimit)
-        ? `（已用 ${result.deviceUsed}/${result.deviceLimit} 台）` : '';
-      const messages = { ok: '连接正常，访问令牌有效' + used + '。', 'missing-key': '请先配置访问令牌。',
-        'invalid-config': '已保存的题库地址无效：远程使用 HTTPS，本机 127.0.0.1 可用 HTTP。',
-        'device-unavailable': deviceUnavailable, 'mode-unavailable': '当前模式不能在此测试题库连接。',
-        'source-unconfirmed': '请先确认当前题库地址。',
-        'connection-failed': '无法连接题库。' + connectionHint,
-        'invalid-key': '访问令牌未获服务器许可。', 'rate-limited': '校验过于频繁，请稍后再试。',
-        'device-limit-exceeded': '超出设备数量上限' + used + '。', 'server-error': '无法验证题库服务响应。' };
-      sourceMessage.textContent = messages[result?.state] ?? '无法完成连接测试。';
-    } finally {
-      if (!destroyed) sourceSave.disabled = sourceProbe.disabled = sourceClear.disabled = false;
-    }
-  }
-  sourceProbe?.addEventListener('click', sourceAction);
-  sourceClear?.addEventListener('click', sourceAction);
-  settings.addEventListener('click', openSettings);
-  source?.addEventListener('submit', saveSource);
   body.addEventListener('scroll', noteBottom);
   accept.addEventListener('click', onAccept);
   dismiss.addEventListener('click', onDismiss);
@@ -349,10 +280,6 @@ const mountCxAgreement = ({ internal, send }) => {
       destroyed = true;
       clearReading(true);
       body.removeEventListener('scroll', noteBottom);
-      settings.removeEventListener('click', openSettings);
-      source?.removeEventListener('submit', saveSource);
-      sourceProbe?.removeEventListener('click', sourceAction);
-      sourceClear?.removeEventListener('click', sourceAction);
       accept.removeEventListener('click', onAccept);
       dismiss.removeEventListener('click', onDismiss);
       reopen.removeEventListener('click', onReopen);

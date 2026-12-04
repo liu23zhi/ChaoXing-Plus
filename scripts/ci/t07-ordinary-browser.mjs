@@ -317,6 +317,16 @@ async function main() {
       return {reader, pid: browser.process()?.pid};
     };
     const close = async () => { await browser.close(); browser = null; };
+    const configureSource = async () => {
+      const settings = await browser.newPage();
+      try {
+        await settings.goto(internal('extension-tiku-settings.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
+        const result = await agreement(settings, 'configure-source', {base: cfg.origin, key: cfg.accessToken});
+        requireFixture(result?.sourceSaved === true, 'source-settings-saved');
+      } finally {
+        await settings.close();
+      }
+    };
 
     if (freshInstall) {
       stage = 'fresh-install';
@@ -328,7 +338,7 @@ async function main() {
       };
       await checkEmpty();
       await first.reader.evaluate(key => chrome.storage.local.set({[key]: false}), diagnosticsEnabledSetting);
-      await agreement(first.reader, 'configure-source', {base: cfg.origin, key: cfg.accessToken});
+      await configureSource();
       requireFixture(await admit(first.reader) === null, 'fresh-denied-before-consent');
       await checkEmpty();
       await confirmAgreement(first.reader, 'fresh-consent');
@@ -360,7 +370,7 @@ async function main() {
     await first.reader.evaluate(fields => chrome.storage.local.set(fields), {
       [deviceSetting]: cfg.legacyDevice, ...((doubleConflict || crossTabAdmission) ? {[diagnosticsEnabledSetting]: false} : {})
     });
-    await agreement(first.reader, 'configure-source', {base: cfg.origin, key: cfg.accessToken});
+    await configureSource();
     const oldScope = await confirmAgreement(first.reader, 'legacy-consent');
     requireFixture(await admit(first.reader) === null, 'legacy-conflict');
     const rejected = await currentDevice(first.reader);

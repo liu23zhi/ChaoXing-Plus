@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>题库设置 · 超星学习助手</title>
+  <link rel="stylesheet" href="extension-tiku-settings.css">
+  <script defer src="extension-tiku-settings.js"></script>
+</head>
+<body>
+  <h2>题库设置</h2>
+  <p>访问令牌用于题库连接，不用于获取用户协议正文。</p>
+  <form autocomplete="off">
+    <label>题库地址（远程 HTTPS，本机 127.0.0.1 可用 HTTP）
+      <input type="url" class="source-base" maxlength="2048" required disabled>
+    </label>
+    <label>访问令牌（留空保留同地址令牌）
+      <input type="password" class="source-key" autocomplete="new-password" maxlength="1024" disabled>
+    </label>
+    <div class="actions">
+      <button class="source-save" disabled>确认并保存题库地址</button>
+      <button type="button" class="source-probe" disabled>测试连接</button>
+      <button type="button" class="source-clear" disabled>移除本地令牌</button>
+    </div>
+    <p role="status" class="source-status">正在读取题库配置…</p>
+  </form>
+</body>
+</html>

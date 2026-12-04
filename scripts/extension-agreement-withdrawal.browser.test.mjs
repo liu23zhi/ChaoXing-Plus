@@ -101,9 +101,15 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
     /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()),{timeout:15000});
   const readerURL=new URL('extension-agreement.html',worker.url()).href;
   const reader=await (await browser.waitForTarget(target=>target.type()==='page'&&target.url()===readerURL,{timeout:15000})).page();
-  await reader.bringToFront();await visible(reader,'source-key');
-  await reader.type('pierce/.source-key',token);
-  await click(reader,'source-save');
+  const settings=await browser.newPage();
+  await settings.goto(new URL('extension-tiku-settings.html', readerURL).href);
+  await settings.waitForSelector('.source-key:enabled');
+  assert.equal(await reader.$('pierce/.source-key'),null,'protocol-only page exposes no credential field');
+  await settings.type('.source-key',token);
+  await settings.click('.source-save');
+  await settings.waitForFunction(()=>document.querySelector('.source-status').textContent.includes('题库地址已确认'));
+  await settings.close();
+  await reader.bringToFront();
   // Source storage change can leave a byte-identical worker view; this must
   // reach the same pending reader without any manual click on Re-fetch.
   await ui(reader,'完整阅读并同意');

@@ -17,6 +17,8 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
   });
   const internalPage = chrome.runtime.getURL('extension-agreement.html');
   const internalOrigin = internalPage.slice(0, internalPage.lastIndexOf('/'));
+  const settingsPage = chrome.runtime.getURL('extension-tiku-settings.html');
+  const isChaoxingPage = url => /^https?:\/\/(?:[^/]+\.)?chaoxing\.com(?::\d+)?(?:\/|$)/i.test(url ?? '');
   const id = sender => [sender.tab?.id ?? -1, sender.frameId ?? 0, sender.documentId ?? sender.url].join(':');
   let refreshInProgress;
   function refresh(online) {
@@ -31,7 +33,10 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     const op = message.operation;
     const internal = sender.url === internalPage;
     const topContent = !internal && Number.isInteger(sender.tab?.id) && sender.frameId === 0
-      && /^https?:\/\/(?:[^/]+\.)?chaoxing\.com(?::\d+)?(?:\/|$)/i.test(sender.url ?? '');
+      && isChaoxingPage(sender.url);
+    const settings = sender.url === settingsPage && sender.origin === internalOrigin
+      && Number.isInteger(sender.tab?.id) && typeof sender.documentId === 'string' && sender.documentId
+      && (sender.frameId === 0 || (sender.frameId > 0 && isChaoxingPage(sender.tab.url)));
     let result;
     if (ordinaryNative) {
       // On a native build never fall back to an extension-side consent, identity or log sender.
@@ -67,16 +72,15 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
         result = controller.run(op, message).finally(() => authorizations.delete(check));
         authorizations.set(check, result);
       }
-    } else if (op === 'open-settings' && topContent) {
-      result = chrome.tabs.create({ url: internalPage }).then(() => ({ opened: true }));
+    } else if (settings && (op === 'source-settings' || op === 'diagnose' || op === 'clear-source-key')) {
+      result = controller.run(op);
+    } else if (settings && op === 'configure-source') {
+      if (typeof message.base !== 'string' || message.base.length > 2048 || typeof message.key !== 'string' || message.key.length > 1024) return false;
+      result = controller.run(op, { base: message.base, key: message.key }).then(value =>
+        value?.sourceSaved ? { serviceBase: value.serviceBase, sourceSaved: true } : { sourceError: value?.sourceError });
     } else if (internal || topContent) {
       const reader = id(sender);
-      if (internal && (op === 'diagnose' || op === 'clear-source-key')) {
-        result = controller.run(op);
-      } else if (internal && op === 'configure-source') {
-        if (typeof message.base !== 'string' || message.base.length > 2048 || typeof message.key !== 'string' || message.key.length > 1024) return false;
-        result = controller.run(op, { base: message.base, key: message.key });
-      } else if (op === 'refresh') {
+      if (op === 'refresh') {
         result = refresh(message.online === true);
       } else if (op === 'prepare' || op === 'accept' || op === 'prepare-withdraw' || op === 'withdraw') {
         const isWithdrawal = op === 'prepare-withdraw' || op === 'withdraw';

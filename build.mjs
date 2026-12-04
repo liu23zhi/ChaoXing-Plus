@@ -52,6 +52,7 @@ function copyStaticFiles() {
         js: ['extension-course-metadata.js'], run_at: 'document_start', all_frames: true }
     ],
     web_accessible_resources: [
+      ...(!ordinaryNative ? [{ matches: chaoxingHosts, resources: ['extension-tiku-settings.html'] }] : []),
       {
         matches: ['<all_urls>'],
         resources: ['vendor/sweetalert2.min.css', 'vendor/sweetalert2.all.min.js']
@@ -74,6 +75,12 @@ function copyStaticFiles() {
     'extension-deep-thinking-settings.html', 'extension-deep-thinking-settings.js'
   ]) {
     copyFileSync('src/' + file, output(file));
+  }
+
+  if (!ordinaryNative) {
+    for (const file of ['extension-tiku-settings.html', 'extension-tiku-settings.css', 'extension-tiku-settings.js']) {
+      copyFileSync('src/' + file, output(file));
+    }
   }
 
   writeFileSync(output('extension-agreement-config.js'), 'export const defaultBase = ' + JSON.stringify(defaultTikuBaseUrl) + ';\nexport const ordinaryNative = ' + ordinaryNative + ';\nexport const d04ProviderOrigin = ' + JSON.stringify(d04ProviderOrigin) + ';\n');

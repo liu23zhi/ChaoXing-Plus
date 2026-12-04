@@ -22,8 +22,8 @@ const viewKey = 'agreement.view.v1';
 const wait = { timeout: 12000, polling: 100 };
 const click = (page, name) => page.click('pierce/.' + name);
 async function waitText(page, name, text) {
-  await page.waitForFunction((cls, expected) => document.querySelector('#cx-plus-agreement')?.shadowRoot
-    ?.querySelector('.' + cls)?.textContent.includes(expected), wait, name, text);
+  await page.waitForFunction((cls, expected) => (document.querySelector('#cx-plus-agreement')?.shadowRoot ?? document)
+    .querySelector('.' + cls)?.textContent.includes(expected), wait, name, text);
 }
 
 test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP diagnostics stay closed',
@@ -125,8 +125,10 @@ test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP
     const readerURL = new URL('extension-agreement.html', worker.url()).href;
     const page = await (await browser.waitForTarget(target => target.type() === 'page' && target.url() === readerURL,
       { timeout: 15000 })).page();
-    await page.bringToFront();
-    await page.waitForSelector('pierce/.source-save', { visible: true, timeout: wait.timeout });
+    const settings = await browser.newPage();
+    await settings.goto(new URL('extension-tiku-settings.html', readerURL).href);
+    await settings.waitForSelector('.source-save:enabled', { visible: true, timeout: wait.timeout });
+    assert.equal(await page.$('pierce/.source-save'), null);
     const refresh = () => page.evaluate(() => chrome.runtime.sendMessage({
       kind: 'chaoxing-plus:agreement', operation: 'refresh', online: true
     }));
@@ -137,18 +139,20 @@ test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP
     assert.deepEqual(paths, [], 'no loopback request before explicit source confirmation');
 
     const save = async (url, key) => {
-      await page.$eval('pierce/.source-base', (input, value) => { input.value = value; }, url);
-      await page.$eval('pierce/.source-key', (input, value) => { input.value = value; }, key);
-      await click(page, 'source-save');
+      await settings.$eval('.source-base', (input, value) => { input.value = value; }, url);
+      await settings.$eval('.source-key', (input, value) => { input.value = value; }, key);
+      await settings.click('.source-save');
     };
     for (const denied of ['http://denied.fixture.invalid:' + port, 'http://192.0.2.17:' + port]) {
       await save(denied, token);
-      await waitText(page, 'source-status', 'HTTPS');
+      await waitText(settings, 'source-status', 'HTTPS');
       assert.deepEqual(await page.evaluate(key => chrome.storage.local.get(key), sourceKey), { [sourceKey]: base });
       assert.deepEqual(paths, []);
       assert.deepEqual(rejectedProxyPaths, [], 'a denied URL must not receive even a network preflight');
     }
     await save(base, token);
+    await waitText(settings, 'source-status', '题库地址已确认');
+    await page.bringToFront();
     await waitText(page, 'status', '完整阅读并同意');
     assert.equal(paths.filter(path => path === 'POST /api/agreements/devices').length, 1);
     assert.ok(paths.includes('GET /api/agreements/status'));
@@ -170,8 +174,9 @@ test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP
     assert.ok(paths.lastIndexOf('GET /api/agreements/status') > paths.indexOf('POST /api/agreements/decisions'),
       'accepted is published after re-reading the provider');
     assert.equal((await page.evaluate(key => chrome.storage.local.get(key), viewKey))[viewKey].phase, 'accepted');
-    await click(page, 'source-probe');
-    await waitText(page, 'source-status', '访问令牌有效');
+    await settings.bringToFront();
+    await settings.click('.source-probe');
+    await waitText(settings, 'source-status', '访问令牌有效');
 
     const admission = await page.evaluate(({ base, keyHash }) => chrome.runtime.sendMessage({
       kind: 'chaoxing-plus:agreement', operation: 'admit-device', base, keyHash
