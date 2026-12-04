@@ -2771,24 +2771,34 @@ static BOOL h_build_page_config(const CX_OPTIONS *options, const char *style, DW
     if (!config || !cx_options_effective_settings_json_utf8(options, config, CX_OPTIONS_JSON_CAP, &configLength)) {
         h_error(error, errorCap, L"cannot serialize native settings"); goto done;
     }
-    if (h_config_json(&configLength)) {
+    {
         /* 会话令牌与身份码是激活后补进 options 的，磁盘热更新和激活前的快照都不知道它们。
-           这里用最新 options 覆盖一次缓存快照：两者都有的键以 live 为准，
-           磁盘侧独有的键保留，避免「页面拿到空 key」或把热更新配置冲掉。 */
-        char *liveJSON = (char *)HeapAlloc(GetProcessHeap(), 0, CX_OPTIONS_JSON_CAP);
-        char *overlaid = (char *)HeapAlloc(GetProcessHeap(), 0, CX_OPTIONS_JSON_CAP);
-        DWORD liveLength = 0, overlaidLength = 0;
-        BOOL okOverlay = liveJSON && overlaid
-            && cx_options_effective_settings_json_utf8(options, liveJSON, CX_OPTIONS_JSON_CAP, &liveLength)
-            && cx_config_merge_settings(config, configLength, liveJSON, liveLength,
-                overlaid, CX_OPTIONS_JSON_CAP, &overlaidLength, error, errorCap);
-        if (okOverlay) {
-            overlaid[overlaidLength] = 0;
-            CopyMemory(config, overlaid, overlaidLength + 1);
-            configLength = overlaidLength;
+           以缓存快照为底、用最新 options 覆盖合并（live 优先、磁盘独有键保留），
+           避免「页面拿到空 key」或把热更新配置冲掉。
+           ⚠️ 缓存 JSON 只用于读，不能把它当成长度去切 live 缓冲：
+           长度与缓冲区必须是同一份数据，否则注入表达式会被截断成非法 JSON。 */
+        DWORD cachedLength = 0;
+        const char *cached = h_config_json(&cachedLength);
+        if (cached && cachedLength > 1) {
+            char *liveJSON = (char *)HeapAlloc(GetProcessHeap(), 0, CX_OPTIONS_JSON_CAP);
+            char *overlaid = (char *)HeapAlloc(GetProcessHeap(), 0, CX_OPTIONS_JSON_CAP);
+            DWORD liveLength = 0, overlaidLength = 0;
+            BOOL merged = liveJSON && overlaid
+                && cx_options_effective_settings_json_utf8(options, liveJSON, CX_OPTIONS_JSON_CAP, &liveLength)
+                && cx_config_merge_settings(cached, cachedLength, liveJSON, liveLength,
+                    overlaid, CX_OPTIONS_JSON_CAP, &overlaidLength, error, errorCap);
+            if (merged) {
+                CopyMemory(config, overlaid, overlaidLength + 1);
+                configLength = overlaidLength;
+            } else {
+                /* 叠加失败就用 live 设置（一定带会话凭据），绝不退回可能过期的缓存快照。 */
+                if (!cx_options_effective_settings_json_utf8(options, config, CX_OPTIONS_JSON_CAP, &configLength)) {
+                    h_error(error, errorCap, L"cannot serialize native settings"); goto done;
+                }
+            }
+            if (liveJSON) HeapFree(GetProcessHeap(), 0, liveJSON);
+            if (overlaid) HeapFree(GetProcessHeap(), 0, overlaid);
         }
-        if (liveJSON) HeapFree(GetProcessHeap(), 0, liveJSON);
-        if (overlaid) HeapFree(GetProcessHeap(), 0, overlaid);
     }
     if (!style || styleLength > (HOST_SOURCE_CAP - configLength - 256) / 6) {
         h_error(error, errorCap, L"native style exceeds its size limit"); goto done;

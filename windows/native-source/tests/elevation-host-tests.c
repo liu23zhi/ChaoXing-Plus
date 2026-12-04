@@ -915,13 +915,21 @@ void __stdcall ElevationHostTestMain(void) {
                 && h_contains_text(snapshot, "fixture-identity"),
                 "the deferred activation refreshes the page snapshot with the session credential and identity");
             {
-                /* 注入表达式必须带最新的会话凭据，即使缓存快照还是激活前的。 */
+                /* 注入表达式必须带最新的会话凭据，同时保留只存在于缓存快照里的键。
+                   另外快照长度与 live 长度必须各用各的：混用会把表达式截断成非法 JSON，
+                   页面拿不到任何设置（表现为缺题库 key、面板设置也不生效）。 */
                 char *expression = NULL;
                 DWORD expressionLength = 0;
                 lstrcpyA(testOptions.sharedSettingsJson, "\"common.settings.tiku-adapter.key\":\"\"");
                 testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
                 check(h_config_refresh(&testOptions, h_main_error, HOST_ERROR_CAP),
                     "the cached snapshot can be rolled back to an empty credential for the injection check");
+                if (h_config) {
+                    /* 模拟磁盘热更新带来的“只存在于快照里”的键。 */
+                    lstrcpyA(h_config->current,
+                        "{\"common.settings.disk-only\":\"kept\",\"common.settings.tiku-adapter.key\":\"\"}");
+                    h_config->currentLength = (DWORD)lstrlenA(h_config->current);
+                }
                 lstrcpyA(testOptions.sharedSettingsJson,
                     "\"common.settings.tiku-adapter.key\":\"sr_injected\",\"common.settings.tiku-adapter.script-identity\":\"injected-identity\"");
                 testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
@@ -930,6 +938,30 @@ void __stdcall ElevationHostTestMain(void) {
                       && h_contains_text(expression, "sr_injected")
                       && h_contains_text(expression, "injected-identity"),
                     "the injected page expression always carries the live session credential");
+                check(expression != NULL && h_contains_text(expression, "common.settings.disk-only"),
+                    "the injected page expression keeps keys that only exist in the cached snapshot");
+                /* 表达式里的配置 JSON 必须是完整合法 JSON：长度与缓冲区错配会截断成非法 JSON，
+                   页面会直接拿不到任何设置（表现为缺题库 key、面板设置也不生效）。 */
+                if (expression) {
+                    static char configText[CX_OPTIONS_JSON_CAP * 2];
+                    const char marker[] = ";window.__CX_WIN_INSTANCE__=";
+                    DWORD prefixLength = (DWORD)(sizeof("window.__CX_WIN_CONFIG_JSON__=") - 1);
+                    DWORD markerAt = 0, i, end = 0;
+                    JT *tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, sizeof(JT) * 1024);
+                    for (i = 0; expression[i] && i + sizeof(marker) - 1 <= expressionLength; ++i) {
+                        DWORD k;
+                        for (k = 0; marker[k] && expression[i + k] == marker[k]; ++k) { }
+                        if (!marker[k]) { markerAt = i; break; }
+                    }
+                    if (markerAt > prefixLength && markerAt - prefixLength < sizeof(configText)) {
+                        end = markerAt - prefixLength;
+                        CopyMemory(configText, expression + prefixLength, end);
+                        configText[end] = 0;
+                    }
+                    check(tokens != NULL && end > 2 && jparse(configText, (int)end, tokens, 1024) > 0,
+                        "the injected page config is complete JSON instead of a truncated prefix");
+                    if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
+                }
                 if (expression) HeapFree(GetProcessHeap(), 0, expression);
             }
             h_script_session_config = NULL;
