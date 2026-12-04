@@ -236,22 +236,37 @@ test('explicit admission conflict changes ID at most once even after a restart',
   assert.equal(f.memory[shared], undefined);
 });
 
-test('unrelated 409 or a lost reply does not spend the one conflict rotation', async () => {
-  const f = fixture();
-  await f.sign();
-  const tried = [];
-  f.onAdmission(packet => {
-    tried.push(packet);
-    if (tried.length === 1) return Response.json({ code: 'UNRELATED' }, { status: 409 });
-    if (tried.length === 2) throw Error('lost receipt');
-    return Response.json({ admitted: true, deviceId: packet.deviceId });
-  });
-  assert.equal(await f.admit(), null);
-  assert.equal(await f.admit(), null);
-  f.restart();
-  assert.equal((await f.admit()).deviceId, tried[0].deviceId);
-  assert.equal(new Set(tried.map(x => x.deviceId)).size, 1);
-  assert.notEqual(tried[1].clientInstance, tried[2].clientInstance);
+test('non-conflict denials and a lost reply preserve a staged or legacy device, including after restart', async () => {
+  const denials = [[401, 'AUTH_REQUIRED'], [402, 'INSUFFICIENT_BALANCE'], [403, 'DEVICE_LIMIT_EXCEEDED'],
+    [409, 'UNRELATED'], [403, 'DEVICE_ID_CONFLICT'], [null, 'network failure']];
+  for (const legacy of [undefined, randomUUID()]) {
+    const f = fixture(legacy ? { [shared]: legacy } : {});
+    await f.sign();
+    const tried = [];
+    for (const [status, code] of denials) {
+      f.onAdmission(packet => {
+        tried.push(packet);
+        if (status === null) throw Error('lost receipt');
+        return Response.json({ code }, { status });
+      });
+      assert.equal(await f.admit(), null, code);
+      assert.equal(f.memory[shared], legacy, code);
+      assert.equal(f.memory[admitted], undefined, code);
+      assert.equal(f.memory[pending]?.device, tried[0].deviceId, code);
+      assert.equal(f.memory[pending].rotated, false, code);
+      assert.equal(f.memory[pending].stopped, false, code);
+    }
+    assert.equal(tried.length, denials.length, 'no denial triggers an automatic second POST');
+    f.restart();
+    f.onAdmission(packet => {
+      tried.push(packet);
+      return Response.json({ admitted: true, deviceId: packet.deviceId });
+    });
+    assert.equal((await f.admit()).deviceId, tried[0].deviceId);
+    assert.equal(f.memory[shared], tried[0].deviceId);
+    assert.equal(new Set(tried.map(x => x.deviceId)).size, 1);
+    assert.notEqual(tried.at(-2).clientInstance, tried.at(-1).clientInstance);
+  }
 });
 
 test('a legacy confirmed subject cannot silently authorize a new device after conflict', async () => {

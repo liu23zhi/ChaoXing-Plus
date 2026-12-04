@@ -4,6 +4,8 @@
 // and one stdin acknowledgement instead; it never opens a target page.
 // Withdrawal mode acknowledges the initial receipt and opens one owned target
 // after the cold browser has observed the persisted withdrawal.
+// Fresh-install mode uses no seeded identity and opens no course page.
+// Cross-tab admission mode uses two inert owned pages with diagnostics off.
 // Stdout carries only the fixed stage markers understood by the Go test.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -18,6 +20,7 @@ import { diagnosticBrowserArgs, diagnosticPageURL, openDiagnosticPage } from '..
 
 const keySetting = 'common.settings.tiku-adapter.key';
 const deviceSetting = 'common.settings.device-id';
+const hostInstanceSetting = 'common.settings.device-instance';
 const confirmedSetting = 'agreement.device-admission.v1';
 const pendingSetting = 'agreement.pending-device-admission.v1';
 const diagnosticsEnabledSetting = 'extension.diagnostics.enabled.v2';
@@ -89,7 +92,9 @@ async function scratchExtension(root, origin) {
   await plainFile(manifestFile, 'manifest-file', 65536);
   const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
   requireFixture(manifest.manifest_version === 3 && manifest.background?.service_worker === 'extension-worker.js' &&
-    !manifest.version_name?.includes('普通 Windows 原生通道'), 'ordinary-bundle-manifest');
+    !manifest.version_name?.includes('普通 Windows 原生通道') &&
+    ![...(manifest.permissions ?? []), ...(manifest.optional_permissions ?? [])].includes('nativeMessaging'),
+    'ordinary-bundle-manifest');
   const configFile = join(extension, 'extension-agreement-config.js');
   await plainFile(configFile, 'bundle-config-file', 16384);
   const sourceConfig = await readFile(configFile, 'utf8');
@@ -115,10 +120,40 @@ const agreement = (page, operation, fields = {}) => page.evaluate(({kind, operat
   chrome.runtime.sendMessage({kind, operation, ...fields}), {kind: agreementMessage, operation, fields});
 
 function currentDevice(page) {
-  return page.evaluate(async ({deviceKey, pendingKey, confirmedKey}) => {
-    const state = await chrome.storage.local.get([deviceKey, pendingKey, confirmedKey]);
-    return {device: state[deviceKey] ?? null, pending: state[pendingKey] ?? null, confirmed: state[confirmedKey] ?? null};
-  }, {deviceKey: deviceSetting, pendingKey: pendingSetting, confirmedKey: confirmedSetting});
+  return page.evaluate(async ({deviceKey, pendingKey, confirmedKey, hostInstanceKey}) => {
+    const state = await chrome.storage.local.get([deviceKey, pendingKey, confirmedKey, hostInstanceKey]);
+    return {device: state[deviceKey] ?? null, pending: state[pendingKey] ?? null, confirmed: state[confirmedKey] ?? null,
+      hostInstance: state[hostInstanceKey] ?? null};
+  }, {deviceKey: deviceSetting, pendingKey: pendingSetting, confirmedKey: confirmedSetting, hostInstanceKey: hostInstanceSetting});
+}
+
+async function watchPrivateDevice(page, workerURL) {
+  const extensionId = new URL(workerURL).hostname;
+  const session = await page.createCDPSession();
+  const contexts = new Set();
+  let navigated = false;
+  page.on('framenavigated', frame => { if (frame === page.mainFrame()) navigated = true; });
+  session.on('Runtime.executionContextCreated', ({context}) => {
+    if (context.auxData?.type === 'isolated') contexts.add(context.id);
+  });
+  await session.send('Runtime.enable');
+  const read = async () => {
+    for (const contextId of contexts) {
+      const {result} = await session.send('Runtime.evaluate', {contextId, returnByValue: true,
+        expression: `globalThis.chrome?.runtime?.id === ${JSON.stringify(extensionId)}
+          ? [globalThis.__CXPLUS_PRIVATE_SETTINGS__?.get(${JSON.stringify(deviceSetting)}) ?? null] : null`});
+      if (Array.isArray(result.value)) return {device: result.value[0]};
+    }
+    return null;
+  };
+  const check = async (device, stage) => {
+    await eventually(async () => (await read())?.device === device, stage);
+    requireFixture(await page.evaluate(key => localStorage.getItem(key) === null &&
+      !document.documentElement.hasAttribute('data-chaoxing-plus-shared-common-settings-device-id') &&
+      !Object.hasOwn(globalThis, '__CXPLUS_PRIVATE_SETTINGS__'), deviceSetting), stage + '-not-public');
+    requireFixture(!navigated, stage + '-without-navigation');
+  };
+  return {check};
 }
 
 async function confirmAgreement(page, stage) {
@@ -246,13 +281,15 @@ async function main() {
   try {
     const doubleConflict = process.argv.length === 3 && process.argv[2] === '--double-conflict';
     const withdrawal = process.argv.length === 3 && process.argv[2] === '--withdrawal';
-    requireFixture(process.argv.length === 2 || doubleConflict || withdrawal, 'fixture-mode');
+    const freshInstall = process.argv.length === 3 && process.argv[2] === '--fresh-install';
+    const crossTabAdmission = process.argv.length === 3 && process.argv[2] === '--cross-tab-admission';
+    requireFixture(process.argv.length === 2 || doubleConflict || withdrawal || freshInstall || crossTabAdmission, 'fixture-mode');
     const cfg = parseConfig(await readLine(iter, 10000, 'configuration-line'));
     const executable = process.env.CX_BROWSER_EXECUTABLE;
     requireFixture(process.platform === 'linux' && executable && isAbsolute(executable), 'local-chromium-path');
     const keyHash = createHash('sha256').update(cfg.accessToken).digest('hex');
     const admit = page => agreement(page, 'admit-device', {base: cfg.origin, keyHash});
-    const matchCommitted = (state, device) => state.device === device && state.pending === null &&
+    const matchCommitted = (state, device) => state.device === device && state.pending === null && state.hostInstance === null &&
       state.confirmed?.deviceId === device && state.confirmed.keyHash === keyHash && state.confirmed.base === cfg.origin;
     stage = 'scratch';
     root = await mkdtemp('/tmp/t07-browser-');
@@ -279,12 +316,47 @@ async function main() {
     };
     const close = async () => { await browser.close(); browser = null; };
 
+    if (freshInstall) {
+      stage = 'fresh-install';
+      const first = await launch();
+      const checkEmpty = async () => {
+        const state = await currentDevice(first.reader);
+        requireFixture(state.device === null && state.confirmed === null && state.pending === null && state.hostInstance === null,
+          'unseeded-profile');
+      };
+      await checkEmpty();
+      await first.reader.evaluate(key => chrome.storage.local.set({[key]: false}), diagnosticsEnabledSetting);
+      await agreement(first.reader, 'configure-source', {base: cfg.origin, key: cfg.accessToken});
+      requireFixture(await admit(first.reader) === null, 'fresh-denied-before-consent');
+      await checkEmpty();
+      await confirmAgreement(first.reader, 'fresh-consent');
+      await checkEmpty();
+      const accepted = await admit(first.reader);
+      requireFixture(uuid.test(accepted?.deviceId ?? '') && uuid.test(accepted?.clientInstance ?? '') &&
+        accepted.deviceId !== accepted.clientInstance && matchCommitted(await currentDevice(first.reader), accepted.deviceId),
+        'fresh-matching-receipt');
+      await close();
+
+      stage = 'fresh-cold-reuse';
+      const cold = await launch();
+      requireFixture(Number.isSafeInteger(cold.pid) && cold.pid !== first.pid, 'fresh-cold-browser');
+      requireFixture(matchCommitted(await currentDevice(cold.reader), accepted.deviceId), 'fresh-cold-storage');
+      const retained = await admit(cold.reader);
+      requireFixture(retained?.deviceId === accepted.deviceId && uuid.test(retained.clientInstance) &&
+        retained.clientInstance !== accepted.clientInstance, 'fresh-cold-receipt');
+      await close();
+      await rm(root, {recursive: true, force: true, maxRetries: 3});
+      root = null;
+      await marker('T07_CHROME_FRESH_INSTALL_COMPLETE');
+      return;
+    }
+
     stage = 'legacy-admission';
     const first = await launch();
     // Keep diagnostics explicitly off in the admission-only fixture. An
     // agreement decision is not an instruction to exercise receipt transport.
     await first.reader.evaluate(fields => chrome.storage.local.set(fields), {
-      [deviceSetting]: cfg.legacyDevice, ...(doubleConflict ? {[diagnosticsEnabledSetting]: false} : {})
+      [deviceSetting]: cfg.legacyDevice, ...((doubleConflict || crossTabAdmission) ? {[diagnosticsEnabledSetting]: false} : {})
     });
     await agreement(first.reader, 'configure-source', {base: cfg.origin, key: cfg.accessToken});
     const oldScope = await confirmAgreement(first.reader, 'legacy-consent');
@@ -316,6 +388,19 @@ async function main() {
     const blocked = await currentDevice(second.reader);
     requireFixture(blocked.device === cfg.legacyDevice && blocked.pending?.device === candidate &&
       blocked.confirmed === null, 'replacement-still-pending');
+    // Two already-open owned tabs must update without a reload or a new read
+    // from chrome.storage in the tabs. Inspect the actual extension world.
+    const tabs = [];
+    if (crossTabAdmission) {
+      stage = 'replacement-cross-tab-before';
+      for (let i = 0; i < 2; i++) {
+        const page = await openDiagnosticPage(browser);
+        const watch = await watchPrivateDevice(page, workerURL);
+        await watch.check(cfg.legacyDevice, 'existing-tab-still-legacy');
+        tabs.push({page, watch});
+      }
+      stage = 'replacement-admission';
+    }
     const newScope = await confirmAgreement(second.reader, 'replacement-consent');
     requireFixture(newScope === pending.scope, 'replacement-consent-scope');
     if (doubleConflict) {
@@ -347,6 +432,18 @@ async function main() {
     const assigned = await admit(second.reader);
     requireFixture(assigned?.deviceId === candidate && uuid.test(assigned.clientInstance) &&
       matchCommitted(await currentDevice(second.reader), candidate), 'replacement-receipt');
+    if (crossTabAdmission) {
+      stage = 'replacement-cross-tab-after';
+      for (const {page, watch} of tabs) {
+        await watch.check(candidate, 'existing-tab-received-replacement');
+        await page.close();
+      }
+      await close();
+      await rm(root, {recursive: true, force: true, maxRetries: 3});
+      root = null;
+      await marker('T07_CHROME_CROSS_TAB_ADMISSION_COMPLETE');
+      return;
+    }
 
     stage = 'before-target';
     await marker('T07_CHROME_BEFORE_TARGET');
