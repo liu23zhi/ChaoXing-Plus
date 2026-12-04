@@ -549,6 +549,8 @@ static void test_silent_script_settings_override_defaults(void) {
         "managed script debug mode config parses");
     check(cx_options_finalize(&baseOptions, errorText, 512) && baseOptions.debugMode && !baseOptions.quiet,
         "debug mode keeps native diagnostics available in the attached PowerShell console");
+    check(!cx_options_ordinary_export_config_ok(&baseOptions),
+        "silent debug mode is not treated as an ordinary parameter export profile");
 }
 
 void WINAPI WinMainCRTStartup(void) {

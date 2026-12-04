@@ -68,10 +68,11 @@ static BOOL test_script_address_check(const WCHAR *input, WCHAR *error, DWORD ca
     return FALSE;
 }
 
+static CX_OPTIONS testOptions;
 static int WINAPI test_script_denial_notice(HWND owner, LPCWSTR text, LPCWSTR title, UINT type) {
     ++denialNoticeCalls;
     denialNoticeMatchesExpected = !owner && type == (MB_OK | MB_ICONWARNING)
-        && !lstrcmpW(title, options.debugMode ? L"超星学习助手 - 启动调试" : L"超星学习助手")
+        && !lstrcmpW(title, testOptions.debugMode ? L"超星学习助手 - 启动调试" : L"超星学习助手")
         && expectedNoticeText && text && !lstrcmpW(text, expectedNoticeText);
     return IDOK;
 }
@@ -490,7 +491,6 @@ static BOOL test_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKe
 #endif
 }
 
-static CX_OPTIONS options;
 static CX_HOME_CONFIG shared, separate;
 static char settingsOutput[CX_OPTIONS_JSON_CAP];
 static WCHAR errorText[512], browserKind[16];
@@ -547,7 +547,7 @@ static BOOL test_home_exam_noop(CX_OPTIONS *value, WCHAR *error, DWORD cap) {
 static HOME_STATE *make_home(void) {
     HOME_STATE *state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state) ExitProcess(3);
-    state->options = &options; state->config = &shared;
+    state->options = &testOptions; state->config = &shared;
     state->examRun = test_home_exam_noop; /* this fixture represents the full home, not HEAD-only diagnostics */
     state->window = CreateWindowExW(0, HOME_CLASS, L"Home test", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         0, 0, 840, 510, NULL, NULL, home_instance, state);
@@ -593,16 +593,16 @@ static void script_denial_notice_tests(void) {
     DWORD i;
     for (i = 0; i < ARRAYSIZE(cases); ++i) {
         BOOL applied;
-        cx_options_init(&options); cx_home_config_init(&shared);
-        options.quiet = cases[i].quiet; options.silentScenario = cases[i].silent;
-        wsprintfA(options.sharedSettingsJson, "%s%s%s", bootstrap,
+        cx_options_init(&testOptions); cx_home_config_init(&shared);
+        testOptions.quiet = cases[i].quiet; testOptions.silentScenario = cases[i].silent;
+        wsprintfA(testOptions.sharedSettingsJson, "%s%s%s", bootstrap,
             cases[i].preference ? setting : "", cases[i].preference ? cases[i].preference : "");
-        options.sharedSettingsLength = (DWORD)lstrlenA(options.sharedSettingsJson);
-        options.sharedSettingsSet = TRUE;
+        testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+        testOptions.sharedSettingsSet = TRUE;
         activationReply = cases[i].response; activationStatus = cases[i].status;
         activationCalls = denialNoticeCalls = 0; denialNoticeMatchesExpected = FALSE; errorText[0] = 0;
         expectedNoticeText = cases[i].expectedNotice;
-        applied = cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText));
+        applied = cx_home_config_apply_options(&shared, &testOptions, errorText, ARRAYSIZE(errorText));
         check(!applied, cases[i].label);
         check(activationCalls == 1, "activation denial calls the API once");
         check(denialNoticeCalls == cases[i].expectedNotices
@@ -611,31 +611,31 @@ static void script_denial_notice_tests(void) {
         check(!shared.apiKey[0] && !shared.scriptIdentity[0] && !cx_script_lease_active(),
             "rejected activation leaves runtime credentials and lease empty");
     }
-    cx_options_init(&options); cx_home_config_init(&shared);
-    options.debugMode = TRUE;
-    wsprintfA(options.sharedSettingsJson, "%s", bootstrap);
-    options.sharedSettingsLength = (DWORD)lstrlenA(options.sharedSettingsJson);
-    options.sharedSettingsSet = TRUE;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.debugMode = TRUE;
+    wsprintfA(testOptions.sharedSettingsJson, "%s", bootstrap);
+    testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+    testOptions.sharedSettingsSet = TRUE;
     activationReply = denied; activationStatus = 409;
     activationCalls = denialNoticeCalls = 0; denialNoticeMatchesExpected = FALSE; errorText[0] = 0;
     expectedNoticeText = L"脚本激活资格不可用或已使用";
-    check(!cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText))
+    check(!cx_home_config_apply_options(&shared, &testOptions, errorText, ARRAYSIZE(errorText))
         && activationCalls == 1 && denialNoticeCalls == 1 && denialNoticeMatchesExpected
         && shared.debugNoticeShown && errorText[0],
         "debug mode shows activation failure once and preserves the reason for the PowerShell window");
     activationReply = NULL; errorText[0] = 0;
-    cx_options_init(&options); cx_home_config_init(&shared);
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
 }
 
 static void settings_tests(void) {
     HOME_STATE *state = make_home(); DWORD length = 0;
     const char *initial = "\"common.settings.keep\":true,\"common.settings.override\":1";
-    lstrcpyA(options.sharedSettingsJson, "\"common.settings.tiku-adapter.baseurl\":\"https://saved.example/\",\"common.settings.tiku-adapter.key\":\"tk_saved\"");
-    options.sharedSettingsLength = (DWORD)lstrlenA(options.sharedSettingsJson); options.sharedSettingsSet = TRUE;
-    check(cx_home_config_apply_options(&shared, &options, errorText, 512)
+    lstrcpyA(testOptions.sharedSettingsJson, "\"common.settings.tiku-adapter.baseurl\":\"https://saved.example/\",\"common.settings.tiku-adapter.key\":\"tk_saved\"");
+    testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson); testOptions.sharedSettingsSet = TRUE;
+    check(cx_home_config_apply_options(&shared, &testOptions, errorText, 512)
         && !lstrcmpW(shared.adapterBaseUrl, L"https://saved.example/") && !lstrcmpW(shared.apiKey, L"tk_saved"),
         "homepage inherits the existing adapter address and credentials without replacing them with defaults");
-    lstrcpyA(options.sharedSettingsJson, initial); options.sharedSettingsLength = (DWORD)lstrlenA(initial); options.sharedSettingsSet = TRUE;
+    lstrcpyA(testOptions.sharedSettingsJson, initial); testOptions.sharedSettingsLength = (DWORD)lstrlenA(initial); testOptions.sharedSettingsSet = TRUE;
     home_copy(shared.settingsJson, CX_HOME_SETTINGS_CAP,
         L"{\"common.settings.override\":2,\"cx.new.work.retry\":true,\"question.cache.secret\":\"discard\",\"cx.new.unknown.secret\":9}");
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_quoted\"key\\tail");
@@ -647,7 +647,7 @@ static void settings_tests(void) {
     check(!contains(settingsOutput, "question.cache.secret") && !contains(settingsOutput, "cx.new.unknown.secret"),
         "settings exclude question caches and unknown namespaces");
     check(contains(settingsOutput, "tk_quoted\\\"key\\\\tail"), "adapter credentials are escaped as JSON values");
-    check(!lstrcmpA(options.sharedSettingsJson, initial), "building session settings does not overwrite shared options");
+    check(!lstrcmpA(testOptions.sharedSettingsJson, initial), "building session settings does not overwrite shared options");
     home_copy(shared.settingsJson, CX_HOME_SETTINGS_CAP, L"{");
     check(!home_build_settings(state, &shared, settingsOutput, sizeof(settingsOutput), &length, errorText, 512),
         "malformed settings JSON is rejected");
@@ -788,7 +788,7 @@ static void worker_tests(void) {
     free_home(state); blockFetch = FALSE;
 
     state = make_home(); mockCachePackage = TRUE; rejectFirstVerify = TRUE; verifyCalls = 0;
-    options.noDiskWrite = TRUE;
+    testOptions.noDiskWrite = TRUE;
     {
         DWORD beforeFetches = cachedFetches, beforeForced = forcedFetches;
         home_begin(state, HOME_EDGE, L"edge", &shared); start = GetTickCount();
@@ -806,7 +806,7 @@ static void worker_tests(void) {
         }
         check(forcedFetches == beforeForced + 1, "manual extension update bypasses the local cache");
     }
-    options.noDiskWrite = FALSE; mockCachePackage = FALSE; rejectFirstVerify = FALSE;
+    testOptions.noDiskWrite = FALSE; mockCachePackage = FALSE; rejectFirstVerify = FALSE;
     free_home(state);
 
     state = make_home();
@@ -1106,10 +1106,10 @@ static void exit_receipt_tests(void) {
         reportFailuresRemaining = cases[i].failuresBeforeSuccess;
         lastReportCount = -1;
         exitReceiptTickSeen = FALSE;
-        cx_options_init(&options); cx_home_config_init(&shared);
-        options.noDiskWrite = options.noDiskWriteSet = TRUE;
+        cx_options_init(&testOptions); cx_home_config_init(&shared);
+        testOptions.noDiskWrite = testOptions.noDiskWriteSet = TRUE;
         if (!SetTimer(NULL, 0, 20, exit_receipt_tick)) ExitProcess(7);
-        ok = cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
+        ok = cx_home_run(&testOptions, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
         wsprintfA(line, "EXIT_ZERO failures=%lu posts=%lu receipts=%lu last_count=%d\n",
             (unsigned long)cases[i].failuresBeforeSuccess, (unsigned long)reportCalls,
             (unsigned long)reportReceipts, lastReportCount);
@@ -1295,7 +1295,7 @@ static void device_over_limit_tests(void) {
 
 static BOOL test_exam(CX_OPTIONS *received, WCHAR *error, DWORD errorCap) {    char *effective; DWORD length = 0; BOOL merged;
     (void)error; (void)errorCap; examCalled = TRUE;
-    check(received != &options && contains(received->sharedSettingsJson, "common.settings.tiku-adapter.key"),
+    check(received != &testOptions && contains(received->sharedSettingsJson, "common.settings.tiku-adapter.key"),
         "exam page receives a private options copy with the current shared settings");
     check(!received->panelEnabled && !received->answerModeAuto && received->answerThreads == 2
         && !received->showAnswerDialog && received->answerCountdown == 7 && received->answerRetry == 5
@@ -1351,7 +1351,7 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     check(cx_grant_capture(&shared.verifiedExam, shared.adapterBaseUrl, shared.apiKey,
         shared.scriptIdentity, L"2099-01-01T00:00:00Z"), "synthetic successful exchange captures a private exam grant");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
-    check(examCalled && state->options == &options && options.sharedSettingsJson[0],
+    check(examCalled && state->options == &testOptions && testOptions.sharedSettingsJson[0],
         "returning from the exam page preserves the home options");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_BACK, BN_CLICKED), 0);
     check(!state->examPage && !GetDlgItem(home, HOME_SCRIPT_URL)
@@ -1558,11 +1558,11 @@ static void script_edit_status_tests(void) {
     DWORD beforeBrowser = browserStarts, beforeAddressProbe = addressProbeCalls, i;
     HOME_STATE *state;
     WCHAR text[512];
-    BOOL oldShowWindows = showWindows, oldNoDisk = options.noDiskWrite, masked;
+    BOOL oldShowWindows = showWindows, oldNoDisk = testOptions.noDiskWrite, masked;
     char line[180];
     if (!saved) ExitProcess(7);
     CopyMemory(saved, &shared, sizeof(shared));
-    cx_home_config_init(&shared); options.noDiskWrite = TRUE; showWindows = FALSE;
+    cx_home_config_init(&shared); testOptions.noDiskWrite = TRUE; showWindows = FALSE;
     state = make_home(); state->examRun = resolve_exam;
     home_show_exam(state);
     home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
@@ -1623,11 +1623,11 @@ static void script_edit_status_tests(void) {
     free_home(state); cx_home_config_clear(&shared);
     CopyMemory(&shared, saved, sizeof(shared));
     SecureZeroMemory(saved, sizeof(*saved)); HeapFree(GetProcessHeap(), 0, saved);
-    options.noDiskWrite = oldNoDisk; showWindows = oldShowWindows;
+    testOptions.noDiskWrite = oldNoDisk; showWindows = oldShowWindows;
 }
 
 void HomeScriptInputStaleStatusProbe(void) {
-    cx_options_init(&options); cx_home_config_init(&shared);
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
     home_instance = GetModuleHandleW(NULL);
     home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
@@ -1664,12 +1664,12 @@ static void script_oversize_tests(void) {
     WCHAR oversized[CX_HOME_ADAPTER_URL_CAP + 8], text[512];
     char line[180];
     DWORD i, j, k, index, initialProbe = addressProbeCalls, initialExam = resolveExamCalls, initialBrowser = browserStarts;
-    BOOL oldNoDisk = options.noDiskWrite, oldShowWindows = showWindows;
+    BOOL oldNoDisk = testOptions.noDiskWrite, oldShowWindows = showWindows;
     int oldResolveMode = resolveMode;
     if (!saved) ExitProcess(7);
     CopyMemory(saved, &shared, sizeof(shared));
     cx_home_config_init(&shared);
-    options.noDiskWrite = TRUE; showWindows = FALSE;
+    testOptions.noDiskWrite = TRUE; showWindows = FALSE;
     state = make_home(); state->examRun = resolve_exam;
     home_show_exam(state);
     edit = GetDlgItem(state->window, HOME_SCRIPT_URL);
@@ -1739,11 +1739,11 @@ static void script_oversize_tests(void) {
     free_home(state); cx_home_config_clear(&shared);
     CopyMemory(&shared, saved, sizeof(shared));
     SecureZeroMemory(saved, sizeof(*saved)); HeapFree(GetProcessHeap(), 0, saved);
-    options.noDiskWrite = oldNoDisk; showWindows = oldShowWindows; resolveMode = oldResolveMode;
+    testOptions.noDiskWrite = oldNoDisk; showWindows = oldShowWindows; resolveMode = oldResolveMode;
 }
 
 void HomeOversizeScriptInputProbe(void) {
-    cx_options_init(&options); cx_home_config_init(&shared);
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
     home_instance = GetModuleHandleW(NULL);
     home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
@@ -1835,7 +1835,7 @@ static void script_inspect_date_tests(void) {
     CX_HOME_CONFIG *saved = HeapAlloc(GetProcessHeap(), 0, sizeof(*saved));
     DWORD resolveBefore = resolveCalls, examBefore = resolveExamCalls, browserBefore = browserStarts;
     DWORD probeBefore = addressProbeCalls;
-    BOOL oldNoDisk = options.noDiskWrite, oldShow = showWindows;
+    BOOL oldNoDisk = testOptions.noDiskWrite, oldShow = showWindows;
     BOOL ready = TRUE;
     WCHAR text[512];
     CX_ADAPTER_REPLY paused = {200, (char *)inspectPausedWire, sizeof(inspectPausedWire) - 1};
@@ -1843,31 +1843,31 @@ static void script_inspect_date_tests(void) {
     check(home_inspect_render(&paused, text, ARRAYSIZE(text), &ready) && !ready && !lstrcmpW(text, inspectPausedDisplay),
         "captured paused/free result displays the exact provider window but never reports ready");
     CopyMemory(saved, &shared, sizeof(shared));
-    cx_home_config_init(&shared); options.noDiskWrite = TRUE; showWindows = FALSE;
+    cx_home_config_init(&shared); testOptions.noDiskWrite = TRUE; showWindows = FALSE;
     home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
     inspectDatePending = FALSE; inspectDateIndex = 0; inspectDateBefore = inspectCalls;
     inspectDateStarted = GetTickCount();
     if (!SetTimer(NULL, 0, 20, inspect_date_tick)) ExitProcess(7);
-    check(cx_home_run(&options, &shared, NULL, errorText, ARRAYSIZE(errorText)) &&
+    check(cx_home_run(&testOptions, &shared, NULL, errorText, ARRAYSIZE(errorText)) &&
         inspectDateIndex == ARRAYSIZE(inspectDateCases) && resolveCalls == resolveBefore &&
         resolveExamCalls == examBefore && browserStarts == browserBefore && addressProbeCalls == probeBefore &&
         !cx_script_lease_active(), "calendar inspection exercises the real standalone window with no grant, launch or address probe");
     CopyMemory(&shared, saved, sizeof(shared));
     SecureZeroMemory(saved, sizeof(*saved)); HeapFree(GetProcessHeap(), 0, saved);
-    options.noDiskWrite = oldNoDisk; showWindows = oldShow;
+    testOptions.noDiskWrite = oldNoDisk; showWindows = oldShow;
 }
 
 void HomeScriptInspectDateTestMain(void) {
-    cx_options_init(&options); cx_home_config_init(&shared);
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
     script_inspect_date_tests();
     output(failures ? "SCRIPT INSPECT UTC TESTS FAIL\n" : "SCRIPT INSPECT UTC TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
 
 void HomeScriptInputTestMain(void) {
-    cx_options_init(&options); cx_home_config_init(&shared);
-    options.noDiskWrite = TRUE;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.noDiskWrite = TRUE;
     home_instance = GetModuleHandleW(NULL);
     home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
@@ -1937,8 +1937,8 @@ void HomeScriptInspectMatrixTestMain(void) {
     WCHAR text[512];
     if (!inspect_matrix_read()) { output("T07 SCRIPT INSPECT MATRIX BAD PIPE\n"); ExitProcess(2); }
     inspectMatrixOnly = TRUE;
-    cx_options_init(&options); cx_home_config_init(&shared);
-    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.noDiskWrite = testOptions.noDiskWriteSet = TRUE;
     home_instance = GetModuleHandleW(NULL);
     home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
@@ -2045,11 +2045,11 @@ void HomeTestMain(void) {
     GetEnvironmentVariableW(L"CX_TEST_NATIVE_WINDOW", text, 16); showWindows = text[0] == L'1';
     fetchEntered = CreateEventW(NULL, TRUE, FALSE, NULL); fetchRelease = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!fetchEntered || !fetchRelease) ExitProcess(2);
-    cx_options_init(&options); cx_home_config_init(&shared);
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
     /* 测试跑在仓库里，绝不能让 cx_home_run 的启动登记段真的写出
        windows/data/config.json —— 那会在 git status 里留下未跟踪文件。
        noDiskWrite 同时保持了「设备 id 只在内存里」的语义，正好也是要验的一条。
-       注意：worker_tests() 内部会把 options.noDiskWrite 复位成 FALSE（它要验
+       注意：worker_tests() 内部会把 testOptions.noDiskWrite 复位成 FALSE（它要验
        「缓存遵守磁盘写开关」的正反两态），所以这里必须在 cx_home_run 之前再置一次。 */
     home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
@@ -2062,13 +2062,13 @@ void HomeTestMain(void) {
     script_resolve_tests();
     self_destruct_home_tests();
     if (!SetTimer(NULL, 0, 20, home_tick)) ExitProcess(5);
-    options.noDiskWrite = TRUE;
-    options.noDiskWriteSet = TRUE;
-    ok = cx_home_run(&options, &shared, test_exam, errorText, 512);
+    testOptions.noDiskWrite = TRUE;
+    testOptions.noDiskWriteSet = TRUE;
+    ok = cx_home_run(&testOptions, &shared, test_exam, errorText, 512);
     check(ok && homeInspections == 1, "the complete home page exits after asynchronous cleanup");
     cx_home_config_init(&shared); shared.examTestPage = shared.autoStartExam = TRUE;
     if (!SetTimer(NULL, 0, 20, local_exam_tick)) ExitProcess(6);
-    ok = cx_home_run(&options, &shared, test_local_exam, errorText, 512);
+    ok = cx_home_run(&testOptions, &shared, test_local_exam, errorText, 512);
     check(ok && localExamCalls == 1 && localPageChecks == 1,
         "direct no-address test mode starts once and remains usable after the exam workflow returns");
     CloseHandle(fetchEntered); CloseHandle(fetchRelease);
@@ -2430,8 +2430,8 @@ static void ready_thread_retry_tests(void) {
 }
 
 void HomeReadyScheduleTestMain(void) {
-    cx_options_init(&options); cx_home_config_init(&shared);
-    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.noDiskWrite = testOptions.noDiskWriteSet = TRUE;
     home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
     ready_thread_retry_tests();
@@ -2491,12 +2491,12 @@ static void ready_owner_unknown_tests(void) {
     FILETIME observed;
     SYSTEMTIME utc;
     ULONGLONG at;
-    WCHAR path[MAX_PATH + 1], temp[MAX_PATH + 1], before[ARRAYSIZE(options.dataDir)];
+    WCHAR path[MAX_PATH + 1], temp[MAX_PATH + 1], before[ARRAYSIZE(testOptions.dataDir)];
     DWORD i, browserBefore = browserStarts, networkBefore = networkCalls;
     if (!GetTempPathW(ARRAYSIZE(temp), temp) || !GetTempFileNameW(temp, L"cxr", 0, path)
         || !DeleteFileW(path) || !CreateDirectoryW(path, NULL)) ExitProcess(7);
-    home_copy(before, ARRAYSIZE(before), options.dataDir);
-    home_copy(options.dataDir, ARRAYSIZE(options.dataDir), path);
+    home_copy(before, ARRAYSIZE(before), testOptions.dataDir);
+    home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), path);
     if (!cx_or_locate(path, &storage)) ExitProcess(7);
     GetSystemTime(&utc);
     if (!SystemTimeToFileTime(&utc, &observed)) ExitProcess(7);
@@ -2557,12 +2557,12 @@ static void ready_owner_unknown_tests(void) {
         if (i == 2 && !cx_ordinary_receipts_set_local_enabled(path, TRUE)) ExitProcess(7);
     }
     check(cx_ordinary_receipts_discard(path) && RemoveDirectoryW(path), "owned temporary outbox directory cleaned");
-    home_copy(options.dataDir, ARRAYSIZE(options.dataDir), before);
+    home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), before);
 }
 
 void HomeReadyUnknownTestMain(void) {
-    cx_options_init(&options); cx_home_config_init(&shared);
-    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.noDiskWrite = testOptions.noDiskWriteSet = TRUE;
     home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
     ready_owner_unknown_tests();
@@ -2688,11 +2688,11 @@ void HomeExitDiagnosticTestMain(void) {
     if (argc == 3 && !lstrcmpW(args[1], L"--cold-after-exit")) exit_diag_cold_child(args[2]);
     if (argc != 1) ExitProcess(7);
     LocalFree(args);
-    cx_options_init(&options); cx_home_config_init(&shared);
-    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.noDiskWrite = testOptions.noDiskWriteSet = TRUE;
     if (!GetTempPathW(ARRAYSIZE(temp), temp) || !GetTempFileNameW(temp, L"cxe", 0, path) ||
         !DeleteFileW(path) || !CreateDirectoryW(path, NULL)) ExitProcess(7);
-    home_copy(options.dataDir, ARRAYSIZE(options.dataDir), path);
+    home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), path);
     if (!cx_or_locate(path, &exitDiagLocation)) ExitProcess(7);
     exitDiagPostEntered = CreateEventW(NULL, TRUE, FALSE, NULL);
     exitDiagReleasePost = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -2703,7 +2703,7 @@ void HomeExitDiagnosticTestMain(void) {
         !exitDiagPostReturned) ExitProcess(7);
     rescue = CreateThread(NULL, 0, exit_diag_rescue, NULL, 0, NULL);
     if (!rescue || !SetTimer(NULL, 0, 20, exit_diag_tick)) ExitProcess(7);
-    closed = cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
+    closed = cx_home_run(&testOptions, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
     elapsed = GetTickCount() - exitDiagCloseTick;
     returnedBeforeHome = WaitForSingleObject(exitDiagPostReturned, 0) == WAIT_OBJECT_0;
     if (!SetEvent(exitDiagHomeReturned) || WaitForSingleObject(rescue, 1000) != WAIT_OBJECT_0) ExitProcess(7);
@@ -2798,19 +2798,19 @@ static void CALLBACK ordinary_notice_tick(HWND timerWindow, UINT message, UINT_P
 
 static void ordinary_device_notice_tests(void) {
     DWORD browserBefore = browserStarts, networkBefore = networkCalls, reportBefore = reportCalls;
-    BOOL oldShow = showWindows, oldNoDisk = options.noDiskWrite;
+    BOOL oldShow = showWindows, oldNoDisk = testOptions.noDiskWrite;
     ordinaryNoticeRan = FALSE;
-    cx_home_config_init(&shared); options.noDiskWrite = TRUE; showWindows = FALSE;
+    cx_home_config_init(&shared); testOptions.noDiskWrite = TRUE; showWindows = FALSE;
     if (!SetTimer(NULL, 0, 20, ordinary_notice_tick)) ExitProcess(7);
-    check(cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText)) && ordinaryNoticeRan &&
+    check(cx_home_run(&testOptions, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText)) && ordinaryNoticeRan &&
         !owned_window(HOME_CLASS) && browserStarts == browserBefore && networkCalls == networkBefore &&
         reportCalls == reportBefore + 1 && lastReportCount == 0,
         "owned status fixture starts no browser or network and closes normally through its stub adapter");
-    showWindows = oldShow; options.noDiskWrite = oldNoDisk;
+    showWindows = oldShow; testOptions.noDiskWrite = oldNoDisk;
 }
 
 void HomeOrdinaryDeviceNoticeTestMain(void) {
-    cx_options_init(&options);
+    cx_options_init(&testOptions);
     ordinary_device_notice_tests();
     output(failures ? "ORDINARY DEVICE NOTICES FAIL\n" : "ORDINARY DEVICE NOTICES PASS\n");
     ExitProcess(failures ? 1 : 0);
@@ -2846,17 +2846,17 @@ void OrdinaryHomeLayoutMain(void) {
     if (file == INVALID_HANDLE_VALUE) ExitProcess(5);
     if (!WriteFile(file, legacy, sizeof(legacy) - 1, &written, NULL) || written != sizeof(legacy) - 1) ExitProcess(5);
     CloseHandle(file);
-    cx_options_init(&options); cx_home_config_init(&shared);
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
     before = browserStarts;
-    check(cx_options_load_file(&options, path, errorText, ARRAYSIZE(errorText)) &&
-        cx_home_config_apply_options(&shared, &options, errorText, ARRAYSIZE(errorText)) &&
-        options.panelWidth == 520 && !options.panelEnabled && !lstrcmpW(options.panelTheme, L"blue") && !lstrcmpW(options.answerKey, L"Alt+F8") &&
-        contains(options.sharedSettingsJson, "\"common.settings.fixture-unknown\":\"keep\""),
+    check(cx_options_load_file(&testOptions, path, errorText, ARRAYSIZE(errorText)) &&
+        cx_home_config_apply_options(&shared, &testOptions, errorText, ARRAYSIZE(errorText)) &&
+        testOptions.panelWidth == 520 && !testOptions.panelEnabled && !lstrcmpW(testOptions.panelTheme, L"blue") && !lstrcmpW(testOptions.answerKey, L"Alt+F8") &&
+        contains(testOptions.sharedSettingsJson, "\"common.settings.fixture-unknown\":\"keep\""),
         "prior-format file is parsed by real options and ordinary config loaders");
-    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    testOptions.noDiskWrite = testOptions.noDiskWriteSet = TRUE;
     ordinary_start_tick = GetTickCount();
     if (!SetTimer(NULL, 0, 20, ordinary_main_tick)) ExitProcess(6);
-    didLaunch = cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
+    didLaunch = cx_home_run(&testOptions, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
     check(didLaunch && ordinary_main_count == 1 && !IsWindow(ordinary_fixture_home), "ordinary Exit finishes the actual owned window lifecycle");
     check(browserStarts == before && cachedFetches == 2 && networkCalls == 1,
         "only owned extension-check doubles ran; no browser or network was started");
@@ -3043,7 +3043,7 @@ static BOOL cold_seed(void) {
     if (!ok) return FALSE;
     state = (HOME_STATE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state) return FALSE;
-    state->options = &options;
+    state->options = &testOptions;
     ok = cold_browser_instance(state, coldExpected.seedInstance);
     HeapFree(GetProcessHeap(), 0, state);
     if (!ok || !cold_config_unchanged() || coldSessionsPosts) return FALSE;
@@ -3111,7 +3111,7 @@ static BOOL cold_close(void) {
         || lstrcmpW(confirmed, coldExpected.host) || coldAdmissionPosts || !cold_config_unchanged()) return FALSE;
     coldStartTick = GetTickCount();
     if (!SetTimer(NULL, 0, 20, cold_close_tick)) return FALSE;
-    if (!cx_home_run(&options, &shared, cold_unexpected_exam_callback, errorText, ARRAYSIZE(errorText))
+    if (!cx_home_run(&testOptions, &shared, cold_unexpected_exam_callback, errorText, ARRAYSIZE(errorText))
         || coldFault || !coldReported || owned_window(HOME_CLASS) || closedSessions != 3 || destroyedSessions != 3
         || coldAdmissionPosts || coldSessionsPosts != 2 || coldCounts[0] != 3 || coldCounts[1] != 0 || coldZeroAcks != 1
         || browserStarts || resolveExamCalls || networkCalls || !cold_config_unchanged()) return FALSE;
@@ -3142,8 +3142,8 @@ void HomeOwnedColdHostLifecycleMain(void) {
     if (!argv || argc != 2 || (lstrcmpW(argv[1], L"--seed") && lstrcmpW(argv[1], L"--cold-close"))) ExitProcess(2);
     coldSeedMode = !lstrcmpW(argv[1], L"--seed");
     LocalFree(argv);
-    cx_options_init(&options); cx_home_config_init(&shared);
-    options.noDiskWrite = options.noDiskWriteSet = TRUE; showWindows = FALSE;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.noDiskWrite = testOptions.noDiskWriteSet = TRUE; showWindows = FALSE;
     ok = coldSeedMode ? cold_seed() : cold_close();
     output(ok ? "OWNED COLD HOST PHASE PASS\n" : "OWNED COLD HOST PHASE FAIL\n");
     ExitProcess(ok ? 0 : 1);

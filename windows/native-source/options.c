@@ -364,7 +364,7 @@ BOOL cx_options_ordinary_export_config_ok(const CX_OPTIONS *o) {
     JT *tokens;
     DWORD length, i;
     BOOL ok = FALSE;
-    if (!o || o->silentScenario || o->attachPortSet || o->listClients || o->elevateOnStart
+    if (!o || o->silentScenario || o->debugMode || o->attachPortSet || o->listClients || o->elevateOnStart
         || o->stageRequest || o->stagedBoot || o->wipeOwnedFilesOnStart || !o->retainData
         || o->deleteConfig || o->deleteSuspend || o->executionModeMemory || o->selfDestructKeyCount
         || o->selfDestructFullscreenExit || o->stopClientOnExit) return FALSE;

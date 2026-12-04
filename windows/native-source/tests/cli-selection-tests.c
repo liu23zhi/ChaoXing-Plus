@@ -110,6 +110,19 @@ void __stdcall CliSelectionTestMain(void) {
     candidates.items = items; candidates.count = candidates.capacity = 2;
     candidates.recommendedIndex = 0;
 
+    reset(L""); testOptions.clientFirst = testOptions.quiet = TRUE;
+    h_copy(testOptions.ui, CX_OPTIONS_SHORT_CAP, L"cli"); h_default_gui = FALSE;
+    result = h_pick_client(&testOptions, &candidates, h_main_error, HOST_ERROR_CAP);
+    check(result && !lstrcmpiW(h_selected_path, items[0].path) && !readCalls,
+        "silent client-first selects the first recommended candidate without prompting");
+    candidates.recommendedIndex = 1;
+    reset(L""); testOptions.clientFirst = testOptions.quiet = TRUE;
+    h_copy(testOptions.ui, CX_OPTIONS_SHORT_CAP, L"cli"); h_default_gui = FALSE;
+    result = h_pick_client(&testOptions, &candidates, h_main_error, HOST_ERROR_CAP);
+    check(result && !lstrcmpiW(h_selected_path, items[1].path) && !readCalls,
+        "silent client-first follows the discovery-recommended candidate without prompting");
+    candidates.recommendedIndex = 0;
+
     choose(L"2\r\n", items[1].path, "CLI chooses a complete numeric index");
     choose(L" \t2 \t\r\n", items[1].path, "CLI trims surrounding whitespace from a numeric index");
     choose(L"\r\n", items[0].path, "an empty Enter accepts the recommended candidate");

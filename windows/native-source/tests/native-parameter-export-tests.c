@@ -177,6 +177,9 @@ int wmain(int argc, WCHAR **argv) {
     cx_options_init(&invalid);
     invalid.silentScenario = TRUE;
     if (cx_options_ordinary_export_config_ok(&invalid)) return 18;
+    cx_options_init(&invalid);
+    invalid.debugMode = TRUE;
+    if (cx_options_ordinary_export_config_ok(&invalid)) return 20;
     puts("ORDINARY_CONFIG_SCOPE_OK exported CLI does not admit background/activation defaults.");
 
     puts("HOME_EXPORT_SCOPE_OK exact CLI is ordinary; incomplete/unknown argv are not; default JSON resolves beside the host; six panel settings reach the browser layer and session width wins.");
