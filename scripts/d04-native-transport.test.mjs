@@ -3,26 +3,55 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 const root = new URL('../windows/native-source/', import.meta.url);
-const source = file => fs.readFileSync(new URL(file,root),'utf8');
-test('native transport guards precisely the two ordinary D04 routes with the build pin',()=>{
-  const adapter=source('adapter-account.c');
-  const start=adapter.indexOf('BOOL cx_adapter_agreement_request('), end=adapter.indexOf('BOOL cx_adapter_ordinary_device_probe(', start);
-  const body=adapter.slice(start,end);
-  assert.match(body,/cx_d04_transport_allowed\(base, method, path, json\)/);
-  assert.match(body,/FALSE, TRUE, proof, NULL\)/);
-  assert.doesNotMatch(body,/WINHTTP_OPTION_SECURITY_FLAGS|SECURITY_FLAG_IGNORE/);
+const source = file => fs.readFileSync(new URL(file, root), 'utf8');
+function section(code, start, end) {
+  const from = code.indexOf(start);
+  assert.ok(from >= 0, 'missing source anchor: ' + start);
+  const to = code.indexOf(end, from + start.length);
+  assert.ok(to >= 0, 'missing source boundary: ' + end);
+  return code.slice(from, to);
+}
+const body = (code, signature) => section(code, signature, '\n}');
+
+test('native transport guards precisely the two ordinary D04 routes with the build pin', () => {
+  const adapter = source('adapter-account.c');
+  const shared = body(adapter, 'static BOOL cx_adapter_agreement_request_internal(');
+  const regular = body(adapter, '\nBOOL cx_adapter_agreement_request(');
+  const diagnostic = body(adapter, '\nBOOL cx_adapter_diagnostic_agreement_request(');
+  const winhttp = body(adapter, 'static BOOL cx_http_url_internal(');
+  // Both entry points must use the allowlist, credential checks and shared WinHTTP path.
+  assert.match(regular, /return cx_adapter_agreement_request_internal\(base, method, path, authorization, proof, json, limit, reply, NULL\);/);
+  assert.match(diagnostic, /return cx_adapter_agreement_request_internal\(base, method, path, authorization, proof, json, limit, reply, stop\);/);
+  assert.match(shared, /else if \(cx_d04_transport_allowed\(base, method, path, json\)\)/);
+  assert.match(shared, /if \(stop && [\s\S]*lstrcmpW\(path, CX_D04_ADMISSION_PATH\) && cx_d04_transport_allowed\(base, method, path, json\)/);
+  assert.match(shared, /if \(!authorization \|\| !proof\) return FALSE;/);
+  assert.match(shared, /return cx_http_url_internal\([^;]*FALSE, TRUE, proof, NULL, stop\);/);
+  assert.match(winhttp, /if \(parts.nScheme == INTERNET_SCHEME_HTTPS\) flags = WINHTTP_FLAG_SECURE/);
+  assert.doesNotMatch(shared + winhttp, /WINHTTP_OPTION_SECURITY_FLAGS|SECURITY_FLAG_IGNORE/);
 });
-test('native build writes an explicit pin before compilation, never reads it from runtime settings',()=>{
-  const build=source('build-windows.ps1'), header=source('native-d04.h');
-  assert.match(build,/write-native-d04-pin\.ps1/);
-  assert.match(build,/\/FI/);
-  assert.match(header,/#define CX_D04_PROVIDER_ORIGIN L""/);
-  assert.doesNotMatch(header,/GetEnvironmentVariable|config\.json/);
+
+test('native build writes an explicit pin before compilation, never reads it from runtime settings', () => {
+  const build = source('build-windows.ps1'), header = source('native-d04.h');
+  assert.match(build, /write-native-d04-pin\.ps1/);
+  assert.match(build, /\/FI/);
+  assert.match(header, /#define CX_D04_PROVIDER_ORIGIN L""/);
+  assert.doesNotMatch(header, /GetEnvironmentVariable|config\.json/);
 });
-test('only an explicit idle ordinary host inspection supplies no-event evidence',()=>{
-  const host=source('home.c');
-  assert.match(host,/case HOME_D04_INSPECT:/);
-  assert.match(host,/cx_ordinary_receipts_pump_d04\(/);
-  const poll=host.slice(host.indexOf('static void home_poll'),host.indexOf('#include "home-agreement.inc"'));
-  assert.doesNotMatch(poll,/HOME_DEVICE_INSPECT/);
+
+test('only an explicit idle ordinary host inspection supplies no-event evidence', () => {
+  const host = source('home.c');
+  const inspect = section(host, 'case HOME_D04_INSPECT:', 'case HOME_NATIVE_WITHDRAW:');
+  const kick = body(host, 'static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {');
+  const worker = body(host, 'static DWORD WINAPI home_device_work(');
+  const poll = body(host, 'static void home_poll_sessions(HOME_STATE *state) {');
+  assert.match(inspect, /GetDlgItem\(window, HOME_D04_INSPECT\) \|\| HIWORD\(wParam\) != BN_CLICKED/);
+  assert.match(inspect, /!state->ordinaryLayout \|\| state->examPage/);
+  assert.match(inspect, /!state->admittedOwner.d04Bound \|\| home_agreement_withdrawal_held\(state\)/);
+  assert.match(inspect, /state->devicePending \|\| state->deviceOperation \|\| state->diagnosticReadyCount \|\| home_open_sessions\(state\)\)\s*\{[^}]*return 0;/);
+  assert.match(inspect, /home_device_kick\(state, HOME_DEVICE_INSPECT \| HOME_DEVICE_RECEIPTS, 0\)/);
+  assert.match(kick, /if \(\(operation & HOME_DEVICE_INSPECT\) && [^;]*home_open_sessions\(state\)\)\) return;/);
+  assert.match(kick, /if \(\(state->deviceJob->operation & HOME_DEVICE_INSPECT\) && state->admittedOwner.d04Bound\) \{\s*state->deviceJob->diagnosticGuard.observing = TRUE;/);
+  assert.match(worker, /cx_ordinary_receipts_pump_d04_until\([^;]*job->diagnosticGuard.observing \? home_diagnostic_no_event_current : NULL, stop\);/);
+  assert.match(poll, /home_device_kick\(state,[^,]*HOME_DEVICE_RECEIPTS[^,]*HOME_DEVICE_HEARTBEAT/);
+  assert.doesNotMatch(poll, /HOME_DEVICE_INSPECT/);
 });
