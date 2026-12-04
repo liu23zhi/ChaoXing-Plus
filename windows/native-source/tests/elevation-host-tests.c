@@ -914,6 +914,24 @@ void __stdcall ElevationHostTestMain(void) {
             check(snapshot != NULL && h_contains_text(snapshot, "sr_fixture")
                 && h_contains_text(snapshot, "fixture-identity"),
                 "the deferred activation refreshes the page snapshot with the session credential and identity");
+            {
+                /* 注入表达式必须带最新的会话凭据，即使缓存快照还是激活前的。 */
+                char *expression = NULL;
+                DWORD expressionLength = 0;
+                lstrcpyA(testOptions.sharedSettingsJson, "\"common.settings.tiku-adapter.key\":\"\"");
+                testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+                check(h_config_refresh(&testOptions, h_main_error, HOST_ERROR_CAP),
+                    "the cached snapshot can be rolled back to an empty credential for the injection check");
+                lstrcpyA(testOptions.sharedSettingsJson,
+                    "\"common.settings.tiku-adapter.key\":\"sr_injected\",\"common.settings.tiku-adapter.script-identity\":\"injected-identity\"");
+                testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+                check(h_build_page_config(&testOptions, "/*style*/", 9, &expression, &expressionLength,
+                          h_main_error, HOST_ERROR_CAP) && expression != NULL
+                      && h_contains_text(expression, "sr_injected")
+                      && h_contains_text(expression, "injected-identity"),
+                    "the injected page expression always carries the live session credential");
+                if (expression) HeapFree(GetProcessHeap(), 0, expression);
+            }
             h_script_session_config = NULL;
             h_script_session_options = NULL;
         }

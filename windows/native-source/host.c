@@ -2731,7 +2731,25 @@ static BOOL h_build_page_config(const CX_OPTIONS *options, const char *style, DW
     if (!config || !cx_options_effective_settings_json_utf8(options, config, CX_OPTIONS_JSON_CAP, &configLength)) {
         h_error(error, errorCap, L"cannot serialize native settings"); goto done;
     }
-    if (h_config_json(&configLength)) CopyMemory(config, h_config_json(&configLength), configLength + 1);
+    if (h_config_json(&configLength)) {
+        /* 会话令牌与身份码是激活后补进 options 的，磁盘热更新和激活前的快照都不知道它们。
+           这里用最新 options 覆盖一次缓存快照：两者都有的键以 live 为准，
+           磁盘侧独有的键保留，避免「页面拿到空 key」或把热更新配置冲掉。 */
+        char *liveJSON = (char *)HeapAlloc(GetProcessHeap(), 0, CX_OPTIONS_JSON_CAP);
+        char *overlaid = (char *)HeapAlloc(GetProcessHeap(), 0, CX_OPTIONS_JSON_CAP);
+        DWORD liveLength = 0, overlaidLength = 0;
+        BOOL okOverlay = liveJSON && overlaid
+            && cx_options_effective_settings_json_utf8(options, liveJSON, CX_OPTIONS_JSON_CAP, &liveLength)
+            && cx_config_merge_settings(config, configLength, liveJSON, liveLength,
+                overlaid, CX_OPTIONS_JSON_CAP, &overlaidLength, error, errorCap);
+        if (okOverlay) {
+            overlaid[overlaidLength] = 0;
+            CopyMemory(config, overlaid, overlaidLength + 1);
+            configLength = overlaidLength;
+        }
+        if (liveJSON) HeapFree(GetProcessHeap(), 0, liveJSON);
+        if (overlaid) HeapFree(GetProcessHeap(), 0, overlaid);
+    }
     if (!style || styleLength > (HOST_SOURCE_CAP - configLength - 256) / 6) {
         h_error(error, errorCap, L"native style exceeds its size limit"); goto done;
     }
@@ -3064,6 +3082,10 @@ static BOOL h_open_pending_script_session(WCHAR *error, DWORD errorCap) {
     /* 注入给页面的设置来自 h_config 快照，它是在激活前算的：这里必须重算，
        否则页面拿不到会话令牌与身份码（面板显示“缺少题库 key”）。 */
     if (!h_config_refresh(h_script_session_options, error, errorCap)) return FALSE;
+    /* 只记「有没有凭据」，不落令牌本身：页面报“缺少题库 key”时可据此一眼定责。 */
+    h_audit_event("info", "script", h_script_session_config->apiKey[0]
+        ? "Page settings carry the session credential"
+        : "Page settings have no session credential");
     h_audit_event("info", "script", "Script session activated after the client started");
     return TRUE;
 }
