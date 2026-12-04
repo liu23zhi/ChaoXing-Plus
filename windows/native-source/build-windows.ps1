@@ -24,9 +24,29 @@ $root = Split-Path (Split-Path $scriptRoot -Parent) -Parent
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path (Split-Path $scriptRoot -Parent) 'native-build' }
 # Resolve against PowerShell's caller location before passing paths to .NET and native tools.
 $OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$compiler = Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x86\cl.exe' -File |
-    Sort-Object FullName -Descending | Select-Object -First 1
-if (-not $compiler) { throw 'MSVC x86 compiler is required.' }
+# Build Tools can live under Program Files (x86) or on a custom drive.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$compiler = $null
+if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+    $installations = & $vswhere -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    foreach ($installation in $installations) {
+        $toolsets = Get-ChildItem -LiteralPath (Join-Path $installation 'VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+(\.\d+)+$' } | Sort-Object { [version]$_.Name } -Descending
+        foreach ($toolset in $toolsets) {
+            $clPath = Join-Path $toolset.FullName 'bin\Hostx64\x86\cl.exe'
+            if (Test-Path -LiteralPath $clPath -PathType Leaf) {
+                $compiler = Get-Item -LiteralPath $clPath
+                break
+            }
+        }
+        if ($compiler) { break }
+    }
+}
+if (-not $compiler) {
+    $compiler = Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x86\cl.exe' -File -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | Select-Object -First 1
+}
+if (-not $compiler) { throw 'MSVC x86 compiler is required. Install Visual Studio Build Tools with the C++ x64/x86 tools and Windows SDK.' }
 $linker = Join-Path $compiler.DirectoryName 'link.exe'
 $toolRoot = Split-Path (Split-Path (Split-Path (Split-Path $compiler.FullName)))
 $kitRoot = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10

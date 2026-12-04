@@ -54,6 +54,18 @@ if %NODE_MAJOR% LSS 22 (
   exit /b 2
 )
 
+rem Probe the same Vite entry used by build.windows.mjs before running the build.
+node -e "require('vite')" >nul 2>nul
+if not errorlevel 1 goto build_assets
+node "windows\native-source\restore-rolldown-binding.mjs"
+if errorlevel 1 exit /b 1
+node -e "require('vite')"
+if errorlevel 1 (
+  echo [build-windows] Vite still cannot load. See the error above. 1>&2
+  exit /b 1
+)
+
+:build_assets
 echo [build-windows] 1/4 building extension and Chrome75 injection assets
 call npm run build:windows -- --release
 if errorlevel 1 exit /b 1
