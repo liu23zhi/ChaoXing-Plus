@@ -49,7 +49,7 @@ test('packaged ordinary runtime is an isolated content script and has no page au
   assert.doesNotMatch(content + gate, /chaoxing-plus:agreement-(check|result)/);
 });
 
-function fixture(storage = {}) {
+function fixture(storage = {}, buildBase = defaultBase) {
   const requests = [];
   let time = 10000;
   const configBase = 'common.settings.tiku-adapter.baseurl';
@@ -57,7 +57,7 @@ function fixture(storage = {}) {
   Object.assign(storage, { [configBase]: storage[configBase] ?? defaultBase, [configKey]: storage[configKey] ?? key,
     'common.settings.device-id': 'owned-fixture-profile' });
   const controller = createAgreementController({
-    defaultBase,
+    defaultBase: buildBase,
     read: async keys => Object.fromEntries(keys.map(k => [k, structuredClone(storage[k])])),
     write: async values => Object.assign(storage, structuredClone(values)),
     remove: async keys => keys.forEach(k => { delete storage[k]; }),
@@ -78,7 +78,8 @@ function fixture(storage = {}) {
         : { ...status, type: 'user_agreement', summary: 'fixture', publishedAt: '2026-11-27T01:00:00Z', body });
     }
   });
-  return { storage, requests, run: (op, data = {}) => controller.run(op, data, 'fixture:0:doc'), tick: by => { time += by; } };
+  return { storage, requests, diagnosticAuthority: controller.diagnosticAuthority,
+    run: (op, data = {}) => controller.run(op, data, 'fixture:0:doc'), tick: by => { time += by; } };
 }
 
 test('legacy custom destination never receives a token before explicit extension-owned source confirmation', async () => {
@@ -92,6 +93,51 @@ test('legacy custom destination never receives a token before explicit extension
   f.storage['common.settings.tiku-adapter.baseurl'] = defaultBase;
   await f.run('refresh');
   assert.ok(f.requests.filter(r => r.origin === defaultBase).every(r => !r.auth));
+});
+
+test('the ordinary loopback HTTP source needs explicit confirmation and live consent, with no HTTP diagnostics', async () => {
+  const loopback = 'http://127.0.0.1:8060';
+  const baseKey = 'common.settings.tiku-adapter.baseurl';
+  for (const token of [key, '']) {
+    const f = fixture({ [baseKey]: loopback, 'common.settings.tiku-adapter.key': token }, loopback);
+    assert.equal((await f.run('refresh')).phase, 'source-unconfirmed', 'even the build default needs confirmation');
+    assert.deepEqual(f.requests, [], 'no local enrollment, proof or token before confirmation');
+    const pending = await f.run('configure-source', { base: loopback + '/' });
+    assert.equal(pending.phase, 'pending');
+    assert.equal(pending.serviceBase, loopback);
+    assert.deepEqual(f.requests.map(r => [r.origin, r.operation, r.auth]), [
+      [loopback, 'devices', false], [loopback, 'status', Boolean(token)], [loopback, 'current', Boolean(token)]
+    ]);
+    const subject = { base: loopback, keyHash: hash(token) };
+    assert.deepEqual(await f.run('authorize', subject), { allowed: false });
+    const ref = { version: pending.document.version, hash: pending.document.hash };
+    await f.run('prepare', ref);
+    f.tick(4999);
+    assert.equal((await f.run('accept', ref)).phase, 'pending');
+    assert.equal(f.requests.filter(r => r.operation === 'consents').length, 0);
+    f.tick(1);
+    assert.equal((await f.run('accept', ref)).phase, 'accepted');
+    assert.deepEqual(await f.run('authorize', subject), { allowed: Boolean(token) });
+    assert.deepEqual(await f.diagnosticAuthority(), { state: 'unconfigured' });
+    assert.ok(f.requests.every(r => r.origin === loopback));
+  }
+});
+
+test('the loopback exception rejects other HTTP authorities and does not move a pinned HTTPS token', async () => {
+  const baseKey = 'common.settings.tiku-adapter.baseurl';
+  for (const url of ['http://remote.fixture.invalid', 'http://192.168.1.2:8060', 'http://127.1:8060',
+    'http://localhost:8060', 'http://127.0.0.1.remote.fixture.invalid', 'http://127.0.0.1:8060?x=1']) {
+    const f = fixture({ [baseKey]: url });
+    assert.equal((await f.run('refresh')).phase, 'configuration');
+    assert.match((await f.run('configure-source', { base: url, key })).sourceError, /HTTPS/);
+    assert.deepEqual(f.requests, []);
+  }
+  const pinned = fixture();
+  assert.equal((await pinned.run('refresh')).phase, 'pending');
+  const calls = pinned.requests.length;
+  const result = await pinned.run('configure-source', { base: 'http://127.0.0.1:8060', key });
+  assert.match(result.sourceError, /已关联另一题库地址/);
+  assert.equal(pinned.requests.length, calls);
 });
 
 test('an old reading timer is not accepted after a worker restart, and a new reading can recover', async () => {

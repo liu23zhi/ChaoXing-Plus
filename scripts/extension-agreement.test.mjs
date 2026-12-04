@@ -11,7 +11,7 @@ const proof = hash(key);
 function hash(value) { return createHash('sha256').update(value).digest('hex'); }
 function fixture({ decisions = false } = {}) {
   let published = 'v1', acknowledged = '', bodyMode = '', disconnected = false, time = 1000;
-  let publishDuringRead, stageFailure = false, statusMode = '', browserOffline = false;
+  let publishDuringRead, stageFailure = false, statusMode = '', browserOffline = false, statusRejection;
   let epoch = 0, decisionError = 0, badReceipt = false;
   const reads = [], writes = [];
   const memory = {
@@ -29,6 +29,7 @@ function fixture({ decisions = false } = {}) {
     if (endpoint === 'devices') return new Response(JSON.stringify({ deviceId, deviceCredential: secret }), { status: 201 });
     assert.equal(init.headers['X-Agreement-Device'], secret);
     assert.equal(init.headers.Authorization, 'Bearer ' + key);
+    if (endpoint === 'status' && statusRejection) return Response.json({}, statusRejection);
     const out = {
       status: () => ({
         version: published, deviceId, needsAcceptance: acknowledged !== published,
@@ -91,6 +92,7 @@ function fixture({ decisions = false } = {}) {
     offline: () => { disconnected = true; }, online: () => { disconnected = false; browserOffline = false; },
     setBrowserOffline: () => { browserOffline = true; },
     failStage: enabled => { stageFailure = enabled; }, omitHash: () => { statusMode = 'no-hash'; },
+    rejectStatus: response => { statusRejection = response; },
     corruptBody: mode => { bodyMode = mode; }, duringCurrent: fn => { publishDuringRead = fn; },
     reviseDecision: accepted => { acknowledged = accepted ? published : ''; epoch++; },
     failDecision: status => { decisionError = status; }, badDecisionReceipt: yes => { badReceipt = yes; } };
@@ -203,6 +205,25 @@ test('network or cache failure preserves old display but cannot grant permission
   const recovered = await f.run('refresh', { online: true });
   assert.equal(recovered.canSign, true);
   assert.equal(recovered.pendingVersion, 'v2');
+});
+
+test('forced live refresh honors HTTP 429 with or without Retry-After', async () => {
+  for (const retryAfter of [undefined, '10']) {
+    const f = fixture();
+    f.rejectStatus({ status: 429, headers: retryAfter ? { 'Retry-After': retryAfter } : {} });
+    assert.equal((await f.run('refresh')).phase, 'unavailable');
+    const attempts = f.reads.length;
+    f.rejectStatus(undefined);
+    const wait = retryAfter ? Number(retryAfter) * 1000 : 5000;
+    f.advance(wait - 1);
+    const limited = await f.run('refresh', { online: true });
+    assert.equal(limited.phase, 'unavailable', 'explicit refresh must not bypass rate limiting');
+    assert.equal(limited.canSign, false);
+    assert.equal(f.reads.length, attempts);
+    f.advance(1);
+    assert.equal((await f.run('refresh', { online: true })).phase, 'pending');
+    assert.deepEqual(f.reads.slice(attempts).map(call => call.endpoint), ['status', 'current']);
+  }
 });
 
 test('old contract, wrong configuration, stale read and oversized decoded bodies all fail closed', async () => {

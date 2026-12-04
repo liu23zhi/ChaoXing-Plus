@@ -37,8 +37,13 @@ export const digest = async value => Array.from(new Uint8Array(await crypto.subt
 
 export function normalizeAgreementBase(raw) {
   try {
-    const url = new URL(text(raw));
-    if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.search || url.hash) return '';
+    const input = text(raw);
+    const url = new URL(input);
+    // Only the literal IPv4 loopback is safe to use over HTTP. Do not use DNS
+    // aliases or let URL's IPv4 canonicalization broaden the exception.
+    const localHTTP = url.protocol === 'http:' && url.hostname === '127.0.0.1'
+      && /^http:\/\/127\.0\.0\.1(?::\d+)?(?:\/|$)/i.test(input);
+    if (!(url.protocol === 'https:' || localHTTP) || !url.hostname || url.username || url.password || url.search || url.hash) return '';
     return url.origin + url.pathname.replace(/\/+$/, '');
   } catch { return ''; }
 }
@@ -309,14 +314,17 @@ export function createAgreementController({
     retryKey: 'agreement.retry.' + cfg.scope
   });
   async function bindKey(cfg) {
-    if (!cfg.key) return;
-    const name = 'agreement.key-base.' + cfg.keyHash;
-    const stored = await read([name, APPROVED_SOURCE]);
-    const bound = stored[name];
+    const localHTTP = cfg.base.startsWith('http://');
+    if (!cfg.key && !localHTTP) return;
+    const name = cfg.key && 'agreement.key-base.' + cfg.keyHash;
+    const stored = await read(name ? [name, APPROVED_SOURCE] : [APPROVED_SOURCE]);
+    const bound = name && stored[name];
     const choice = stored[APPROVED_SOURCE];
     if (bound && bound !== cfg.base) throw new Error('configuration');
     const confirmed = choice?.rawBase === cfg.rawBase && choice?.key === cfg.key && choice?.base === cfg.base;
-    if (cfg.base !== normalizeAgreementBase(defaultBase) && !confirmed) throw new Error('source-unconfirmed');
+    // Require an explicit local choice even with no key or a build default.
+    if (!confirmed && (localHTTP || cfg.base !== normalizeAgreementBase(defaultBase))) throw new Error('source-unconfirmed');
+    if (!cfg.key) return;
     if (!bound || !confirmed) {
       await ensureCurrent(cfg);
       const updates = { [name]: cfg.base, [APPROVED_SOURCE]: { base: cfg.base, rawBase: cfg.rawBase, key: cfg.key } };
@@ -450,7 +458,7 @@ export function createAgreementController({
   async function diagnosticAuthority() {
     const cfg = await configuration();
     if (cfg.mode !== 'extension') return { state: cfg.mode === 'host' ? 'host-unavailable' : 'unconfigured' };
-    if (!cfg.base || !cfg.key || !/^[!-~]{1,1024}$/.test(cfg.key) || cfg.key.startsWith('sr_')) return { state: 'unconfigured' };
+    if (!cfg.base.startsWith('https://') || !cfg.key || !/^[!-~]{1,1024}$/.test(cfg.key) || cfg.key.startsWith('sr_')) return { state: 'unconfigured' };
     if (!cfg.sharedDevice || !cfg.scopeDevice) return { state: 'waiting-agreement' };
     cfg.revision = configRevision;
     cfg.keyHash = await digest(cfg.key);
@@ -624,7 +632,7 @@ export function createAgreementController({
         ? error.message : 'unavailable';
       if (phase === 'source-unconfirmed') return display(cfg, previous, phase);
       const failures = (lastFailure?.failures ?? 0) + 1;
-      await write({ [retryKey]: { failures, phase, limited: Boolean(error?.wait),
+      await write({ [retryKey]: { failures, phase, limited: error?.status === 429 || Boolean(error?.wait),
         until: now() + Math.max(error?.wait ?? 0, Math.min(300000, 5000 * 2 ** Math.min(failures - 1, 6))) } }).catch(() => {});
       return display(cfg, previous, phase);
     }
@@ -741,7 +749,9 @@ export function createAgreementController({
     if (operation === 'configure-source' || operation === 'confirm-source') {
       if (cfg.mode !== 'extension') return display(null, null, 'configuration');
       const newBase = normalizeAgreementBase(data.base);
-      if (!newBase || (operation === 'confirm-source' && newBase !== cfg.base)) return { ...lastView, sourceError: '需要有效的 HTTPS 题库地址。' };
+      if (!newBase || (operation === 'confirm-source' && newBase !== cfg.base)) {
+        return { ...lastView, sourceError: '请填写有效的题库地址：远程使用 HTTPS，本机 127.0.0.1 可用 HTTP。' };
+      }
       const newKey = text(data.key) || (newBase === cfg.base ? cfg.key : '');
       if (newKey && !/^[\x21-\x7e]{1,1024}$/.test(newKey)) return { ...lastView, sourceError: '访问令牌格式无效。' };
       const boundKey = newKey ? 'agreement.key-base.' + await digest(newKey) : '';

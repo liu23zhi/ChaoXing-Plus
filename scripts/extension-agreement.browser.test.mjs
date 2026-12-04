@@ -49,6 +49,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
   const fixtureSpki = sha256Spki(certPath);
   let version = 'v1', signed = '', reads = 0, enrollments = 0, consents = 0;
   let searches = 0, broken = false, unavailable = true, healthHits = 0, holdLookup = false, agreementStatusHits = 0;
+  let denyAgreementStatus = false;
   const statusHits = [];
   const course = '<!doctype html><title>Owned course</title><input id="curCourseId" value="course">' +
     '<input id="curClazzId" value="class"><input id="curChapterId" value="chapter">' +
@@ -116,7 +117,11 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
     if (!path.startsWith('/api/agreements/') || req.headers['x-agreement-device'] !== credential
       || (req.headers.authorization && !authorized)) return reply({ code: 'proof_required' }, 401);
     const state = { version, content_hash: sha(body(version)), needsAcceptance: signed !== version };
-    if (path === '/api/agreements/status') { agreementStatusHits++; return reply({ ...state, deviceId }); }
+    if (path === '/api/agreements/status') {
+      agreementStatusHits++;
+      return denyAgreementStatus ? reply({ operation: 'status', code: 'proof_required' }, 401)
+        : reply({ ...state, deviceId });
+    }
     if (path === '/api/agreements/current') {
       reads++;
       if (url.searchParams.get('version') !== version) return reply({ code: 'version_conflict' }, 409);
@@ -166,14 +171,23 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
     .every(([key, state]) => !key.startsWith('agreement.retry.') || Date.now() >= state.until),
     { timeout: 12000, polling: 75 });
   await page.bringToFront();
+  denyAgreementStatus = true;
   await click(page, 'retry');
-  await waitUi(page, '完整阅读并同意').catch(async error => {
-    console.error('install fixture', { reads, enrollments, consents }, await page.evaluate(async () => ({
-      text: document.getElementById('cx-plus-agreement')?.shadowRoot?.querySelector('.status')?.textContent,
-      settings: Object.keys(await chrome.storage.local.get(null))
-    })));
-    throw error;
+  await waitUi(page, '无法验证当前题库配置或设备。请核对配置并重试。');
+  assert.equal(await deniedButton(page), true);
+  assert.deepEqual({ agreementStatusHits, reads, enrollments, consents }, { agreementStatusHits: 1, reads: 0, enrollments: 1, consents: 0 });
+  denyAgreementStatus = false;
+  // The one explicit click must refetch even while the automatic retry remains in backoff.
+  assert.equal(await page.evaluate(async () => Object.entries(await chrome.storage.local.get(null))
+    .some(([key, state]) => key.startsWith('agreement.retry.') && Date.now() < state.until)), true);
+  await click(page, 'retry');
+  await page.waitForFunction(() => document.getElementById('cx-plus-agreement')?.shadowRoot
+    .querySelector('.status').textContent.includes('完整阅读并同意'), { timeout: 5000 }).catch(() => {
+    assert.fail('manual retry in local backoff did not refresh the recovered provider: ' +
+      JSON.stringify({ agreementStatusHits, reads, enrollments, consents }));
   });
+  assert.deepEqual({ reads, enrollments, consents }, { reads: 1, enrollments: 1, consents: 0 });
+  t.diagnostic('manual retry: configuration → pending; fetched verified agreement without re-enrollment or consent');
   assert.equal(await deniedButton(page), true, 'internal page neither auto-signs nor starts unscrolled');
   assert.equal(consents, 0);
   assert.equal(enrollments, 1);

@@ -64,7 +64,7 @@ const mountCxAgreement = ({ internal, send }) => {
   const source = internal ? create('form', 'source-settings', '', card) : undefined;
   const sourceMessage = source ? create('p', 'source-status', '', source) : undefined;
   sourceMessage?.setAttribute('role', 'status');
-  const sourceBase = source ? create('input', 'source-base', '', create('label', '', 'HTTPS 题库地址 ', source)) : undefined;
+  const sourceBase = source ? create('input', 'source-base', '', create('label', '', '题库地址（远程使用 HTTPS，本机 127.0.0.1 可用 HTTP） ', source)) : undefined;
   const sourceKey = source ? create('input', 'source-key', '', create('label', '', '访问令牌（留空保留同地址令牌） ', source)) : undefined;
   const sourceSave = source ? create('button', 'source-save', '确认并保存题库地址', source) : undefined;
   const sourceProbe = source ? create('button', 'source-probe', '测试连接', source) : undefined;
@@ -266,13 +266,18 @@ const mountCxAgreement = ({ internal, send }) => {
     void send('refresh');
   }
   async function onRetry(ev) {
-    if (!ev.isTrusted) return;
-    clearReading(true);
-    body.scrollTop = 0;
-    const active = serial;
-    const updated = await send('refresh');
-    if (!destroyed && active === serial) render(updated);
-
+    if (!ev.isTrusted || destroyed || retry.disabled) return;
+    retry.disabled = true;
+    try {
+      clearReading(true);
+      body.scrollTop = 0;
+      const active = serial;
+      // Recheck live state without waiting for automatic backoff; the worker still enforces rate limits.
+      const updated = await send('refresh', { online: true });
+      if (!destroyed && active === serial) render(updated);
+    } finally {
+      if (!destroyed) retry.disabled = false;
+    }
   }
   const openSettings = event => { if (event.isTrusted) void send('open-settings'); };
   async function saveSource(event) {
@@ -306,7 +311,8 @@ const mountCxAgreement = ({ internal, send }) => {
       const used = Number.isSafeInteger(result?.deviceUsed) && Number.isSafeInteger(result?.deviceLimit)
         ? `（已用 ${result.deviceUsed}/${result.deviceLimit} 台）` : '';
       const messages = { ok: '连接正常，访问令牌有效', 'missing-key': '请先配置访问令牌',
-        'invalid-config': '请先确认有效的 HTTPS 地址', 'source-unconfirmed': '请先确认当前自定义题库地址',
+        'invalid-config': '请先确认有效的题库地址：远程使用 HTTPS，本机 127.0.0.1 可用 HTTP',
+        'source-unconfirmed': '请先确认当前题库地址',
         'invalid-key': '访问令牌未获服务器许可', 'rate-limited': '校验过于频繁，请稍后再试',
         'device-limit-exceeded': '超出设备数量上限', 'server-error': '无法连接或验证服务器' };
       sourceMessage.textContent = (messages[result?.state] ?? '无法完成连接测试') + used + '。';
