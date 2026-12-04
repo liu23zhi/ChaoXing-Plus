@@ -288,6 +288,22 @@
     }
   }
 
+  // 一次性把「页面实际拿到的关键设置」报给宿主（只报有无，不含值）：
+  // 页面提示“请先填写题库 key”时，这一行能直接区分“没下发”还是“页面读不到”。
+  function reportPageConfig() {
+    try {
+      send('page-config', {
+        hasKey: Boolean(config && config['common.settings.tiku-adapter.key']),
+        hasIdentity: Boolean(config && config['common.settings.tiku-adapter.script-identity']),
+        hasBaseurl: Boolean(config && config['common.settings.tiku-adapter.baseurl']),
+        panelMode: String((config && config[PANEL_MODE_KEY]) || ''),
+        noDiskWrite: Boolean(config && config[NO_DISK_WRITE_KEY])
+      });
+    } catch (error) {
+      // ignore
+    }
+  }
+
   function installHotkeyBridge() {
     try {
       win.addEventListener('keydown', function (event) {
@@ -343,6 +359,7 @@
         hasShortcut: Boolean(config && config[PANEL_SHORTCUT_KEY]),
         hasKey: Boolean(panelHoldShortcut())
       });
+      reportPageConfig();
     }
   }
   // 供 DOM 就绪后重试：document_start 注入时 documentElement 通常为 null。
@@ -1368,6 +1385,10 @@ function isExamRelatedUrl(url) {
       // 面板显示模式/按键可能被宿主热更新：重算属性，必要时补挂面板壳。
       applyPanelHoldMode();
       mountPanelShell();
+      // 宿主补推设置后（例如激活完成才拿到会话令牌），重新上报一次有无凭据。
+      if (isTopWindow()) {
+        reportPageConfig();
+      }
       // 已挂载的折叠壳同步刷新主题；业务包尚未加载时也能立即跟随 --panel-theme。
       try {
         applyPanelShellTheme(findPanelById(PANEL_SHELL_ID));

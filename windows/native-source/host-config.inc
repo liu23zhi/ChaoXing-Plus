@@ -194,6 +194,9 @@ static BOOL h_config_send(H_NATIVE_PAGE *page, WCHAR *error, DWORD cap) {
     DWORD at = 0, size;
     BOOL ok;
     if (!h_config) return TRUE;
+    /* 脚本会话的令牌是运行期补进 options 的：推送前按 live 设置重算一次，
+       免得把激活前的旧快照推给页面（页面会提示“请先填写题库 key”）。 */
+    if (h_script_session_options) (void)h_config_refresh(h_script_session_options, error, cap);
     size = h_config->currentLength + sizeof(prefix) + sizeof(suffix) + 4;
     expression = (char *)HeapAlloc(GetProcessHeap(), 0, size);
     if (!expression) { h_error(error, cap, L"out of memory broadcasting native settings"); return FALSE; }

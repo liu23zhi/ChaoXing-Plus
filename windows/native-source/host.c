@@ -2488,6 +2488,26 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-hide"))
                     h_audit_event("info", "hotkey", "Panel hold key released");
             }
+        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "page-config")) {
+            /* 页面报告它拿到的凭据有无（不含值）：区分“宿主没下发”与“页面读不到”。 */
+            int pageDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            if (pageDetail >= 0 && h_page_message_tokens[pageDetail].type == '{'
+                && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
+                int flag;
+                BOOL hasKey = FALSE, hasIdentity = FALSE;
+                flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "hasKey");
+                hasKey = flag >= 0 && h_page_message_tokens[flag].type == 't'
+                    && h_page_message_tokens[flag].end - h_page_message_tokens[flag].start == 4;
+                flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "hasIdentity");
+                hasIdentity = flag >= 0 && h_page_message_tokens[flag].type == 't'
+                    && h_page_message_tokens[flag].end - h_page_message_tokens[flag].start == 4;
+                {
+                    char text[96];
+                    wsprintfA(text, "Page config key=%s identity=%s",
+                              hasKey ? "present" : "absent", hasIdentity ? "present" : "absent");
+                    h_audit_event(hasKey ? "info" : "warn", "config", text);
+                }
+            }
         } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-mode")) {
             /* 页面报告它实际拿到的面板显示模式：hold 下发失败或按键缺失时，
                这里能直接看出是哪一环（值只记模式名与布尔，不落按键）。 */

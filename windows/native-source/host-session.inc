@@ -245,6 +245,9 @@ static BOOL h_probe_bundle_sentinel(H_NATIVE_PAGE *page) {
     if (ok) {
         h_report.injectEvidence.bundleInPage = TRUE;
         h_audit_event("info", "inject", "Bundle sentinel confirmed in the page main world");
+        /* 首帧注入可能早于激活完成：bundle 起来后按当前快照补推一次设置，
+           让页面拿到会话令牌，避免答题时提示“请先填写题库 key”。 */
+        (void)h_config_send(page, error, 256);
         return TRUE;
     }
     /* 只有页面明确回了 false / 抛异常才升级为失败。其余（超时、断连、非 boolean 应答）
