@@ -20,6 +20,24 @@ typedef struct {
     unsigned reviewed;
 } FIXTURE;
 
+#ifdef CX_T07_D16_VISIBLE_PIPE
+static BOOL d16PipeInput;
+#endif
+
+static BOOL fixture_pipe_available(HANDLE input, DWORD *available) {
+    if (PeekNamedPipe(input, NULL, 0, NULL, available, NULL)) return TRUE;
+#ifdef CX_T07_D16_VISIBLE_PIPE
+    /* Wine can report an inherited Unix pipe as FILE_TYPE_PIPE while not
+       supporting PeekNamedPipe for it. In the opt-in mode only, ReadFile may
+       block; the process watchdog already bounds every stage and this read. */
+    if (d16PipeInput && GetLastError() == ERROR_NOT_SUPPORTED && GetFileType(input) == FILE_TYPE_PIPE) {
+        *available = 1;
+        return TRUE;
+    }
+#endif
+    return FALSE;
+}
+
 /* One bounded ASCII record per stage, only from the runner's private pipe.
    Reject partial records, embedded CR/NUL and text-mode stdin redirection. */
 static BOOL read_record(HANDLE input, char *out, DWORD cap) {
@@ -29,7 +47,7 @@ static BOOL read_record(HANDLE input, char *out, DWORD cap) {
     while (GetTickCount64() - started < 30000) {
         DWORD available, count;
         unsigned char ch;
-        if (!PeekNamedPipe(input, NULL, 0, NULL, &available, NULL)) return FALSE;
+        if (!fixture_pipe_available(input, &available)) return FALSE;
         if (!available) { Sleep(10); continue; }
         if (!ReadFile(input, &ch, 1, &count, NULL) || count != 1) return FALSE;
         if (ch == '\n') {
@@ -178,6 +196,13 @@ static BOOL marker(const char *value) {
 #ifdef CX_T07_OWNED_CONSENT_PIPE
 #include "owned-consent-pipe.inc"
 #endif
+#ifdef CX_T07_D16_VISIBLE_PIPE
+#ifndef CX_T07_OWNED_CONSENT_PIPE
+#error The visible D16 fixture requires the private consent pipe transport.
+#endif
+#include "../../../windows/native-source/owned-exam-launcher-diagnostic.inc"
+#include "d16-visible-pipe.inc"
+#endif
 
 static BOOL denied_with_current(CX_OWNED_EXAM_CONSENT *consent, FIXTURE *fixture,
     const CX_OWNED_EXAM_READY *event) {
@@ -245,9 +270,22 @@ int wmain(int argc, WCHAR **argv) {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     int status = 2;
     BOOL untrusted, ok, pipeMode = FALSE;
+#ifdef CX_T07_D16_VISIBLE_PIPE
+    HANDLE d16Done = NULL, d16Deadline = NULL;
+    const BOOL d16Mode = argc == 2 && !lstrcmpW(argv[1], L"--d16-visible-pipe");
+#endif
 #ifdef CX_T07_OWNED_CONSENT_PIPE
     fixture.coldConsentPipe = argc == 2 && !lstrcmpW(argv[1], L"--consent-pipe-cold");
     pipeMode = fixture.coldConsentPipe || (argc == 2 && !lstrcmpW(argv[1], L"--consent-pipe"));
+#endif
+#ifdef CX_T07_D16_VISIBLE_PIPE
+    if (d16Mode) {
+        pipeMode = TRUE;
+        d16Done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        d16Deadline = d16Done ? CreateThread(NULL, 0, d16_deadline, d16Done, 0, NULL) : NULL;
+        if (!d16Deadline) { fputs("T07_D16_DEADLINE_FAILED\n", stderr); goto done; }
+        d16PipeInput = TRUE;
+    }
 #endif
     if (argc != 2 || (!pipeMode && lstrcmpW(argv[1], L"--expect-untrusted") && lstrcmpW(argv[1], L"--trusted"))) {
         fputs("T07_FIXTURE_MODE_INVALID\n", stderr); goto done;
@@ -255,11 +293,22 @@ int wmain(int argc, WCHAR **argv) {
     if (GetFileType(input) != FILE_TYPE_PIPE || !read_grant(input, &fixture)) {
         fputs("T07_FIXTURE_INPUT_INVALID\n", stderr); goto done;
     }
-    consent = cx_owned_exam_consent_new();
-    if (!consent) goto done;
+#ifdef CX_T07_D16_VISIBLE_PIPE
+    if (!d16Mode)
+#endif
+    {
+        consent = cx_owned_exam_consent_new();
+        if (!consent) goto done;
+    }
 #ifdef CX_T07_OWNED_CONSENT_PIPE
     if (pipeMode && !install_consent_pipe(input, &fixture)) {
         fputs("T07_FIXTURE_PIPE_SETUP_FAILED\n", stderr); goto done;
+    }
+#endif
+#ifdef CX_T07_D16_VISIBLE_PIPE
+    if (d16Mode) {
+        status = d16_visible_lifecycle(input, &fixture) && marker("T07_D16_WITHDRAWN") ? 0 : 1;
+        goto done;
     }
 #endif
     untrusted = !lstrcmpW(argv[1], L"--expect-untrusted");
@@ -278,5 +327,13 @@ done:
     SecureZeroMemory(&ownedPipe, sizeof(ownedPipe));
 #endif
     SecureZeroMemory(&fixture, sizeof(fixture));
+#ifdef CX_T07_D16_VISIBLE_PIPE
+    if (d16Deadline) {
+        SetEvent(d16Done);
+        WaitForSingleObject(d16Deadline, INFINITE);
+        CloseHandle(d16Deadline);
+    }
+    if (d16Done) CloseHandle(d16Done);
+#endif
     return status;
 }

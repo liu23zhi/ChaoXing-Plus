@@ -30,7 +30,7 @@ static BOOL pipe_read_response(char *text, DWORD capacity) {
     while (GetTickCount64() - started < 10000) {
         DWORD available, got;
         unsigned char byte;
-        if (!PeekNamedPipe(ownedPipe.in, NULL, 0, NULL, &available, NULL)) return FALSE;
+        if (!fixture_pipe_available(ownedPipe.in, &available)) return FALSE;
         if (!available) { Sleep(5); continue; }
         if (!ReadFile(ownedPipe.in, &byte, 1, &got, NULL) || got != 1) return FALSE;
         if (byte == '\n') { text[size] = 0; return size != 0; }
