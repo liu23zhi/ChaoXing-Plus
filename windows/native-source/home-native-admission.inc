@@ -11,7 +11,13 @@ static BOOL home_ordinary_config_matches(const HA_NATIVE_OWNER *owner, const CX_
         && !lstrcmpW(base, owner->base) && !lstrcmpW(config->apiKey, owner->key);
 }
 
-static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner) {
+static BOOL home_ordinary_owner_probe(const HA_NATIVE_OWNER *owner, const WCHAR *bearer, BOOL quota,
+    CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    return stop ? cx_adapter_diagnostic_device_probe(owner->base, bearer, owner->device, quota, reply, stop)
+        : cx_adapter_ordinary_device_probe(owner->base, bearer, owner->device, quota, reply);
+}
+
+static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
     WCHAR bearer[CX_HOME_API_KEY_CAP + 8];
     HA_STATUS status = {0};
     DWORD httpStatus = 0;
@@ -19,10 +25,10 @@ static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *
     JT *tokens = NULL;
     int schema, devices, i, matches = 0;
     HOME_NATIVE_DECISION decision = HOME_NATIVE_UNKNOWN;
-    if (!owner || !owner->key[0] || !ha_device(owner->device) || !ha_device(owner->logicalDevice)
+    if (cx_or_stopped(stop) || !owner || !owner->key[0] || !ha_device(owner->device) || !ha_device(owner->logicalDevice)
         || !ha_proof(owner->proof) || !ha_version(owner->version) || !ha_digest(owner->hash)) return decision;
     lstrcpyW(bearer, L"Bearer "); lstrcatW(bearer, owner->key);
-    if (!cx_adapter_ordinary_device_probe(owner->base, bearer, owner->device, TRUE, &reply) || reply.status != 200) goto done;
+    if (!home_ordinary_owner_probe(owner, bearer, TRUE, &reply, stop) || reply.status != 200) goto done;
     tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, 8192 * sizeof(JT));
     if (!tokens || !ha_object(&reply, tokens, 8192)) goto done;
     schema = ha_field(reply.body, tokens, "schemaReady");
@@ -37,8 +43,8 @@ static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *
     }
     if (matches != 1) { if (matches == 0) decision = HOME_NATIVE_DENIED; goto done; }
     ha_release(&reply);
-    if (!cx_adapter_ordinary_device_probe(owner->base, bearer, owner->device, FALSE, &reply) || reply.status != 200) goto done;
-    if (ha_status_subject(owner->base, bearer, owner->proof, owner->logicalDevice, &status, &httpStatus)) {
+    if (cx_or_stopped(stop) || !home_ordinary_owner_probe(owner, bearer, FALSE, &reply, stop) || reply.status != 200) goto done;
+    if (ha_status_request(NULL, NULL, owner->base, bearer, owner->proof, owner->logicalDevice, &status, &httpStatus, stop)) {
         decision = !status.pending && !lstrcmpA(status.version, owner->version) && !lstrcmpA(status.hash, owner->hash)
             && (!owner->epoch[0] || !lstrcmpA(status.epoch, owner->epoch))
             ? HOME_NATIVE_CURRENT : HOME_NATIVE_DENIED;
@@ -53,7 +59,7 @@ done:
 }
 
 static BOOL home_ordinary_owner_current(const HA_NATIVE_OWNER *owner) {
-    return home_ordinary_owner_decision(owner) == HOME_NATIVE_CURRENT;
+    return home_ordinary_owner_decision(owner, NULL) == HOME_NATIVE_CURRENT;
 }
 
 /* Read the exact confirmed subject before presenting the native confirmation.
@@ -114,7 +120,7 @@ static BOOL home_ordinary_verify_channel(void *context) {
     HOME_NATIVE_DECISION decision;
     if (InterlockedCompareExchange(&scope->revoked, 0, 0) || ha_cancelled(scope->home)
         || home_agreement_withdrawal_held(scope->home)) return FALSE;
-    decision = home_ordinary_owner_decision(&scope->owner);
+    decision = home_ordinary_owner_decision(&scope->owner, NULL);
     if (decision == HOME_NATIVE_DENIED) {
         if (!InterlockedExchange(&scope->revoked, 1)) home_diagnostic_revoke(scope->home);
     }
@@ -162,12 +168,12 @@ static BOOL home_d04_subject(const HA_NATIVE_OWNER *o, const WCHAR *instance, WC
 }
 /* Independently re-read verified current metadata at D04 dispatch. A mismatch
    disables only status, never an existing ordinary event or browser grant. */
-static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *o) {
+static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *o, HANDLE stop) {
     HA_RECORD *r;
     HA_STATUS status = {0};
     WCHAR auth[CX_HOME_API_KEY_CAP + 8];
     BOOL reviewed = FALSE, ok;
-    if (!o || !cx_d04_provider_matches(o->base) || !o->key[0] || !ha_proof(o->proof) || !ha_device(o->logicalDevice)
+    if (cx_or_stopped(stop) || !o || !cx_d04_provider_matches(o->base) || !o->key[0] || !ha_proof(o->proof) || !ha_device(o->logicalDevice)
         || lstrcmpA(o->version,CX_D04_VERSION) || lstrcmpA(o->hash,CX_D04_HASH) || !ha_valid_epoch(o->epoch)
         || o->epoch[0] == '0') return FALSE;
     r = (HA_RECORD *)HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*r));
@@ -175,7 +181,7 @@ static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *o) {
     lstrcpyW(r->device,o->logicalDevice); lstrcpyW(r->proof,o->proof);
     lstrcpyW(auth,L"Bearer "); lstrcatW(auth,o->key);
     lstrcpyA(status.version,o->version); lstrcpyA(status.hash,o->hash);
-    ok = ha_current(NULL,NULL,o->base,auth,r,&status,&reviewed) && reviewed;
+    ok = ha_current_until(NULL,NULL,o->base,auth,r,&status,&reviewed,stop) && reviewed;
     SecureZeroMemory(auth,sizeof(auth)); ha_free_record(r);
     return ok;
 }
@@ -207,7 +213,7 @@ static BOOL home_d04_post(const WCHAR *device, const WCHAR *instance, const CX_D
     lstrcpyW(auth,L"Bearer "); lstrcatW(auth,o->key);
     ok = ha_status_subject(o->base,auth,o->proof,o->logicalDevice,&status,NULL) && !status.pending
         && !lstrcmpA(status.version,CX_D04_VERSION) && !lstrcmpA(status.hash,CX_D04_HASH) && !lstrcmpA(status.epoch,o->epoch)
-        && home_ordinary_d04_notice_current(o)
+        && home_ordinary_d04_notice_current(o, NULL)
         && !ha_cancelled(home) && !home_agreement_withdrawal_held(home) && fence == home_diagnostic_epoch(home)
         && cx_ordinary_receipts_local_enabled(home->options->dataDir)
         && CX_HOME_AGREEMENT_REQUEST(o->base,L"POST",CX_D04_ADMISSION_PATH,auth,o->proof,body,4096,reply)

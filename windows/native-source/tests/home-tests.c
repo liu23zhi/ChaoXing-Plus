@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include "../home.h"
 #include "../browser-session.h"
 #include "../browser-extension.h"
@@ -205,10 +206,18 @@ static BOOL test_ready_device_probe(const WCHAR *base, const WCHAR *authorizatio
     BOOL quota, CX_ADAPTER_REPLY *reply);
 static BOOL test_ready_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply);
+static BOOL test_diagnostic_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop);
+static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop);
 #define CreateThread test_create_thread
 #define cx_adapter_ordinary_device_probe test_ready_device_probe
 #define cx_adapter_agreement_request test_ready_agreement_request
+#define cx_adapter_diagnostic_device_probe test_diagnostic_device_probe
+#define cx_adapter_diagnostic_agreement_request test_diagnostic_agreement_request
 #include "../home.c"
+#undef cx_adapter_diagnostic_agreement_request
+#undef cx_adapter_diagnostic_device_probe
 #undef cx_adapter_agreement_request
 #undef cx_adapter_ordinary_device_probe
 #undef CreateThread
@@ -232,6 +241,10 @@ static enum { READY_TEST_UNKNOWN, READY_TEST_CURRENT, READY_TEST_DENIED } readyT
 static int readyTestPosts, readyTestUnexpected;
 static BOOL readyTestChangeScope;
 static char readyTestPacket[CX_OR_PACKET_CAP];
+static HANDLE exitDiagPostEntered, exitDiagReleasePost, exitDiagCloseRequested, exitDiagPostReturned;
+static volatile LONG exitDiagCancelled, exitDiagLateRequests;
+static BOOL exitDiagCold;
+static char exitDiagColdWire[CX_OR_PACKET_CAP];
 static const WCHAR readyTestDevice[] = L"11111111-1111-4111-8111-111111111111";
 static const WCHAR readyTestLogical[] = L"22222222-2222-4222-8222-222222222222";
 static const WCHAR readyTestProof[] = L"agd_0000000000000000000000000000000000000000000";
@@ -247,8 +260,14 @@ static BOOL ready_test_reply(CX_ADAPTER_REPLY *reply, DWORD status, const char *
     return TRUE;
 }
 
+static void exit_diag_observe_request(void) {
+    if (exitDiagCloseRequested && WaitForSingleObject(exitDiagCloseRequested, 0) == WAIT_OBJECT_0)
+        InterlockedIncrement(&exitDiagLateRequests);
+}
+
 static BOOL test_ready_device_probe(const WCHAR *base, const WCHAR *auth, const WCHAR *device,
     BOOL quota, CX_ADAPTER_REPLY *reply) {
+    exit_diag_observe_request();
     if (!readyDecisionFixture) return cx_adapter_ordinary_device_probe(base, auth, device, quota, reply);
     if (lstrcmpW(base, L"https://fixture.invalid") || lstrcmpW(auth, L"Bearer owned-count-fixture")
         || lstrcmpW(device, readyTestDevice)) { ++readyTestUnexpected; return FALSE; }
@@ -260,6 +279,40 @@ static BOOL test_ready_device_probe(const WCHAR *base, const WCHAR *auth, const 
 
 static BOOL test_ready_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *auth, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply) {
+    return test_diagnostic_agreement_request(base, method, path, auth, proof, json, limit, reply, NULL);
+}
+
+static BOOL test_diagnostic_device_probe(const WCHAR *base, const WCHAR *auth, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    if (stop && WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return FALSE;
+    return test_ready_device_probe(base, auth, device, quota, reply);
+}
+
+static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *auth, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    if (stop && WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return FALSE;
+    exit_diag_observe_request();
+    if (exitDiagCold) {
+        CX_OR_FIELDS fields;
+        ULONGLONG at;
+        char body[CX_OR_REPLY_CAP];
+        if (!lstrcmpW(base, L"https://fixture.invalid") && !lstrcmpW(auth, L"Bearer owned-count-fixture") &&
+            !lstrcmpW(proof, readyTestProof)) {
+            if (!lstrcmpW(method, L"GET") && !lstrcmpW(path, cx_or_policy_path) && !json)
+                return ready_test_reply(reply, 200, "{\"transport\":\"receipt-v1\",\"enabled\":true}");
+            if (!lstrcmpW(method, L"POST") && !lstrcmpW(path, cx_or_batches_path) && json &&
+                !lstrcmpA(json, exitDiagColdWire) &&
+                cx_or_packet_decode(json, "11111111-1111-4111-8111-111111111111", &fields, &at)) {
+                ++readyTestPosts;
+                wsprintfA(body, "{\"scope\":{\"mode\":\"native_browser\",\"version\":\"%s\",\"device_id\":\"%s\","
+                    "\"browser_id\":\"%s\",\"launch_id\":\"%s\"},\"batch_id\":\"%s\",\"accepted_event_ids\":[\"%s\"]}",
+                    fields.version, fields.device, fields.browser, fields.launch, fields.batch, fields.event);
+                return ready_test_reply(reply, 200, body);
+            }
+        }
+        ++readyTestUnexpected;
+        return FALSE;
+    }
     if (!readyDecisionFixture) return cx_adapter_agreement_request(base, method, path, auth, proof, json, limit, reply);
     if (!lstrcmpW(base, L"https://fixture.invalid") && !lstrcmpW(auth, L"Bearer owned-count-fixture")
         && !lstrcmpW(proof, readyTestProof) && readyTestDecision == READY_TEST_CURRENT) {
@@ -277,6 +330,19 @@ static BOOL test_ready_agreement_request(const WCHAR *base, const WCHAR *method,
             && lstrlenA(json) < ARRAYSIZE(readyTestPacket)) {
             ++readyTestPosts;
             lstrcpyA(readyTestPacket, json);
+            if (exitDiagPostEntered) {
+                HANDLE signals[2] = {stop, exitDiagReleasePost};
+                DWORD waited;
+                if (!SetEvent(exitDiagPostEntered)) ExitProcess(7);
+                /* The mock transport returns on the supplied stop event. The
+                 * separate rescue exists only to let old synchronous code fail
+                 * visibly instead of hanging; neither path returns a receipt. */
+                waited = stop ? WaitForMultipleObjects(2, signals, FALSE, 8000)
+                    : WaitForSingleObject(exitDiagReleasePost, 8000);
+                if (stop && waited == WAIT_OBJECT_0) InterlockedIncrement(&exitDiagCancelled);
+                else if (waited != WAIT_OBJECT_0 + (stop ? 1 : 0)) ExitProcess(7);
+                if (!SetEvent(exitDiagPostReturned)) ExitProcess(7);
+            }
             return FALSE; /* transport response lost after the real local append */
         }
     }
@@ -2356,8 +2422,7 @@ void HomeReadyScheduleTestMain(void) {
     ExitProcess(failures ? 1 : 0);
 }
 
-static HOME_STATE *ready_unknown_fixture(FILETIME observed) {
-    HOME_STATE *state = make_home();
+static void ready_fixture_seed(HOME_STATE *state, FILETIME observed) {
     HOME_NATIVE_READY *ready = &state->diagnosticReady[0];
     test_attach_admitted_device(state);
     state->ordinaryLayout = TRUE;
@@ -2375,6 +2440,11 @@ static HOME_STATE *ready_unknown_fixture(FILETIME observed) {
     state->diagnosticReadyCount = 1;
     readyDecisionFixture = state; readyTestDecision = READY_TEST_UNKNOWN;
     readyTestPosts = readyTestUnexpected = 0; readyTestPacket[0] = 0; readyTestChangeScope = FALSE;
+}
+
+static HOME_STATE *ready_unknown_fixture(FILETIME observed) {
+    HOME_STATE *state = make_home();
+    ready_fixture_seed(state, observed);
     return state;
 }
 
@@ -2480,6 +2550,169 @@ void HomeReadyUnknownTestMain(void) {
     if (!home_register_class()) ExitProcess(4);
     ready_owner_unknown_tests();
     output(failures ? "ORDINARY READY UNKNOWN FAIL\n" : "ORDINARY READY UNKNOWN PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
+/* Dedicated opt-in exit probe: never run from the default owned fixture suite. */
+static HANDLE exitDiagHomeReturned;
+static volatile LONG exitDiagRescued;
+static BOOL exitDiagStarted;
+static DWORD exitDiagCloseTick, exitDiagBeforeLen;
+static CX_OR_LOCATION exitDiagLocation;
+static char exitDiagBefore[1024], exitDiagAfter[1024];
+
+static DWORD exit_diag_snapshot(char *buffer, DWORD cap) {
+    DWORD count = 0;
+    HANDLE file = CreateFileW(exitDiagLocation.path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    if (!ReadFile(file, buffer, cap, &count, NULL) || count == cap) count = 0;
+    CloseHandle(file);
+    return count;
+}
+
+static BOOL exit_diag_saved_wire(const char *disk, DWORD bytes, char wire[CX_OR_PACKET_CAP]) {
+    DWORD at = 0, start;
+    while (at < bytes && disk[at] != '\n') ++at;
+    if (at == bytes) return FALSE;
+    start = ++at;
+    while (at < bytes && disk[at] != '\n') ++at;
+    if (at == start || at + 1 != bytes || at - start >= CX_OR_PACKET_CAP) return FALSE;
+    CopyMemory(wire, disk + start, at - start);
+    wire[at - start] = 0;
+    return lstrlenA(wire) == (int)(at - start);
+}
+
+static void exit_diag_cold_child(const WCHAR *path) {
+    WCHAR temp[MAX_PATH], generation[82];
+    DWORD n = GetTempPathW(ARRAYSIZE(temp), temp), length;
+    const WCHAR *leaf;
+    BOOL drained;
+    if (!n || n >= ARRAYSIZE(temp) || lstrlenW(path) <= (int)n + 3 ||
+        CompareStringOrdinal(temp, n, path, n, TRUE) != CSTR_EQUAL) ExitProcess(7);
+    leaf = path + n;
+    if (CompareStringOrdinal(leaf, 3, L"cxe", 3, TRUE) != CSTR_EQUAL) ExitProcess(7);
+    for (; *leaf; ++leaf) if (*leaf == L'\\' || *leaf == L'/' || *leaf == L':') ExitProcess(7);
+    if (!cx_or_locate(path, &exitDiagLocation)) ExitProcess(7);
+    length = exit_diag_snapshot(exitDiagBefore, sizeof(exitDiagBefore));
+    if (!exit_diag_saved_wire(exitDiagBefore, length, exitDiagColdWire)) ExitProcess(7);
+    exitDiagCold = TRUE;
+    wsprintfW(generation, L"%S:4", readyTestHash);
+    drained = cx_ordinary_receipts_pump_scoped(path, L"https://fixture.invalid", L"owned-count-fixture",
+        readyTestProof, readyTestDevice, generation, NULL, NULL, FALSE, NULL, NULL);
+    check(drained && readyTestPosts == 1 && !readyTestUnexpected && cx_or_absent(exitDiagLocation.path) &&
+        cx_or_absent(exitDiagLocation.temp), "fresh process replayed original bytes once and drained only on the matching receipt");
+    ExitProcess(failures ? 1 : 0);
+}
+
+static BOOL exit_diag_replay_after_close(const WCHAR *path) {
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH * 2 + 32];
+    STARTUPINFOW startup;
+    PROCESS_INFORMATION process;
+    DWORD n = GetModuleFileNameW(NULL, exe, ARRAYSIZE(exe)), status;
+    BOOL ok;
+    if (!n || n >= ARRAYSIZE(exe)) return FALSE;
+    wsprintfW(cmd, L"\"%s\" --cold-after-exit \"%s\"", exe, path);
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &process)) return FALSE;
+    ok = WaitForSingleObject(process.hProcess, 10000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(process.hProcess, &status) && status == 0;
+    CloseHandle(process.hThread); CloseHandle(process.hProcess);
+    return ok && cx_or_absent(exitDiagLocation.path);
+}
+
+static DWORD WINAPI exit_diag_rescue(void *unused) {
+    DWORD wait;
+    (void)unused;
+    if (WaitForSingleObject(exitDiagCloseRequested, 6000) != WAIT_OBJECT_0) ExitProcess(7);
+    wait = WaitForSingleObject(exitDiagHomeReturned, 1200);
+    if (wait == WAIT_TIMEOUT) InterlockedExchange(&exitDiagRescued, 1);
+    else if (wait != WAIT_OBJECT_0) ExitProcess(7);
+    if (!SetEvent(exitDiagReleasePost)) ExitProcess(7);
+    return 0;
+}
+
+static void CALLBACK exit_diag_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
+    HWND window = owned_window(HOME_CLASS);
+    HOME_STATE *state = window ? (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA) : NULL;
+    FILETIME observed;
+    (void)timerWindow; (void)message; (void)time;
+    if (!state || !state->ordinaryLayout || !state->examRun) ExitProcess(7);
+    if (!exitDiagStarted) {
+        exitDiagStarted = TRUE;
+        GetSystemTimeAsFileTime(&observed);
+        ready_fixture_seed(state, observed);
+        readyTestDecision = READY_TEST_CURRENT;
+        state->heartbeatAt = GetTickCount();
+        state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)10;
+        home_device_kick(state, HOME_DEVICE_RECEIPTS, 0);
+        return;
+    }
+    if (WaitForSingleObject(exitDiagPostEntered, 0) != WAIT_OBJECT_0) return;
+    KillTimer(NULL, timer);
+    exitDiagBeforeLen = exit_diag_snapshot(exitDiagBefore, sizeof(exitDiagBefore));
+    if (!exitDiagBeforeLen || WaitForSingleObject(state->deviceWorker, 0) != WAIT_TIMEOUT) ExitProcess(7);
+    exitDiagCloseTick = GetTickCount();
+    if (!SetEvent(exitDiagCloseRequested)) ExitProcess(7);
+    SendMessageW(window, WM_CLOSE, 0, 0);
+}
+
+void HomeExitDiagnosticTestMain(void) {
+    WCHAR temp[MAX_PATH + 1], path[MAX_PATH + 1];
+    WCHAR **args;
+    int argc;
+    char line[240], original[CX_OR_PACKET_CAP];
+    HANDLE rescue;
+    DWORD elapsed, afterLen;
+    BOOL closed, preserved, returnedBeforeHome;
+    DWORD browsers = browserStarts, requests = networkCalls;
+    args = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!args) ExitProcess(7);
+    if (argc == 3 && !lstrcmpW(args[1], L"--cold-after-exit")) exit_diag_cold_child(args[2]);
+    if (argc != 1) ExitProcess(7);
+    LocalFree(args);
+    cx_options_init(&options); cx_home_config_init(&shared);
+    options.noDiskWrite = options.noDiskWriteSet = TRUE;
+    if (!GetTempPathW(ARRAYSIZE(temp), temp) || !GetTempFileNameW(temp, L"cxe", 0, path) ||
+        !DeleteFileW(path) || !CreateDirectoryW(path, NULL)) ExitProcess(7);
+    home_copy(options.dataDir, ARRAYSIZE(options.dataDir), path);
+    if (!cx_or_locate(path, &exitDiagLocation)) ExitProcess(7);
+    exitDiagPostEntered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    exitDiagReleasePost = CreateEventW(NULL, TRUE, FALSE, NULL);
+    exitDiagCloseRequested = CreateEventW(NULL, TRUE, FALSE, NULL);
+    exitDiagHomeReturned = CreateEventW(NULL, TRUE, FALSE, NULL);
+    exitDiagPostReturned = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!exitDiagPostEntered || !exitDiagReleasePost || !exitDiagCloseRequested || !exitDiagHomeReturned ||
+        !exitDiagPostReturned) ExitProcess(7);
+    rescue = CreateThread(NULL, 0, exit_diag_rescue, NULL, 0, NULL);
+    if (!rescue || !SetTimer(NULL, 0, 20, exit_diag_tick)) ExitProcess(7);
+    closed = cx_home_run(&options, &shared, test_home_exam_noop, errorText, ARRAYSIZE(errorText));
+    elapsed = GetTickCount() - exitDiagCloseTick;
+    returnedBeforeHome = WaitForSingleObject(exitDiagPostReturned, 0) == WAIT_OBJECT_0;
+    if (!SetEvent(exitDiagHomeReturned) || WaitForSingleObject(rescue, 1000) != WAIT_OBJECT_0) ExitProcess(7);
+    if (WaitForSingleObject(exitDiagPostReturned, 1000) != WAIT_OBJECT_0) ExitProcess(7);
+    Sleep(120); /* Observe any erroneous late work before removing the fixture. */
+    afterLen = exit_diag_snapshot(exitDiagAfter, sizeof(exitDiagAfter));
+    preserved = exitDiagBeforeLen && afterLen == exitDiagBeforeLen && cx_or_equals(exitDiagBefore, exitDiagAfter, afterLen);
+    wsprintfA(line, "EXIT_DIAGNOSTIC elapsed_ms=%lu rescue=%ld cancelled=%ld returned=%d late_requests=%ld receipt_posts=%d zero_posts=%lu zero_acks=%lu queue_preserved=%d\n",
+        (unsigned long)elapsed, exitDiagRescued, exitDiagCancelled, returnedBeforeHome, exitDiagLateRequests, readyTestPosts,
+        (unsigned long)reportCalls, (unsigned long)reportReceipts, preserved);
+    output(line);
+    check(closed && !owned_window(HOME_CLASS) && readyTestPosts == 1 && !readyTestUnexpected &&
+        reportCalls == 1 && reportReceipts == 1 && lastReportCount == 0 && !lstrcmpW(lastReportDeviceId, readyTestDevice) && closedSessions == 1 &&
+        destroyedSessions == 1 && browserStarts == browsers && networkCalls == requests,
+        "owned close completed and acknowledged only the normal count=0, without a browser or live network");
+    check(preserved, "shutdown preserved the exact pending outbox after an ambiguous transport response");
+    check(!exitDiagRescued && exitDiagCancelled == 1 && returnedBeforeHome,
+        "the held diagnostic POST observed the stop event and returned before Home without external release");
+    check(!exitDiagLateRequests, "shutdown started no further diagnostic requests");
+    check(preserved && exit_diag_saved_wire(exitDiagAfter, afterLen, original) && !lstrcmpA(original, readyTestPacket) &&
+        exit_diag_replay_after_close(path), "preserved disk packet was the original POST, and the cold child drained it");
+    readyDecisionFixture = NULL;
+    if (!cx_ordinary_receipts_discard(path) || !RemoveDirectoryW(path)) ExitProcess(7);
+    CloseHandle(rescue);
+    CloseHandle(exitDiagPostEntered); CloseHandle(exitDiagReleasePost);
+    CloseHandle(exitDiagCloseRequested); CloseHandle(exitDiagHomeReturned); CloseHandle(exitDiagPostReturned);
     ExitProcess(failures ? 1 : 0);
 }
 

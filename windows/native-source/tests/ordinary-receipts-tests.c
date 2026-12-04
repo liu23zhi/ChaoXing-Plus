@@ -72,7 +72,14 @@ static void test_system_time(FILETIME *dst) {
 }
 
 #define GetSystemTimeAsFileTime test_system_time
+static BOOL test_receipt_until(const WCHAR *base, const WCHAR *method, const WCHAR *path, const WCHAR *auth,
+    const WCHAR *proof, const char *body, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    return WaitForSingleObject(stop, 0) == WAIT_TIMEOUT &&
+        cx_adapter_agreement_request(base, method, path, auth, proof, body, limit, reply);
+}
+#define CX_ORDINARY_DIAGNOSTIC_REQUEST test_receipt_until
 #include "../ordinary-receipts.inc"
+#undef CX_ORDINARY_DIAGNOSTIC_REQUEST
 #undef GetSystemTimeAsFileTime
 
 typedef enum TEST_RESULT {

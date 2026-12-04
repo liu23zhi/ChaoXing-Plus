@@ -9,6 +9,18 @@
 BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply);
 
+#ifndef CX_ORDINARY_DIAGNOSTIC_REQUEST
+#define CX_ORDINARY_DIAGNOSTIC_REQUEST cx_adapter_diagnostic_agreement_request
+#endif
+static BOOL cx_or_request(const WCHAR *base, const WCHAR *method, const WCHAR *path, const WCHAR *auth,
+    const WCHAR *proof, const char *body, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    return stop ? CX_ORDINARY_DIAGNOSTIC_REQUEST(base, method, path, auth, proof, body, limit, reply, stop)
+        : cx_adapter_agreement_request(base, method, path, auth, proof, body, limit, reply);
+}
+static BOOL cx_or_stopped(HANDLE stop) {
+    return stop && WaitForSingleObject(stop, 0) != WAIT_TIMEOUT;
+}
+
 #define CX_OR_LIMIT 64
 #define CX_OR_PACKET_CAP 768
 #define CX_OR_REPLY_CAP 2048
@@ -266,12 +278,12 @@ done:
 
 typedef enum CX_OR_POLICY { CX_OR_UNKNOWN, CX_OR_DENIED, CX_OR_ALLOWED } CX_OR_POLICY;
 static BOOL cx_or_denied(DWORD status) { return status == 401 || status == 403; }
-static CX_OR_POLICY cx_or_check(const WCHAR *base, const WCHAR *auth, const WCHAR *proof) {
+static CX_OR_POLICY cx_or_check(const WCHAR *base, const WCHAR *auth, const WCHAR *proof, HANDLE stop) {
     CX_ADAPTER_REPLY reply = {0};
     CX_OR_POLICY decision = CX_OR_UNKNOWN;
     JT t[24];
     int enabled;
-    if (cx_adapter_agreement_request(base, L"GET", cx_or_policy_path, auth, proof, NULL, CX_OR_REPLY_CAP, &reply)) {
+    if (cx_or_request(base, L"GET", cx_or_policy_path, auth, proof, NULL, CX_OR_REPLY_CAP, &reply, stop)) {
         if (cx_or_denied(reply.status)) decision = CX_OR_DENIED;
         else if (reply.status == 200 && reply.body && reply.length <= CX_OR_REPLY_CAP
             && jparse(reply.body, (int)reply.length, t, ARRAYSIZE(t)) > 0 && t[0].type == '{' && t[0].count == 4
@@ -341,7 +353,7 @@ static BOOL cx_or_locate(const WCHAR *dir, CX_OR_LOCATION *location) {
     return TRUE;
 }
 
-static BOOL cx_or_lock(CX_OR_LOCATION *location, DWORD timeout) {
+static BOOL cx_or_lock_until(CX_OR_LOCATION *location, DWORD timeout, HANDLE stop) {
     WCHAR folded[MAX_PATH], mutexName[96];
     char dirHash[65];
     const WCHAR *parts[] = {folded};
@@ -351,11 +363,20 @@ static BOOL cx_or_lock(CX_OR_LOCATION *location, DWORD timeout) {
     wsprintfW(mutexName, L"Local\\CXOrdinaryDiagnostic-%S", dirHash);
     location->mutex = CreateMutexW(NULL, FALSE, mutexName);
     if (!location->mutex) return FALSE;
-    wait = WaitForSingleObject(location->mutex, timeout);
-    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) return TRUE;
+    if (stop) {
+        HANDLE handles[] = {stop, location->mutex};
+        wait = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, timeout);
+        if (wait == WAIT_OBJECT_0 + 1 || wait == WAIT_ABANDONED_0 + 1) return TRUE;
+    } else {
+        wait = WaitForSingleObject(location->mutex, timeout);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) return TRUE;
+    }
     CloseHandle(location->mutex);
     location->mutex = NULL;
     return FALSE;
+}
+static BOOL cx_or_lock(CX_OR_LOCATION *location, DWORD timeout) {
+    return cx_or_lock_until(location, timeout, NULL);
 }
 
 static void cx_or_unlock(CX_OR_LOCATION *location) {
@@ -443,7 +464,7 @@ static BOOL cx_or_absent(const WCHAR *path) {
    event, and an expired/ambiguous queue cannot justify any count. */
 static void cx_or_post_status(const CX_OR_LOCATION *location, const WCHAR *base, const WCHAR *auth,
     const WCHAR *proof, const WCHAR *device, const CX_OR_QUEUE *queue, BOOL failed,
-    BOOL (*keep)(void *), void *context, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *)) {
+    BOOL (*keep)(void *), void *context, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *), HANDLE stop) {
     WCHAR path[ARRAYSIZE(CX_D04_STATUS_PREFIX) + 128];
     char body[64];
     DWORD i;
@@ -455,15 +476,15 @@ static void cx_or_post_status(const CX_OR_LOCATION *location, const WCHAR *base,
     if (!cx_or_running(location, keep, context)) return;
     if (!queue->count && (failed || !noEventCurrent || !noEventCurrent(context))) return;
     /* Exiting this actor is not a consent withdrawal. Drop only the status. */
-    if (!statusCurrent(context)) return;
-    (void)cx_adapter_agreement_request(base, L"POST", path, auth, proof, body, CX_OR_REPLY_CAP, &statusReply);
+    if (!statusCurrent(context) || cx_or_stopped(stop)) return;
+    (void)cx_or_request(base, L"POST", path, auth, proof, body, CX_OR_REPLY_CAP, &statusReply, stop);
     cx_adapter_reply_free(&statusReply);
 }
 
-BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
+BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration, const WCHAR *browser,
     const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
-    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *)) {
+    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *), HANDLE stop) {
     CX_OR_LOCATION location;
     WCHAR *auth = NULL;
     char deviceId[129], browserId[129], release[28], binding[65];
@@ -485,8 +506,9 @@ BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WC
         || (recordReady && (!cx_or_ascii(browser, browserId, sizeof(browserId)) || !cx_or_identifier(browserId)
             || !cx_or_ascii(version, release, sizeof(release)) || !cx_or_version(release)))) return FALSE;
     if (!cx_or_locate(dir, &location) || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts) - (consentGeneration ? 0 : 1), binding)
-        || !cx_or_lock(&location, 1500)) return FALSE;
+        || !cx_or_lock_until(&location, 1500, stop)) return FALSE;
     if (!cx_or_running(&location, keep, context)) goto cancelled;
+    if (cx_or_stopped(stop)) goto done;
     d04 = d04Bound && keep && consentGeneration && cx_d04_provider_matches(base) && statusCurrent && statusCurrent(context);
     /* Capture presence BEFORE any orphan, mismatch or expired-file cleanup. */
     observeEmpty = d04 && !recordReady && noEventCurrent && noEventCurrent(context)
@@ -502,20 +524,24 @@ BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WC
     lstrcpyW(auth, L"Bearer ");
     lstrcpyW(auth + 7, ordinaryKey);
     if (!cx_or_running(&location, keep, context)) goto cancelled;
-    permission = cx_or_check(base, auth, agreementProof);
+    if (cx_or_stopped(stop)) goto done;
+    permission = cx_or_check(base, auth, agreementProof, stop);
     if (!cx_or_running(&location, keep, context) || permission == CX_OR_DENIED) goto cancelled;
+    if (cx_or_stopped(stop)) goto done;
     if (permission != CX_OR_ALLOWED) goto done;
     if (observeEmpty && !queue->count) {
-        cx_or_post_status(&location, base, auth, agreementProof, device, queue, FALSE, keep, context, statusCurrent, noEventCurrent);
+        cx_or_post_status(&location, base, auth, agreementProof, device, queue, FALSE, keep, context, statusCurrent, noEventCurrent, stop);
         goto done;
     }
     if (recordReady && queue->count < CX_OR_LIMIT && cx_or_fresh(cx_or_ticks(&observed))
         && cx_or_make(&queue->packets[queue->count], deviceId, browserId, release, &observed)) {
         if (!cx_or_running(&location, keep, context)) goto cancelled;
+        if (cx_or_stopped(stop)) goto done;
         ++queue->count;
         if (!cx_or_save(location.path, location.temp, binding, queue)) goto done;
-        if (d04) cx_or_post_status(&location, base, auth, agreementProof, device, queue, FALSE, keep, context, statusCurrent, NULL);
+        if (d04) cx_or_post_status(&location, base, auth, agreementProof, device, queue, FALSE, keep, context, statusCurrent, NULL, stop);
     }
+    if (cx_or_stopped(stop)) goto done;
     /* Recheck age immediately before dispatch; network policy lookup can cross the TTL. */
     if (!queue->count || !cx_or_packet_decode(queue->packets[0].wire, deviceId, &fields, &queue->packets[0].at)) goto done;
     if (!cx_or_fresh(queue->packets[0].at)) {
@@ -524,20 +550,22 @@ BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WC
         goto done;
     }
     if (!cx_or_running(&location, keep, context)) goto cancelled;
-    sent = cx_adapter_agreement_request(base, L"POST", cx_or_batches_path, auth, agreementProof,
-        queue->packets[0].wire, CX_OR_REPLY_CAP, &reply);
-    /* Cancellation cannot un-send a request already handed to the transport.
-       Discard the local copy rather than acknowledge or retry it. */
+    if (cx_or_stopped(stop)) goto done;
+    sent = cx_or_request(base, L"POST", cx_or_batches_path, auth, agreementProof,
+        queue->packets[0].wire, CX_OR_REPLY_CAP, &reply, stop);
+    /* Revocation or an explicit denial purges. Normal close cannot un-send
+       a POST; retain the unchanged packet for the next authorized run. */
     if (!cx_or_running(&location, keep, context)) goto cancelled;
+    if (sent && cx_or_denied(reply.status)) goto cancelled;
+    if (cx_or_stopped(stop)) goto done;
     if (sent) {
-        if (cx_or_denied(reply.status)) goto cancelled;
-        else if (cx_or_receipt(&reply, &fields)) {
+        if (cx_or_receipt(&reply, &fields)) {
             cx_or_shift(queue);
             received = cx_or_save(location.path, location.temp, binding, queue);
         } else if (d04 && (reply.status == 429 || (reply.status >= 500 && reply.status < 600))) {
             /* No HTTP response or a mismatching receipt does not prove a
                timeout, an offline client, or a known service-side failure. */
-            cx_or_post_status(&location, base, auth, agreementProof, device, queue, TRUE, keep, context, statusCurrent, NULL);
+            cx_or_post_status(&location, base, auth, agreementProof, device, queue, TRUE, keep, context, statusCurrent, NULL, stop);
         }
     }
 done:
@@ -557,6 +585,14 @@ release:
         received = FALSE;
     }
     return received;
+}
+
+BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
+    const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration, const WCHAR *browser,
+    const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
+    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *)) {
+    return cx_ordinary_receipts_pump_d04_until(dir, base, ordinaryKey, agreementProof, device, consentGeneration,
+        browser, version, readyAt, keep, context, d04Bound, statusCurrent, noEventCurrent, NULL);
 }
 
 BOOL cx_ordinary_receipts_pump_scoped(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,

@@ -50,6 +50,14 @@ BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WC
     const WCHAR *browser, const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
     BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *));
 
+/* An optional sticky stop event pauses this job without revoking consent.
+   The caller owns the event until the pump returns. Ambiguous cancellation
+   preserves the durable packet; the normal revocation guard still wins. */
+BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
+    const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration,
+    const WCHAR *browser, const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
+    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *), HANDLE stop);
+
 /* Host-only directory; missing opt-out means enabled, read errors mean off.
    Disabling atomically publishes opt-out without waiting for the network.
    Re-enabling first purges pending work and returns FALSE if the queue is busy

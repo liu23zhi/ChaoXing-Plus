@@ -62,6 +62,14 @@ BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorizat
     BOOL quota, CX_ADAPTER_REPLY *reply);
 BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply);
+/* Only the ordinary diagnostic worker supplies stop (a manual-reset event
+   owned by its caller through the return). A cancelled or ambiguous request
+   returns FALSE with an empty reply; the caller must not assume no POST
+   reached the server. NULL retains the matching synchronous transport. */
+BOOL cx_adapter_diagnostic_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop);
+BOOL cx_adapter_diagnostic_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop);
 BOOL cx_adapter_agreement_sha256(const BYTE *data, DWORD length, char out[65]);
 
 typedef enum CX_EXAM_AGREEMENT_ROUTE {

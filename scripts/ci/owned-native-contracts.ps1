@@ -109,6 +109,13 @@ try {
     ) @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary native diagnostic cold replay' (Join-Path $scratch.FullName 'ordinary-receipts.exe') @()
 
+    Build-OwnedFixture 'ordinary-exit-diagnostic' @(
+        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
+        'device-quota.c', 'adapter-account.c', 'script-lease.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeExitDiagnosticTestMain', 'kernel32.lib',
+        'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+    Invoke-Checked 'ordinary HWND exit cancels held diagnostic without losing pending bytes' (Join-Path $scratch.FullName 'ordinary-exit-diagnostic.exe') @()
+
     $pinWriter = Join-Path $src 'write-native-d04-pin.ps1'
     $pinHeader = Join-Path $scratch.FullName 'ordinary-d04.generated.h'
     $oldPin = [Environment]::GetEnvironmentVariable('D04_PROVIDER_ORIGIN')

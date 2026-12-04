@@ -204,10 +204,11 @@ struct HOME_NATIVE_SCOPE {
     CX_ORDINARY_CHANNEL *channel;
     volatile LONG revoked;
 };
-static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner);
-static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *owner);
+static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop);
+static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *owner, HANDLE stop);
 typedef struct HOME_RECEIPT_GUARD {
     HOME_STATE *home;
+    HANDLE stop; /* sticky for this job; UI signals it and closes only after join */
     LONG epoch, readyGeneration, statusGeneration, deferredScope;
     BOOL ordinaryStatus;
     BOOL checkDeferredScope;
@@ -244,7 +245,7 @@ static BOOL home_diagnostic_current(void *opaque) {
 }
 static BOOL home_diagnostic_status_current(void *opaque) {
     const HOME_RECEIPT_GUARD *g = (const HOME_RECEIPT_GUARD *)opaque;
-    return g->ordinaryStatus && home_diagnostic_current(opaque)
+    return g->ordinaryStatus && !cx_or_stopped(g->stop) && home_diagnostic_current(opaque)
         && g->statusGeneration == InterlockedCompareExchange(&g->home->statusGeneration, 0, 0);
 }
 /* Counts transitions even when a ready event cannot be admitted to the queue.
@@ -1228,6 +1229,20 @@ typedef struct HOME_DEVICE_JOB {
     WCHAR reportError[256];
 } HOME_DEVICE_JOB;
 
+static void home_device_stop_diagnostics(HOME_STATE *state) {
+    if (!state) return;
+    state->deviceOperation &= ~(HOME_DEVICE_RECEIPTS | HOME_DEVICE_INSPECT);
+    if (state->deviceJob && state->deviceJob->diagnosticGuard.stop)
+        SetEvent(state->deviceJob->diagnosticGuard.stop);
+}
+
+static void home_device_release_stop(HOME_DEVICE_JOB *job) {
+    if (job && job->diagnosticGuard.stop) {
+        CloseHandle(job->diagnosticGuard.stop);
+        job->diagnosticGuard.stop = NULL;
+    }
+}
+
 static BOOL home_ready_retry_enabled(HOME_STATE *state) {
     return state->ordinaryLayout && !state->examPage && !state->closing
         && !home_agreement_withdrawal_held(state) && cx_ordinary_receipts_local_enabled(state->options->dataDir);
@@ -1324,28 +1339,34 @@ static DWORD WINAPI home_device_work(LPVOID context) {
         job->reportOk = cx_device_sessions_report(job->owner.base, job->owner.key, job->owner.device, job->count, 8000, error, 256);
         home_copy(job->reportError, 256, error);
     }
-    if ((job->operation & HOME_DEVICE_RECEIPTS) && home_diagnostic_current(&job->diagnosticGuard)
+    if ((job->operation & HOME_DEVICE_RECEIPTS) && !cx_or_stopped(job->diagnosticGuard.stop)
+        && home_diagnostic_current(&job->diagnosticGuard)
         && cx_ordinary_receipts_local_enabled(state->options->dataDir)) {
         HOME_NATIVE_DECISION decision;
-        if (job->diagnosticGuard.observing) Sleep(50); /* worker only, before any outbox or DB lock */
-        decision = home_ordinary_owner_decision(&job->owner);
+        HANDLE stop = job->diagnosticGuard.stop;
+        if (job->diagnosticGuard.observing) {
+            if (stop) (void)WaitForSingleObject(stop, 50);
+            else Sleep(50); /* worker only, before any outbox or DB lock */
+        }
+        decision = home_ordinary_owner_decision(&job->owner, stop);
         if (decision == HOME_NATIVE_DENIED && home_diagnostic_current(&job->diagnosticGuard)) home_diagnostic_revoke(state);
         else if (decision == HOME_NATIVE_UNKNOWN && job->ready.instance[0] && job->owner.epoch[0])
             job->ownerUnknownBeforePump = TRUE;
-        else if (decision == HOME_NATIVE_CURRENT && job->owner.epoch[0] && home_diagnostic_current(&job->diagnosticGuard)) {
+        else if (decision == HOME_NATIVE_CURRENT && job->owner.epoch[0] && !cx_or_stopped(stop)
+            && home_diagnostic_current(&job->diagnosticGuard)) {
             WCHAR generation[82];
             const HOME_NATIVE_READY *ready;
             BOOL d04Bound = job->owner.d04Bound && home_diagnostic_status_current(&job->diagnosticGuard)
-                && home_ordinary_d04_notice_current(&job->owner);
+                && home_ordinary_d04_notice_current(&job->owner, stop);
             wsprintfW(generation, L"%S:%S", job->owner.hash, job->owner.epoch);
             /* The admitted scope can change while this worker is in flight. */
             ready = home_ready_is_current(&job->ready, job->diagnosticGuard.epoch, home_diagnostic_scope(state))
                 && home_diagnostic_current(&job->diagnosticGuard) ? &job->ready : NULL;
-            (void)cx_ordinary_receipts_pump_d04(state->options->dataDir, job->owner.base, job->owner.key,
+            (void)cx_ordinary_receipts_pump_d04_until(state->options->dataDir, job->owner.base, job->owner.key,
                 job->owner.proof, job->owner.device, generation, ready ? ready->instance : NULL,
                 ready ? ready->version : NULL, ready ? &ready->observed : NULL,
                 home_diagnostic_current, &job->diagnosticGuard, d04Bound,
-                home_diagnostic_status_current, job->diagnosticGuard.observing ? home_diagnostic_no_event_current : NULL);
+                home_diagnostic_status_current, job->diagnosticGuard.observing ? home_diagnostic_no_event_current : NULL, stop);
         }
     }
     PostMessageW(state->window, HOME_DEVICE_DONE, 0, 0);
@@ -1359,6 +1380,7 @@ static DWORD WINAPI home_device_work(LPVOID context) {
 */
 static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     if (!state || !state->deviceInitialized || !state->admittedOwner.key[0]) return;
+    if (state->closing) operation &= ~(HOME_DEVICE_RECEIPTS | HOME_DEVICE_INSPECT);
     if (operation & HOME_DEVICE_REPORT) {
         /* 没有 device_id 时上报无意义（服务端无从定位设备）；查询配额仍可做。 */
         if (!state->deviceId[0]) operation &= ~HOME_DEVICE_REPORT;
@@ -1374,6 +1396,7 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
         state->deviceJob = (HOME_DEVICE_JOB *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(HOME_DEVICE_JOB));
         if (!state->deviceJob) { state->deviceOperation = 0; return; }
     }
+    home_device_release_stop(state->deviceJob);
     ZeroMemory(state->deviceJob, sizeof(*state->deviceJob));
     CopyMemory(&state->deviceJob->owner, &state->admittedOwner, sizeof(state->admittedOwner));
     state->deviceJob->operation = state->deviceOperation;
@@ -1382,12 +1405,19 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     state->deviceJob->diagnosticGuard.epoch = home_diagnostic_epoch(state);
     state->deviceJob->diagnosticGuard.ordinaryStatus = state->ordinaryLayout && !state->examPage && !state->closing;
     state->deviceJob->diagnosticGuard.statusGeneration = InterlockedCompareExchange(&state->statusGeneration, 0, 0);
-    if ((operation & HOME_DEVICE_INSPECT) && state->admittedOwner.d04Bound) {
+    state->deviceOperation = 0;
+    if (state->deviceJob->operation & HOME_DEVICE_RECEIPTS) {
+        state->deviceJob->diagnosticGuard.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+        /* No synchronous fallback when a normal close could not stop it. */
+        if (!state->deviceJob->diagnosticGuard.stop)
+            state->deviceJob->operation &= ~(HOME_DEVICE_RECEIPTS | HOME_DEVICE_INSPECT);
+    }
+    if (!(state->deviceJob->operation & (HOME_DEVICE_FETCH | HOME_DEVICE_REPORT | HOME_DEVICE_RECEIPTS))) return;
+    if ((state->deviceJob->operation & HOME_DEVICE_INSPECT) && state->admittedOwner.d04Bound) {
         state->deviceJob->diagnosticGuard.observing = TRUE;
         state->deviceJob->diagnosticGuard.startedAt = GetTickCount();
         state->deviceJob->diagnosticGuard.readyGeneration = InterlockedCompareExchange(&state->readyGeneration, 0, 0);
     }
-    state->deviceOperation = 0;
     if ((state->deviceJob->operation & HOME_DEVICE_RECEIPTS) && state->diagnosticReadyCount) {
         state->diagnosticReadyCount = home_ready_compact(state->diagnosticReady, state->diagnosticReadyCount,
             state->deviceJob->diagnosticGuard.epoch, home_diagnostic_scope(state));
@@ -1405,6 +1435,7 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     state->devicePending = TRUE;
     state->deviceWorker = CreateThread(NULL, 0, home_device_work, state, 0, NULL);
     if (!state->deviceWorker) {
+        home_device_release_stop(state->deviceJob);
         state->devicePending = FALSE; state->deviceOperation = 0;
         home_device_notice(state, L"无法创建设备状态线程");
         return;
@@ -1429,7 +1460,8 @@ static void home_device_report(HOME_STATE *state) {
    同步等设备线程做完。只用于「窗口即将销毁」的那一刻（HOME_EXIT）：此时已经不能
    靠 HOME_DEVICE_DONE 回到 UI 线程，必须就地收尾，否则 count=0 永远发不出去，
    服务端会一直把崩溃前的 3 记成 3（R7 就不生效了）。
-   超时上限 12 秒 = 两次 8 秒请求里的一次；等不到也不阻塞退出（fail-open）。
+   这次最多等 12 秒；超时不接管仍在执行的 job，最后清理前仍须 join。
+   诊断的停止信号独立于归零以及正在执行的普通配额／会话请求。
 */
 static void home_device_wait(HOME_STATE *state) {
     if (!state || !state->deviceWorker) return;
@@ -1454,9 +1486,11 @@ static BOOL home_device_flush_exit(HOME_STATE *state) {
     BOOL confirmed;
     if (!state || !state->deviceInitialized || !state->admittedOwner.device[0]) return FALSE;
     /* The worker owns the job until exit, even when its deadline elapsed. */
+    home_device_stop_diagnostics(state);
     home_device_wait(state);
     if (state->deviceWorker) return FALSE;
     if (state->deviceJob) {
+        home_device_release_stop(state->deviceJob);
         SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob));
         HeapFree(GetProcessHeap(), 0, state->deviceJob);
         state->deviceJob = NULL;
@@ -1518,6 +1552,7 @@ static void home_device_settle(HOME_STATE *state) {
         }
         if (!(operation & HOME_DEVICE_FETCH)) home_refresh_status(state);
     }
+    home_device_release_stop(job);
     if (queued && !state->closing) home_device_kick(state, queued, home_open_sessions(state));
 }
 
@@ -2725,6 +2760,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         }
     }
     if (message == WM_CLOSE) {
+        home_device_stop_diagnostics(state);
         InterlockedIncrement(&state->statusGeneration);
         InterlockedIncrement(&state->readyGeneration);
         InterlockedExchange(&state->agreementCancelled, 1);
@@ -2911,11 +2947,12 @@ message_loop:
     while ((got = GetMessageW(&message, NULL, 0, 0)) > 0) {
         home_dispatch(window, state->ordinaryLayout && !state->examPage ? &state->view : NULL, &message);
     }
+    home_device_stop_diagnostics(state);
     if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
     /* Only retry count=0 if shutdown did not get the endpoint's empty 204. */
     if (examRun && !state->exitDeviceCountConfirmed) (void)home_device_flush_exit(state);
     if (state->deviceWorker) { WaitForSingleObject(state->deviceWorker, INFINITE); CloseHandle(state->deviceWorker); state->deviceWorker = NULL; }
-    if (state->deviceJob) { SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob)); HeapFree(GetProcessHeap(), 0, state->deviceJob); state->deviceJob = NULL; }
+    if (state->deviceJob) { home_device_release_stop(state->deviceJob); SecureZeroMemory(state->deviceJob, sizeof(*state->deviceJob)); HeapFree(GetProcessHeap(), 0, state->deviceJob); state->deviceJob = NULL; }
     for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
         home_ordinary_close_channel(&state->sessions[i]);
         if (state->sessions[i].session) cx_browser_destroy(state->sessions[i].session);

@@ -188,12 +188,13 @@ static void ha_release(CX_ADAPTER_REPLY *r) {
 /* Only an ordinary launch retries read-only requests. Authorization checks
  * from a running browser keep their original single bounded request. */
 static BOOL ha_get(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *path,
-    const WCHAR *auth, const WCHAR *proof, DWORD limit, CX_ADAPTER_REPLY *reply) {
+    const WCHAR *auth, const WCHAR *proof, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
     DWORD attempt;
     BOOL received;
     for (attempt = 0; ; ++attempt) {
-        if (home && ha_cancelled(home)) return FALSE;
-        received = CX_HOME_AGREEMENT_REQUEST(base, L"GET", path, auth, proof, NULL, limit, reply);
+        if ((home && ha_cancelled(home)) || cx_or_stopped(stop)) return FALSE;
+        received = stop ? cx_adapter_diagnostic_agreement_request(base, L"GET", path, auth, proof, NULL, limit, reply, stop)
+            : CX_HOME_AGREEMENT_REQUEST(base, L"GET", path, auth, proof, NULL, limit, reply);
         if (!budget || !*budget || attempt >= HA_RETRY_LIMIT
             || !((!received && !reply->status) || reply->status == 500 || reply->status == 502
                 || reply->status == 503 || reply->status == 504)) return received;
@@ -213,16 +214,16 @@ static BOOL ha_enroll(const WCHAR *base, HA_RECORD *out) {
     ha_release(&r); return ok;
 }
 static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
-    const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus) {
+    const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus, HANDLE stop) {
     CX_ADAPTER_REPLY reply = {0}; JT t[64]; WCHAR device[37]; HA_STATUS status = {0};
     BOOL ok, accepted, legacy = FALSE;
-    ok = ha_get(home, budget, base, L"api/agreements/decisions", auth, proof, HA_SMALL_LIMIT, &reply);
+    ok = ha_get(home, budget, base, L"api/agreements/decisions", auth, proof, HA_SMALL_LIMIT, &reply, stop);
     if (ok && reply.status == 404) {
         /* Older servers may still prove existing acceptance. Never fall back
          * from an invalid response or from any write, nor sign on legacy. */
         ha_release(&reply);
         legacy = TRUE;
-        ok = ha_get(home, budget, base, L"api/agreements/status", auth, proof, HA_SMALL_LIMIT, &reply);
+        ok = ha_get(home, budget, base, L"api/agreements/status", auth, proof, HA_SMALL_LIMIT, &reply, stop);
     }
     ok = ok && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t))
         && ha_copy_w(&reply, t, "deviceId", device, ARRAYSIZE(device)) && !lstrcmpW(device, logicalDevice)
@@ -239,17 +240,17 @@ static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base
 }
 static BOOL ha_status_subject(const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
     const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus) {
-    return ha_status_request(NULL, NULL, base, auth, proof, logicalDevice, out, httpStatus);
+    return ha_status_request(NULL, NULL, base, auth, proof, logicalDevice, out, httpStatus, NULL);
 }
 static BOOL ha_status(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
     const HA_RECORD *r, HA_STATUS *out, BOOL *unauthorized) {
     DWORD status = 0;
-    BOOL ok = ha_status_request(home, budget, base, auth, r->proof, r->device, out, &status);
+    BOOL ok = ha_status_request(home, budget, base, auth, r->proof, r->device, out, &status, NULL);
     if (unauthorized) *unauthorized = status == 401;
     return ok;
 }
-static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
-    HA_RECORD *r, const HA_STATUS *status, BOOL *reviewed) {
+static BOOL ha_current_until(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
+    HA_RECORD *r, const HA_STATUS *status, BOOL *reviewed, HANDLE stop) {
     CX_ADAPTER_REPLY reply = {0}; JT t[80]; WCHAR path[120]; char type[32], date[48], *summary;
     char version[49], hash[65], actual[65]; BOOL ok, pending;
     if (reviewed) *reviewed = FALSE;
@@ -257,7 +258,7 @@ static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, status->version, -1, path + lstrlenW(path), 50)) return FALSE;
     summary = (char *)HeapAlloc(GetProcessHeap(), 0, 8193);
     if (!summary) return FALSE;
-    ok = ha_get(home, budget, base, path, auth, r->proof, HA_WIRE_LIMIT, &reply)
+    ok = ha_get(home, budget, base, path, auth, r->proof, HA_WIRE_LIMIT, &reply, stop)
         && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t))
         && ha_copy_s(&reply, t, "type", type, ARRAYSIZE(type)) && !lstrcmpA(type, "user_agreement")
         && ha_copy_s(&reply, t, "version", version, ARRAYSIZE(version)) && !lstrcmpA(version, status->version)
@@ -273,6 +274,10 @@ static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const
         *reviewed = n == sizeof(CX_D04_SUMMARY) - 1;
     }
     ha_release(&reply); HeapFree(GetProcessHeap(), 0, summary); return ok;
+}
+static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
+    HA_RECORD *r, const HA_STATUS *status, BOOL *reviewed) {
+    return ha_current_until(home, budget, base, auth, r, status, reviewed, NULL);
 }
 static BOOL ha_submit_decision(const WCHAR *base, const WCHAR *auth, const WCHAR *proof, const WCHAR *logicalDevice,
     const HA_STATUS *seen, BOOL wantAccepted, char next[17]) {

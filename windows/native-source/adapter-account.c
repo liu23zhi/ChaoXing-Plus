@@ -23,6 +23,7 @@ typedef BOOL (WINAPI *PFN_WinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL (WINAPI *PFN_WinHttpCloseHandle)(HINTERNET);
 typedef BOOL (WINAPI *PFN_WinHttpCrackUrl)(LPCWSTR, DWORD, DWORD, LPURL_COMPONENTS);
 typedef BOOL (WINAPI *PFN_WinHttpSetOption)(HINTERNET, DWORD, LPVOID, DWORD);
+typedef WINHTTP_STATUS_CALLBACK (WINAPI *PFN_WinHttpSetStatusCallback)(HINTERNET, WINHTTP_STATUS_CALLBACK, DWORD, DWORD_PTR);
 typedef BOOL (WINAPI *PFN_CryptStringToBinaryW)(LPCWSTR, DWORD, DWORD, BYTE *, DWORD *, DWORD *, DWORD *);
 typedef HRESULT (WINAPI *PFN_CoInitializeEx)(LPVOID, DWORD);
 typedef void (WINAPI *PFN_CoUninitialize)(void);
@@ -49,6 +50,7 @@ typedef struct CX_WINHTTP_API {
     PFN_WinHttpCloseHandle close;
     PFN_WinHttpCrackUrl crack;
     PFN_WinHttpSetOption setOption;
+    PFN_WinHttpSetStatusCallback setCallback;
 } CX_WINHTTP_API;
 
 static CX_WINHTTP_API g_http;
@@ -111,7 +113,7 @@ static BOOL CALLBACK cx_init_http(PINIT_ONCE once, PVOID parameter, PVOID *conte
     CX_HTTP_LOAD(SetTimeouts, setTimeouts); CX_HTTP_LOAD(AddRequestHeaders, addHeaders); CX_HTTP_LOAD(SendRequest, send);
     CX_HTTP_LOAD(ReceiveResponse, receive); CX_HTTP_LOAD(QueryHeaders, query); CX_HTTP_LOAD(ReadData, read);
     CX_HTTP_LOAD(CloseHandle, close); CX_HTTP_LOAD(CrackUrl, crack);
-    CX_HTTP_LOAD(SetOption, setOption);
+    CX_HTTP_LOAD(SetOption, setOption); CX_HTTP_LOAD(SetStatusCallback, setCallback);
 #undef CX_HTTP_LOAD
     return g_http.open && g_http.connect && g_http.openRequest && g_http.setTimeouts
         && g_http.addHeaders && g_http.send && g_http.receive && g_http.query
@@ -342,9 +344,9 @@ invalid:
     return FALSE;
 }
 
-/* WinHTTP's receive timeout resets on each packet, including inside one
-   synchronous ReadData. Closing the request is the documented cancellation
-   path; exchange the owner so cleanup never closes the handle twice. */
+/* Legacy request deadline. Do not use this synchronous path for cooperative
+   diagnostic cancellation; WinHTTP only supports cancelling pending async
+   operations by closing the request. */
 static DWORD WINAPI cx_http_deadline_work(LPVOID context) {
     CX_HTTP_DEADLINE *deadline = (CX_HTTP_DEADLINE *)context;
     if (WaitForSingleObject(deadline->done, deadline->timeout) == WAIT_TIMEOUT) {
@@ -354,7 +356,109 @@ static DWORD WINAPI cx_http_deadline_work(LPVOID context) {
     return 0;
 }
 
-static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCHAR *method, const WCHAR *auth, const WCHAR *runIdentity, const char *json, DWORD timeout, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap, BOOL scriptAddressProbe, BOOL agreementRequest, const WCHAR *agreementProof, const WCHAR *ordinaryDevice) {
+/* The requesting worker alone calls WinHTTP on this async request; it never
+   closes the handle until the outstanding API call itself has returned. A
+   pending operation and its notifications may outlive WinHttpCloseHandle.
+   Own the send/read buffers independently of the worker, and drop the
+   handle's reference only in the final HANDLE_CLOSING callback. */
+typedef struct CX_HTTP_DIAGNOSTIC_IO {
+    volatile LONG references, status;
+    DWORD received, uploadSize, responseSize;
+    HANDLE completed;
+    char *upload, *response;
+} CX_HTTP_DIAGNOSTIC_IO;
+
+static void cx_http_diag_release(CX_HTTP_DIAGNOSTIC_IO *io) {
+    if (InterlockedDecrement(&io->references)) return;
+    if (io->completed) CloseHandle(io->completed);
+    if (io->upload) {
+        SecureZeroMemory(io->upload, io->uploadSize);
+        HeapFree(GetProcessHeap(), 0, io->upload);
+    }
+    if (io->response) {
+        SecureZeroMemory(io->response, io->responseSize);
+        HeapFree(GetProcessHeap(), 0, io->response);
+    }
+    HeapFree(GetProcessHeap(), 0, io);
+}
+
+static void CALLBACK cx_http_diag_callback(HINTERNET request, DWORD_PTR context, DWORD status, LPVOID data, DWORD size) {
+    CX_HTTP_DIAGNOSTIC_IO *io = (CX_HTTP_DIAGNOSTIC_IO *)context;
+    (void)request; (void)data;
+    if (!io) return;
+    if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) cx_http_diag_release(io);
+    else if (status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE || status == WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE ||
+        status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE || status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
+        io->received = status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE ? size : 0;
+        InterlockedExchange(&io->status, (LONG)status);
+        SetEvent(io->completed);
+    }
+}
+
+static BOOL cx_http_diag_live(HANDLE stop, DWORD started, DWORD timeout) {
+    return WaitForSingleObject(stop, 0) == WAIT_TIMEOUT && GetTickCount() - started < timeout;
+}
+
+static BOOL cx_http_diag_wait(CX_HTTP_DIAGNOSTIC_IO *io, HANDLE stop, DWORD started, DWORD timeout, DWORD expected) {
+    HANDLE ready[2] = {stop, io->completed};
+    DWORD elapsed = GetTickCount() - started;
+    /* A simultaneous stop wins over successful completion. */
+    return elapsed < timeout && WaitForMultipleObjects(ARRAYSIZE(ready), ready, FALSE, timeout - elapsed) == WAIT_OBJECT_0 + 1
+        && (DWORD)InterlockedCompareExchange(&io->status, 0, 0) == expected && cx_http_diag_live(stop, started, timeout);
+}
+
+static BOOL cx_http_diag_exchange(HINTERNET request, const char *json, DWORD cap, CX_ADAPTER_REPLY *reply,
+    HANDLE stop, DWORD started, DWORD timeout) {
+    static const DWORD events = WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
+        | WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE | WINHTTP_CALLBACK_FLAG_READ_COMPLETE | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR;
+    CX_HTTP_DIAGNOSTIC_IO *io = NULL;
+    DWORD_PTR context;
+    DWORD status = 0, statusSize = sizeof(status), used = 0, size;
+    BOOL ok = FALSE;
+    if (!cap || !cx_http_diag_live(stop, started, timeout)) goto done;
+    io = (CX_HTTP_DIAGNOSTIC_IO *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*io));
+    if (!io) goto done;
+    io->references = 1;
+    io->completed = CreateEventW(NULL, FALSE, FALSE, NULL);
+    io->uploadSize = cx_alen(json);
+    io->responseSize = cap + 1;
+    io->response = (char *)HeapAlloc(GetProcessHeap(), 0, io->responseSize);
+    if (io->uploadSize) {
+        io->upload = (char *)HeapAlloc(GetProcessHeap(), 0, io->uploadSize);
+        if (io->upload) CopyMemory(io->upload, json, io->uploadSize);
+    }
+    if (!io->completed || !io->response || (io->uploadSize && !io->upload)) goto done;
+    context = (DWORD_PTR)io;
+    if (!g_http.setOption(request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) ||
+        g_http.setCallback(request, cx_http_diag_callback, events, 0) == WINHTTP_INVALID_STATUS_CALLBACK) goto done;
+    InterlockedIncrement(&io->references); /* request callback owns the other reference */
+    if (!cx_http_diag_live(stop, started, timeout) ||
+        !g_http.send(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, io->upload, io->uploadSize, io->uploadSize, context) ||
+        !cx_http_diag_wait(io, stop, started, timeout, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) ||
+        !g_http.receive(request, NULL) ||
+        !cx_http_diag_wait(io, stop, started, timeout, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE) ||
+        !g_http.query(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &statusSize, NULL)) goto done;
+    for (;;) {
+        size = min(8192u, io->responseSize - used);
+        if (!cx_http_diag_live(stop, started, timeout) || !g_http.read(request, io->response + used, size, NULL)
+            || !cx_http_diag_wait(io, stop, started, timeout, WINHTTP_CALLBACK_STATUS_READ_COMPLETE)
+            || io->received > size || io->received > cap - used) goto done;
+        if (!io->received) break;
+        used += io->received;
+    }
+    io->response[used] = 0;
+    reply->status = status;
+    reply->body = io->response;
+    reply->length = used;
+    io->response = NULL;
+    ok = TRUE;
+done:
+    g_http.close(request);
+    if (io) cx_http_diag_release(io);
+    return ok;
+}
+
+static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCHAR *method, const WCHAR *auth, const WCHAR *runIdentity, const char *json, DWORD timeout, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap, BOOL scriptAddressProbe, BOOL agreementRequest, const WCHAR *agreementProof, const WCHAR *ordinaryDevice, HANDLE diagnosticStop) {
     WCHAR *buffers = NULL, *url, *host, *object, *extra, *headers, *authHeader; URL_COMPONENTS parts; HINTERNET session = NULL, conn = NULL, req = NULL; DWORD status = 0, statusSize = sizeof(status), used = 0, got, cap, flags = 0, disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION; BYTE *body = NULL; BOOL ok = FALSE;
     DWORD started = GetTickCount();
     CX_HTTP_DEADLINE deadline; HANDLE watchdog = NULL;
@@ -362,6 +466,7 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
     if (reply) { reply->status = 0; reply->body = NULL; reply->length = 0; }
     if (error && errorCap) error[0] = 0;
     if (!reply || !method || !cx_load_http()) { cx_error(error, errorCap, L"扩展服务地址或请求参数无效。"); return FALSE; }
+    if (diagnosticStop && (!g_http.setCallback || !cx_http_diag_live(diagnosticStop, started, timeout))) return FALSE;
     buffers = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (8192 + 512 + 8192 + 2048 + 4608 + 4300) * sizeof(WCHAR));
     if (!buffers) { cx_error(error, errorCap, L"内存不足。"); return FALSE; }
     url = buffers; host = url + 8192; object = host + 512; extra = object + 8192; headers = extra + 2048; authHeader = headers + 4608;
@@ -380,17 +485,20 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
     if (agreementRequest && parts.nScheme != INTERNET_SCHEME_HTTPS) goto done;
     if (runIdentity && parts.nScheme != INTERNET_SCHEME_HTTPS && lstrcmpiW(host,L"localhost")
         && lstrcmpW(host,L"127.0.0.1") && lstrcmpW(host,L"[::1]") && lstrcmpW(host,L"::1")) goto done;
-    session = g_http.open(L"超星学习助手/0.1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    session = g_http.open(L"超星学习助手/0.1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+        diagnosticStop ? WINHTTP_FLAG_ASYNC : 0);
     conn = session ? g_http.connect(session, host, parts.nPort, 0) : NULL;
     req = conn ? g_http.openRequest(conn, method, object, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags) : NULL;
     if (!session || !conn || !req || !g_http.setTimeouts(req, (int)timeout, (int)timeout, (int)timeout, (int)timeout)
         || !g_http.setOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) { cx_error(error, errorCap, L"无法连接扩展服务。"); goto done; }
-    deadline.done = CreateEventW(NULL, TRUE, FALSE, NULL); deadline.request = req;
-    deadline.timeout = GetTickCount() - started;
-    if (deadline.timeout >= timeout) goto done;
-    deadline.timeout = timeout - deadline.timeout;
-    if (deadline.done) watchdog = CreateThread(NULL, 0, cx_http_deadline_work, &deadline, 0, NULL);
-    if (!watchdog) { cx_error(error, errorCap, L"无法启动请求超时监视。"); goto done; }
+    if (!diagnosticStop) {
+        deadline.done = CreateEventW(NULL, TRUE, FALSE, NULL); deadline.request = req;
+        deadline.timeout = GetTickCount() - started;
+        if (deadline.timeout >= timeout) goto done;
+        deadline.timeout = timeout - deadline.timeout;
+        if (deadline.done) watchdog = CreateThread(NULL, 0, cx_http_deadline_work, &deadline, 0, NULL);
+        if (!watchdog) { cx_error(error, errorCap, L"无法启动请求超时监视。"); goto done; }
+    }
     used = 0; if (auth && *auth) { if (!cx_append_w(authHeader, 4300, &used, L"Authorization: ") || !cx_append_w(authHeader, 4300, &used, auth) || !cx_append_w(authHeader, 4300, &used, L"\r\n")) { cx_error(error, errorCap, L"鉴权信息过长。"); goto done; } }
     used = 0; headers[0] = 0; if (!cx_append_w(headers, 4608, &used, L"Accept: application/json\r\n") || !cx_append_w(headers, 4608, &used, L"Content-Type: application/json; charset=utf-8\r\n") || (auth && *auth && !cx_append_w(headers, 4608, &used, authHeader))) { cx_error(error, errorCap, L"请求头过长。"); goto done; }
     if (runIdentity && *runIdentity && (!cx_append_w(headers, 4608, &used, L"X-Script-Identity: ") || !cx_append_w(headers, 4608, &used, runIdentity) || !cx_append_w(headers, 4608, &used, L"\r\n"))) { cx_error(error, errorCap, L"脚本身份请求头过长。"); goto done; }
@@ -399,6 +507,11 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
     if (ordinaryDevice && (!cx_append_w(headers, 4608, &used, L"X-Device-Id: ")
         || !cx_append_w(headers, 4608, &used, ordinaryDevice) || !cx_append_w(headers, 4608, &used, L"\r\n"))) goto done;
     if (!g_http.addHeaders(req, headers, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) { cx_error(error, errorCap, L"设置请求头失败。"); goto done; }
+    if (diagnosticStop) {
+        ok = cx_http_diag_exchange(req, json, bodyLimit, reply, diagnosticStop, started, timeout);
+        req = NULL; /* async exchange owns request close, including on error */
+        goto done;
+    }
     if (!cx_http_remaining(req, started, timeout) || !g_http.send(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)json, json ? cx_alen(json) : 0, json ? cx_alen(json) : 0, 0)
         || !cx_http_remaining(req, started, timeout) || !g_http.receive(req, NULL)) { cx_error(error, errorCap, L"扩展服务请求失败或超时。"); goto done; }
     if (!g_http.query(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &statusSize, NULL)) { cx_error(error, errorCap, L"扩展服务返回状态未知。"); goto done; }
@@ -428,11 +541,11 @@ done:
     if (buffers) { SecureZeroMemory(buffers, (8192 + 512 + 8192 + 2048 + 4608 + 4300) * sizeof(WCHAR)); HeapFree(GetProcessHeap(), 0, buffers); } return ok;
 }
 static BOOL cx_http_url(const WCHAR *base, const WCHAR *path, const WCHAR *method, const WCHAR *auth, const WCHAR *runIdentity, const char *json, DWORD timeout, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap) {
-    return cx_http_url_internal(base, path, method, auth, runIdentity, json, timeout, bodyLimit, reply, error, errorCap, FALSE, FALSE, NULL, NULL);
+    return cx_http_url_internal(base, path, method, auth, runIdentity, json, timeout, bodyLimit, reply, error, errorCap, FALSE, FALSE, NULL, NULL, NULL);
 }
 BOOL cx_adapter_script_address_check(const WCHAR *address, WCHAR *error, DWORD errorCap) {
     CX_ADAPTER_REPLY unusedReply;
-    return cx_http_url_internal(address, NULL, L"HEAD", NULL, NULL, NULL, 5000, 0, &unusedReply, error, errorCap, TRUE, FALSE, NULL, NULL);
+    return cx_http_url_internal(address, NULL, L"HEAD", NULL, NULL, NULL, 5000, 0, &unusedReply, error, errorCap, TRUE, FALSE, NULL, NULL, NULL);
 }
 BOOL cx_adapter_request(const WCHAR *baseUrl, const WCHAR *method, const WCHAR *path, const WCHAR *authorization, const char *json, DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap) { return cx_http_url(baseUrl, path, method, authorization, NULL, json, timeoutMs ? timeoutMs : 10000, bodyLimit, reply, error, errorCap); }
 BOOL cx_adapter_request_identity(const WCHAR *baseUrl, const WCHAR *method, const WCHAR *path, const WCHAR *authorization, const WCHAR *identity, const char *json, DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap) { return cx_http_url(baseUrl, path, method, authorization, identity, json, timeoutMs ? timeoutMs : 10000, bodyLimit, reply, error, errorCap); }
@@ -474,13 +587,22 @@ static BOOL cx_agreement_proof_valid(const WCHAR *proof) {
         || (proof[i] >= L'0' && proof[i] <= L'9') || proof[i] == L'_' || proof[i] == L'-')) return FALSE;
     return TRUE;
 }
-BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
-    const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply) {
+static BOOL cx_adapter_agreement_request_internal(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
     static const WCHAR pinned[] = L"api/agreements/current?version=";
     DWORD i;
     if (reply) ZeroMemory(reply, sizeof(*reply));
     if (!base || !method || !path || !limit || limit > 2UL * 1024UL * 1024UL
         || cx_wlen(base) < 9 || CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL) return FALSE;
+    /* The cancellable lane neither enrolls nor changes agreement or D04
+       admission. Only read-only validation and the existing sends enter it. */
+    if (stop && (cx_alen(json) > 65536 || !(
+        (!lstrcmpW(method, L"GET") && !json && (
+            !lstrcmpW(path, L"api/agreements/decisions") || !lstrcmpW(path, L"api/agreements/status") ||
+            !lstrcmpW(path, L"api/agreements/current?version=v1.1") ||
+            !lstrcmpW(path, L"api/extension-logs/receipt-policy?mode=native_browser"))) ||
+        (!lstrcmpW(method, L"POST") && json && json[0] && !lstrcmpW(path, L"api/extension-logs/batches")) ||
+        (lstrcmpW(path, CX_D04_ADMISSION_PATH) && cx_d04_transport_allowed(base, method, path, json))))) return FALSE;
     for (i = 8; base[i]; ++i) if (base[i] < 33 || base[i] == L'?' || base[i] == L'#'
         || base[i] == L'@' || base[i] == L'\\') return FALSE;
     if (!lstrcmpW(path, L"api/agreements/devices")) {
@@ -512,11 +634,19 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
     if (proof && !cx_agreement_proof_valid(proof)) return FALSE;
     if (authorization) for (i = 0; authorization[i]; ++i) if (authorization[i] < 32 || authorization[i] > 126) return FALSE;
     return cx_http_url_internal(base, path, method, authorization, NULL, json, 8500, limit, reply, NULL, 0,
-        FALSE, TRUE, proof, NULL);
+        FALSE, TRUE, proof, NULL, stop);
+}
+BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply) {
+    return cx_adapter_agreement_request_internal(base, method, path, authorization, proof, json, limit, reply, NULL);
+}
+BOOL cx_adapter_diagnostic_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    return cx_adapter_agreement_request_internal(base, method, path, authorization, proof, json, limit, reply, stop);
 }
 /* The native authorization check is read-only: never use admission POST as a probe. */
-BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
-    BOOL quota, CX_ADAPTER_REPLY *reply) {
+BOOL cx_adapter_diagnostic_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop) {
     DWORD i;
     if (reply) ZeroMemory(reply, sizeof(*reply));
     if (!base || !authorization || !device || cx_wlen(device) != 36) return FALSE;
@@ -527,7 +657,11 @@ BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorizat
     }
     for (i = 0; authorization[i]; ++i) if (authorization[i] < 32 || authorization[i] > 126) return FALSE;
     return cx_http_url_internal(base, quota ? L"api/user/device-quota" : L"api/search/health", L"GET",
-        authorization, NULL, NULL, 2500, 131072, reply, NULL, 0, FALSE, TRUE, NULL, device);
+        authorization, NULL, NULL, 2500, 131072, reply, NULL, 0, FALSE, TRUE, NULL, device, stop);
+}
+BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply) {
+    return cx_adapter_diagnostic_device_probe(base, authorization, device, quota, reply, NULL);
 }
 void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) { if (reply && reply->body) HeapFree(GetProcessHeap(), 0, reply->body); if (reply) { reply->body = NULL; reply->length = 0; reply->status = 0; } }
 void cx_adapter_account_clear(CX_ADAPTER_ACCOUNT *account) { if (account) { SecureZeroMemory(account, sizeof(*account)); account->accessTokenId = 0; } }
@@ -1086,7 +1220,7 @@ BOOL cx_adapter_exam_agreement_request(const WCHAR *trustedOrigin, const CX_OWNE
     if (!timeout) return FALSE;
     if (!enroll) { lstrcpyW(auth,L"Bearer "); lstrcpyW(auth+7,g->token); }
     ok = cx_http_url_internal(platform,path,method,enroll?NULL:auth,enroll?NULL:g->identity,
-        decisionJSON,timeout,cap,reply,NULL,0,FALSE,TRUE,examProof,NULL);
+        decisionJSON,timeout,cap,reply,NULL,0,FALSE,TRUE,examProof,NULL,NULL);
     SecureZeroMemory(auth,sizeof(auth));
     if (ok && !cx_exam_agreement_remaining(g)) {
         if (reply->body) SecureZeroMemory(reply->body,reply->length);
@@ -1167,12 +1301,12 @@ BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *g, const CX_OW
     for (attempt=0; attempt<2; ++attempt) {
         if (!cx_exam_event_live(g,&a->observed) ||
             !cx_http_url_internal(platform,L"/api/extension-logs/receipt-policy?mode=native_exam",L"GET",
-                auth,g->identity,NULL,1500,2048,&reply,NULL,0,FALSE,TRUE,a->proof,NULL) ||
+                auth,g->identity,NULL,1500,2048,&reply,NULL,0,FALSE,TRUE,a->proof,NULL,NULL) ||
             !cx_exam_policy(&reply)) break;
         cx_adapter_reply_free(&reply);
         if (!cx_exam_event_live(g,&a->observed)) break;
         sent = cx_http_url_internal(platform,L"/api/extension-logs/batches",L"POST",
-            auth,g->identity,packet,1500,2048,&reply,NULL,0,FALSE,TRUE,a->proof,NULL);
+            auth,g->identity,packet,1500,2048,&reply,NULL,0,FALSE,TRUE,a->proof,NULL,NULL);
         if (sent && cx_exam_receipt(&reply,device,launch,batch,event)) { ok=TRUE; break; }
         if (sent && (reply.status<200 || (reply.status>=300 && reply.status<500))) break;
         /* Only an ambiguous outcome can retry, with fresh policy and identical bytes. */
