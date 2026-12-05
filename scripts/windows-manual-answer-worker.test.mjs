@@ -74,6 +74,7 @@ before(async () => {
         if (!options.reuseAuthorization) window.authorization = createWindowsManualAnswerGateController([document]);
         window.state = { calls: 0, applied: 0, done: false, updates: [], doneEvents: 0, settledEvents: 0 };
         window.releaseByQuestion = [];
+        window.releaseApply = [];
         const state = window.state;
         const worker = new OCSWorker({
           root: Array.from({ length: options.empty ? 0 : options.questions || 1 }, () => document.createElement('section')),
@@ -106,7 +107,11 @@ before(async () => {
             if (options.delay) await new Promise((done) => actualSetTimeout(done, options.delay));
             return [{ name: 'fixture', results: [{ question: 'fixture', answer: ' A ' }] }];
           },
-          work: async () => { state.applied++; return { finish: true }; },
+          work: async () => {
+            if (options.holdApply) await new Promise((done) => window.releaseApply.push(done));
+            state.applied++;
+            return { finish: true };
+          },
           onElementSearched: () => {
             if (options.initializationError === 'elements') throw new Error('elements initialization failed');
           },
@@ -169,6 +174,16 @@ async function authorize(page) {
   }
 }
 
+async function extraPresses(page, times = 9) {
+  return page.evaluate((count) => {
+    for (let i = 0; i < count; i += 1) {
+      document.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'S', ctrlKey: true, altKey: true, shiftKey: true, cancelable: true
+      }));
+    }
+  }, times);
+}
+
 for (const extension of ['ts', 'js']) {
   test(`${extension}: one manual shortcut runs at most the configured count in groups of four`, async (t) => {
     const page = await pageFor(t, extension, { questions: 7, manualAnswerCount: 6, holdSearch: true });
@@ -176,6 +191,7 @@ for (const extension of ['ts', 'js']) {
     assert.equal(await page.evaluate(() => window.state.calls), 0);
     await authorize(page);
     await page.waitForFunction(() => window.state.calls === 4, { timeout: 1500 });
+    await extraPresses(page, 3);
     await page.evaluate(() => window.releaseByQuestion[0]());
     await page.waitForFunction(() => window.state.applied === 1);
     assert.equal(await page.evaluate(() => window.state.calls), 4, 'the next group waits for all four searches');
@@ -187,6 +203,43 @@ for (const extension of ['ts', 'js']) {
     await authorize(page);
     await page.waitForFunction(() => window.state.calls === 7);
     await page.evaluate(() => window.releaseByQuestion[6]());
+    await page.waitForFunction(() => window.state.done);
+  });
+
+  test(`${extension}: nine additional shortcuts during a question search do not queue the remaining nine`, async (t) => {
+    const page = await pageFor(t, extension, { questions: 10, manualAnswerCount: 1, holdSearch: true });
+    await page.waitForFunction(() => window.keyListeners.size === 1);
+    await authorize(page);
+    await page.waitForFunction(() => window.state.calls === 1);
+    await extraPresses(page);
+    await page.evaluate(() => window.releaseByQuestion[0]());
+    await page.waitForFunction(() => window.state.applied === 1);
+    assert.equal(await page.evaluate(() => window.state.calls), 1, 'extra keys must not reserve any later searches');
+    await authorize(page);
+    await page.waitForFunction(() => window.state.calls === 2);
+    await page.evaluate(() => window.releaseByQuestion[1]());
+    await page.waitForFunction(() => window.state.applied === 2);
+    assert.equal(await page.evaluate(() => window.state.calls), 2);
+    await page.evaluate(() => window.worker.emit('close'));
+    await page.waitForFunction(() => window.state.done);
+  });
+
+  test(`${extension}: extra shortcuts during answer application after search is done are ignored`, async (t) => {
+    const page = await pageFor(t, extension, { questions: 3, manualAnswerCount: 1, holdApply: true });
+    await page.waitForFunction(() => window.keyListeners.size === 1);
+    await authorize(page);
+    await page.waitForFunction(() => window.releaseApply.length === 1);
+    await extraPresses(page);
+    assert.equal(await page.evaluate(() => window.state.calls), 1, 'the first answer is still being applied');
+    await page.evaluate(() => window.releaseApply[0]());
+    await page.waitForFunction(() => window.state.applied === 1);
+    assert.equal(await page.evaluate(() => window.state.calls), 1);
+    await authorize(page);
+    await page.waitForFunction(() => window.releaseApply.length === 2);
+    await page.evaluate(() => window.releaseApply[1]());
+    await page.waitForFunction(() => window.state.applied === 2);
+    assert.equal(await page.evaluate(() => window.state.calls), 2);
+    await page.evaluate(() => window.worker.emit('close'));
     await page.waitForFunction(() => window.state.done);
   });
 
@@ -358,6 +411,26 @@ for (const extension of ['ts', 'js']) {
     await page.waitForFunction(() => window.firstState.done && window.state.done);
     assert.deepEqual(await page.evaluate(() => ({ calls: window.firstState.calls + window.state.calls, applied: window.firstState.applied + window.state.applied, listeners: window.keyListeners.size })),
       { calls: 2, applied: 2, listeners: 0 });
+  });
+
+  test(`${extension}: a worker joining during another batch cannot consume the unused permits`, async (t) => {
+    const page = await pageFor(t, extension, { permitCount: 4, holdSearch: true });
+    await page.waitForFunction(() => window.keyListeners.size === 1);
+    await authorize(page);
+    await page.waitForFunction(() => window.releaseByQuestion.length === 1);
+    await page.evaluate(() => {
+      window.releaseFirstSearch = window.releaseByQuestion[0];
+      window.firstState = window.state;
+      window.startFlow({ reuseAuthorization: true, permitCount: 4 });
+    });
+    await extraPresses(page, 3);
+    assert.equal(await page.evaluate(() => window.state.calls), 0);
+    await page.evaluate(() => window.releaseFirstSearch());
+    await page.waitForFunction(() => window.firstState.done);
+    assert.equal(await page.evaluate(() => window.state.calls), 0);
+    await authorize(page);
+    await page.waitForFunction(() => window.state.done);
+    assert.equal(await page.evaluate(() => window.state.calls), 1);
   });
 
   test(`${extension}: a retry started by a done observer cannot inherit the completed worker's unused permits`, async (t) => {

@@ -218,7 +218,7 @@ function configuredWindowsManualAnswerCount() {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
 }
 
-function createWindowsManualAnswerGate(targetDocuments: Document[]) {
+function createWindowsManualAnswerGate(targetDocuments: Document[], hasActiveAnswers = () => false) {
   if (!isWindowsManualAnswerMode()) return undefined;
 
   const configuredKey = getWindowsRuntimeSetting('answer-key', 'F8');
@@ -227,8 +227,9 @@ function createWindowsManualAnswerGate(targetDocuments: Document[]) {
   const triggerCount = configuredWindowsManualAnswerCount() ?? (Number.isFinite(rawThreadCount)
     ? Math.max(1, Math.min(DEFAULT_WORKER_THREAD_COUNT, rawThreadCount))
     : DEFAULT_WORKER_THREAD_COUNT);
-  const waiters: Array<{ permit: () => void; cancel: () => void }> = [];
+  const waiters: Array<{ owner?: object; permit: () => void; cancel: () => void }> = [];
   let pendingTokens = 0;
+  let pendingOwner: object | undefined;
   let closed = false;
   const documents = collectWindowsAnswerDocuments(targetDocuments);
   const handledKeydowns = new WeakSet<KeyboardEvent>();
@@ -240,37 +241,43 @@ function createWindowsManualAnswerGate(targetDocuments: Document[]) {
     handledKeydowns.add(original);
     event.preventDefault();
     event.stopPropagation();
-    const available = pendingTokens + Math.min(triggerCount, Number.MAX_SAFE_INTEGER - pendingTokens);
-    const count = Math.min(available, waiters.length);
-    pendingTokens = available - count;
+    // An accepted key is one batch. Ignore taps until its last question
+    // has been applied, rather than accumulating permits for future work.
+    if (hasActiveAnswers() || pendingTokens > 0 || waiters.length === 0) return;
+    const count = Math.min(triggerCount, waiters.length);
+    pendingOwner = waiters[0].owner;
+    pendingTokens = triggerCount - count;
     for (let index = 0; index < count; index += 1) {
       waiters.shift()?.permit();
     }
-    showTopCenterNotice(
-      count > 0
-        ? `已触发 ${count} 道题；继续答题请按 ${keyLabel}。`
-        : `已预授权 ${triggerCount} 道题；继续答题请按 ${keyLabel}。`,
-      { duration: 1800 }
-    );
+    showTopCenterNotice(`已触发 ${count} 道题；完成后按 ${keyLabel} 可再次答题。`, { duration: 1800 });
   };
 
   documents.forEach((targetDocument) => targetDocument.addEventListener('keydown', onKeyDown, true));
   showTopCenterNotice(`手动答题已就绪，按 ${keyLabel} 触发 ${triggerCount} 道题。`, { duration: 0 });
 
   return {
-    takePendingTokens() {
+    takePendingTokens(owner: object) {
+      if (pendingOwner !== owner) return 0;
       const tokens = pendingTokens;
       pendingTokens = 0;
+      pendingOwner = undefined;
       return tokens;
     },
-    wait(signal?: AbortSignal) {
+    cancelOwner(owner: object) {
+      for (const waiter of waiters.slice()) {
+        if (waiter.owner === owner) waiter.cancel();
+      }
+    },
+    wait(signal?: AbortSignal, permit?: { owner: object; start: () => void }) {
       return new Promise<void>((resolve, reject) => {
         if (closed || signal?.aborted) {
           reject(new Error('手动答题等待已取消。'));
           return;
         }
-        if (pendingTokens > 0) {
+        if (pendingTokens > 0 && pendingOwner === permit?.owner) {
           pendingTokens -= 1;
+          permit?.start();
           resolve();
           return;
         }
@@ -280,7 +287,8 @@ function createWindowsManualAnswerGate(targetDocuments: Document[]) {
           signal?.removeEventListener('abort', waiter.cancel);
         };
         const waiter = {
-          permit() { remove(); resolve(); },
+          owner: permit?.owner,
+          permit() { remove(); permit?.start(); resolve(); },
           cancel() { remove(); reject(new Error('手动答题等待已取消。')); }
         };
         waiters.push(waiter);
@@ -290,6 +298,7 @@ function createWindowsManualAnswerGate(targetDocuments: Document[]) {
     close() {
       closed = true;
       pendingTokens = 0;
+      pendingOwner = undefined;
       while (waiters.length) waiters[0].cancel();
       documents.forEach((targetDocument) => targetDocument.removeEventListener('keydown', onKeyDown, true));
       clearTopCenterNotice();
@@ -300,6 +309,7 @@ function createWindowsManualAnswerGate(targetDocuments: Document[]) {
 function createWindowsManualAnswerGateController(targetDocuments: Document[]) {
   let gate: ReturnType<typeof createWindowsManualAnswerGate>;
   const owners = new Set<object>();
+  const activeAnswers = new Map<object, object>();
   return <E extends RawElements>(worker: OCSWorker<E>) => {
     if (!isWindowsManualAnswerMode()) return worker;
     const groupSize = configuredWindowsManualAnswerCount();
@@ -309,12 +319,17 @@ function createWindowsManualAnswerGateController(targetDocuments: Document[]) {
     }
     const owner = {};
     let carriedTokens = 0;
-    const release = () => {
-      const owned = owners.delete(owner);
-      if (worker.isClose) carriedTokens = 0;
-      if (owned && owners.size === 0) {
-        // Only the same paged worker may use its remaining permit batch later.
-        if (!worker.isClose) carriedTokens += gate?.takePendingTokens() || 0;
+    const release = (reason: 'done' | 'settled' | 'close') => {
+      if (reason === 'close') carriedTokens = 0;
+      if (!owners.delete(owner)) return;
+      for (const [ctx, ownerOfAnswer] of activeAnswers) {
+        if (ownerOfAnswer === owner) activeAnswers.delete(ctx);
+      }
+      const remaining = gate?.takePendingTokens(owner) ?? 0;
+      // Only a successful page of the same worker carries its unused batch.
+      carriedTokens = reason === 'done' && !worker.isClose ? carriedTokens + remaining : 0;
+      gate?.cancelOwner(owner);
+      if (owners.size === 0) {
         gate?.close();
         gate = undefined;
       }
@@ -322,20 +337,34 @@ function createWindowsManualAnswerGateController(targetDocuments: Document[]) {
     worker.on('start', () => {
       if (!worker.isClose) owners.add(owner);
     });
-    worker.on('done', release);
-    worker.on('settled', release);
-    worker.on('close', release);
-    worker.opts.beforeSearch = (_ctx, signal) => {
+    worker.on('done', () => release('done'));
+    worker.on('settled', () => release('settled'));
+    worker.on('close', () => release('close'));
+    const publishResult = worker.opts.onResultsUpdate;
+    worker.opts.onResultsUpdate = async (result, index, results) => {
+      // The object is also reused for search progress, so snapshot whether
+      // this callback is the one that follows application of the answer.
+      const resolvedContext = result.resolved ? result.ctx : undefined;
+      try {
+        await publishResult?.call(worker.opts, result, index, results);
+      } finally {
+        if (resolvedContext && activeAnswers.get(resolvedContext) === owner) activeAnswers.delete(resolvedContext);
+      }
+    };
+    worker.opts.beforeSearch = (ctx, signal) => {
       if (!owners.has(owner) || worker.isClose || signal.aborted) {
         throw new Error('手动答题等待已取消。');
       }
+      const start = () => { activeAnswers.set(ctx, owner); };
       if (carriedTokens > 0) {
         carriedTokens -= 1;
+        start();
         return;
       }
-      // Concurrent retries share one permit budget and one keyboard listener.
-      if (!gate) gate = createWindowsManualAnswerGate(targetDocuments);
-      return gate?.wait(signal);
+      // Concurrent workers share one listener, but leftover permits belong
+      // to the owner of the batch and cannot be preloaded into another retry.
+      if (!gate) gate = createWindowsManualAnswerGate(targetDocuments, () => activeAnswers.size > 0);
+      return gate?.wait(signal, { owner, start });
     };
     return worker;
   };
