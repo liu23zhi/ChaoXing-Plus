@@ -238,8 +238,11 @@ test('enabling deep thinking asks for confirmation before persisting the setting
   assert.match(clickHandler, /if \(confirmed\)/);
   assert.match(clickHandler, /setStudySettingValue\(script, key, true\)/);
   assert.match(clickHandler, /return;/);
-  assert.match(messageSource, /return runtimeSwal\.fire\(/);
-  assert.match(messageSource, /async confirm\([\s\S]*?await fireSwal\(/);
+  const localSwal = messageSource.match(/function fireLocalSwal\(options: SwalFireOptions\) \{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(localSwal);
+  assert.match(localSwal, /const result = runtimeSwal\.fire\(\{\s*\.\.\.options,\s*target: getOrCreateSwalTarget\(targetDocument\)\s*\}\);/);
+  assert.match(localSwal, /if \(!owner\?\.__CX_WIN_HOST__ \|\| options\.showCancelButton \|\| options\.toast \|\|\s*typeof runtimeSwal\.getPopup !== 'function'\) return result;\s*const popup = runtimeSwal\.getPopup\(\);/);
+  assert.match(messageSource, /async confirm\([\s\S]*?const result = await fireSwal\(\{\s*icon: 'question',\s*text: content,\s*showCancelButton: true,[\s\S]*?return result\.isConfirmed \|\| \(defaultConfirmed && result\.dismiss === Swal\.DismissReason\.timer\);/);
 });
 
 test('chapter and work or exam search chains forward deep thinking to both adapter routes', async () => {
