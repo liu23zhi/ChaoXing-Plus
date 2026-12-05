@@ -2,7 +2,6 @@ import {
   DEEP_THINKING_KIND, DEEP_THINKING_KEYS, isDeepThinkingTarget, readDeepThinkingState, type DeepThinkingState
 } from '../extension-deep-thinking.js';
 import { browserExtensionRuntime } from './agreement-gate.js';
-import { mountDeepThinkingDialog } from './deep-thinking-view.js';
 
 type StorageChanged = (changes: Record<string, unknown>, areaName: string) => void;
 type LocalStorage = {
@@ -26,10 +25,14 @@ export const browserDeepThinkingEnabled = () => state?.enabled === true;
 export const onBrowserDeepThinkingChanged = (callback: () => void) => { observers.add(callback); };
 
 export async function openBrowserDeepThinkingSettings() {
+  return requestChoice('open');
+}
+
+async function requestChoice(operation: 'open' | 'prompt') {
   if (!browserExtensionRuntime() || !globals.__CXPLUS_AGREEMENT_PRESENTATION__?.isAccepted()) return false;
   try {
-    // Website UI can only request navigation. The extension-owned document makes the choice.
-    const answer = await globals.chrome?.runtime?.sendMessage({ kind: DEEP_THINKING_KIND, operation: 'open' });
+    // The website can ask the worker to show the extension-owned choice, never submit it.
+    const answer = await globals.chrome?.runtime?.sendMessage({ kind: DEEP_THINKING_KIND, operation });
     return answer?.opened === true;
   } catch {
     return false;
@@ -44,19 +47,17 @@ export async function startBrowserDeepThinking() {
   let active = false;
   let generation = 0;
   let retry: ReturnType<typeof setTimeout> | undefined;
-  let dismissed = false;
-  let dialog: ReturnType<typeof mountDeepThinkingDialog> | undefined;
+  let offered = false;
+  let requesting = false;
 
   function render() {
-    if (active && state && !state.prompted && !dismissed && presentation?.isAccepted()) {
-      dialog ??= mountDeepThinkingDialog({
-        dismiss() { dismissed = true; render(); },
-        open: openBrowserDeepThinkingSettings
-      });
-    } else {
-      dialog?.destroy();
-      dialog = undefined;
-    }
+    if (!active || !state || state.prompted || offered || requesting || !presentation?.isAccepted()
+      || document.visibilityState !== 'visible') return;
+    requesting = true;
+    void requestChoice('prompt').then(opened => {
+      offered = opened;
+      requesting = false;
+    });
   }
   function publish(next: DeepThinkingState | undefined) {
     const previousEnabled = browserDeepThinkingEnabled();
@@ -85,12 +86,14 @@ export async function startBrowserDeepThinking() {
   };
   function onFocus() {
     if (active && !state) void refresh();
+    else render();
   }
   async function mount() {
     if (active) return;
     active = true;
     try { storage?.onChanged.addListener(changed); } catch { /* Extension context invalidated. */ }
     presentation?.addEventListener('change', render);
+    if (presentation) document.addEventListener('visibilitychange', render);
     window.addEventListener('focus', onFocus);
     await refresh();
   }
@@ -100,6 +103,7 @@ export async function startBrowserDeepThinking() {
     clearRetry();
     try { storage?.onChanged.removeListener(changed); } catch { /* Extension context invalidated. */ }
     presentation?.removeEventListener('change', render);
+    if (presentation) document.removeEventListener('visibilitychange', render);
     window.removeEventListener('focus', onFocus);
     publish(undefined);
   }

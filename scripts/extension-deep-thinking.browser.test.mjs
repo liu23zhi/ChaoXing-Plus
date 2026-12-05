@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 
@@ -16,10 +17,6 @@ const hash = value => createHash('sha256').update(value);
 const body = '本地引导测试专用协议。\n'.repeat(400);
 const deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 
-const guide = (page, present = true) => page.waitForFunction((selector, visible) => {
-  const host = document.querySelector(selector);
-  return Boolean(host?.shadowRoot?.querySelector('dialog[open]')) === visible;
-}, { timeout: 12000, polling: 60 }, dialog, present);
 const click = async (page, selector) => { await page.bringToFront(); await page.click('pierce/' + selector); };
 
 test('ordinary MV3: consent first, explicit choice, trusted isolation and production controls across tabs/reloads', { timeout: 90000 }, async t => {
@@ -51,6 +48,7 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     const reply = (value, code = 200) => res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
     if (pathname === '/api/agreements/devices') return reply({ deviceId, deviceCredential: 'agd_' + 'j'.repeat(43) }, 201);
     if (pathname === '/api/agreements/status') return reply(data);
+    if (pathname === '/api/agreements/decisions') return reply({}, 404); // This fixture uses the legacy consents endpoint.
     if (pathname === '/api/agreements/current') return reply({ ...data, type: 'user_agreement', body, summary: '离线夹具', publishedAt: '2026-11-01T00:00:00Z' });
     if (pathname === '/api/agreements/consents' && req.method === 'POST') {
       consents++;
@@ -86,10 +84,14 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   const internalUrl = internal.url();
   assert.equal(await internal.$(dialog), null, 'no guide on the extension agreement page');
   const url = 'https://guide.chaoxing.com:' + port + '/';
+  const trustedUrl = new URL('extension-deep-thinking-settings.html', internalUrl).href;
+  const isGuide = target => target.type() === 'page' && target.url() === trustedUrl;
+  const popupTargets = () => browser.targets().filter(isGuide);
   let first = await browser.newPage();
   const errors = [];
   const observe = page => page.on('pageerror', error => errors.push(error.message));
   observe(first);
+  await first.bringToFront();
   await first.goto(url);
   await first.waitForFunction(selector => !document.querySelector(selector)?.shadowRoot.querySelector('.accept').hidden
     && Boolean(document.querySelector(selector)?.shadowRoot.querySelector('.body').textContent), { timeout: 12000 }, agree)
@@ -97,7 +99,8 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
       console.error('agreement fixture', await first.evaluate(selector => document.querySelector(selector)?.shadowRoot.querySelector('.status').textContent, agree));
       throw error;
     });
-  assert.equal(await first.$(dialog), null, 'guide may not cover unsigned agreement');
+  assert.equal(popupTargets().length, 0, 'guide may not cover unsigned agreement');
+  assert.equal(await first.$(dialog), null);
   await first.evaluate(selector => {
     const el = document.querySelector(selector).shadowRoot.querySelector('.body');
     el.scrollTop = el.scrollHeight;
@@ -121,15 +124,30 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   const assertState = async value => assert.deepEqual(await read(), {
     [keys[0]]: value, [keys[1]]: true, [keys[2]]: value
   });
-  const trustedUrl = new URL('extension-deep-thinking-settings.html', internalUrl).href;
-  async function openSettings(page, fromGuide = true) {
-    const opening = browser.waitForTarget(target => target.type() === 'page' && target.url() === trustedUrl, { timeout: 12000 });
-    if (fromGuide) await click(page, 'button.configure');
-    else {
-      await page.bringToFront();
-      await page.click('[data-cx-deep-thinking-toggle]');
+  async function guide() {
+    const confirmation = await (await browser.waitForTarget(isGuide, { timeout: 12000 })).page();
+    await confirmation.bringToFront();
+    await confirmation.waitForSelector('.swal2-popup', { visible: true, timeout: 12000 });
+    return confirmation;
+  }
+  async function noGuide() {
+    for (let attempt = 0; attempt < 120 && popupTargets().length; attempt++) await sleep(50);
+    assert.equal(popupTargets().length, 0);
+  }
+  async function reloadHost(page) {
+    await page.bringToFront();
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: 12000 });
+  }
+  async function popupInput(action) {
+    // The popup can close before Chromium acknowledges the last input event.
+    try { await action(); } catch (error) {
+      if (!/Target closed/.test(error.message)) throw error;
     }
-    const confirmation = await (await opening).page();
+  }
+  async function openSettings(page) {
+    await page.bringToFront();
+    await page.click('[data-cx-deep-thinking-toggle]');
+    const confirmation = await guide();
     observe(confirmation);
     await confirmation.waitForSelector('#deep-thinking-settings', { visible: true });
     const surface = await confirmation.evaluate(() => ({
@@ -147,10 +165,11 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     const button = value ? '#deep-thinking-enable' : '#deep-thinking-disable';
     await confirmation.bringToFront();
     await confirmation.waitForSelector(button + ':enabled', { timeout: 12000 });
-    await confirmation.click(button);
-    await confirmation.waitForFunction(() => document.getElementById('deep-thinking-notice').textContent.includes('已同步共享设置'),
-      { timeout: 12000, polling: 60 });
-    await confirmation.close();
+    await popupInput(() => confirmation.click(button));
+    await settings.waitForFunction((storageKeys, expected) => chrome.storage.local.get(storageKeys)
+      .then(record => record[storageKeys[0]] === expected && record[storageKeys[1]] === true
+        && record[storageKeys[2]] === expected), { timeout: 12000, polling: 60 }, keys, value);
+    await noGuide();
   }
 
   if (oldDist) {
@@ -189,63 +208,57 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     t.diagnostic('T02 fixture: real upgrade, same profile/extension ID, automatic T04 page, legacy setting retained');
     first = await browser.newPage();
     observe(first);
+    await first.bringToFront();
     await first.goto(url);
   }
-  await guide(first); // Expected baseline RED: no such dialog at #30.
+  let offered = await guide();
   t.diagnostic('T02 fixture: guide opened');
-  assert.deepEqual(await read(), oldDist ? { [keys[2]]: false } : {});
+  const initialChoice = oldDist ? { [keys[2]]: false } : {};
+  assert.deepEqual(await read(), initialChoice);
+  assert.equal(await first.$(dialog), null, 'the website cannot host the choice UI');
   assert.equal(await first.frames()[1].$(dialog), null, 'never mounts in a child frame');
   await first.waitForSelector('#panel-common-work-results');
   await checked(first, false);
-  t.diagnostic('T02 fixture: panel reads off');
-  assert.equal(await first.evaluate(selector => document.querySelector(selector).shadowRoot.activeElement?.className, dialog), 'close');
-  assert.deepEqual(await first.evaluate(selector => {
-    const shadow = document.querySelector(selector).shadowRoot;
-    return Array.from(shadow.querySelectorAll('button'), node => node.textContent.trim());
-  }, dialog), ['×', '打开扩展设置'], 'the owned web fixture only presents navigation, never choice controls');
-  await first.evaluate(selector => document.querySelector(selector).shadowRoot.querySelector('.configure').click(), dialog);
-  assert.deepEqual(await read(), oldDist ? { [keys[2]]: false } : {}, 'page-only navigation does not save');
-  await first.bringToFront();
-  await first.mouse.click(5, 5);
-  assert.deepEqual(await read(), oldDist ? { [keys[2]]: false } : {}, 'backdrop interaction writes nothing');
-  await guide(first);
-  await first.keyboard.press('Escape');
-  t.diagnostic('T02 fixture: escape');
-  await guide(first, false);
-  await first.reload(); await guide(first);
-  await click(first, 'button.close');
-  t.diagnostic('T02 fixture: close button');
-  await guide(first, false);
-  await first.reload(); await guide(first);
-  const second = await browser.newPage(); observe(second); await second.goto(url);
-  await guide(second);
-  const ignored = await openSettings(first);
-  assert.deepEqual(await read(), oldDist ? { [keys[2]]: false } : {}, 'opening the trusted page alone changes nothing');
-  await ignored.close();
-  await guide(first); await guide(second);
-  await confirm(await openSettings(first), false);
-  t.diagnostic('T02 fixture: trusted extension page decline');
-  await Promise.all([guide(first, false), guide(second, false), checked(first, false), checked(second, false)])
-    .catch(async error => {
-      console.error('persisted choice', await read(), 'dialog message', await first.evaluate(selector =>
-        document.querySelector(selector)?.shadowRoot.querySelector('.notice')?.textContent, dialog));
-      throw error;
-    });
+  assert.deepEqual(await offered.$$eval('.swal2-confirm, .swal2-deny',
+    buttons => buttons.map(button => button.textContent.trim())), ['立即开启', '暂不开启']);
+  await offered.evaluate(() => document.querySelector('.swal2-confirm').click());
+  assert.deepEqual(await read(), initialChoice, 'synthetic click does not save');
+  await offered.mouse.click(5, 5);
+  assert.deepEqual(await read(), initialChoice, 'backdrop interaction writes nothing');
+  await popupInput(() => offered.keyboard.press('Escape'));
+  await noGuide();
+  assert.deepEqual(await read(), initialChoice, 'Escape does not save');
+  await reloadHost(first);
+  offered = await guide();
+  await popupInput(() => offered.click('.swal2-close'));
+  await noGuide();
+  assert.deepEqual(await read(), initialChoice, 'close button does not save');
+  await reloadHost(first);
+  offered = await guide();
+  const second = await browser.newPage();
+  observe(second);
+  await second.bringToFront();
+  await second.goto(url);
+  await checked(second, false);
+  assert.equal(popupTargets().length, 1, 'tabs share one choice popup');
+  await offered.close();
+  assert.deepEqual(await read(), initialChoice, 'window close does not save');
+  await reloadHost(first);
+  await confirm(await guide(), false);
+  t.diagnostic('T02 fixture: trusted popup decline');
+  await Promise.all([checked(first, false), checked(second, false)]);
   await assertState(false);
-  t.diagnostic('T02 fixture: durable off');
-  await first.reload();
+  await reloadHost(first);
   await first.waitForSelector('#panel-common-work-results');
-  await guide(first, false);
   await checked(first, false);
+  await noGuide();
 
-  await clear(); // Simulates a fresh window/profile preference, without bypassing the agreement.
-  await first.reload(); await second.reload();
-  await guide(first); await guide(second);
-  await confirm(await openSettings(second), true);
-  t.diagnostic('T02 fixture: trusted extension page opt-in');
-  await Promise.all([guide(first, false), guide(second, false), checked(first, true), checked(second, true)]);
+  await clear(); // Simulates a fresh preference while retaining the agreement.
+  await reloadHost(second);
+  await confirm(await guide(), true);
+  t.diagnostic('T02 fixture: trusted popup opt-in');
+  await Promise.all([checked(first, true), checked(second, true)]);
   await assertState(true);
-  t.diagnostic('T02 fixture: durable on');
   await first.evaluate(selector => {
     localStorage.setItem('cx.new.study.deepThinking', 'false');
     document.documentElement.setAttribute('data-chaoxing-plus-shared-cx-new-study-deepThinking', 'false');
@@ -265,33 +278,40 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   t.diagnostic('T02 fixture: recorded exclusive storage');
   await settingsTab(first);
   t.diagnostic('T02 fixture: panel settings');
-  const manualOff = await openSettings(first, false);
+  const manualOff = await openSettings(first);
   await assertState(true); // navigating from the production control does not write
   await confirm(manualOff, false);
   await Promise.all([checked(first, false), checked(second, false)]);
   await assertState(false);
-  const manualOn = await openSettings(first, false);
+  const manualOn = await openSettings(first);
   await manualOn.waitForSelector('#deep-thinking-enable:enabled', { timeout: 12000 });
   await manualOn.evaluate(() => document.getElementById('deep-thinking-enable').click());
   await assertState(false);
   await manualOn.close(); // Cancel manual enable; no write.
-  await guide(first, false);
+  await noGuide();
   await assertState(false);
-  await confirm(await openSettings(first, false), true);
-  await Promise.all([guide(first, false), checked(first, true), checked(second, true)]);
+  await confirm(await openSettings(first), true);
+  await Promise.all([checked(first, true), checked(second, true)]);
   await assertState(true);
   t.diagnostic('T02 fixture: manual switch synced both directions');
 
   await clear();
   await set({ [keys[2]]: true, 'common.settings.work-options': { deepThinking: false } });
-  await first.reload(); await checked(first, true); await guide(first);
+  await reloadHost(first);
+  await checked(first, true);
+  offered = await guide();
   assert.deepEqual(await read(), { [keys[2]]: true }, 'legacy true preserved but not inferred to be an explicit recorded choice');
+  await offered.close();
   await first.close();
   await set({ [keys[0]]: 'false', [keys[1]]: true, [keys[2]]: 'true', 'common.settings.work-options': { deepThinking: 'true' } });
-  await second.reload(); await guide(second); await checked(second, false);
+  await reloadHost(second);
+  offered = await guide();
+  await checked(second, false);
+  await offered.close();
   const outside = await browser.newPage();
   await outside.goto('https://outside.test:' + port + '/');
   assert.equal(await outside.$(dialog), null);
+  await noGuide();
   assert.deepEqual(errors, []);
   assert.equal(searchCalls, 0, 'a preference alone may not call a model, search API, or change billable behavior');
   assert.equal(consents, 1, 'guide never signs or resubmits the agreement');

@@ -134,14 +134,29 @@ test('actual getWorkOptions consumes the same canonical ordinary preference as t
 });
 
 
-test('web document messages can request navigation but cannot persist a preference', async () => {
+test('web documents can request one trusted popup but cannot persist a preference', async () => {
   let listener;
   let persisted = false;
+  let openId;
+  const values = { [view]: { phase: 'pending' } };
+  const session = {};
   const opened = [];
+  const focused = [];
   const chrome = {
     runtime: { id: ext, getURL: extensionURL, onMessage: { addListener(fn) { listener = fn; } } },
-    tabs: { async create(tab) { opened.push(tab.url); } },
-    storage: { local: { async get() { return { [view]: { phase: 'accepted' } }; }, async set() { persisted = true; } } }
+    windows: {
+      async create(config) {
+        opened.push(config);
+        openId = opened.length;
+        return { id: openId };
+      },
+      async get(id) { if (openId !== id) throw Error('Closed'); },
+      async update(id, config) { await this.get(id); focused.push(config); },
+    },
+    storage: {
+      local: { async get() { return values; }, async set() { persisted = true; } },
+      session: { async get() { return session; }, async set(patch) { Object.assign(session, patch); } },
+    },
   };
   registerDeepThinking(chrome);
   const send = (body, sender = target) => new Promise(resolve => {
@@ -149,11 +164,26 @@ test('web document messages can request navigation but cannot persist a preferen
   });
   const direct = await send({ operation: 'choose', enabled: true });
   const mixed = await send({ operation: 'open', enabled: true });
-  const navigation = await send({ operation: 'open' });
-  assert.deepEqual({ direct, mixed, navigation, persisted, opened }, {
-    direct: undefined, mixed: undefined, navigation: { opened: true }, persisted: false,
-    opened: ['chrome-extension://extension/extension-deep-thinking-settings.html']
-  });
+  assert.equal(direct, undefined);
+  assert.equal(mixed, undefined);
+  assert.deepEqual(await send({ operation: 'prompt' }), { opened: false });
+  values[view].phase = 'accepted';
+  const prompt = { operation: 'prompt' };
+  assert.deepEqual(await Promise.all([send(prompt), send(prompt, { ...target, tab: { id: 2 } })]),
+    [{ opened: true }, { opened: true }]);
+  const expected = { url: extensionURL('extension-deep-thinking-settings.html'), type: 'popup', width: 520, height: 400 };
+  assert.deepEqual(opened, [expected]);
+  registerDeepThinking(chrome); // Worker reactivation must not create another popup.
+  assert.deepEqual(await send({ operation: 'open' }), { opened: true });
+  assert.deepEqual(opened, [expected]);
+  assert.deepEqual(focused, [{ focused: true }]);
+  openId = undefined;
+  assert.deepEqual(await send(prompt), { opened: true });
+  assert.deepEqual(opened, [expected, expected]);
+  values[prompted] = true;
+  values[enabled] = false;
+  assert.deepEqual(await send(prompt), { opened: false }, 'automatic choice is already recorded');
+  assert.equal(persisted, false);
 });
 
 test('effective preference is invalidated on relevant change and BFCache restore until authoritative read succeeds', async () => {
@@ -179,7 +209,6 @@ test('effective preference is invalidated on relevant change and BFCache restore
       if (name === '../extension-deep-thinking.js') return { DEEP_THINKING_KIND, DEEP_THINKING_KEYS: [enabled, prompted, legacy, oldOptions],
         isDeepThinkingTarget: () => true, readDeepThinkingState };
       if (name === './agreement-gate.js') return { browserExtensionRuntime: () => ({}) };
-      if (name === './deep-thinking-view.js') return { mountDeepThinkingDialog: () => { throw Error('unneeded test view'); } };
       throw new Error('unexpected import: ' + name);
     }
   });
@@ -226,6 +255,55 @@ test('effective preference is invalidated on relevant change and BFCache restore
     retriedChangedRead: true, retriedRestoredRead: true, writes: 0,
     durable: { [enabled]: false, [prompted]: true, [legacy]: false }
   });
+});
+
+test('automatic choice waits for consent and a visible tab, and opens at most once per document', async () => {
+  const source = readFileSync(new URL('../src/runtime/deep-thinking-guide.ts', import.meta.url), 'utf8');
+  const compiled = ts.transpileModule(source, { compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS
+  } }).outputText;
+  const window = new EventTarget();
+  window.top = window;
+  const document = Object.assign(new EventTarget(), { visibilityState: 'hidden' });
+  const presentation = new EventTarget();
+  let accepted = false;
+  let canOpen = false;
+  presentation.isAccepted = () => accepted;
+  const operations = [];
+  const api = {};
+  runInNewContext(compiled, {
+    exports: api, window, document, location: { href: target.url }, setTimeout, clearTimeout,
+    __CXPLUS_AGREEMENT_PRESENTATION__: presentation,
+    chrome: {
+      storage: { local: { get: async () => ({}) }, onChanged: { addListener() {}, removeListener() {} } },
+      runtime: { sendMessage: async ({ operation }) => { operations.push(operation); return { opened: canOpen }; } },
+    },
+    require(name) {
+      if (name === '../extension-deep-thinking.js') return {
+        DEEP_THINKING_KIND, DEEP_THINKING_KEYS: [], isDeepThinkingTarget: () => true, readDeepThinkingState,
+      };
+      if (name === './agreement-gate.js') return { browserExtensionRuntime: () => ({}) };
+      throw new Error('unexpected import: ' + name);
+    },
+  });
+  await api.startBrowserDeepThinking();
+  assert.deepEqual(operations, []);
+  accepted = true;
+  presentation.dispatchEvent(new Event('change'));
+  assert.deepEqual(operations, []);
+  document.visibilityState = 'visible';
+  document.dispatchEvent(new Event('visibilitychange'));
+  window.dispatchEvent(new Event('focus'));
+  assert.deepEqual(operations, ['prompt'], 'simultaneous events may only request one popup');
+  await new Promise(resolve => setImmediate(resolve));
+  canOpen = true;
+  window.dispatchEvent(new Event('focus'));
+  await new Promise(resolve => setImmediate(resolve));
+  presentation.dispatchEvent(new Event('change'));
+  assert.deepEqual(operations, ['prompt', 'prompt'], 'focus can retry one failed attempt, not a successful one');
+  assert.equal(await api.openBrowserDeepThinkingSettings(), true);
+  assert.deepEqual(operations, ['prompt', 'prompt', 'open']);
+  window.dispatchEvent(new Event('pagehide'));
 });
 
 
