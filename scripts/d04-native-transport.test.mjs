@@ -51,7 +51,7 @@ test('only an explicit idle ordinary host inspection supplies no-event evidence'
   assert.match(inspect, /home_device_kick\(state, HOME_DEVICE_INSPECT \| HOME_DEVICE_RECEIPTS, 0\)/);
   assert.match(kick, /if \(\(operation & HOME_DEVICE_INSPECT\) && [^;]*home_open_sessions\(state\)\)\) return;/);
   assert.match(kick, /if \(\(state->deviceJob->operation & HOME_DEVICE_INSPECT\) && state->admittedOwner.d04Bound\) \{\s*state->deviceJob->diagnosticGuard.observing = TRUE;/);
-  assert.match(worker, /cx_ordinary_receipts_pump_d04_until\([^;]*job->diagnosticGuard.observing \? home_diagnostic_no_event_current : NULL, stop\);/);
+  assert.match(worker, /cx_ordinary_receipts_pump_d04_until\([^;]*job->diagnosticGuard.observing \? home_diagnostic_no_event_current : NULL,\s*stop, &job->retryBeforeOutbox\);/);
   assert.match(poll, /home_device_kick\(state,[^,]*HOME_DEVICE_RECEIPTS[^,]*HOME_DEVICE_HEARTBEAT/);
   assert.doesNotMatch(poll, /HOME_DEVICE_INSPECT/);
 });
