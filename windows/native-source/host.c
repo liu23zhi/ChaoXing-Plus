@@ -143,9 +143,9 @@ static WCHAR h_scan_cache_path[CX_OPTIONS_PATH_CAP + 64];
 static WCHAR h_script_bootstrap_b64[CX_OPTIONS_JSON_CAP * 2];
 static char h_script_bootstrap_json[CX_OPTIONS_JSON_CAP + 1];
 static BOOL h_script_bootstrap_present;
-/* 提权重启必须让子进程拿到同一份启动配置：父进程一加载就把它从环境里删掉了，
-   所以这里保留原始编码值，重启前按原样回写一次（子进程继承环境）。 */
+/* 提权重启时需要把尚未消费的一次性票据与参数快照交给管理员子进程。 */
 static WCHAR h_script_bootstrap_reexport[CX_OPTIONS_JSON_CAP * 2];
+static WCHAR h_script_bootstrap_pipe[128];
 /* 静默脚本会话延后激活：一次性票据只在客户端真的启动成功之后才消费。
    740 提权重启和启动失败都不该吃掉一次性资格，也不该把票据变成不可转交的已消费票据。 */
 static BOOL h_script_session_pending;
@@ -197,8 +197,20 @@ static BOOL h_decode_script_bootstrap(const WCHAR *encoded, char *out, DWORD cap
 static BOOL h_load_script_bootstrap(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     DWORD length, decoded = 0;
     if (!options) return FALSE;
-    length = GetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", h_script_bootstrap_b64,
-                                     (DWORD)(sizeof(h_script_bootstrap_b64) / sizeof(h_script_bootstrap_b64[0])));
+    if (h_script_bootstrap_pipe[0]) {
+        if (!cx_elevation_read_bootstrap_pipe(h_script_bootstrap_pipe, h_script_bootstrap_b64,
+                (DWORD)(sizeof(h_script_bootstrap_b64) / sizeof(h_script_bootstrap_b64[0])), error, errorCap)) {
+            if (error && errorCap && !error[0])
+                lstrcpynW(error, L"管理员进程未收到脚本启动配置，未继续启动。", (int)errorCap);
+            MessageBoxW(NULL, error && errorCap && error[0] ? error : L"管理员进程未收到脚本启动配置，未继续启动。",
+                        L"托管脚本启动失败", MB_OK | MB_ICONERROR);
+            return FALSE;
+        }
+        length = (DWORD)h_wlen(h_script_bootstrap_b64);
+    } else {
+        length = GetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", h_script_bootstrap_b64,
+                                         (DWORD)(sizeof(h_script_bootstrap_b64) / sizeof(h_script_bootstrap_b64[0])));
+    }
     if (!length) return TRUE;
     /* Remove the ticket-bearing value before any browser or child process can inherit it. */
     SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
@@ -220,10 +232,22 @@ static BOOL h_load_script_bootstrap(CX_OPTIONS *options, WCHAR *error, DWORD err
     options->noDiskWrite = options->noDiskWriteSet = TRUE;
     return TRUE;
 }
-/* 提权重启前把启动配置写回环境变量；只有确实带脚本启动配置时才动环境。 */
-static void h_export_script_bootstrap(void) {
-    if (!h_script_bootstrap_present || !h_script_bootstrap_reexport[0]) return;
-    SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", h_script_bootstrap_reexport);
+/* UAC 不会继承未提权进程的自定义环境；启动票据只经一次性命名管道交给提权子进程。 */
+static BOOL h_restart_elevated(const WCHAR *executable, int argc, WCHAR *const *argv,
+                               const WCHAR *client, DWORD *exitCode,
+                               WCHAR *error, DWORD errorCap) {
+    BOOL ok;
+    if (h_script_bootstrap_present) {
+        ok = cx_elevation_restart_with_bootstrap(executable, argc, argv, client,
+            h_script_bootstrap_reexport, exitCode, error, errorCap);
+        SecureZeroMemory(h_script_bootstrap_reexport, sizeof(h_script_bootstrap_reexport));
+        if (!ok && GetLastError() != ERROR_CANCELLED) {
+            MessageBoxW(NULL, error && errorCap && error[0] ? error : L"脚本启动配置未能安全传给管理员进程。",
+                        L"托管脚本启动失败", MB_OK | MB_ICONERROR);
+        }
+        return ok;
+    }
+    return cx_elevation_restart(executable, argc, argv, client, exitCode, error, errorCap);
 }
 static const char *h_inject_mode_name(const WCHAR *mode) {
     if (!mode) return "auto";
@@ -3593,7 +3617,7 @@ static BOOL h_home_exam(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     for (i = 1; i < argc; ++i) arguments[i - 1] = original[i];
     arguments[argc - 1] = L"--options-json"; arguments[argc] = jsonWide;
     arguments[argc + 1] = L"--proxy-target"; arguments[argc + 2] = options->proxyTarget[0] ? options->proxyTarget : L"auto";
-    ok = cx_elevation_restart(h_silent_parked[0] ? h_silent_parked : h_exe_path,
+    ok = h_restart_elevated(h_silent_parked[0] ? h_silent_parked : h_exe_path,
         argc + 3, arguments, h_selected_path, &childCode, error, errorCap);
     if (ok && childCode) { h_error(error, errorCap, L"Administrator examination process exited with an error"); ok = FALSE; }
 done:
@@ -3688,9 +3712,21 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     h_exam_test = FALSE; h_script_test_input[0] = 0; h_script_bootstrap_present = FALSE;
     h_script_session_pending = FALSE; h_script_session_options = NULL; h_script_session_config = NULL;
     h_script_bootstrap_reexport[0] = 0;
+    h_script_bootstrap_pipe[0] = 0;
     for (argument = 1; argument < argc;) {
         int take = 0, next;
         if (h_equal(argv[argument], L"--exam-test")) { explicitExamTest = h_exam_test = TRUE; take = 1; }
+        else if (h_equal(argv[argument], L"--script-bootstrap-pipe")) {
+            if (h_script_bootstrap_pipe[0] || argument + 1 >= argc
+                || !h_copy(h_script_bootstrap_pipe,
+                    (DWORD)(sizeof(h_script_bootstrap_pipe) / sizeof(h_script_bootstrap_pipe[0])),
+                    argv[argument + 1])) {
+                h_error(h_main_error, HOST_ERROR_CAP, L"托管脚本管理员启动通道参数无效。");
+                LocalFree(argv);
+                return 2;
+            }
+            take = 2;
+        }
         else if (h_equal(argv[argument], L"--script-url")) {
             scriptUrlOption = h_exam_test = TRUE; take = 1;
             if (argument + 1 < argc && argv[argument + 1][0] != L'-') {
@@ -3943,12 +3979,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             return 1;
         }
         if (!elevated) {
-            /* 脚本会话在这里还**没有**激活（票据未消费），可以安全地重启：
-               先把启动配置回写环境，子进程才会拿到同一份 ticket 与设置。 */
+            /* 脚本会话在这里还**没有**激活（票据未消费），可安全经命名管道交接后重启。 */
             argv = CommandLineToArgvW(GetCommandLineW(), &argc);
             if (!argv) { if (!h_base_options.quiet) h_print(L"Cannot preserve administrator restart arguments"); return 1; }
-            h_export_script_bootstrap();
-            ok = cx_elevation_restart(h_restart_path, argc - 1, argv + 1, NULL, &childCode, h_main_error, HOST_ERROR_CAP);
+            ok = h_restart_elevated(h_restart_path, argc - 1, argv + 1, NULL,
+                                    &childCode, h_main_error, HOST_ERROR_CAP);
             LocalFree(argv);
             if (!ok && !h_base_options.quiet) h_print(h_main_error);
             return (int)childCode;
@@ -4016,10 +4051,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
         DWORD childCode = 1;
         argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (!argv) { if (!h_base_options.quiet) h_print(L"Cannot preserve administrator restart arguments"); return 1; }
-        /* 票据还没被消费：把同一份启动配置交给提权后的子进程。 */
-        h_export_script_bootstrap();
-        ok = cx_elevation_restart(h_restart_path, argc - 1, argv + 1, h_selected_path,
-                                  &childCode, h_main_error, HOST_ERROR_CAP);
+        /* 票据还没被消费：经一次性命名管道把同一份启动配置交给提权子进程。 */
+        ok = h_restart_elevated(h_restart_path, argc - 1, argv + 1, h_selected_path,
+                                &childCode, h_main_error, HOST_ERROR_CAP);
         LocalFree(argv);
         if (!ok && !h_base_options.quiet) h_print(h_main_error);
         return (int)childCode;

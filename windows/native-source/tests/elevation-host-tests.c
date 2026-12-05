@@ -3,6 +3,10 @@
 #include <windows.h>
 DWORD WINAPI test_attributes(LPCWSTR path);
 LPWSTR WINAPI test_command_line(void);
+BOOL test_restart_with_bootstrap(const WCHAR *executable, int argc, WCHAR *const *argv,
+    const WCHAR *client, const WCHAR *bootstrap, DWORD *exitCode, WCHAR *error, DWORD cap);
+BOOL test_read_bootstrap_pipe(const WCHAR *pipeName, WCHAR *bootstrap,
+    DWORD capacity, WCHAR *error, DWORD errorCap);
 static void WINAPI test_sleep(DWORD duration);
 static BOOL WINAPI test_alloc_console(void);
 int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT type);
@@ -24,6 +28,8 @@ int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT typ
 #define cx_elevation_can_restart test_can_restart
 #define cx_elevation_query test_elevation_query
 #define cx_elevation_restart test_restart
+#define cx_elevation_restart_with_bootstrap test_restart_with_bootstrap
+#define cx_elevation_read_bootstrap_pipe test_read_bootstrap_pipe
 #define cx_dpi_begin test_dpi_begin
 #define cx_dpi_restore test_dpi_restore
 #define cx_select_client test_selection
@@ -61,6 +67,8 @@ static DWORD launchFailure = ERROR_ELEVATION_REQUIRED;
 static WCHAR launchedPath[32768];
 static WCHAR *commandLineFixture;
 static DWORD restartCalls;
+static WCHAR receivedBootstrap[256];
+static DWORD bootstrapPipeCalls;
 static BOOL restartCancelled;
 static DWORD dpiBegins, dpiRestores, stopped, sequence, dpiAt, launchAt, restoreAt;
 static BOOL dpiActive, dpiBeginAllowed = TRUE, dpiRestoreAllowed = TRUE;
@@ -289,6 +297,21 @@ BOOL test_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
         || (argc && lstrcmpW(client, L"D:\\用户选定 客户端\\CXExam.exe"))) ExitProcess(4);
     *exitCode = restartCancelled ? 3 : 37; return !restartCancelled;
 }
+BOOL test_restart_with_bootstrap(const WCHAR *executable, int argc, WCHAR *const *argv,
+                                 const WCHAR *client, const WCHAR *bootstrap,
+                                 DWORD *exitCode, WCHAR *error, DWORD cap) {
+    if (!bootstrap || !bootstrap[0] || lstrlenW(bootstrap) >= (int)(sizeof(receivedBootstrap) / sizeof(receivedBootstrap[0])))
+        return FALSE;
+    lstrcpyW(receivedBootstrap, bootstrap);
+    return test_restart(executable, argc, argv, client, exitCode, error, cap);
+}
+BOOL test_read_bootstrap_pipe(const WCHAR *pipeName, WCHAR *bootstrap,
+                              DWORD capacity, WCHAR *error, DWORD errorCap) {
+    ++bootstrapPipeCalls;
+    if (bootstrap && capacity) bootstrap[0] = 0;
+    if (pipeName && error && errorCap) lstrcpynW(error, L"fixture pipe disconnected", (int)errorCap);
+    return FALSE;
+}
 
 DWORD WINAPI test_attributes(LPCWSTR path) { (void)path; return FILE_ATTRIBUTE_NORMAL; }
 BOOL test_discovery_scan(const CX_DISCOVERY_OPTIONS *options, CX_DISCOVERY_RESULT *result,
@@ -388,11 +411,13 @@ static void check(BOOL ok, const char *name) {
 static void reset(void) {
     DWORD i;
     cx_options_init(&testOptions); cx_options_init(&h_cli_options); cx_options_init(&h_json_options);
+    h_script_bootstrap_present = FALSE; h_script_bootstrap_reexport[0] = 0; h_script_bootstrap_pipe[0] = 0;
+    h_script_session_pending = FALSE; h_script_session_options = NULL; h_script_session_config = NULL;
     testOptions.logFileEnabled = FALSE; testOptions.quiet = TRUE;
     testOptions.selectClient = TRUE; h_copy(testOptions.ui, CX_OPTIONS_SHORT_CAP, L"gui");
     h_copy(testOptions.reportPath, CX_OPTIONS_PATH_CAP, L"handoff-report-must-not-be-written.json");
     scans = selections = launches = reports = 0; launchFailure = ERROR_ELEVATION_REQUIRED;
-    restartCalls = 0; restartCancelled = FALSE;
+    restartCalls = 0; restartCancelled = FALSE; receivedBootstrap[0] = 0; bootstrapPipeCalls = 0;
     dpiBegins = dpiRestores = stopped = sequence = dpiAt = launchAt = restoreAt = 0;
     dpiActive = FALSE; dpiBeginAllowed = dpiRestoreAllowed = TRUE;
     processChecks = existingCount = 0; inspectionAllowed = TRUE;
@@ -970,27 +995,24 @@ void __stdcall ElevationHostTestMain(void) {
         h_config_close();
         if (noop) { cx_home_config_clear(noop); HeapFree(GetProcessHeap(), 0, noop); }
     }
+    reset(); commandLineFixture = L"host.exe"; earlyRestartExpected = TRUE; expectedRestartArgc = 0;
+    h_script_bootstrap_present = TRUE;
+    lstrcpynW(h_script_bootstrap_reexport, L"synthetic-one-time-activation-ticket",
+              (int)(sizeof(h_script_bootstrap_reexport) / sizeof(h_script_bootstrap_reexport[0])));
     {
-        /* 构建关掉了栈探测：大缓冲区只能放静态区（见 host.c 顶部注释）。 */
-        static WCHAR value[CX_OPTIONS_JSON_CAP * 2];
-        SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
-        reset();
-        h_export_script_bootstrap();
-        check(!GetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", value,
-                  (DWORD)(sizeof(value) / sizeof(value[0]))),
-            "a handoff without a script bootstrap never writes the environment");
-        h_script_bootstrap_present = TRUE;
-        lstrcpynW(h_script_bootstrap_reexport, L"eyJxdWlldCI6dHJ1ZX0=",
-                  (int)(sizeof(h_script_bootstrap_reexport) / sizeof(h_script_bootstrap_reexport[0])));
-        h_export_script_bootstrap();
-        check(GetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", value,
-                  (DWORD)(sizeof(value) / sizeof(value[0]))) > 0
-              && !lstrcmpW(value, L"eyJxdWlldCI6dHJ1ZX0="),
-            "the elevation handoff re-exports the exact bootstrap so the elevated child keeps its one-time ticket");
-        SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
-        h_script_bootstrap_present = FALSE;
-        h_script_bootstrap_reexport[0] = 0;
+        DWORD childCode = 1;
+        check(h_restart_elevated(L"C:\\host.exe", 0, NULL, NULL, &childCode,
+              h_main_error, HOST_ERROR_CAP)
+              && !lstrcmpW(receivedBootstrap, L"synthetic-one-time-activation-ticket")
+              && !h_script_bootstrap_reexport[0],
+            "host elevation handoff passes the pending activation ticket through the dedicated transport and clears its copy");
     }
+    reset();
+    lstrcpyW(h_script_bootstrap_pipe, L"\\\\.\\pipe\\chaoxing-plus-bootstrap-fixture");
+    h_main_error[0] = 0;
+    check(!h_load_script_bootstrap(&testOptions, h_main_error, HOST_ERROR_CAP)
+          && bootstrapPipeCalls == 1 && messageBoxCalls == 1 && !h_script_bootstrap_present,
+        "a marked UAC bootstrap handoff fails closed and displays an error when the pipe has no configuration");
     h_print_utf8(failures ? "NATIVE ELEVATION HOST TESTS FAIL\n" : "NATIVE ELEVATION HOST TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

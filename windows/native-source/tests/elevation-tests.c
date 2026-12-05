@@ -9,6 +9,12 @@ static DWORD shellCalls, tokenCalls, closeCalls, waits, failures;
 static WCHAR capturedParameters[32768], capturedDirectory[32768], capturedExecutable[32768];
 static WCHAR argumentBuffer[32768], command[32768], tooLong[32768], errorText[256];
 static WCHAR testDirectory[32768];
+typedef struct E_PIPE_FIXTURE {
+    WCHAR pipeName[128];
+    WCHAR value[9000];
+    WCHAR error[256];
+    BOOL ok;
+} E_PIPE_FIXTURE;
 
 static BOOL WINAPI test_open_token(HANDLE process, DWORD access, PHANDLE token) {
     (void)process; (void)access; ++tokenCalls;
@@ -56,6 +62,15 @@ static void output(const char *s) {
 }
 static void check(BOOL ok, const char *name) {
     output(ok ? "PASS " : "FAIL "); output(name); output("\n"); if (!ok) ++failures;
+}
+static BOOL contains_wide(const WCHAR *text, const WCHAR *part) {
+    DWORD i, j;
+    if (!text || !part || !part[0]) return FALSE;
+    for (i = 0; text[i]; ++i) {
+        for (j = 0; part[j] && text[i + j] == part[j]; ++j) { }
+        if (!part[j]) return TRUE;
+    }
+    return FALSE;
 }
 static void quoting(void) {
     WCHAR *args[] = {
@@ -134,9 +149,98 @@ static void handoff(void) {
     waitResult = WAIT_OBJECT_0; exitAvailable = FALSE;
     check(!cx_elevation_restart(L"C:\\host.exe", 4, args, L"D:\\CXExam.exe", &code, errorText, 256), "missing child result cannot claim success");
 }
+static void script_bootstrap_handoff(void) {
+    DWORD code = 0;
+    shellAllowed = FALSE;
+    shellError = ERROR_CANCELLED;
+    check(!cx_elevation_restart_with_bootstrap(L"C:\\host.exe", 0, NULL, NULL,
+        L"synthetic-one-time-activation-ticket", &code, errorText, 256),
+        "script bootstrap UAC handoff still reports a cancelled prompt");
+    check(contains_wide(capturedParameters, L"--script-bootstrap-pipe")
+        && !contains_wide(capturedParameters, L"synthetic-one-time-activation-ticket"),
+        "UAC command line carries only a pipe address, never the activation ticket");
+    shellAllowed = TRUE;
+    shellError = ERROR_CANCELLED;
+}
+static DWORD WINAPI receive_bootstrap_fixture(void *context) {
+    E_PIPE_FIXTURE *fixture = (E_PIPE_FIXTURE *)context;
+    fixture->ok = cx_elevation_read_bootstrap_pipe(fixture->pipeName, fixture->value,
+        (DWORD)(sizeof(fixture->value) / sizeof(fixture->value[0])), fixture->error,
+        (DWORD)(sizeof(fixture->error) / sizeof(fixture->error[0])));
+    return 0;
+}
+static void bootstrap_pipe_roundtrip(void) {
+    static E_PIPE_FIXTURE fixture;
+    GUID id;
+    WCHAR guid[40];
+    static WCHAR payload[8192];
+    HANDLE server, receiver;
+    BOOL connected;
+    DWORD wait, mode, started, clientPid, i;
+    ZeroMemory(&fixture, sizeof(fixture));
+    for (i = 0; i < 8191; ++i) payload[i] = (WCHAR)(L'A' + (i % 26));
+    payload[8191] = 0;
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(&id, guid, 40)) {
+        check(FALSE, "create one-time bootstrap pipe test id");
+        return;
+    }
+    check(TRUE, "create one-time bootstrap pipe test id");
+    wsprintfW(fixture.pipeName, L"\\\\.\\pipe\\chaoxing-plus-bootstrap-%s", guid);
+    server = CreateNamedPipeW(fixture.pipeName, PIPE_ACCESS_OUTBOUND,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 4096, 4096, 0, NULL);
+    if (server == INVALID_HANDLE_VALUE) {
+        check(FALSE, "create one-time bootstrap pipe fixture");
+        return;
+    }
+    check(TRUE, "create one-time bootstrap pipe fixture");
+    receiver = CreateThread(NULL, 0, receive_bootstrap_fixture, &fixture, 0, NULL);
+    if (!receiver) {
+        CloseHandle(server);
+        check(FALSE, "start elevated bootstrap pipe receiver fixture");
+        return;
+    }
+    check(TRUE, "start elevated bootstrap pipe receiver fixture");
+    started = GetTickCount();
+    for (;;) {
+        connected = ConnectNamedPipe(server, NULL);
+        if (connected || GetLastError() == ERROR_PIPE_CONNECTED) {
+            if (GetNamedPipeClientProcessId(server, &clientPid)) { connected = TRUE; break; }
+            if (GetLastError() != ERROR_PIPE_NOT_CONNECTED) break;
+        } else if (GetLastError() != ERROR_PIPE_LISTENING) break;
+        if (GetTickCount() - started >= 5000) break;
+        Sleep(1);
+    }
+    if (!connected) {
+        CloseHandle(server);
+        WaitForSingleObject(receiver, 5000);
+        CloseHandle(receiver);
+        check(FALSE, "connect the elevated bootstrap pipe receiver fixture");
+        return;
+    }
+    check(TRUE, "connect the elevated bootstrap pipe receiver fixture");
+    mode = PIPE_READMODE_BYTE | PIPE_WAIT;
+    if (!SetNamedPipeHandleState(server, &mode, NULL, NULL)) {
+        CloseHandle(server);
+        WaitForSingleObject(receiver, 5000);
+        CloseHandle(receiver);
+        check(FALSE, "switch the connected bootstrap pipe to blocking transfer mode");
+        return;
+    }
+    check(TRUE, "switch the connected bootstrap pipe to blocking transfer mode");
+    check(cx_elevation_write_bootstrap_pipe(server,
+        payload, errorText, 256),
+        "send managed bootstrap over the connected one-time pipe");
+    wait = WaitForSingleObject(receiver, 5000);
+    check(wait == WAIT_OBJECT_0 && fixture.ok
+        && !lstrcmpW(fixture.value, payload),
+        "elevated host receives a fragmented multi-buffer bootstrap without an environment or disk file");
+    CloseHandle(receiver);
+    CloseHandle(server);
+}
 void __stdcall ElevationTestMain(void) {
     if (!GetCurrentDirectoryW(32768, testDirectory)) ExitProcess(3);
-    quoting(); gates(); handoff();
+    quoting(); gates(); handoff(); script_bootstrap_handoff(); bootstrap_pipe_roundtrip();
     output(failures ? "NATIVE ELEVATION TESTS FAIL\n" : "NATIVE ELEVATION TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

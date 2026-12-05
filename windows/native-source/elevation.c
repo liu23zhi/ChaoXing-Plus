@@ -1,9 +1,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <sddl.h>
 #include "elevation.h"
 
 #define E_COMMAND_CAP 32768
+#define E_BOOTSTRAP_MAX_CHARS 262144
+#define E_BOOTSTRAP_PIPE_PREFIX L"\\\\.\\pipe\\chaoxing-plus-bootstrap-"
 
 typedef struct E_WRITER { WCHAR *out; DWORD capacity, used; BOOL ok; } E_WRITER;
 
@@ -54,11 +58,12 @@ BOOL cx_elevation_can_restart(DWORD launchError, BOOL noElevate, BOOL restarted)
     return cx_elevation_query(&elevated) && !elevated;
 }
 
-BOOL cx_elevation_parameters(int argc, WCHAR *const *argv, const WCHAR *client,
-                             WCHAR *out, DWORD capacity) {
+static BOOL e_parameters(int argc, WCHAR *const *argv, const WCHAR *client,
+                         const WCHAR *pipeName, WCHAR *out, DWORD capacity) {
     E_WRITER w; int i;
     if (out && capacity) out[0] = 0;
-    if (argc < 0 || (argc && !argv) || (client && !*client) || !out || capacity < 2) {
+    if (argc < 0 || (argc && !argv) || (client && !*client)
+        || (pipeName && !*pipeName) || !out || capacity < 2) {
         SetLastError(ERROR_INVALID_PARAMETER); return FALSE;
     }
     w.out = out; w.capacity = capacity; w.used = 0; w.ok = TRUE;
@@ -68,6 +73,10 @@ BOOL cx_elevation_parameters(int argc, WCHAR *const *argv, const WCHAR *client,
         e_quote(&w, argv[i]);
     }
     if (argc) e_put(&w, L' ');
+    if (pipeName) {
+        e_quote(&w, L"--script-bootstrap-pipe"); e_put(&w, L' '); e_quote(&w, pipeName);
+        e_put(&w, L' ');
+    }
     e_quote(&w, L"--elevated");
     if (client) {
         e_put(&w, L' '); e_quote(&w, L"--elevated-client"); e_put(&w, L' '); e_quote(&w, client);
@@ -76,19 +85,256 @@ BOOL cx_elevation_parameters(int argc, WCHAR *const *argv, const WCHAR *client,
     out[w.used] = 0; return TRUE;
 }
 
-BOOL cx_elevation_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
-                          const WCHAR *client, DWORD *exitCode,
-                          WCHAR *error, DWORD errorCap) {
+BOOL cx_elevation_parameters(int argc, WCHAR *const *argv, const WCHAR *client,
+                             WCHAR *out, DWORD capacity) {
+    return e_parameters(argc, argv, client, NULL, out, capacity);
+}
+
+BOOL cx_elevation_parameters_with_bootstrap_pipe(int argc, WCHAR *const *argv,
+                             const WCHAR *client, const WCHAR *pipeName,
+                             WCHAR *out, DWORD capacity) {
+    if (!pipeName || lstrlenW(pipeName) <= lstrlenW(E_BOOTSTRAP_PIPE_PREFIX)
+        || CompareStringOrdinal(pipeName, (int)lstrlenW(E_BOOTSTRAP_PIPE_PREFIX),
+                                E_BOOTSTRAP_PIPE_PREFIX,
+                                (int)lstrlenW(E_BOOTSTRAP_PIPE_PREFIX), TRUE) != CSTR_EQUAL) {
+        if (out && capacity) out[0] = 0;
+        SetLastError(ERROR_INVALID_NAME);
+        return FALSE;
+    }
+    return e_parameters(argc, argv, client, pipeName, out, capacity);
+}
+
+static BOOL e_pipe_write_all(HANDLE pipe, const void *data, DWORD length,
+                             WCHAR *error, DWORD errorCap) {
+    const BYTE *bytes = (const BYTE *)data;
+    DWORD written, offset = 0;
+    while (offset < length) {
+        written = 0;
+        if (WriteFile(pipe, bytes + offset, length - offset, &written, NULL)) {
+            if (written) {
+                offset += written;
+                continue;
+            }
+            SetLastError(ERROR_WRITE_FAULT);
+        }
+        e_error(error, errorCap, L"Cannot send managed startup configuration through the elevation pipe");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL cx_elevation_write_bootstrap_pipe(HANDLE pipe, const WCHAR *bootstrap,
+                                       WCHAR *error, DWORD errorCap) {
+    DWORD length = 0;
+    if (!pipe || pipe == INVALID_HANDLE_VALUE || !bootstrap || !bootstrap[0]) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        e_error(error, errorCap, L"Managed startup configuration is unavailable for elevation");
+        return FALSE;
+    }
+    while (bootstrap[length]) {
+        if (++length > E_BOOTSTRAP_MAX_CHARS) {
+            SetLastError(ERROR_BUFFER_OVERFLOW);
+            e_error(error, errorCap, L"Managed startup configuration exceeds the elevation pipe limit");
+            return FALSE;
+        }
+    }
+    if (!e_pipe_write_all(pipe, &length, sizeof(length), error, errorCap)
+        || !e_pipe_write_all(pipe, bootstrap, length * (DWORD)sizeof(WCHAR), error, errorCap)) return FALSE;
+    if (!FlushFileBuffers(pipe)) {
+        DWORD code = GetLastError();
+        SetLastError(code);
+        e_error(error, errorCap, L"Cannot confirm delivery of managed startup configuration");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL e_pipe_read_all(HANDLE pipe, void *data, DWORD length,
+                            WCHAR *error, DWORD errorCap) {
+    BYTE *bytes = (BYTE *)data;
+    DWORD received, offset = 0;
+    while (offset < length) {
+        received = 0;
+        if (!ReadFile(pipe, bytes + offset, length - offset, &received, NULL) || !received) {
+            DWORD code = GetLastError();
+            if (code == ERROR_SUCCESS) code = ERROR_BROKEN_PIPE;
+            SetLastError(code);
+            e_error(error, errorCap, L"The elevated host did not receive the managed startup configuration");
+            return FALSE;
+        }
+        offset += received;
+    }
+    return TRUE;
+}
+
+BOOL cx_elevation_read_bootstrap_pipe(const WCHAR *pipeName, WCHAR *bootstrap,
+                                      DWORD capacity, WCHAR *error, DWORD errorCap) {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    DWORD length = 0, code;
+    BOOL ok = FALSE;
+    int prefixLength;
+    if (bootstrap && capacity) bootstrap[0] = 0;
+    prefixLength = (int)lstrlenW(E_BOOTSTRAP_PIPE_PREFIX);
+    if (!pipeName || lstrlenW(pipeName) <= prefixLength || !bootstrap || capacity < 2
+        || CompareStringOrdinal(pipeName, prefixLength, E_BOOTSTRAP_PIPE_PREFIX,
+                                prefixLength, TRUE) != CSTR_EQUAL) {
+        SetLastError(ERROR_INVALID_NAME);
+        e_error(error, errorCap, L"Invalid managed startup configuration pipe name");
+        return FALSE;
+    }
+    pipe = CreateFileW(pipeName, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
+        if (!WaitNamedPipeW(pipeName, 15000)) {
+            code = GetLastError();
+            SetLastError(code);
+            e_error(error, errorCap, L"Timed out waiting for the original process to send startup configuration");
+            return FALSE;
+        }
+        pipe = CreateFileW(pipeName, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    }
+    if (pipe == INVALID_HANDLE_VALUE) {
+        code = GetLastError();
+        SetLastError(code);
+        e_error(error, errorCap, L"Cannot connect to the original process for managed startup configuration");
+        return FALSE;
+    }
+    if (!e_pipe_read_all(pipe, &length, sizeof(length), error, errorCap)) goto done;
+    if (!length || length >= capacity || length > E_BOOTSTRAP_MAX_CHARS) {
+        SetLastError(ERROR_INVALID_DATA);
+        e_error(error, errorCap, L"The elevated host received an invalid managed startup configuration length");
+        goto done;
+    }
+    if (!e_pipe_read_all(pipe, bootstrap, length * (DWORD)sizeof(WCHAR), error, errorCap)) goto done;
+    bootstrap[length] = 0;
+    ok = TRUE;
+done:
+    if (!ok) {
+        if (GetLastError() == ERROR_SUCCESS) {
+            SetLastError(ERROR_INVALID_DATA);
+            e_error(error, errorCap, L"The elevated host received an invalid managed startup configuration");
+        }
+        SecureZeroMemory(bootstrap, (SIZE_T)capacity * sizeof(WCHAR));
+    }
+    CloseHandle(pipe);
+    return ok;
+}
+
+static BOOL e_create_bootstrap_pipe(WCHAR *pipeName, DWORD pipeNameCap,
+                                    HANDLE *pipe, WCHAR *error, DWORD errorCap) {
+    GUID id;
+    WCHAR guid[40];
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    SECURITY_ATTRIBUTES security;
+    DWORD prefixLength, guidLength;
+    if (!pipeName || !pipeNameCap || !pipe) return FALSE;
+    *pipe = INVALID_HANDLE_VALUE;
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(&id, guid, 40)) {
+        SetLastError(ERROR_GEN_FAILURE);
+        e_error(error, errorCap, L"Cannot create a one-time elevation pipe name");
+        return FALSE;
+    }
+    prefixLength = (DWORD)lstrlenW(E_BOOTSTRAP_PIPE_PREFIX);
+    guidLength = (DWORD)lstrlenW(guid);
+    if (prefixLength + guidLength + 1 > pipeNameCap) {
+        SetLastError(ERROR_BUFFER_OVERFLOW);
+        e_error(error, errorCap, L"Elevation pipe name exceeds its buffer");
+        return FALSE;
+    }
+    CopyMemory(pipeName, E_BOOTSTRAP_PIPE_PREFIX, prefixLength * sizeof(WCHAR));
+    CopyMemory(pipeName + prefixLength, guid, (guidLength + 1) * sizeof(WCHAR));
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;AU)",
+            SDDL_REVISION_1, &descriptor, NULL)) {
+        e_error(error, errorCap, L"Cannot secure the one-time elevation pipe");
+        return FALSE;
+    }
+    ZeroMemory(&security, sizeof(security));
+    security.nLength = sizeof(security);
+    security.lpSecurityDescriptor = descriptor;
+    *pipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_OUTBOUND,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 4096, 4096, 0, &security);
+    LocalFree(descriptor);
+    if (*pipe == INVALID_HANDLE_VALUE) {
+        e_error(error, errorCap, L"Cannot create the one-time elevation pipe");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL e_connect_elevated_process(HANDLE pipe, HANDLE process,
+                                       WCHAR *error, DWORD errorCap) {
+    DWORD clientPid = 0, processPid = GetProcessId(process), started = GetTickCount();
+    DWORD mode = PIPE_READMODE_BYTE | PIPE_WAIT;
+    for (;;) {
+        BOOL connected = ConnectNamedPipe(pipe, NULL);
+        DWORD code = connected ? ERROR_SUCCESS : GetLastError();
+        if (connected || code == ERROR_PIPE_CONNECTED) {
+            if (GetNamedPipeClientProcessId(pipe, &clientPid)) break;
+            code = GetLastError();
+            if (code != ERROR_PIPE_NOT_CONNECTED) {
+                SetLastError(code);
+                e_error(error, errorCap, L"Cannot verify the process connected to the elevation pipe");
+                return FALSE;
+            }
+        } else if (code != ERROR_PIPE_LISTENING) {
+            SetLastError(code);
+            e_error(error, errorCap, L"Cannot accept the elevated host on the one-time pipe");
+            return FALSE;
+        }
+        if (code == ERROR_PIPE_LISTENING || code == ERROR_PIPE_NOT_CONNECTED) {
+            if (WaitForSingleObject(process, 50) == WAIT_OBJECT_0) {
+                SetLastError(ERROR_PROCESS_ABORTED);
+                e_error(error, errorCap, L"The elevated host exited before receiving managed startup configuration");
+                return FALSE;
+            }
+            if (GetTickCount() - started >= 30000) {
+                SetLastError(ERROR_TIMEOUT);
+                e_error(error, errorCap, L"Timed out waiting for the elevated host to request startup configuration");
+                return FALSE;
+            }
+            continue;
+        }
+    }
+    if (!processPid || clientPid != processPid) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        e_error(error, errorCap, L"The one-time elevation pipe was opened by an unexpected process");
+        return FALSE;
+    }
+    if (!SetNamedPipeHandleState(pipe, &mode, NULL, NULL)) {
+        e_error(error, errorCap, L"Cannot switch the one-time elevation pipe to blocking transfer mode");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL e_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
+                      const WCHAR *client, const WCHAR *bootstrap, DWORD *exitCode,
+                      WCHAR *error, DWORD errorCap) {
     SHELLEXECUTEINFOW shell;
     WCHAR *parameters = NULL, *directory = NULL;
+    WCHAR pipeName[128];
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     DWORD size, actual, code = ERROR_INVALID_PARAMETER, childCode = 1;
     BOOL ok = FALSE;
+    ZeroMemory(pipeName, sizeof(pipeName));
     if (exitCode) *exitCode = 1;
     e_error(error, errorCap, L"Cannot prepare administrator restart");
     if (!executable || !*executable || !exitCode) goto done;
     parameters = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, E_COMMAND_CAP * sizeof(WCHAR));
     if (!parameters) { code = ERROR_NOT_ENOUGH_MEMORY; goto done; }
-    if (!cx_elevation_parameters(argc, argv, client, parameters, E_COMMAND_CAP)) {
+    if (bootstrap && !bootstrap[0]) {
+        code = ERROR_INVALID_PARAMETER;
+        e_error(error, errorCap, L"Managed startup configuration is empty");
+        goto done;
+    }
+    if (bootstrap && !e_create_bootstrap_pipe(pipeName,
+            (DWORD)(sizeof(pipeName) / sizeof(pipeName[0])), &pipe, error, errorCap)) {
+        code = GetLastError();
+        goto done;
+    }
+    if (!(bootstrap
+            ? cx_elevation_parameters_with_bootstrap_pipe(argc, argv, client, pipeName, parameters, E_COMMAND_CAP)
+            : cx_elevation_parameters(argc, argv, client, parameters, E_COMMAND_CAP))) {
         code = GetLastError(); e_error(error, errorCap, L"Administrator restart arguments exceed Windows command capacity"); goto done;
     }
     if ((DWORD)lstrlenW(parameters) + (DWORD)lstrlenW(executable) + 4 >= E_COMMAND_CAP) {
@@ -114,6 +360,17 @@ BOOL cx_elevation_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
     if (!shell.hProcess) {
         code = ERROR_INVALID_HANDLE; e_error(error, errorCap, L"Cannot verify administrator host process"); goto done;
     }
+    if (bootstrap) {
+        if (!e_connect_elevated_process(pipe, shell.hProcess, error, errorCap)
+            || !cx_elevation_write_bootstrap_pipe(pipe, bootstrap, error, errorCap)) {
+            code = GetLastError();
+            DisconnectNamedPipe(pipe);
+            WaitForSingleObject(shell.hProcess, 5000);
+            CloseHandle(shell.hProcess);
+            goto done;
+        }
+        DisconnectNamedPipe(pipe);
+    }
     if (WaitForSingleObject(shell.hProcess, INFINITE) != WAIT_OBJECT_0) {
         code = GetLastError(); e_error(error, errorCap, L"Cannot wait for administrator host");
     } else if (!GetExitCodeProcess(shell.hProcess, &childCode)) {
@@ -123,7 +380,27 @@ BOOL cx_elevation_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
     }
     CloseHandle(shell.hProcess);
 done:
+    if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
     if (directory) HeapFree(GetProcessHeap(), 0, directory);
     if (parameters) HeapFree(GetProcessHeap(), 0, parameters);
     SetLastError(code); return ok;
+}
+
+BOOL cx_elevation_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
+                          const WCHAR *client, DWORD *exitCode,
+                          WCHAR *error, DWORD errorCap) {
+    return e_restart(executable, argc, argv, client, NULL, exitCode, error, errorCap);
+}
+
+BOOL cx_elevation_restart_with_bootstrap(const WCHAR *executable, int argc,
+                          WCHAR *const *argv, const WCHAR *client,
+                          const WCHAR *bootstrap, DWORD *exitCode,
+                          WCHAR *error, DWORD errorCap) {
+    if (!bootstrap || !bootstrap[0]) {
+        if (exitCode) *exitCode = 1;
+        SetLastError(ERROR_INVALID_PARAMETER);
+        e_error(error, errorCap, L"Managed startup configuration is missing for administrator restart");
+        return FALSE;
+    }
+    return e_restart(executable, argc, argv, client, bootstrap, exitCode, error, errorCap);
 }

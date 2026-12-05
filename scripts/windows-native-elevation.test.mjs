@@ -35,6 +35,8 @@ test('compiled UAC tests exercise quoting, token checks and shell handoff withou
     assert.match(result.stdout, /NATIVE ELEVATION TESTS PASS/);
     assert.match(result.stdout, /early restart argv roundtrip preserves every argument without an elevated-client marker/);
     assert.match(result.stdout, /early runas hands off without preselecting a client/);
+    assert.match(result.stdout, /UAC command line carries only a pipe address, never the activation ticket/);
+    assert.match(result.stdout, /fragmented multi-buffer bootstrap without an environment or disk file/);
     assert.deepEqual(await readdir(directory), [], 'shell test must not write files');
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -85,6 +87,8 @@ test('compiled host transfers a 740 launch after cleanup and keeps the selected 
     assert.match(result.stdout, /PASS secondary UAC cancellation returns to the homepage without a pending restart flag/);
     assert.match(result.stdout, /PASS the same homepage can retry examinations after cancelled UAC without leaking restart state/);
     assert.match(result.stdout, /PASS the same homepage preserves each GUI mode carrier and selected path across cancelled proxy UAC then port UAC/);
+    assert.match(result.stdout, /host elevation handoff passes the pending activation ticket through the dedicated transport and clears its copy/);
+    assert.match(result.stdout, /marked UAC bootstrap handoff fails closed and displays an error when the pipe has no configuration/);
     assert.match(result.stdout, /PASS cancelled secondary selection clears previous proxy GUI carrier and pipe state before returning/);
     assert.match(result.stdout, /PASS retry after cancelled selection uses the fresh GUI port mode instead of a previous proxy/);
     assert.match(result.stdout, /PASS an explicit injection mode and carrier retain priority over GUI defaults/);
