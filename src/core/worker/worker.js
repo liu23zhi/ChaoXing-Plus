@@ -256,6 +256,17 @@ export class OCSWorker extends CommonEventEmitter {
         };
         const requestThreadHandler = async () => {
             const threadCount = resolveWorkerThreadCount(this.opts.thread);
+            const groupSize = this.opts.requestGroupSize;
+            if (groupSize !== undefined && Number.isSafeInteger(groupSize) && groupSize > 0) {
+                // Never borrow slots from the next shortcut's group to fill the
+                // current group; wait for all searches in a batch before starting another.
+                for (let start = 0; start < results.length && !this.isClose;) {
+                    const size = Math.min(threadCount, groupSize - start % groupSize, results.length - start);
+                    await Promise.all(Array.from({ length: size }, (_, offset) => requestThread(start + offset)));
+                    start += size;
+                }
+                return;
+            }
             let nextIndex = 0;
             await Promise.all(Array.from({ length: threadCount }, async () => {
                 while (nextIndex < results.length && !this.isClose) {

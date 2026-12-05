@@ -907,6 +907,40 @@ test('按键只匹配完整组合：缺修饰键或被按住重复都不算', as
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), '1');
 });
 
+test('宿主完整配置刷新不丢失面板显示模式；任一组合键松开即收起', async () => {
+  const config = {
+    'common.settings.windows-panel-enabled': true,
+    'script.ui.panelMode': 'hold',
+    'script.ui.panelShortcut': 'Ctrl+Alt+H'
+  };
+  const harness = createHarness({ config });
+  await harness.run();
+  const root = harness.document.documentElement;
+  harness.window.__CX_WIN_ON_CONFIG__({ kind: 'config', replace: true, values: config });
+  assert.equal(root.getAttribute('data-cx-win-panel-hold'), '1');
+  assert.equal(root.getAttribute('data-cx-win-panel-visible'), null);
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true });
+  assert.equal(root.getAttribute('data-cx-win-panel-visible'), '1');
+  harness.fireWindowEvent({ type: 'keyup', key: 'Control', altKey: true });
+  assert.equal(root.getAttribute('data-cx-win-panel-visible'), null);
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true });
+  harness.window.__CX_WIN_ON_CONFIG__({ kind: 'config', replace: true, values: {
+    ...config, 'script.ui.panelShortcut': 'F9'
+  } });
+  assert.equal(root.getAttribute('data-cx-win-panel-visible'), null);
+  harness.fireWindowEvent({ type: 'keydown', key: 'F9' });
+  assert.equal(root.getAttribute('data-cx-win-panel-visible'), '1');
+  harness.window.__CX_WIN_ON_CONFIG__({ kind: 'config', replace: true, values: {
+    'common.settings.windows-panel-enabled': true,
+    'script.ui.panelMode': 'always'
+  } });
+  assert.equal(root.getAttribute('data-cx-win-panel-hold'), null);
+  assert.equal(root.getAttribute('data-cx-win-panel-visible'), null);
+  assert.equal(harness.storage.has('script.ui.panelShortcut'), false);
+});
+
 test('答题键补发到其它可访问文档，且不在当前文档重复放行', async () => {
   const topEvents = [];
   const topDocument = {
@@ -931,6 +965,7 @@ test('答题键补发到其它可访问文档，且不在当前文档重复放�
   assert.equal(topEvents[0].altKey, true);
   assert.equal(topEvents[0].shiftKey, true);
   assert.equal(topEvents[0].__cxWinSyntheticKey, true, '合成事件必须可识别，避免无限转发');
+  assert.equal(topEvents[0].__cxWinOriginalKeydown.key, 'S', '原始事件用于合并直达和转发的按键');
   assert.equal(harness.dispatched.filter((event) => event.type === 'keydown').length, 0,
     '同一文档不能再补发一次，否则一次按键会放行两道题');
   const hotkeys = harness.parseMessages().filter((message) => message.kind === 'hotkey');
@@ -938,6 +973,7 @@ test('答题键补发到其它可访问文档，且不在当前文档重复放�
   assert.equal(hotkeys[0].detail.action, 'answer');
 
   harness.fireWindowEvent({ type: 'keydown', key: 'S', ctrlKey: true, altKey: false, shiftKey: true });
+  harness.fireWindowEvent({ type: 'keydown', key: 'S', ctrlKey: true, altKey: true, shiftKey: true, repeat: true });
   assert.equal(topEvents.length, 1, '组合不完整时不得补发');
 });
 

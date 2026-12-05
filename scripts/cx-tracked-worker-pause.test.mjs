@@ -43,6 +43,7 @@ async function fixture({ paused = false, manual = false } = {}) {
     await declarations('src/projects/cx.ts', ['tikuAdapterBalanceRecoveryState', 'trackTikuAdapterWorker',
       'untrackTikuAdapterWorker', 'stopTikuAdapterWorkers', 'continueTikuAdapterWorkers', 'waitForTabAnswerContinue',
       'normalizeWindowsAnswerKey', 'matchesWindowsAnswerKey', 'formatWindowsAnswerKey',
+      'collectWindowsAnswerDocuments', 'configuredWindowsManualAnswerCount',
       'createWindowsManualAnswerGate', 'createWindowsManualAnswerGateController'])
   ].join('\n');
   vm.runInContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText, context);

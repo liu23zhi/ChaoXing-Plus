@@ -28,7 +28,8 @@ before(async () => {
     await declarations('src/core/worker/interface.ts', ['DEFAULT_WORKER_THREAD_COUNT', 'resolveWorkerThreadCount']),
     await declarations('src/projects/cx.ts', [
       'isWindowsHostRuntime', 'getWindowsRuntimeSetting', 'normalizeWindowsAnswerKey',
-      'matchesWindowsAnswerKey', 'formatWindowsAnswerKey', 'isWindowsManualAnswerMode', 'createWindowsManualAnswerGate',
+      'matchesWindowsAnswerKey', 'formatWindowsAnswerKey', 'isWindowsManualAnswerMode', 'collectWindowsAnswerDocuments',
+      'configuredWindowsManualAnswerCount', 'createWindowsManualAnswerGate',
       'createWindowsManualAnswerGateController'
     ])
   ].join('\n');
@@ -57,19 +58,22 @@ before(async () => {
         return removeListener(type, listener, options);
       };
       window.setTimeout = (callback, ms, ...args) => {
-        if (ms === 1270000) { window.searchDeadlines++; ms = 80; }
+        if (ms === 1270000) { window.searchDeadlines++; ms = window.holdSearchFixture ? 10000 : 80; }
         return actualSetTimeout(callback, ms, ...args);
       };
       ${shared}
       ${worker}
       window.createGate = () => createWindowsManualAnswerGate([document]);
       window.startFlow = (options = {}) => {
+        window.holdSearchFixture = options.holdSearch;
         window.__CX_WIN_HOST__ = {};
         settings['common.settings.windows-answer-mode'] = options.manual === false ? 'auto' : 'manual';
         settings['common.settings.windows-answer-key'] = 'Ctrl+Alt+Shift+S';
         settings['common.settings.windows-answer-threads'] = options.permitCount || 1;
+        if (options.manualAnswerCount) settings['common.settings.windows-manual-answer-count'] = options.manualAnswerCount;
         if (!options.reuseAuthorization) window.authorization = createWindowsManualAnswerGateController([document]);
         window.state = { calls: 0, applied: 0, done: false, updates: [], doneEvents: 0, settledEvents: 0 };
+        window.releaseByQuestion = [];
         const state = window.state;
         const worker = new OCSWorker({
           root: Array.from({ length: options.empty ? 0 : options.questions || 1 }, () => document.createElement('section')),
@@ -82,6 +86,7 @@ before(async () => {
           },
           answerer: async () => {
             state.calls++;
+            if (options.holdSearch) await new Promise((done) => window.releaseByQuestion.push(done));
             if (options.closeInFlight) {
               const pending = new Promise((done) => { window.releaseSearch = done; });
               window.searchCompletion = pending.then(() => {
@@ -165,6 +170,52 @@ async function authorize(page) {
 }
 
 for (const extension of ['ts', 'js']) {
+  test(`${extension}: one manual shortcut runs at most the configured count in groups of four`, async (t) => {
+    const page = await pageFor(t, extension, { questions: 7, manualAnswerCount: 6, holdSearch: true });
+    await page.waitForFunction(() => window.keyListeners.size === 1);
+    assert.equal(await page.evaluate(() => window.state.calls), 0);
+    await authorize(page);
+    await page.waitForFunction(() => window.state.calls === 4, { timeout: 1500 });
+    await page.evaluate(() => window.releaseByQuestion[0]());
+    await page.waitForFunction(() => window.state.applied === 1);
+    assert.equal(await page.evaluate(() => window.state.calls), 4, 'the next group waits for all four searches');
+    await page.evaluate(() => window.releaseByQuestion.slice(1, 4).forEach((release) => release()));
+    await page.waitForFunction(() => window.state.calls === 6);
+    await page.evaluate(() => window.releaseByQuestion.slice(4, 6).forEach((release) => release()));
+    await page.waitForFunction(() => window.state.applied === 6);
+    assert.equal(await page.evaluate(() => window.state.calls), 6, 'question seven requires another shortcut');
+    await authorize(page);
+    await page.waitForFunction(() => window.state.calls === 7);
+    await page.evaluate(() => window.releaseByQuestion[6]());
+    await page.waitForFunction(() => window.state.done);
+  });
+
+  test(`${extension}: manual counts up to four start together without a second shortcut`, async (t) => {
+    const page = await pageFor(t, extension, { questions: 5, manualAnswerCount: 4, holdSearch: true });
+    await page.waitForFunction(() => window.keyListeners.size === 1);
+    await authorize(page);
+    await page.waitForFunction(() => window.state.calls === 4, { timeout: 1500 });
+    await page.evaluate(() => window.releaseByQuestion.forEach((release) => release()));
+    await page.waitForFunction(() => window.state.applied === 4);
+    assert.equal(await page.evaluate(() => window.state.calls), 4);
+  });
+
+  test(`${extension}: the original and relayed shortcut share one manual question limit`, async (t) => {
+    const page = await pageFor(t, extension, { questions: 3, manualAnswerCount: 2, holdSearch: true });
+    await page.waitForFunction(() => window.keyListeners.size === 1);
+    await page.evaluate(() => {
+      const init = { key: 'S', ctrlKey: true, altKey: true, shiftKey: true };
+      const original = new KeyboardEvent('keydown', init);
+      const relayed = Object.assign(new KeyboardEvent('keydown', init), { __cxWinOriginalKeydown: original });
+      document.dispatchEvent(relayed);
+      document.dispatchEvent(original);
+    });
+    await page.waitForFunction(() => window.state.calls === 2);
+    await page.evaluate(() => window.releaseByQuestion.forEach((release) => release()));
+    await page.waitForFunction(() => window.state.applied === 2);
+    assert.equal(await page.evaluate(() => window.state.calls), 2);
+  });
+
   test(`${extension}: manual permission and queued questions do not consume the actual search deadline`, async (t) => {
     const page = await pageFor(t, extension, { questions: 2 });
     await page.evaluate(() => new Promise((done) => setTimeout(done, 250)));

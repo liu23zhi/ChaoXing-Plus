@@ -16,8 +16,8 @@ before(async () => {
   const names = [
     'isWindowsHostRuntime', 'getWindowsRuntimeSetting', 'normalizeWindowsAnswerKey',
     'matchesWindowsAnswerKey', 'formatWindowsAnswerKey', 'isWindowsManualAnswerMode',
-    'collectWindowsAnswerDocuments',
-    'createWindowsManualAnswerGate', 'clearTopCenterNotice', 'showTopCenterNotice'
+    'collectWindowsAnswerDocuments', 'configuredWindowsManualAnswerCount',
+    'createWindowsManualAnswerGate', 'topCenterNoticeDocument', 'clearTopCenterNotice', 'showTopCenterNotice'
   ];
   const functions = names.map((name) => {
     const statement = parsed.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name);

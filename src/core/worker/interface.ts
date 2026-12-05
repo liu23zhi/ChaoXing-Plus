@@ -246,6 +246,8 @@ export interface WorkOptions<E extends RawElements> {
 	work: DefaultWork<E> | CustomWork<E>;
 	/** 多线程数量（个） */
 	thread?: number;
+	/** Optional authorization group size; each group runs in consecutive batches of at most thread questions. */
+	requestGroupSize?: number;
 	/** 分隔符 */
 	answerSeparators?: string[];
 	/** 答案匹配模式 */

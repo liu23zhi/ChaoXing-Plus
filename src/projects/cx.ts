@@ -168,7 +168,8 @@ function normalizeWindowsAnswerKey(value: unknown): WindowsAnswerShortcut {
 function matchesWindowsAnswerKey(event: KeyboardEvent, configuredKey: unknown) {
   if (event.repeat) return false;
   const shortcut = normalizeWindowsAnswerKey(configuredKey);
-  const eventKey = String(event.key || '').toLowerCase();
+  const digit = /^Digit([0-9])$/.exec(event.code || '');
+  const eventKey = digit ? digit[1] : String(event.key || '').toLowerCase();
   return eventKey === shortcut.key
     && event.ctrlKey === shortcut.ctrl
     && event.altKey === shortcut.alt
@@ -212,25 +213,36 @@ function collectWindowsAnswerDocuments(seeds: Document[]) {
   return documents;
 }
 
+function configuredWindowsManualAnswerCount() {
+  const value: unknown = getWindowsRuntimeSetting('manual-answer-count', undefined);
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
+
 function createWindowsManualAnswerGate(targetDocuments: Document[]) {
   if (!isWindowsManualAnswerMode()) return undefined;
 
   const configuredKey = getWindowsRuntimeSetting('answer-key', 'F8');
   const keyLabel = formatWindowsAnswerKey(configuredKey);
   const rawThreadCount = Number.parseInt(String(getWindowsRuntimeSetting('answer-threads', 4)), 10);
-  const triggerCount = Number.isFinite(rawThreadCount)
-    ? Math.max(1, Math.min(4, rawThreadCount))
-    : DEFAULT_WORKER_THREAD_COUNT;
+  const triggerCount = configuredWindowsManualAnswerCount() ?? (Number.isFinite(rawThreadCount)
+    ? Math.max(1, Math.min(DEFAULT_WORKER_THREAD_COUNT, rawThreadCount))
+    : DEFAULT_WORKER_THREAD_COUNT);
   const waiters: Array<{ permit: () => void; cancel: () => void }> = [];
   let pendingTokens = 0;
   let closed = false;
   const documents = collectWindowsAnswerDocuments(targetDocuments);
+  const handledKeydowns = new WeakSet<KeyboardEvent>();
   const onKeyDown = (event: KeyboardEvent) => {
     if (!matchesWindowsAnswerKey(event, configuredKey)) return;
+    // The same keydown can reach us directly and as relays to a parent or top frame.
+    const original = (event as KeyboardEvent & { __cxWinOriginalKeydown?: KeyboardEvent }).__cxWinOriginalKeydown ?? event;
+    if (handledKeydowns.has(original)) return;
+    handledKeydowns.add(original);
     event.preventDefault();
     event.stopPropagation();
-    const count = Math.min(triggerCount + pendingTokens, waiters.length);
-    pendingTokens = triggerCount + pendingTokens - count;
+    const available = pendingTokens + Math.min(triggerCount, Number.MAX_SAFE_INTEGER - pendingTokens);
+    const count = Math.min(available, waiters.length);
+    pendingTokens = available - count;
     for (let index = 0; index < count; index += 1) {
       waiters.shift()?.permit();
     }
@@ -290,6 +302,11 @@ function createWindowsManualAnswerGateController(targetDocuments: Document[]) {
   const owners = new Set<object>();
   return <E extends RawElements>(worker: OCSWorker<E>) => {
     if (!isWindowsManualAnswerMode()) return worker;
+    const groupSize = configuredWindowsManualAnswerCount();
+    if (groupSize !== undefined) {
+      worker.opts.thread = Math.min(DEFAULT_WORKER_THREAD_COUNT, groupSize);
+      worker.opts.requestGroupSize = groupSize;
+    }
     const owner = {};
     let carriedTokens = 0;
     const release = () => {

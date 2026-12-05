@@ -88,11 +88,16 @@
     return shortcut.key ? shortcut : null;
   }
 
+  function shortcutEventKey(event) {
+    var digit = /^Digit([0-9])$/.exec(event.code || '');
+    return digit ? digit[1] : String(event.key || '').toLowerCase();
+  }
+
   function shortcutMatches(event, shortcut) {
     if (!event || event[SYNTHETIC_FLAG] || !shortcut || !shortcut.key) {
       return false;
     }
-    var key = String(event.key || '').toLowerCase();
+    var key = shortcutEventKey(event);
     return key === shortcut.key
       && Boolean(event.ctrlKey) === shortcut.ctrl
       && Boolean(event.altKey) === shortcut.alt
@@ -246,6 +251,7 @@
       return null;
     }
     try { event[SYNTHETIC_FLAG] = true; } catch (error2) { /* ignore */ }
+    try { event.__cxWinOriginalKeydown = source; } catch (error3) { /* ignore */ }
     return event;
   }
 
@@ -318,7 +324,7 @@
           send('hotkey', { action: 'panel-show' });
           return;
         }
-        if (shortcutMatches(event, answerShortcut())) {
+        if (!event.repeat && shortcutMatches(event, answerShortcut())) {
           // 即使业务 gate 挂在别的文档，也不吞掉原按键：照常放过，只补发副本。
           relayAnswerKey(event);
           send('hotkey', { action: 'answer' });
@@ -326,7 +332,9 @@
       }, true);
       win.addEventListener('keyup', function (event) {
         var hold = panelHoldShortcut();
-        if (!hold || !shortcutMatches(event, hold)) {
+        if (!hold || !event || event[SYNTHETIC_FLAG] ||
+          (shortcutEventKey(event) !== hold.key && (!hold.ctrl || event.ctrlKey) &&
+            (!hold.alt || event.altKey) && (!hold.shift || event.shiftKey) && (!hold.meta || event.metaKey))) {
           return;
         }
         hideHeldPanel();
@@ -1363,10 +1371,12 @@ function isExamRelatedUrl(url) {
     if (payload.kind === 'config') {
       var wasEnabled = isEnabled();
       var wasPanelEnabled = isPanelEnabled();
+      var previousPanelShortcut = config[PANEL_SHORTCUT_KEY];
       var values = payload.values || {};
       var removedKeys = [];
       if (payload.replace === true) {
-        values = collectSharedValues(values);
+        var hostValues = values;
+        values = collectSharedValues(hostValues);
         var previousKeys = Object.keys(collectSharedValues(config));
         var index;
         for (index = 0; index < previousKeys.length; index += 1) {
@@ -1375,6 +1385,10 @@ function isExamRelatedUrl(url) {
           }
         }
         config = values;
+        // These two host-only options control the panel but are not part of
+        // the page's shared store. Keep them in full native config snapshots.
+        if (hasOwn(hostValues, PANEL_MODE_KEY)) config[PANEL_MODE_KEY] = hostValues[PANEL_MODE_KEY];
+        if (hasOwn(hostValues, PANEL_SHORTCUT_KEY)) config[PANEL_SHORTCUT_KEY] = hostValues[PANEL_SHORTCUT_KEY];
       } else {
         config = merge(config, values);
       }
@@ -1383,6 +1397,7 @@ function isExamRelatedUrl(url) {
       applySharedValues(values, true);
       removeSharedValues(removedKeys);
       // 面板显示模式/按键可能被宿主热更新：重算属性，必要时补挂面板壳。
+      if (previousPanelShortcut !== config[PANEL_SHORTCUT_KEY]) hideHeldPanel();
       applyPanelHoldMode();
       mountPanelShell();
       // 宿主补推设置后（例如激活完成才拿到会话令牌），重新上报一次有无凭据。
