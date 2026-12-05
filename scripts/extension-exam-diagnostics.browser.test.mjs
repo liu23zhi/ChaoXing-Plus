@@ -18,7 +18,7 @@ const examPage = `<!doctype html><meta charset="utf-8"><title>Local exam fixture
   <button onclick="topreview()">整卷预览</button>
   <script>window.previewCalls = 0; window.topreview = () => ++window.previewCalls;</script>`;
 
-test('packed MV3 explains the exam gate in page console without invoking the preview action', { timeout: 60000 }, async (t) => {
+test('packed MV3 requires agreement on exam pages without invoking the preview action', { timeout: 60000 }, async (t) => {
   const browser = await puppeteer.launch({
     headless: true, pipe: true, enableExtensions: [resolve('dist')], executablePath: process.env.CX_BROWSER_EXECUTABLE,
     args: [...diagnosticBrowserArgs, ...(process.platform === 'linux' ? ['--no-sandbox'] : [])]
@@ -29,6 +29,7 @@ test('packed MV3 explains the exam gate in page console without invoking the pre
   const page = await browser.newPage();
   const logs = [];
   const errors = [];
+  const searchRequests = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => {
     if (message.text().startsWith(prefix)) logs.push(message.text().slice(prefix.length));
@@ -36,6 +37,7 @@ test('packed MV3 explains the exam gate in page console without invoking the pre
   await page.setRequestInterception(true);
   page.on('request', request => {
     const url = new URL(request.url());
+    if (/^\/api\/search(?:\/|$)/.test(url.pathname)) searchRequests.push(request.method());
     if (url.origin === origin && request.isNavigationRequest()) {
       const body = url.pathname === ordinary && url.searchParams.has('iframe')
         ? `<!doctype html><iframe src="${answering}?enc=${privateMarker}"></iframe>` : examPage;
@@ -68,7 +70,7 @@ test('packed MV3 explains the exam gate in page console without invoking the pre
     const output = await open(path, record => record.event === 'entry-skipped' && record.frame === frame);
     assert.ok(output.some(record => record.event === 'runtime-ready' && record.frame === frame), JSON.stringify(output));
     assert.ok(output.some(record => record.event === 'entry-skipped' && record.entry === entry
-      && record.frame === frame && record.reason === 'unsupported-browser-mode'), JSON.stringify(output));
+      && record.frame === frame && record.reason === 'agreement-required'), JSON.stringify(output));
     const exam = page.frames().find(candidate => candidate.url().includes(entry === 'preview' ? preview : answering));
     assert.ok(exam);
     assert.equal(await exam.evaluate(() => window.previewCalls), 0);
@@ -78,5 +80,6 @@ test('packed MV3 explains the exam gate in page console without invoking the pre
   assert.ok(list.some(record => record.event === 'runtime-ready' && record.frame === 'top'), JSON.stringify(list));
   assert.equal(list.some(record => record.event === 'entry-skipped'), false, JSON.stringify(list));
   assert.deepEqual(await open(ordinary), []);
+  assert.deepEqual(searchRequests, []);
   assert.deepEqual(errors, []);
 });

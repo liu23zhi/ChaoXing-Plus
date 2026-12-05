@@ -2,7 +2,10 @@ type BrowserExamEvent =
   | { event: 'runtime-waiting' | 'runtime-ready' }
   | { event: 'runtime-skipped'; reason: 'extension-runtime-unavailable' | 'bootstrap-unavailable' | 'bootstrap-declined' }
   | { event: 'runtime-error'; stage: 'bootstrap' | 'initialize' }
-  | { event: 'entry-skipped'; reason: 'unsupported-browser-mode'; entry: 'answering' | 'preview' };
+  | { event: 'entry-skipped'; reason: 'unsupported-browser-mode' | 'agreement-required' | 'auto-answer-disabled' | 'no-questions'; entry: 'answering' | 'preview' }
+  | { event: 'countdown-paused' | 'countdown-started' | 'preview-requested' }
+  | { event: 'countdown-ended'; accepted: boolean }
+  | { event: 'answer-started'; strategy: 'preview' | 'stepwise' };
 
 function classifyExamPage(path: string) {
   if (/^\/(?:exam-ans\/|mooc-ans\/)?exam\/test\/reVersionTestStartNew$/i.test(path)) return 'answering';

@@ -59,7 +59,9 @@ test('cx clears stale work result questions when study or work pages load before
   const studyStart = source.indexOf('export async function study(opts: StudyOptions) {');
   const clearResults = source.indexOf('clearWorkResultsOnPageLoad();', studyStart);
   assert.ok(clearResults > studyStart && clearResults < source.indexOf('const runJobs = async', studyStart));
-  assert.match(source, /if \(usesBrowserAgreementGate\(\) && isExam\) return;\s*clearWorkResultsOnPageLoad\(\);\s*commonWork\(/u);
+  const workStart = source.indexOf('    work: {');
+  const workEntry = source.slice(workStart, source.indexOf('    workReview: {', workStart));
+  assert.match(workEntry, /clearWorkResultsOnPageLoad\(\);\s*commonWork\(/u);
   assert.equal(source.includes('workResultsMethods().init?.();'), true);
   assert.equal(source.includes('workResultsMethods().setResults?.(simplified);'), true);
   assert.equal(source.includes('workResultsMethods().appendResults?.(simplified);'), true);
@@ -223,6 +225,7 @@ test('work upload waits through a balance pause and rechecks agreement before su
     let saveCalls = 0;
     const context = vm.createContext({
       tikuAdapterBalanceRecoveryState: { paused },
+      browserExam: false,
       preview_mode: false,
       waitForTikuAdapterBalanceRecovery: async () => {
         while (context.tikuAdapterBalanceRecoveryState.paused) {
