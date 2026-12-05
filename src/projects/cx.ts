@@ -20,6 +20,7 @@ import { $message, $modal } from '../runtime/message.js';
 import { sleep } from '../runtime/dom.js';
 import { readOrdinaryCourseAttachments } from '../runtime/ordinary-course-attachments.js';
 import { AGREEMENT_REQUIRED_MESSAGE, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
+import { reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
 import { commonWork, enableCopy, playMedia } from '../utils/index.js';
 import { playbackRate, volume } from '../utils/configs.js';
 import { waitForElement, waitForMedia } from '../utils/study.js';
@@ -3122,7 +3123,10 @@ export const CXProject = Project.create({
       },
       oncomplete() {
         const isExam = /\/exam\/preview/.test(location.href);
-        if (usesBrowserAgreementGate() && isExam) return;
+        if (usesBrowserAgreementGate() && isExam) {
+          reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'preview', reason: 'unsupported-browser-mode' });
+          return;
+        }
         clearWorkResultsOnPageLoad();
         commonWork(
           this,
@@ -3229,7 +3233,10 @@ export const CXProject = Project.create({
       matches: [['新版考试页面', /^https?:\/\/[^/]+\/(?:exam-ans\/|mooc-ans\/)?exam\/test\/reVersionTestStartNew(?:[?#]|$)/i]],
       hideInPanel: true,
       oncomplete() {
-        if (usesBrowserAgreementGate()) return;
+        if (usesBrowserAgreementGate()) {
+          reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'answering', reason: 'unsupported-browser-mode' });
+          return;
+        }
         void openExamPreviewOrStartStepwise().catch((error) => {
           logDebug('warn', '考试页面初始化失败', { message: error instanceof Error ? error.message : String(error) });
           $message.error('考试答题未能启动，请刷新页面后重试。');
