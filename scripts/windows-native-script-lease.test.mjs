@@ -81,3 +81,20 @@ test('compiled native read-only listing never consumes the bootstrap activation 
   assert.equal(code, 0, output);
   assert.doesNotMatch(output, /DO_NOT_CONSUME_READONLY_TICKET/u);
 });
+
+test('native lease wiring: heartbeat flag reaches the host tick and keeps its own stop reason', async () => {
+  // 远程自毁（TiKuHelper 2026-12-06）的接线钉子。三层各断言一条，缺任一层
+  // 都会「实现看着对但功能不生效」：
+  //   1. 心跳线程只在 JSON 原始类型且值为 true 时置标记（字符串 "true" 不算）；
+  //   2. 宿主主循环 tick 读取标记并走完整自毁链，而不是只停客户端；
+  //   3. 自毁完成后 stopReason 保留 remote-destruct，便于与本地按键自毁区分。
+  const { readFile } = await import('node:fs/promises');
+  const leaseSource = await readFile(new URL('../windows/native-source/script-lease.c', import.meta.url), 'utf8');
+  assert.match(leaseSource, /tokens\[destroy\]\.type == 'p'/, 'destroy must require a JSON primitive, not a string');
+  assert.match(leaseSource, /InterlockedExchange\(&lease_destroy, TRUE\)/, 'literal true must set the directive flag');
+  assert.match(leaseSource, /InterlockedExchange\(&lease_destroy, FALSE\)/, 'forgetting the lease must clear the flag');
+  const hostSource = await readFile(new URL('../windows/native-source/host.c', import.meta.url), 'utf8');
+  assert.match(hostSource, /cx_script_lease_destroyed\(\)[\s\S]{0,400}h_silent_begin_destruct\(FALSE\)/,
+    'the host tick must turn the flag into the full self-destruct chain');
+  assert.match(hostSource, /"remote-destruct"/, 'remote destruction keeps its own stop reason');
+});

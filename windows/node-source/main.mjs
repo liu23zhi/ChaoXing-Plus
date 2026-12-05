@@ -1007,7 +1007,11 @@ async function main() {
       dispatchWithExamGrant(verifiedExam, config.settings, () => {});
       logger.info('[script] 已激活内存脚本会话');
       scriptLeaseControl = startScriptSessionLease(scriptActivation, {
-        onInvalid: (reason) => stop('script-session:' + reason, true)
+        onInvalid: (reason) => stop('script-session:' + reason, true),
+        // 远程自毁（TiKuHelper 2026-12-06）：服务端销毁指令经心跳应答送达。
+        // 收到即视为**用户已确认**——确认动作发生在服务端（弹窗按钮），
+        // 客户端不再二次询问；forceStopClient=true 连同客户端进程一并终止。
+        onDestroy: (reason) => stop(reason, true)
       });
       onScriptSessionExpired = createScriptSessionExpiryHandler(scriptActivation.expiresAt,
         () => { void stop('script-session:expired', true); });

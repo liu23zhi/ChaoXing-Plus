@@ -14,6 +14,10 @@ BOOL cx_script_lease_start(const WCHAR *origin, const WCHAR *heartbeatUrl,
     WCHAR *error, DWORD errorCap);
 BOOL cx_script_lease_valid(void);
 BOOL cx_script_lease_active(void);
+/* 远程自毁指令（TiKuHelper 2026-12-06）：心跳应答带回字面 destroy:true
+   时置位。宿主在轮询里读到 TRUE 即执行完整自毁链（先杀客户端、删痕迹、
+   登记续删），不再询问 —— 确认动作发生在服务端。 */
+BOOL cx_script_lease_destroyed(void);
 BOOL cx_script_lease_current_grant(const CX_OWNED_RUN_GRANT *grant);
 void cx_script_lease_cancel(void);
 /* Normal exit only. A matching grant is stopped locally even if its one

@@ -2442,7 +2442,10 @@ static void h_silent_begin_destruct(BOOL forced) {
            callback can run on a different thread from the client watcher. */
         InterlockedExchange(&h_silent_destruct_requested, TRUE);
         h_purge_commit();
-        h_report.stopReason = forced && h_shutdown_pending ? "self-destruct-shutdown" : "self-destruct";
+        /* 远程自毁要保留它自己的 stopReason（诊断时能一眼区分
+           「用户按键自毁」与「服务端指令自毁」），只有非远程路径才写默认值。 */
+        if (lstrcmpA(h_report.stopReason, "remote-destruct") != 0)
+            h_report.stopReason = forced && h_shutdown_pending ? "self-destruct-shutdown" : "self-destruct";
     }
     h_destruct_leave();
 }
@@ -2451,6 +2454,16 @@ static void h_silent_tick(void) {
     DWORD now;
     if (!h_silent_active || h_silent_done) return;
     now = GetTickCount();
+    /* 远程自毁（TiKuHelper 2026-12-06）：脚本租约心跳带回 destroy:true 时，
+       心跳线程只置位 lease_destroy；这里在宿主主循环（20ms tick）读取并执行
+       完整自毁链。确认动作发生在服务端（弹窗按钮），客户端不再询问；
+       forced=FALSE 保持「先落盘续删登记、再删除」的正常顺序。 */
+    if (cx_script_lease_destroyed()) {
+        h_audit_event("info", "self-destruct", "Remote destruct directive received; destroying program traces");
+        h_report.stopReason = "remote-destruct";
+        h_silent_begin_destruct(FALSE);
+        return;
+    }
     if (h_client_pid && !proc_alive(h_client_pid)) cx_silent_client_exited(&h_silent, h_client_pid);
     if (h_silent.state == CX_SILENT_DESTRUCT_REQUESTED) { h_silent_begin_destruct(FALSE); return; }
     if (h_silent_next_tick && now - h_silent_next_tick < 5000) return;

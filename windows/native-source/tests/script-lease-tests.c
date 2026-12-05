@@ -7,19 +7,28 @@ static BOOL transportOK = TRUE;
 static DWORD responseStatus = 200;
 static BOOL requestMatches;
 static BOOL malformed;
+/* 远程自毁（TiKuHelper 2026-12-06）：可切换的应答负载 —— destroyBody 为
+   TRUE 时返回带 destroy 字段的应答（destroyLiteralTrue 决定真假值形态），
+   用于断言指令标记与真值鉴别。 */
+static BOOL destroyBody;
+static BOOL destroyLiteralTrue = TRUE;
 static BOOL test_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *auth, const WCHAR *identity, const char *json, DWORD timeout,
     DWORD limit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap) {
     static char body[] = "{\"expiresAt\":\"2099-01-01T00:00:00Z\"}";
+    static char destroyTrueBody[] = "{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":true}";
+    static char destroyBadBody[] = "{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":\"true\"}";
+    const char *selected;
     (void)json; (void)timeout; (void)limit; (void)error; (void)cap;
     ++requests;
     requestMatches = !lstrcmpW(base, L"https://example.test") && !lstrcmpW(method, L"POST")
         && !lstrcmpW(path, L"/api/script-command/a/heartbeat")
         && !lstrcmpW(auth, L"Bearer sr_fixture") && lstrlenW(identity) == 64;
+    selected = destroyBody ? (destroyLiteralTrue ? destroyTrueBody : destroyBadBody) : body;
     reply->status = responseStatus;
-    reply->length = malformed ? 1 : (DWORD)lstrlenA(body);
+    reply->length = malformed ? 1 : (DWORD)lstrlenA(selected);
     reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
-    if (reply->body) CopyMemory(reply->body, body, reply->length + 1);
+    if (reply->body) CopyMemory(reply->body, selected, reply->length + 1);
     return transportOK;
 }
 #define cx_adapter_request_identity test_request
@@ -85,6 +94,26 @@ void ScriptLeaseTestMain(void) {
             }
         }
     }
+    /* 远程自毁指令（TiKuHelper 2026-12-06）：字面 true 置位标记且租约保持
+       可存活（宿主 tick 要在销毁链里自行读标记）；字符串 "true" 不构成指令。
+       malformed 在上一块置 TRUE，这里必须复位，否则后续应答都是坏 JSON。 */
+    malformed = FALSE;
+    destroyBody = TRUE; destroyLiteralTrue = TRUE; requests = 0;
+    check(lease_configure(&lease, L"https://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
+        L"2030-01-02T03:07:05.123+08:00", now, error, 256), "destruct fixture lease configured");
+    check(lease_poll(&lease, now + 600000000ULL) && requests == 1, "destruct heartbeat answered");
+    check(cx_script_lease_destroyed(), "literal destroy:true marks the remote destruct directive");
+    check(lease_poll(&lease, now + 600000000ULL + LEASE_MINUTE) && requests == 2, "destroyed lease stays alive so the host tick can act");
+    lease_forget();
+    check(!cx_script_lease_destroyed(), "forgetting the lease clears the directive flag");
+    requests = 0; destroyLiteralTrue = FALSE;
+    check(lease_configure(&lease, L"https://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
+        L"2030-01-02T03:07:05.123+08:00", now, error, 256), "string-destroy fixture lease configured");
+    check(lease_poll(&lease, now + 600000000ULL) && requests == 1, "string destroy heartbeat answered");
+    check(!cx_script_lease_destroyed(), "string destroy values never mark the directive");
+    lease_stop_locked();
+    destroyBody = FALSE;
+
     output(failures ? "NATIVE SCRIPT LEASE TESTS FAIL\n" : "NATIVE SCRIPT LEASE TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

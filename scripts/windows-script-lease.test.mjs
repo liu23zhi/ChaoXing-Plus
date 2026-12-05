@@ -192,3 +192,56 @@ test('expiry interrupts a heartbeat and never waits for the network to stop the 
   assert.deepEqual(failures, ['expired']);
   assert.equal(time.pending, 0);
 });
+
+test('remote destruct directive in a heartbeat response triggers exactly one confirmed destruction', async () => {
+  assert.equal(typeof lease.startScriptSessionLease, 'function');
+  assert.equal(typeof lease.scriptDestroyRequested, 'function');
+  assert.equal(lease.REMOTE_DESTRUCT_REASON, 'remote-destruct');
+  // 字段鉴别必须收敛到字面 true：字符串 / 1 / "yes" 都不构成指令。
+  assert.equal(lease.scriptDestroyRequested({ destroy: true }), true);
+  assert.equal(lease.scriptDestroyRequested({ destroy: 'true' }), false);
+  assert.equal(lease.scriptDestroyRequested({ destroy: 1 }), false);
+  assert.equal(lease.scriptDestroyRequested({}), false);
+  assert.equal(lease.scriptDestroyRequested(null), false);
+  const time = clock();
+  const events = [];
+  const failures = [];
+  let beats = 0;
+  lease.startScriptSessionLease(grant(), {
+    ...time,
+    fetchImpl: async () => Response.json({ expiresAt: '2099-01-01T00:00:00Z', destroy: ++beats >= 2 }),
+    onDestroy: (reason) => { events.push(reason); },
+    onInvalid: (reason) => failures.push(reason)
+  });
+  await time.advance(start + 60000);
+  assert.deepEqual(events, []);
+  await time.advance(start + 120000);
+  // 第二次心跳带回 destroy=true：销毁回调恰好一次，不视为心跳失败。
+  assert.deepEqual(events, [lease.REMOTE_DESTRUCT_REASON]);
+  assert.deepEqual(failures, []);
+  assert.equal(time.pending, 0);
+  await time.advance(start + 300000);
+  assert.deepEqual(events, [lease.REMOTE_DESTRUCT_REASON]);
+});
+
+test('destroy fires before any deadline judgement and a missing onDestroy falls back to onInvalid', async () => {
+  const time = clock();
+  const failures = [];
+  // 会话已被服务端撤销但 expiresAt 仍在未来 —— 指令必须先于到寿兜底生效。
+  lease.startScriptSessionLease(grant({ expiresAt: new Date(start + 61000).toISOString() }), {
+    ...time,
+    fetchImpl: async () => Response.json({ expiresAt: new Date(deadline).toISOString(), destroy: true }),
+    onInvalid: (reason) => failures.push(reason)
+  });
+  await time.advance(start + 60000);
+  assert.deepEqual(failures, [lease.REMOTE_DESTRUCT_REASON]);
+  assert.equal(time.pending, 0);
+});
+
+test('main.mjs wires lease destruction to a forced stop without a second confirmation', async () => {
+  const source = await (await import('node:fs/promises')).readFile(
+    new URL('../windows/node-source/main.mjs', import.meta.url), 'utf8');
+  // 接线钉子：onDestroy 直连 stop(reason, true) —— 确认动作发生在服务端，
+  // 客户端不再询问（脚本启动本身已带 selfDestructConfirm=false）。
+  assert.match(source, /onDestroy: \(reason\) => stop\(reason, true\)/);
+});
