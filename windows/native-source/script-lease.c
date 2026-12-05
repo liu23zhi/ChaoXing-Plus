@@ -183,6 +183,23 @@ BOOL cx_script_lease_valid(void) {
     return ok;
 }
 
+/* Caller holds lease_lifecycle. Identity and deadline never change in the
+   heartbeat worker, and a replacement is synchronized by this lock. */
+static BOOL lease_matches_grant_locked(const CX_OWNED_RUN_GRANT *grant) {
+    return grant && cx_script_lease_active()
+        && (((ULONGLONG)grant->expires.dwHighDateTime << 32) | grant->expires.dwLowDateTime) == lease_current.deadline
+        && !lstrcmpW(grant->service,lease_current.origin)
+        && !lstrcmpW(grant->token,lease_current.token) && !lstrcmpW(grant->identity,lease_current.identity);
+}
+
+BOOL cx_script_lease_current_grant(const CX_OWNED_RUN_GRANT *grant) {
+    BOOL ok;
+    AcquireSRWLockShared(&lease_lifecycle);
+    ok = lease_matches_grant_locked(grant) && lease_live_locked();
+    ReleaseSRWLockShared(&lease_lifecycle);
+    return ok;
+}
+
 typedef struct LEASE_END {
     WCHAR origin[LEASE_URL_CAP], path[64], authorization[LEASE_TOKEN_CAP + 8], identity[65];
 } LEASE_END;
@@ -215,10 +232,7 @@ static BOOL lease_prepare_end(LEASE_END *end, const CX_SCRIPT_LEASE *lease) {
 BOOL cx_script_lease_end(const CX_OWNED_RUN_GRANT *grant) {
     LEASE_END *end=NULL; CX_ADAPTER_REPLY reply={0}; BOOL send=FALSE, confirmed=FALSE;
     AcquireSRWLockExclusive(&lease_lifecycle);
-    if (grant && cx_script_lease_active()
-        && (((ULONGLONG)grant->expires.dwHighDateTime << 32) | grant->expires.dwLowDateTime) == lease_current.deadline
-        && !lstrcmpW(grant->service,lease_current.origin)
-        && !lstrcmpW(grant->token,lease_current.token) && !lstrcmpW(grant->identity,lease_current.identity)) {
+    if (lease_matches_grant_locked(grant)) {
         lease_join();
         if (lease_live_locked()) {
             end=(LEASE_END *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*end));

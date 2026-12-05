@@ -1320,3 +1320,15 @@ done:
 
 #include "owned-exam-consent-view.inc"
 #include "owned-exam-consent.inc"
+#include "owned-exam-launcher-ui.inc"
+
+BOOL cx_owned_exam_diagnostic_dialog(HWND owner, const WCHAR *trustedOrigin,
+    const CX_OWNED_RUN_GRANT *grant, CX_OWNED_EXAM_CURRENT current, void *context) {
+    WCHAR canonical[1024];
+    DWORD i;
+    if (!grant || !current || !cx_adapter_agreement_base(trustedOrigin,canonical,ARRAYSIZE(canonical))
+        || lstrcmpW(trustedOrigin,canonical) || lstrcmpW(canonical,grant->service)
+        || !current(context,grant)) return FALSE;
+    for (i=8;canonical[i];++i) if (canonical[i]==L'/') return FALSE;
+    return xld_run_dialog(owner,L"考试诊断回传",trustedOrigin,grant,current,context);
+}

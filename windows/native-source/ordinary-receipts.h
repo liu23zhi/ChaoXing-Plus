@@ -56,7 +56,7 @@ BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WC
 BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration,
     const WCHAR *browser, const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
-    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *), HANDLE stop);
+    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *), HANDLE stop, BOOL *deferReady);
 
 /* Host-only directory; missing opt-out means enabled, read errors mean off.
    Disabling atomically publishes opt-out without waiting for the network.

@@ -11,6 +11,11 @@
  */
 typedef struct CX_OWNED_EXAM_CONSENT CX_OWNED_EXAM_CONSENT;
 typedef BOOL (*CX_OWNED_EXAM_CURRENT)(void *context, const CX_OWNED_RUN_GRANT *grant);
+
+/* Optional first-party UI. A separately trusted HTTPS origin and current
+   grant are required; opening or closing this dialog is not consent. */
+BOOL cx_owned_exam_diagnostic_dialog(HWND owner, const WCHAR *trustedOrigin,
+    const CX_OWNED_RUN_GRANT *grant, CX_OWNED_EXAM_CURRENT current, void *context);
 typedef BOOL (*CX_OWNED_EXAM_NOTICE_DISPLAY)(void *context, const char *version, const WCHAR *body);
 
 CX_OWNED_EXAM_CONSENT *cx_owned_exam_consent_new(void);

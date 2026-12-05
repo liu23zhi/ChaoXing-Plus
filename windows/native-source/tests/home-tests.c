@@ -151,6 +151,14 @@ static BOOL test_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant, const CX_OWNE
     /* Keep any future home call in this fixture and record its attempted send. */
     (void)grant; (void)ready; ++capturedExamDiagnostics; return FALSE;
 }
+static DWORD examDiagnosticDialogCalls;
+static BOOL examDiagnosticDialogCurrent;
+static BOOL test_exam_diagnostic_dialog(HWND owner, const WCHAR *origin, const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context) {
+    ++examDiagnosticDialogCalls;
+    examDiagnosticDialogCurrent = owner && !lstrcmpW(origin, L"https://fixture.invalid") && current && current(context, grant);
+    return TRUE;
+}
 
 /* 设备槽位的替身先声明、后定义（定义放在 #include "../home.c" 之后，
    这样可以复用 device-quota.h 的类型而不依赖 home.c 内部的静态辅助函数）。 */
@@ -194,6 +202,7 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #define cx_ordinary_channel_name test_channel_name
 #define cx_account_window test_account_window
 #define cx_adapter_report_owned_exam_ready test_owned_exam_ready
+#define cx_owned_exam_diagnostic_dialog test_exam_diagnostic_dialog
 #define cx_adapter_request test_script_request
 #define cx_adapter_script_address_check test_script_address_check
 #define cx_browser_extension_verify test_extension_verify
@@ -218,6 +227,7 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
 #define cx_adapter_diagnostic_device_probe test_diagnostic_device_probe
 #define cx_adapter_diagnostic_agreement_request test_diagnostic_agreement_request
 #include "../home.c"
+#undef cx_owned_exam_diagnostic_dialog
 #undef cx_adapter_diagnostic_agreement_request
 #undef cx_adapter_diagnostic_device_probe
 #undef cx_adapter_agreement_request
@@ -240,6 +250,7 @@ static HOME_NATIVE_READY readyThreadSnapshots[2];
  * decoder, policy check, outbox, worker, and HWND settle path stay real. */
 static HOME_STATE *readyDecisionFixture;
 static enum { READY_TEST_UNKNOWN, READY_TEST_CURRENT, READY_TEST_DENIED } readyTestDecision;
+static BOOL readyPolicyUnavailable;
 static int readyTestPosts, readyTestUnexpected;
 static BOOL readyTestChangeScope;
 static char readyTestPacket[CX_OR_PACKET_CAP];
@@ -326,6 +337,7 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
         }
         if (!lstrcmpW(method, L"GET") && !lstrcmpW(path, L"api/extension-logs/receipt-policy?mode=native_browser")) {
             if (readyTestChangeScope) InterlockedIncrement(&readyDecisionFixture->diagnosticScope);
+            if (readyPolicyUnavailable) return ready_test_reply(reply, 503, NULL);
             return ready_test_reply(reply, 200, "{\"transport\":\"receipt-v1\",\"enabled\":true}");
         }
         if (!lstrcmpW(method, L"POST") && !lstrcmpW(path, L"api/extension-logs/batches") && json
@@ -2534,6 +2546,26 @@ static void ready_owner_unknown_tests(void) {
         "an explicit denial still clears pending durable work without posting it");
     ready_unknown_close(state);
 
+    GetSystemTime(&utc);
+    if (!SystemTimeToFileTime(&utc, &observed)) ExitProcess(7);
+    state = ready_unknown_fixture(observed);
+    original = state->diagnosticReady[0];
+    readyTestDecision = READY_TEST_CURRENT;
+    readyPolicyUnavailable = TRUE;
+    home_device_kick(state, HOME_DEVICE_RECEIPTS, 0);
+    drain_device(state);
+    check(!readyTestPosts && !readyTestUnexpected && cx_or_absent(storage.path) && state->diagnosticReadyCount == 1
+        && same_ready_fixture(&state->diagnosticReady[0], &original),
+        "unavailable receipt policy does not write or send, and retains the original ready in memory");
+    readyPolicyUnavailable = FALSE;
+    ready_fixture_heartbeat(state);
+    check(readyTestPosts == 1 && !readyTestUnexpected && !state->diagnosticReadyCount
+        && cx_or_packet_decode(readyTestPacket, "11111111-1111-4111-8111-111111111111", &fields, &at)
+        && at == cx_or_ticks(&observed),
+        "next authorized heartbeat submits the original ready after the receipt policy returns");
+    ready_unknown_close(state);
+    if (!cx_ordinary_receipts_discard(path)) ExitProcess(7);
+
     for (i = 0; i < 4; ++i) {
         ULARGE_INTEGER ticks;
         GetSystemTimeAsFileTime(&observed);
@@ -2567,6 +2599,48 @@ void HomeReadyUnknownTestMain(void) {
     if (!home_register_class()) ExitProcess(4);
     ready_owner_unknown_tests();
     output(failures ? "ORDINARY READY UNKNOWN FAIL\n" : "ORDINARY READY UNKNOWN PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+
+void HomeExamDiagnosticTestMain(void) {
+    HOME_STATE *state;
+    WCHAR error[128];
+    const int diagnosticOptIn = 1427;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    if (!home_register_class()) ExitProcess(4);
+    state = make_home();
+    home_show_exam(state);
+    check(GetDlgItem(state->window, diagnosticOptIn) != NULL
+        && IsDlgButtonChecked(state->window, diagnosticOptIn) == BST_UNCHECKED,
+        "interactive exam offers a distinct unchecked diagnostic-review choice before starting");
+    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
+    home_offer_exam_diagnostics(state);
+    check(!examDiagnosticDialogCalls, "opt-in without a current verified run cannot open the consent dialog");
+    if (!cx_home_config_resolve_script(&shared, L"https://fixture.invalid/launch", error, ARRAYSIZE(error))) ExitProcess(5);
+    lstrcpyW(state->examDiagnosticOrigin, L"https://other.invalid");
+    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
+    home_authorized_exam(state);
+    check(!examDiagnosticDialogCalls, "a valid lease on a different host cannot set the trusted diagnostic origin");
+    lstrcpyW(state->examDiagnosticOrigin, L"https://fixture.invalid");
+    home_authorized_exam(state);
+    check(!examDiagnosticDialogCalls, "a matching live grant alone never opens the opt-in dialog");
+    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
+    home_authorized_exam(state);
+    check(examDiagnosticDialogCalls == 1 && examDiagnosticDialogCurrent && !capturedExamDiagnostics,
+        "explicit opt-in opens only the optional manual dialog for the current trusted grant");
+    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
+    home_authorized_exam(state);
+    check(examDiagnosticDialogCalls == 1, "a second opt-in does not replay the same run's dialog");
+    cx_script_lease_cancel();
+    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
+    home_offer_exam_diagnostics(state);
+    check(examDiagnosticDialogCalls == 1, "invalidating the lease closes off further diagnostic access");
+    cx_script_lease_stop();
+    home_show_main(state);
+    check(!GetDlgItem(state->window, diagnosticOptIn), "the exam-only opt-in is removed from the ordinary page");
+    free_home(state);
+    output(failures ? "FIRST-PARTY EXAM ENTRY FAIL\n" : "FIRST-PARTY EXAM ENTRY PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
 

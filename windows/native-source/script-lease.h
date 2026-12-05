@@ -14,6 +14,7 @@ BOOL cx_script_lease_start(const WCHAR *origin, const WCHAR *heartbeatUrl,
     WCHAR *error, DWORD errorCap);
 BOOL cx_script_lease_valid(void);
 BOOL cx_script_lease_active(void);
+BOOL cx_script_lease_current_grant(const CX_OWNED_RUN_GRANT *grant);
 void cx_script_lease_cancel(void);
 /* Normal exit only. A matching grant is stopped locally even if its one
    best-effort end request fails. A different active grant is never touched. */

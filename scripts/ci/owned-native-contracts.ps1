@@ -116,6 +116,19 @@ try {
         'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary HWND exit cancels held diagnostic without losing pending bytes' (Join-Path $scratch.FullName 'ordinary-exit-diagnostic.exe') @()
 
+    $diagnosticHomeSources = @('tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
+        'device-quota.c', 'adapter-account.c', 'script-lease.c')
+    foreach ($fixture in @(
+        @{ Name = 'ordinary-ready-retry'; Entry = 'HomeReadyUnknownTestMain' }
+        @{ Name = 'exam-diagnostic-opt-in'; Entry = 'HomeExamDiagnosticTestMain' }
+    )) {
+        Build-OwnedFixture $fixture.Name $diagnosticHomeSources @(
+            '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', ('/ENTRY:' + $fixture.Entry), 'kernel32.lib', 'shell32.lib',
+            'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib'
+        ) @('/GS-', '/Gs9999999', '/Zl')
+        Invoke-Checked $fixture.Name (Join-Path $scratch.FullName ($fixture.Name + '.exe')) @()
+    }
+
     $pinWriter = Join-Path $src 'write-native-d04-pin.ps1'
     $pinHeader = Join-Path $scratch.FullName 'ordinary-d04.generated.h'
     $oldPin = [Environment]::GetEnvironmentVariable('D04_PROVIDER_ORIGIN')

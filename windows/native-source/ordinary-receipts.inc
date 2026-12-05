@@ -484,7 +484,7 @@ static void cx_or_post_status(const CX_OR_LOCATION *location, const WCHAR *base,
 BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration, const WCHAR *browser,
     const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
-    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *), HANDLE stop) {
+    BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *), HANDLE stop, BOOL *deferReady) {
     CX_OR_LOCATION location;
     WCHAR *auth = NULL;
     char deviceId[129], browserId[129], release[28], binding[65];
@@ -498,6 +498,7 @@ BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, co
     CX_OR_QUEUE *queue = NULL;
     CX_OR_POLICY permission;
     BOOL received = FALSE, sent, d04, observeEmpty;
+    if (deferReady) *deferReady = FALSE;
     if (readyAt) observed = *readyAt;
     if (!base || lstrlenW(base) < 9 || lstrlenW(base) >= CX_ADAPTER_TOKEN_CAP
         || CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL || !cx_or_key(ordinaryKey, agreementProof)
@@ -528,7 +529,12 @@ BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, co
     permission = cx_or_check(base, auth, agreementProof, stop);
     if (!cx_or_running(&location, keep, context) || permission == CX_OR_DENIED) goto cancelled;
     if (cx_or_stopped(stop)) goto done;
-    if (permission != CX_OR_ALLOWED) goto done;
+    if (permission != CX_OR_ALLOWED) {
+        /* The policy was unconfirmed and this ready has not acquired a
+           packet ID or been written. Keep it in memory for a fresh check. */
+        if (deferReady && recordReady) *deferReady = TRUE;
+        goto done;
+    }
     if (observeEmpty && !queue->count) {
         cx_or_post_status(&location, base, auth, agreementProof, device, queue, FALSE, keep, context, statusCurrent, noEventCurrent, stop);
         goto done;
@@ -592,7 +598,7 @@ BOOL cx_ordinary_receipts_pump_d04(const WCHAR *dir, const WCHAR *base, const WC
     const WCHAR *version, const FILETIME *readyAt, BOOL (*keep)(void *), void *context,
     BOOL d04Bound, BOOL (*statusCurrent)(void *), BOOL (*noEventCurrent)(void *)) {
     return cx_ordinary_receipts_pump_d04_until(dir, base, ordinaryKey, agreementProof, device, consentGeneration,
-        browser, version, readyAt, keep, context, d04Bound, statusCurrent, noEventCurrent, NULL);
+        browser, version, readyAt, keep, context, d04Bound, statusCurrent, noEventCurrent, NULL, NULL);
 }
 
 BOOL cx_ordinary_receipts_pump_scoped(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
