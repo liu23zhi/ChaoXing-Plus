@@ -42,6 +42,8 @@ async function main() {
   console.log('[build:windows] Vite 构建业务主包（target=chrome75）…');
   await build({
     configFile: false,
+    // Match the browser build so the runtime uses the current TypeScript worker.
+    resolve: { extensions: ['.ts', '.mts', '.js', '.mjs', '.json'] },
     define: {
       __DEFAULT_TIKU_BASE_URL__: JSON.stringify(defaultTikuBaseUrl),
       __CXPLUS_WINDOWS_INJECTION_LOG__: JSON.stringify(features.injectionLog)

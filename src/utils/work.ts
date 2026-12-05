@@ -121,7 +121,7 @@ export function inferQuestionTypeFromOptionElements(options: HTMLElement[]) {
 export function extractQuestionOptionTexts(options: HTMLElement[]) {
   return options.map((option) => {
     const labelScope = option.closest('.answerBg, li') ?? option;
-    const visibleLabel = labelScope.querySelector<HTMLElement>('.num_option, .option-label, .optionLabel, .answer_num')?.innerText?.trim() ?? '';
+    const visibleLabel = labelScope.querySelector<HTMLElement>('.num_option, .num_option_dx, .option-label, .optionLabel, .answer_num')?.innerText?.trim() ?? '';
     const contentRoot = option.querySelector<HTMLElement>('.answer_p, .after') ?? option;
     const content = optimizationElementWithImage(contentRoot, true).innerText.trim();
     const letter = normalizeOptionLabel(visibleLabel);

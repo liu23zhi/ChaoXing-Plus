@@ -2141,6 +2141,69 @@ function getWorkOptions(): CommonWorkOptions {
   return settingsMethods().getWorkOptions?.() ?? defaultWorkOptions;
 }
 
+async function openExamPreviewOrStartStepwise() {
+  const pageWindow = $gm.unsafeWindow as Window & { topreview?: () => unknown };
+  const initialUrl = location.href;
+  let leaving = false;
+  const onLeave = () => { leaving = true; };
+  const stillOnExamPage = () => !leaving && location.href === initialUrl;
+  const previewForbidden = () => document.querySelector('.mark_info')?.textContent?.includes('不允许整卷预览');
+  window.addEventListener('pagehide', onLeave, { once: true });
+
+  try {
+    const readyBy = Date.now() + 5000;
+    while (stillOnExamPage() && !previewForbidden() && typeof pageWindow.topreview !== 'function' && Date.now() < readyBy) {
+      await sleep(100);
+    }
+    if (!stillOnExamPage()) return;
+
+    if (!previewForbidden()) {
+      const previewControl = Array.from(document.querySelectorAll<HTMLElement>('[onclick]')).find((element) =>
+        /^\s*topreview\s*\(\s*\)\s*;?\s*$/.test(element.getAttribute('onclick') ?? '')
+        && !element.matches(':disabled,[disabled],[aria-disabled="true"]')
+        && element.getClientRects().length > 0
+        && getComputedStyle(element).visibility === 'visible'
+      );
+      if (typeof pageWindow.topreview === 'function' || previewControl) {
+        $message.info('正在打开整卷预览。');
+        let previewFailed = false;
+        try {
+          if (typeof pageWindow.topreview === 'function') {
+            void Promise.resolve(pageWindow.topreview()).catch(() => { previewFailed = true; });
+          } else {
+            previewControl?.click();
+          }
+        } catch {
+          previewFailed = true;
+        }
+
+        // The native handler saves the current question before navigating.
+        const navigationDeadline = Date.now() + 8000;
+        while (stillOnExamPage() && !previewFailed && Date.now() < navigationDeadline) {
+          await sleep(100);
+        }
+      }
+    }
+    if (!stillOnExamPage()) return;
+
+    if (queryWorkOrExamQuestionRoots().length === 0) {
+      $message.warn('整卷预览未打开，当前页面也没有可识别的题目。');
+      return;
+    }
+    $message.warn(previewForbidden() ? '当前考试禁止整卷预览，将按逐题模式运行。' : '整卷预览未打开，将按逐题模式运行。');
+    const workOptions = getWorkOptions();
+    commonWork(CXProject.scripts.work, {
+      start_delay_seconds: workOptions.searchDelaySeconds,
+      enable_control_panel: true,
+      workerProvider: (opts) => {
+        if (stillOnExamPage()) workOrExam('exam', { ...opts, preview_mode: false });
+      }
+    }, workOptions);
+  } finally {
+    window.removeEventListener('pagehide', onLeave);
+  }
+}
+
 function hasAnyResolvedSearchResults(searchInfos: SearchInformation[]) {
   return searchInfos.some((info) => info.results.length > 0);
 }
@@ -3163,35 +3226,14 @@ export const CXProject = Project.create({
     },
     examRedirect: {
       name: '考试整卷预览脚本',
-      matches: [
-        ['新版考试页面', 'exam-ans/exam/test/reVersionTestStartNew'],
-        ['新版考试页面2', 'mooc-ans/exam/test/reVersionTestStartNew']
-      ],
+      matches: [['新版考试页面', /^https?:\/\/[^/]+\/(?:exam-ans\/|mooc-ans\/)?exam\/test\/reVersionTestStartNew(?:[?#]|$)/i]],
       hideInPanel: true,
       oncomplete() {
         if (usesBrowserAgreementGate()) return;
-        const unsafeDocument = ($gm.unsafeWindow as Window & { document?: Document }).document;
-        if (unsafeDocument?.querySelector('.mark_info')?.textContent?.includes('不允许整卷预览')) {
-          $message.warn('当前考试禁止整卷预览，将按逐题模式运行。');
-          const workOptions = getWorkOptions();
-          commonWork(
-            CXProject.scripts.work,
-            {
-              start_delay_seconds: workOptions.searchDelaySeconds,
-              enable_control_panel: true,
-              workerProvider: (opts) => workOrExam('exam', { ...opts, preview_mode: false })
-            },
-            workOptions
-          );
-          return;
-        }
-        $message.info('即将跳转到整卷预览页面进行考试。');
-        setTimeout(() => {
-          const preview = ($gm.unsafeWindow as Record<string, any>).topreview;
-          if (typeof preview === 'function') {
-            preview();
-          }
-        }, 3000);
+        void openExamPreviewOrStartStepwise().catch((error) => {
+          logDebug('warn', '考试页面初始化失败', { message: error instanceof Error ? error.message : String(error) });
+          $message.error('考试答题未能启动，请刷新页面后重试。');
+        });
       }
     },
     rateHack: {
@@ -6394,7 +6436,11 @@ function workOrExam(
   };
 
   function candidateWindowHasFunction(candidateWindow: Window & Record<string, any>, name: string) {
-    return typeof candidateWindow[name] === 'function';
+    try {
+      return typeof candidateWindow[name] === 'function';
+    } catch {
+      return false;
+    }
   }
 
   function pushWorkOrExamRuntimeWindowCandidate(
@@ -6491,20 +6537,28 @@ function workOrExam(
       };
   }
 
+  function getWorkOrExamQuestionButton(direction: -1 | 1) {
+    const onclick = `getTheNextQuestion(${direction})`;
+    for (const doc of getWorkOrExamActionDocuments()) {
+      const button = doc.querySelector<HTMLElement>(`[onclick="${onclick}"]`)
+        ?? Array.from(doc.querySelectorAll<HTMLElement>('[onclick]')).find((element) =>
+          (element.getAttribute('onclick') ?? '').replace(/\s+/g, '').replace(/;$/, '') === onclick
+        );
+      if (button) return button;
+    }
+    return null;
+  }
+
   function navigateWorkOrExamQuestion(direction: -1 | 1) {
     const runtimeWindow = findWorkOrExamRuntimeWindow(['getTheNextQuestion']).window;
     if (typeof runtimeWindow.getTheNextQuestion === 'function') {
       runtimeWindow.getTheNextQuestion(direction);
       return true;
     }
-
-    const onclick = `getTheNextQuestion(${direction})`;
-    for (const doc of getWorkOrExamActionDocuments()) {
-      const button = Array.from(doc.querySelectorAll<HTMLElement>('[onclick]'))
-        .find((element) => (element.getAttribute('onclick') ?? '').includes(onclick));
-      if (button) {
-        return triggerSyntheticClick(button);
-      }
+    const button = getWorkOrExamQuestionButton(direction);
+    if (button) {
+      button.click();
+      return true;
     }
     return false;
   }
@@ -7334,7 +7388,7 @@ function workOrExam(
       workResultsMethods().refresh?.();
     });
   } else {
-    const getNextBtn = () => document.querySelector('[onclick="getTheNextQuestion(1)"]') as HTMLElement | null;
+    const getNextBtn = () => getWorkOrExamQuestionButton(1);
     const clearRuntimeControls = () => { if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.(); };
     let stepwiseCurrentIndex = 0;
     let stepwiseTaskActive = true;
@@ -7515,7 +7569,7 @@ function workOrExam(
           });
           const next = getNextBtn();
           if (!next) break;
-          triggerSyntheticClick(next);
+          next.click();
           stepwiseCurrentIndex++;
           await answerRun.wait(sleep(1000));
           assertResetRun();
@@ -7569,9 +7623,18 @@ function workOrExam(
         }, undefined, { correlationId: workExamCorrelationId }),
         advancePage: async (next) => {
           assertInitialAnswerRun();
-          triggerSyntheticClick(next);
+          const currentQuestion = queryWorkOrExamQuestionRoots()[0];
+          const currentTitle = getStepwiseQuestionTitle(currentQuestion ?? null);
+          next.click();
           stepwiseCurrentIndex++;
           await waitForInitialAnswerRun(sleep(1000));
+          const deadline = Date.now() + 9000;
+          while (Date.now() < deadline) {
+            const nextQuestion = queryWorkOrExamQuestionRoots()[0];
+            if (nextQuestion && (nextQuestion !== currentQuestion || getStepwiseQuestionTitle(nextQuestion) !== currentTitle)) return;
+            await waitForInitialAnswerRun(sleep(100));
+          }
+          throw new Error('未确认已切换到下一题，请检查考试页面后重试。');
         }
       });
 

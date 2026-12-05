@@ -47,7 +47,7 @@ async function fixture({ preview = true, pageCount = 2, holdUpload = false, coun
   const workers = [];
   const errors = [];
   let agreementAllowed = true;
-  const document = { defaultView: null, querySelectorAll: () => preview ? roots : [roots[currentPage]], querySelector(selector) {
+  const document = { defaultView: null, querySelectorAll: (selector) => selector === '[onclick]' ? [] : preview ? roots : [roots[currentPage]], querySelector(selector) {
     if (selector.includes('getTheNextQuestion(1)') && currentPage + 1 < roots.length) return { click: () => navigate(1) };
     if (selector.includes('getTheNextQuestion(-1)') && currentPage > 0) return { click: () => navigate(-1) };
     return null;
