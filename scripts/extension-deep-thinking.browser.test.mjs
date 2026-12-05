@@ -172,8 +172,11 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     await noGuide();
   }
 
+  const upgradeAgreementTabs = new Set();
   if (oldDist) {
     assert.deepEqual(await read(), {});
+    const readInstallState = () => settings.evaluate(async () => (await chrome.storage.local.get('agreement.install.v1'))['agreement.install.v1']);
+    assert.equal(await readInstallState(), 'complete', 'upgrade starts on an already signed profile');
     await set({ [keys[2]]: false }); // Presence of old false is not informed choice.
     const management = await browser.newPage();
     await management.goto('chrome://extensions', { waitUntil: 'domcontentloaded' });
@@ -191,27 +194,45 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     assert.deepEqual(await registered(), [{ id, version: '0.0.0.1', enabled: true }]);
     await first.close();
     await internal.close();
+    const watchAgreementTab = target => {
+      if (target.type() === 'page' && target.url().split(/[?#]/)[0] === internalUrl) upgradeAgreementTabs.add(target);
+    };
+    // A new target may first be reported as about:blank, then navigate.
+    browser.on('targetcreated', watchAgreementTab);
+    browser.on('targetchanged', watchAgreementTab);
+    t.after(() => {
+      browser.off('targetcreated', watchAgreementTab);
+      browser.off('targetchanged', watchAgreementTab);
+    });
     const candidateStage = join(dir, 'candidate');
     cpSync(candidate, candidateStage, { recursive: true });
     patchBase(candidateStage);
+    const { version } = JSON.parse(readFileSync(join(candidateStage, 'manifest.json'), 'utf8'));
+    assert.notEqual(version, '0.0.0.1');
     renameSync(path, join(dir, 'old-extension'));
     renameSync(candidateStage, path);
     await settings.evaluate(() => { chrome.runtime.reload(); }); // Real MV3 update; do not just restart the profile.
-    const upgraded = await browser.waitForTarget(target => target.type() === 'page' && target.url() === internalUrl, { timeout: 16000 });
-    assert.deepEqual(await registered(), [{ id, version: '6.3.0', enabled: true }]);
-    const upgradedPage = await upgraded.page();
-    assert.equal(await upgradedPage.evaluate(async () => (await chrome.storage.local.get('agreement.install.v1'))['agreement.install.v1']), 'incomplete');
-    await upgradedPage.close();
+    let updated = await registered();
+    for (let attempt = 0; attempt < 160 && !updated.some(item => item.id === id && item.version === version && item.enabled); attempt++) {
+      await sleep(100);
+      updated = await registered();
+    }
+    assert.deepEqual(updated, [{ id, version, enabled: true }]);
     settings = await browser.newPage();
     await settings.goto(new URL('popup.html', internalUrl).href);
     assert.equal(await settings.evaluate(() => chrome.runtime.id), id);
-    t.diagnostic('T02 fixture: real upgrade, same profile/extension ID, automatic T04 page, legacy setting retained');
+    assert.equal(upgradeAgreementTabs.size, 0, 'extension upgrade must not open the agreement reader');
+    assert.equal(await readInstallState(), 'complete', 'extension upgrade must not reset completed onboarding');
     first = await browser.newPage();
     observe(first);
     await first.bringToFront();
     await first.goto(url);
+    await first.waitForFunction(selector => document.querySelector(selector)?.hidden === true, { timeout: 12000 }, agree);
+    assert.equal(consents, 1, 'the same-scope accepted page did not need another consent submission');
+    t.diagnostic('T02 fixture: real same-ID upgrade preserved completed T04 without an agreement tab; target page remains accepted');
   }
   let offered = await guide();
+  assert.equal(upgradeAgreementTabs.size, 0, 'no delayed agreement tab while the accepted target and guide start');
   t.diagnostic('T02 fixture: guide opened');
   const initialChoice = oldDist ? { [keys[2]]: false } : {};
   assert.deepEqual(await read(), initialChoice);

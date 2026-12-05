@@ -314,7 +314,7 @@ test('reader limits actual streamed UTF-8 bytes, not just untrusted Content-Leng
   await assert.rejects(readAgreementJSON(bad, 1024));
 });
 
-test('browser installation and upgrade mark the shared guide incomplete even when creating its tab fails', async () => {
+test('browser installation opens onboarding; an extension update leaves prior consent alone', async () => {
   const { registerAgreement } = await import('../src/extension-agreement-worker.js');
   const values = {};
   const slots = {};
@@ -345,13 +345,19 @@ test('browser installation and upgrade mark the shared guide incomplete even whe
   slots.installed({ reason: 'install' }); await settle();
   assert.equal(values['agreement.install.v1'], 'incomplete');
   assert.equal(tabs.length, 1);
-  values['agreement.install.v1'] = 'complete';
-  slots.installed({ reason: 'update' }); await settle();
-  assert.equal(values['agreement.install.v1'], 'incomplete');
-  assert.deepEqual(tabs, Array(2).fill('chrome-extension://test-extension/extension-agreement.html'));
+  for (const installState of ['complete', 'incomplete']) {
+    const view = installState === 'complete'
+      ? { phase: 'accepted', acceptedVersion: 'v1', installState }
+      : { phase: 'pending', pendingVersion: 'v1', installState };
+    Object.assign(values, { 'agreement.install.v1': installState, 'agreement.view.v1': view });
+    slots.installed({ reason: 'update' }); await settle();
+    assert.deepEqual(tabs, ['chrome-extension://test-extension/extension-agreement.html']);
+    assert.equal(values['agreement.install.v1'], installState);
+    assert.deepEqual(values['agreement.view.v1'], view);
+  }
   values['common.settings.device-instance'] = 'native-owned';
-  slots.installed({ reason: 'update' }); await settle();
-  assert.equal(tabs.length, 2);
+  slots.installed({ reason: 'install' }); await settle();
+  assert.equal(tabs.length, 1);
 });
 
 test('changing the source cannot forward the device proof or a key already tied to another base', async () => {

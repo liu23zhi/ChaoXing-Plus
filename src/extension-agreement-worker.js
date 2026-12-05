@@ -107,7 +107,9 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     void controller.run('refresh');
   });
   chrome.runtime.onInstalled.addListener(({ reason }) => {
-    if (reason !== 'install' && reason !== 'update') return;
+    // Onboarding belongs to the first install, not a version update. Keep the
+    // current view and device state; normal use still checks live consent.
+    if (reason !== 'install') return;
     void (async () => {
       const settings = await writes.get(AGREEMENT_CONFIG_KEYS);
       if (settings['common.settings.device-instance'] || settings['common.settings.tiku-adapter.script-identity']) return;
