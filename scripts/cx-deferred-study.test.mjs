@@ -10,7 +10,7 @@ const helperNames = new Set([
   'readCurrentCourseAttachments', 'hasPendingCurrentPageJobAttachments', 'getDeferredChapterContext',
   'saveDeferredChapterContext', 'isDeferredChapterContextCurrent',
   'switchDeferredChapterTab', 'getDeferredCourseContext', 'saveDeferredCourseContext',
-  'switchDeferredCourseChapter', 'navigateStudyTarget', 'routeDeferredCourse', 'resolveForwardStudyChapter', 'navigateForwardStudyChapter', 'buildVisibleContentRecoverySignature', 'study'
+  'switchDeferredCourseChapter', 'navigateStudyTarget', 'handleCourseDeadlineAction', 'routeDeferredCourse', 'resolveForwardStudyChapter', 'navigateForwardStudyChapter', 'buildVisibleContentRecoverySignature', 'courseStatusIsVisible', 'study'
 ]);
 const declarations = parsed.statements.filter((node) => ts.isFunctionDeclaration(node) && helperNames.has(node.name?.text));
 assert.equal(declarations.length, helperNames.size, 'extract the current study implementation and all queue context helpers');
@@ -31,7 +31,7 @@ const attribute = 'data-chaoxing-plus-deferred-chapters';
 const courseAttribute = 'data-chaoxing-plus-deferred-courses';
 
 function task(jobId, retryResults = [{ finished: true }], extra = {}) {
-  return { jobId, retryResults, staticExpired: true, ...extra };
+  return { jobId, retryResults, deferOnFirstPass: true, ...extra };
 }
 
 function fixture(tabTasks, options = {}) {
@@ -156,6 +156,7 @@ function fixture(tabTasks, options = {}) {
         assert.ok(shared.sleepCount < (shared.chapters ? 600 : 200), 'study must not loop without a finite retry/missing bound');
         await shared.onSleep?.(ms, shared);
       },
+      waitForTabAnswerContinue: async () => { await shared.onWaitForAnswerContinue?.(shared); },
       getSiblingSubTaskTabs: tabs,
       triggerSyntheticClick(element) { element.click(); return true; },
       buildChapterCorrelationId: () => 'correlation',
@@ -199,14 +200,38 @@ function fixture(tabTasks, options = {}) {
           return { switched: false };
         }
       },
+      findCourseWorkFrame(_owner, id) {
+        const work = currentTasks().find((item) => item.jobId === id && !item.invisible);
+        if (!work) return undefined;
+        return work.frame ??= { contentDocument: { work, querySelectorAll: () => [] } };
+      },
+      isChapterTestLateSubmissionAllowed: (doc) => doc.work.deadline === 'late',
+      isChapterTestExpired: (doc) => doc.work.deadline === 'closed',
+      isWindowsManualAnswerMode: () => false,
+      isWindowsAutoSubmitEnabled: () => !shared.disableAutoSubmit,
+      runtimeStore: { get: (key, fallback) => shared.liveSettings?.[key] ?? fallback },
+      allowTikuWork: async () => true,
+      scrollToLearningTask(frame) { shared.events.push(`locate:${shared.chapterId}:${tabKeys()[shared.activeTab]}:${frame.contentDocument.work.jobId}`); },
+      async attemptVisibleLateSubmission(doc, id, options) {
+        if (doc.work.noSubmitButton || !options.isCurrent() || !options.isAllowed() || !options.reserve()) return false;
+        shared.events.push(`late-submit:${shared.chapterId}:${tabKeys()[shared.activeTab]}:${id}`);
+        if (doc.work.lateSuccess) doc.work.complete = true;
+        return Boolean(doc.work.lateSuccess) && !doc.work.lateUnconfirmed;
+      },
       searchJob(opts, searchedJobs, retryTarget) {
         const deferred = Object.values(context.getDeferredChapterContext().state.tasks);
+        const onPage = currentTasks().filter(item => !item.complete && !item.invisible &&
+          (!retryTarget || item.jobId === retryTarget.jobId));
+        const observed = {
+          confirmedExpiredJobIds: onPage.filter(item => item.deadline === 'closed').map(item => item.jobId),
+          lateAllowedJobIds: onPage.filter(item => item.deadline === 'late').map(item => item.jobId)
+        };
         const candidate = retryTarget
-          ? currentTasks().find((item) => item.jobId === retryTarget.jobId && !item.invisible)
-          : currentTasks().find((item) => !item.complete && !item.invisible
+          ? currentTasks().find((item) => !item.deadline && item.jobId === retryTarget.jobId && !item.invisible)
+          : currentTasks().find((item) => !item.deadline && !item.complete && !item.invisible
             && !searchedJobs.some((job) => job.jobId === item.jobId)
             && !deferred.some((entry) => entry.tabKey === tabKeys()[shared.activeTab] && entry.jobId === item.jobId));
-        if (!candidate) return { visibleContentState: currentChapter()?.visibleContentState || 'finished-job' };
+        if (!candidate) return { ...observed, visibleContentState: currentChapter()?.visibleContentState || 'finished-job' };
         const key = `${shared.chapters ? `${shared.chapterId}:` : ''}${tabKeys()[shared.activeTab]}:${candidate.jobId}`;
         if (shared.disableAnswers) return { blocked: { jobId: candidate.jobId, reason: 'disabled' }, visibleContentState: 'standard-job' };
         const job = {
@@ -222,7 +247,7 @@ function fixture(tabTasks, options = {}) {
               result = candidate.retryResults[Math.min(count - 1, candidate.retryResults.length - 1)];
             } else {
               result = Object.hasOwn(candidate, 'normalResult') ? candidate.normalResult
-                : candidate.staticExpired ? { finished: true, expired: true, staticExpired: true } : { finished: true };
+                : candidate.deferOnFirstPass ? { finished: false, disposition: 'deferred' } : { finished: true };
             }
             if (result instanceof Error) throw result;
             if (result?.finished && !result.expired) candidate.complete = true;
@@ -230,7 +255,7 @@ function fixture(tabTasks, options = {}) {
           }
         };
         searchedJobs.push(job);
-        return { job, visibleContentState: 'standard-job' };
+        return { ...observed, job, visibleContentState: 'standard-job' };
       }
     };
     context = vm.createContext(sandbox);
@@ -246,7 +271,7 @@ function fixture(tabTasks, options = {}) {
     return saved[JSON.stringify([shared.courseId, shared.classId])];
   }
   async function run(mode = 'job') {
-    await createRuntime().study({ mode, enableAnswer: !shared.disableAnswers, enableChapterTest: !shared.disableAnswers, backToFirstWhenFinish: shared.backToFirstWhenFinish || false });
+    await createRuntime().study({ mode, workOptions: { upload: 'submit' }, enableAnswer: !shared.disableAnswers, enableChapterTest: !shared.disableAnswers, backToFirstWhenFinish: shared.backToFirstWhenFinish || false });
   }
   async function settle(maxRuns = 12) {
     for (let index = 0; index < maxRuns; index += 1) {
@@ -267,8 +292,8 @@ function fixture(tabTasks, options = {}) {
 
 test('next on the final subtask advances to the following chapter without visiting earlier tabs', async () => {
   const f = fixture([], { activeTab: 1, chapters: [
-    { id: 'chapter-1', tabTasks: [[task('earlier', [], { staticExpired: false })], [task('expired')]] },
-    { id: 'chapter-2', tabTasks: [[task('later', [], { staticExpired: false })]] }
+    { id: 'chapter-1', tabTasks: [[task('earlier', [], { deferOnFirstPass: false })], [task('expired')]] },
+    { id: 'chapter-2', tabTasks: [[task('later', [], { deferOnFirstPass: false })]] }
   ] });
   await f.run('next');
   assert.equal(f.shared.chapterId, 'chapter-2');
@@ -278,7 +303,7 @@ test('next on the final subtask advances to the following chapter without visiti
 
 test('next visits the following same-chapter subtask before the next chapter', async () => {
   const f = fixture([], { chapters: [
-    { id: 'chapter-1', tabTasks: [[task('expired')], [task('later', [], { staticExpired: false })]] },
+    { id: 'chapter-1', tabTasks: [[task('expired')], [task('later', [], { deferOnFirstPass: false })]] },
     { id: 'chapter-2', tabTasks: [[]], complete: true }
   ] });
   await f.run('next');
@@ -302,7 +327,7 @@ test('ordinary page that was not ready before any expiry is never recorded as in
 test('a nonchapter task returning void without attachment completion cannot inspect the page or retry expiry', async () => {
   const f = fixture([], { chapters: [
     { id: 'chapter-1', tabTasks: [[task('expired'), task('media', [], {
-      staticExpired: false, chapterTest: false, normalResult: undefined
+      deferOnFirstPass: false, chapterTest: false, normalResult: undefined
     })]] },
     { id: 'chapter-2', tabTasks: [[]], complete: true }
   ] });
@@ -327,7 +352,7 @@ test('a nonchapter task returning void without attachment completion cannot insp
 test('a void nonchapter task remains uninspected even before the first expiry was discovered', async () => {
   const f = fixture([], { chapters: [
     { id: 'chapter-1', tabTasks: [[task('media', [], {
-      staticExpired: false, chapterTest: false, normalResult: undefined
+      deferOnFirstPass: false, chapterTest: false, normalResult: undefined
     })]] },
     { id: 'chapter-2', tabTasks: [[task('expired')]] }
   ] });
@@ -341,7 +366,7 @@ test('a void nonchapter task remains uninspected even before the first expiry wa
 
 test('isPassed is authoritative when a completed attachment retains a stale job flag', async () => {
   const f = fixture([[task('media', [], {
-    chapterTest: false, staticExpired: false, normalResult: undefined, attachmentJob: true, attachmentPassed: true
+    chapterTest: false, deferOnFirstPass: false, normalResult: undefined, attachmentJob: true, attachmentPassed: true
   })]]);
   assert.equal(f.createRuntime().hasPendingCurrentPageJobAttachments(), false);
 });
@@ -376,7 +401,7 @@ test('disabled deferred jobs pause with no missing visits and resume when enable
 test('failed deferred navigation is bounded and respects breaking-mode guards', async () => {
   const f = fixture([], { blockNavigation: true, chapters: [
     { id: 'chapter-1', tabTasks: [[task('expired')]] },
-    { id: 'chapter-2', tabTasks: [[task('ordinary', [], { staticExpired: false })]] }
+    { id: 'chapter-2', tabTasks: [[task('ordinary', [], { deferOnFirstPass: false })]] }
   ] });
   for (let i = 0; i < 5; i++) await f.run();
   assert.equal(f.shared.navigationClicks, 3);
@@ -386,7 +411,7 @@ test('failed deferred navigation is bounded and respects breaking-mode guards', 
 
 test('next also advances same-chapter ordinary subtasks when no task was deferred', async () => {
   const f = fixture([], { chapters: [
-    { id: 'chapter-1', tabTasks: [[task('first', [], { staticExpired: false })], [task('second', [], { staticExpired: false })]] },
+    { id: 'chapter-1', tabTasks: [[task('first', [], { deferOnFirstPass: false })], [task('second', [], { deferOnFirstPass: false })]] },
     { id: 'chapter-2', tabTasks: [[]], complete: true }
   ] });
   await f.run('next');
@@ -460,15 +485,15 @@ test('ordinary next keeps the manual-switch and breaking-mode guards', async () 
 });
 
 test('a newly added ordinary tab invalidates a previously inspected chapter before retry', async () => {
-  const early = { id: 'chapter-2', tabTasks: [[task('ordinary', [], { staticExpired: false })]] };
+  const early = { id: 'chapter-2', tabTasks: [[task('ordinary', [], { deferOnFirstPass: false })]] };
   let added = false;
   const f = fixture([], { chapters: [
     { id: 'chapter-1', tabTasks: [[task('expired')]] }, early,
-    { id: 'chapter-3', tabTasks: [[task('last-normal', [], { staticExpired: false })]] }
+    { id: 'chapter-3', tabTasks: [[task('last-normal', [], { deferOnFirstPass: false })]] }
   ], onSleep(ms, shared) {
     if (!added && shared.chapterId === 'chapter-3') {
       added = true;
-      early.tabTasks.push([task('late-normal', [], { staticExpired: false })]);
+      early.tabTasks.push([task('late-normal', [], { deferOnFirstPass: false })]);
     }
   } });
   await f.settleCourse();
@@ -477,22 +502,33 @@ test('a newly added ordinary tab invalidates a previously inspected chapter befo
   assert.ok(late < f.shared.events.findIndex((event) => event.startsWith('retry:')));
 });
 
-test('deferred completion preserves the configured return to first chapter', async () => {
+test('the first unfinished deadline wins over the configured return to first chapter', async () => {
   const f = fixture([], { backToFirstWhenFinish: true, chapters: [
     { id: 'chapter-1', complete: true, tabTasks: [[]] },
     { id: 'chapter-2', tabTasks: [[task('expired', [{ terminalExpired: true, expired: true }])]] }
   ], chapterId: 'chapter-2' });
   await f.run();
-  assert.equal(f.shared.chapterId, 'chapter-1');
+  assert.equal(f.shared.chapterId, 'chapter-2');
+  assert.equal(f.courseState().reviewedExpiredTask.jobId, 'expired');
   const abandoned = Object.values(f.state('chapter-2').tasks)[0];
   assert.equal(abandoned.state, 'abandoned');
   assert.equal(abandoned.attempts, 1);
 });
 
+test('deferred completion without an unfinished deadline preserves the configured return to first chapter', async () => {
+  const f = fixture([], { backToFirstWhenFinish: true, chapters: [
+    { id: 'chapter-1', complete: true, tabTasks: [[]] },
+    { id: 'chapter-2', tabTasks: [[task('retryable')]] }
+  ], chapterId: 'chapter-2' });
+  await f.run();
+  assert.equal(f.shared.chapterId, 'chapter-1');
+  assert.equal(f.courseState().reviewedExpiredTask, undefined);
+});
+
 test('manual navigation during the deferred countdown cancels the stale target', async () => {
   const f = fixture([], { chapters: [
     { id: 'chapter-1', tabTasks: [[task('expired')], []] },
-    { id: 'chapter-2', tabTasks: [[task('ordinary', [], { staticExpired: false })]] }
+    { id: 'chapter-2', tabTasks: [[task('ordinary', [], { deferOnFirstPass: false })]] }
   ], onSleep(ms, shared) { if (ms === 5000) shared.activeTab = 1; } });
   await f.run();
   assert.equal(f.shared.chapterId, 'chapter-1');
@@ -502,9 +538,9 @@ test('manual navigation during the deferred countdown cancels the stale target',
 
 test('all ordinary jobs across multiple tabs finish before multiple deferred jobs are revisited', async () => {
   const f = fixture([
-    [task('expired-a'), task('normal-a', [], { staticExpired: false }), task('expired-b')],
-    [task('normal-b', [], { staticExpired: false }), task('expired-c')],
-    [task('normal-c', [], { staticExpired: false })]
+    [task('expired-a'), task('normal-a', [], { deferOnFirstPass: false }), task('expired-b')],
+    [task('normal-b', [], { deferOnFirstPass: false }), task('expired-c')],
+    [task('normal-c', [], { deferOnFirstPass: false })]
   ]);
   await f.settle();
   const firstRetry = f.shared.events.findIndex((event) => event.startsWith('retry:'));
@@ -561,10 +597,10 @@ test('a terminal expiry is attempted once and does not reopen after rebuilding s
 test('terminal expiry on the first submission is abandoned while other tasks continue', async () => {
   const f = fixture([[task('terminal', [], {
     normalResult: { expired: true, terminalExpired: true }
-  }), task('ordinary', [], { staticExpired: false })]]);
+  }), task('ordinary', [], { deferOnFirstPass: false })]]);
   await f.settle();
   await f.run();
-  assert.deepEqual(f.shared.events, ['normal:tab-1:terminal', 'normal:tab-1:ordinary']);
+  assert.deepEqual(f.shared.events, ['normal:tab-1:terminal', 'normal:tab-1:ordinary', 'locate:chapter-1:tab-1:terminal']);
   const terminal = Object.values(f.state().tasks)[0];
   assert.equal(terminal.attempts, 1);
   assert.equal(terminal.terminalExpired, true);
@@ -720,7 +756,7 @@ test('temporarily missing deferred jobs have a finite bound without consuming an
 });
 
 test('auto-next guard cancels chapter navigation if the user changes tabs during the countdown', async () => {
-  const f = fixture([[task('ordinary', [], { staticExpired: false })], []], {
+  const f = fixture([[task('ordinary', [], { deferOnFirstPass: false })], []], {
     onSleep(ms, shared) { if (ms === 5000) shared.activeTab = 1; }
   });
   await f.run('next');
@@ -735,8 +771,8 @@ for (const [description, result, expectedState] of [
   test(`single-chapter ${description} revisits ignore unrelated legacy directory entries when ending on an earlier tab`, async () => {
     const f = fixture([
       [task('expired', [result])],
-      [task('ordinary-2', [], { staticExpired: false })],
-      [task('ordinary-3', [], { staticExpired: false })]
+      [task('ordinary-2', [], { deferOnFirstPass: false })],
+      [task('ordinary-3', [], { deferOnFirstPass: false })]
     ]);
     for (let run = 0; run < 4; run += 1) await f.run('job');
     assert.equal(f.shared.activeTab, 0, 'the revisit ended on the first tab, rather than the final tab');
@@ -767,15 +803,15 @@ test('manual tab navigation during the retry interval stops before another task 
   assert.equal(f.shared.retryCount.has('tab-1:later'), false);
 });
 
-test('an expired-only chapter waits for the next normal chapter before its deferred submission', async () => {
+test('a retryable-only chapter waits for the next normal chapter before its deferred submission', async () => {
   const f = fixture([], { chapters: [
     { id: 'chapter-1', tabTasks: [[task('expired')]] },
-    { id: 'chapter-2', tabTasks: [[task('ordinary', [], { staticExpired: false })]] },
+    { id: 'chapter-2', tabTasks: [[task('ordinary', [], { deferOnFirstPass: false })]] },
     { id: 'chapter-3', tabTasks: [[]], complete: true }
   ] });
   await f.run('job');
   assert.equal(f.shared.chapterId, 'chapter-2', 'the first pass must leave the expired task for a later course revisit');
-  assert.equal(f.shared.retryCount.size, 0, 'a static expiry is not an actual submission attempt');
+  assert.equal(f.shared.retryCount.size, 0, 'deferring is not an actual submission attempt');
   assert.equal(Object.values(f.state('chapter-1').tasks)[0].attempts, 0);
   await f.settleCourse();
   const ordinary = f.shared.events.indexOf('normal:chapter-2:tab-1:ordinary');
@@ -793,10 +829,10 @@ test('multiple chapters and tabs keep repeated job ids and submission budgets is
       [task('same', [{ finished: false }, { finished: false }, { finished: true }])]
     ] },
     { id: 'chapter-2', tabTasks: [
-      [task('same'), task('normal-a', [], { staticExpired: false })],
-      [task('normal-b', [], { staticExpired: false }), task('same')]
+      [task('same'), task('normal-a', [], { deferOnFirstPass: false })],
+      [task('normal-b', [], { deferOnFirstPass: false }), task('same')]
     ] },
-    { id: 'chapter-3', tabTasks: [[task('normal-c', [], { staticExpired: false })]] }
+    { id: 'chapter-3', tabTasks: [[task('normal-c', [], { deferOnFirstPass: false })]] }
   ] });
   await f.settleCourse();
   const firstRetry = f.shared.events.findIndex((event) => event.startsWith('retry:'));
@@ -820,7 +856,7 @@ test('a terminal chapter stays abandoned while later deferred chapters finish in
   const f = fixture([], { chapters: [
     { id: 'chapter-1', unFinishCount: 1, tabTasks: [[task('terminal', [{ expired: true, terminalExpired: true }])]] },
     { id: 'chapter-2', tabTasks: [[task('later-a')]] },
-    { id: 'chapter-3', tabTasks: [[task('later-b'), task('ordinary', [], { staticExpired: false })]] }
+    { id: 'chapter-3', tabTasks: [[task('later-b'), task('ordinary', [], { deferOnFirstPass: false })]] }
   ] });
   await f.settleCourse();
   assert.deepEqual(f.shared.events.filter((event) => event.startsWith('retry:')), [
@@ -832,19 +868,20 @@ test('a terminal chapter stays abandoned while later deferred chapters finish in
   assert.equal(abandoned.attempts, 1);
   assert.equal(Object.values(f.state('chapter-2').tasks)[0].state, 'complete');
   assert.equal(Object.values(f.state('chapter-3').tasks)[0].state, 'complete');
-  const terminalIndex = f.shared.events.indexOf('retry:chapter-1:tab-1:terminal');
+  assert.equal(f.shared.events.at(-1), 'locate:chapter-1:tab-1:terminal');
+  const countAfterReview = f.shared.events.length;
   await f.run('job');
   await f.run('next');
-  assert.equal(f.shared.events.slice(terminalIndex + 1).includes('chapter:chapter-1'), false,
-    'an abandoned chapter must not be selected again just because its visible unfinished count remains nonzero');
+  assert.equal(f.shared.events.length, countAfterReview,
+    'after the single deadline reminder neither the scan nor submission starts again');
   assert.equal(f.shared.retryCount.get('chapter-1:tab-1:terminal'), 1);
 });
 
 test('next mode moves forward and pauses at the end when earlier normal chapters remain', async () => {
   const f = fixture([], { chapterId: 'chapter-2', chapters: [
-    { id: 'chapter-1', tabTasks: [[task('before', [], { staticExpired: false })]] },
+    { id: 'chapter-1', tabTasks: [[task('before', [], { deferOnFirstPass: false })]] },
     { id: 'chapter-2', tabTasks: [[task('expired')]] },
-    { id: 'chapter-3', tabTasks: [[task('after', [], { staticExpired: false })]] }
+    { id: 'chapter-3', tabTasks: [[task('after', [], { deferOnFirstPass: false })]] }
   ] });
   await f.run('next');
   await f.run('next');
@@ -864,7 +901,7 @@ test('next mode moves forward and pauses at the end when earlier normal chapters
 test('manual mode leaves a deferred chapter pending without automatically navigating to another chapter', async () => {
   const f = fixture([], { chapters: [
     { id: 'chapter-1', tabTasks: [[task('expired')]] },
-    { id: 'chapter-2', tabTasks: [[task('ordinary', [], { staticExpired: false })]] }
+    { id: 'chapter-2', tabTasks: [[task('ordinary', [], { deferOnFirstPass: false })]] }
   ] });
   await f.run('manually');
   await f.run('manually');
@@ -878,7 +915,7 @@ test('manual mode leaves a deferred chapter pending without automatically naviga
 });
 
 test('an invisible pending ordinary attachment keeps its chapter uninspected and blocks all deferred submissions until recovery', async () => {
-  const ordinary = task('ordinary', [], { staticExpired: false, invisible: true });
+  const ordinary = task('ordinary', [], { deferOnFirstPass: false, invisible: true });
   const f = fixture([], { chapters: [
     { id: 'chapter-1', tabTasks: [[task('expired')]] },
     { id: 'chapter-2', tabTasks: [[ordinary]] }
@@ -915,7 +952,7 @@ test('unmapped visible content without attachments blocks course inspection unti
   assert.equal(f.shared.chapterId, 'chapter-2');
   assert.equal(f.shared.retryCount.size, 0);
   normalChapter.visibleContentState = 'finished-job';
-  normalChapter.tabTasks[0].push(task('ordinary', [], { staticExpired: false }));
+  normalChapter.tabTasks[0].push(task('ordinary', [], { deferOnFirstPass: false }));
   await f.settleCourse();
   const normalIndex = f.shared.events.indexOf('normal:chapter-2:tab-1:ordinary');
   const retryIndex = f.shared.events.indexOf('retry:chapter-1:tab-1:expired');
@@ -926,7 +963,7 @@ test('unmapped visible content without attachments blocks course inspection unti
 test('manual mode pauses after the current ordinary tab instead of automatically inspecting another tab', async () => {
   const f = fixture([
     [task('expired')],
-    [task('ordinary', [], { staticExpired: false })]
+    [task('ordinary', [], { deferOnFirstPass: false })]
   ]);
   await f.run('manually');
   await f.run('manually');
@@ -960,4 +997,151 @@ test('manual mode waits for user tab navigation when the next final retry belong
   await f.run('manually');
   assert.deepEqual(f.shared.events, ['retry:tab-1:earlier', 'retry:tab-2:current']);
   assert.equal(f.state().phase, 'settled');
+});
+
+
+test('deadline round visits permitted late tasks once after ordinary work, then locates the first still unfinished deadline', async () => {
+  const closed = task('closed', [], { deadline: 'closed' });
+  const lateOk = task('late-ok', [], { deadline: 'late', lateSuccess: true });
+  const lateFailed = task('late-failed', [], { deadline: 'late' });
+  const f = fixture([], { chapters: [
+    { id: 'chapter-1', tabTasks: [
+      [closed, task('same-tab', [], { deferOnFirstPass: false })],
+      [lateOk, task('same-chapter', [], { deferOnFirstPass: false })]
+    ] },
+    { id: 'chapter-2', tabTasks: [[lateFailed, task('next-chapter', [], { deferOnFirstPass: false })]] }
+  ] });
+  await f.settleCourse('next');
+  const work = f.shared.events.filter(event => /^(normal|retry|late-submit|locate):/.test(event));
+  assert.deepEqual(work, [
+    'normal:chapter-1:tab-1:same-tab',
+    'normal:chapter-1:tab-2:same-chapter',
+    'normal:chapter-2:tab-1:next-chapter',
+    'late-submit:chapter-1:tab-2:late-ok',
+    'late-submit:chapter-2:tab-1:late-failed',
+    'locate:chapter-1:tab-1:closed'
+  ]);
+  assert.equal(f.courseState().reviewedExpiredTask.jobId, 'closed');
+  assert.match(f.shared.notices.at(-1), /已截止.*未完成/);
+  await f.run('next');
+  assert.equal(f.shared.events.filter(event => event.startsWith('late-submit:')).length, 2);
+  assert.equal(f.shared.events.filter(event => event.startsWith('locate:')).length, 1);
+});
+
+test('deadline round never submits a closed task, and a different unmatched ordinary attachment still blocks', async () => {
+  const f = fixture([], { chapters: [
+    { id: 'chapter-1', tabTasks: [[task('closed', [], { deadline: 'closed' }),
+      task('unresolved', [], { deferOnFirstPass: false, invisible: true })]] },
+    { id: 'chapter-2', tabTasks: [[task('later', [], { deferOnFirstPass: false })]] }
+  ] });
+  await f.run('next');
+  assert.equal(f.shared.chapterId, 'chapter-1');
+  assert.equal(f.shared.retryCount.size, 0);
+  assert.equal(f.shared.events.some(event => event.startsWith('late-submit:')), false);
+  assert.equal(Object.values(f.state().tasks).find(item => item.jobId === 'closed')?.terminalExpired, true);
+  assert.match(f.shared.notices.at(-1), /当前页面仍有未处理任务/);
+});
+
+test('deadline round does not count a static expiry detected by the worker as a submission attempt', async () => {
+  const f = fixture([[task('static-closed', [{ finished: true }], {
+    normalResult: { finished: true, expired: true, staticExpired: true }
+  })]]);
+  await f.settle();
+  const [entry] = Object.values(f.state().tasks);
+  assert.equal(entry.terminalExpired, true);
+  assert.equal(entry.attempts, 0);
+  assert.equal(f.shared.retryCount.size, 0);
+});
+
+
+test('deadline round skips unavailable controls without consuming an attempt and still visits the next late task', async () => {
+  const f = fixture([[task('no-control', [], { deadline: 'late', noSubmitButton: true }),
+    task('available', [], { deadline: 'late', lateSuccess: true })]]);
+  await f.settleCourse();
+  assert.deepEqual(f.shared.events, ['late-submit:chapter-1:tab-1:available', 'locate:chapter-1:tab-1:no-control']);
+  const entries = Object.values(f.state().tasks);
+  assert.deepEqual(entries.map(task => [task.jobId, task.lateSubmission, task.state]), [
+    ['no-control', 'unavailable', 'abandoned'], ['available', 'attempted', 'complete']
+  ]);
+});
+
+test('deadline round respects disabled auto-submit even for a task that the site allows to be submitted late', async () => {
+  const f = fixture([[task('late', [], { deadline: 'late' })]], { disableAutoSubmit: true });
+  await f.settleCourse();
+  assert.deepEqual(f.shared.events, ['locate:chapter-1:tab-1:late']);
+  assert.equal(Object.values(f.state().tasks)[0].lateSubmission, 'unavailable');
+});
+
+
+test('deadline round does not click if auto-submit is disabled while waiting to reach the legal submit control', async () => {
+  const f = fixture([[task('late', [], { deadline: 'late' })]], {
+    onSleep(ms, shared) { if (ms === 250) shared.disableAutoSubmit = true; }
+  });
+  await f.settleCourse();
+  assert.deepEqual(f.shared.events, ['locate:chapter-1:tab-1:late']);
+  assert.equal(Object.values(f.state().tasks)[0].lateSubmission, 'unavailable');
+});
+
+test('deadline round reads a changed upload setting before clicking the legal submit control', async () => {
+  const f = fixture([[task('late', [], { deadline: 'late' })]], {
+    onSleep(ms, shared) { if (ms === 250) shared.liveSettings = { 'cx.new.study.upload': 'save' }; }
+  });
+  await f.settleCourse();
+  assert.deepEqual(f.shared.events, ['locate:chapter-1:tab-1:late']);
+});
+
+test('deadline review excludes earlier tasks whose completion became visible after the attempt', async () => {
+  const f = fixture([[task('previously-unconfirmed', [], { deadline: 'late', lateSuccess: true, lateUnconfirmed: true }),
+    task('closed', [], { deadline: 'closed' })]]);
+  await f.settleCourse();
+  assert.deepEqual(f.shared.events, ['late-submit:chapter-1:tab-1:previously-unconfirmed', 'locate:chapter-1:tab-1:closed']);
+  const completed = Object.values(f.state().tasks).find(entry => entry.jobId === 'previously-unconfirmed');
+  assert.equal(completed.state, 'complete');
+  assert.equal(completed.lateSubmission, 'attempted');
+});
+
+test('deadline review uses chapter tab order even if the later tab was inspected first', async () => {
+  const f = fixture([[task('earliest', [], { deadline: 'closed' })], [task('visited-first', [], { deadline: 'closed' })]], { activeTab: 1 });
+  await f.settleCourse();
+  assert.deepEqual(f.shared.events.filter(event => event.startsWith('locate:')), ['locate:chapter-1:tab-1:earliest']);
+});
+
+test('resuming a deadline round does not start a late submission before newly loaded ordinary work', async () => {
+  const f = fixture([[task('late', [], { deadline: 'late' }),
+    task('new-ordinary', [], { invisible: true, deferOnFirstPass: false })]]);
+  const chapterScope = JSON.stringify(['course-1', 'class-1', 'chapter-1']);
+  const prepared = ledger.createChapterDeferredState(chapterScope);
+  ledger.recordLateChapterTask(prepared, 'tab-1', 'late');
+  ledger.markChapterTabInspected(prepared, 'tab-1');
+  f.shared.attributes.set(attribute, JSON.stringify({ [chapterScope]: prepared }));
+  const courseScope = JSON.stringify(['course-1', 'class-1']);
+  const course = courseLedger.createCourseDeferredState(courseScope);
+  course.phase = 'late-submit';
+  courseLedger.markCourseChapterInspected(course, 'chapter-1');
+  f.shared.attributes.set(courseAttribute, JSON.stringify({ [courseScope]: course }));
+  await f.run('next');
+  assert.deepEqual(f.shared.events, []);
+  assert.equal(Object.values(f.state().tasks)[0].lateSubmission, 'pending');
+  assert.match(f.shared.notices.at(-1), /当前页面仍有未处理任务/);
+});
+
+
+test('switching tabs during the post-scan pause cannot reuse the old tab deadline disposition', async () => {
+  let switched = false;
+  const f = fixture([
+    [task('closed', [], { deadline: 'closed' })],
+    [task('different-tab', [], { deferOnFirstPass: false, invisible: true })]
+  ], {
+    onWaitForAnswerContinue(shared) {
+      if (!switched && shared.diagnostics.some(log => log.label === '课程学习扫描结束诊断')) {
+        switched = true;
+        shared.activeTab = 1;
+      }
+    }
+  });
+  await f.run('next');
+  assert.equal(f.shared.activeTab, 1);
+  assert.deepEqual(f.state().inspectedTabs, []);
+  assert.deepEqual(f.shared.events, []);
+  assert.equal(f.shared.diagnostics.find(log => log.label === '学习流程退出诊断').detail.reason, 'page-changed');
 });

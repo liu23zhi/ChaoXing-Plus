@@ -1,11 +1,14 @@
-import type { ChapterDeferredState } from './cx-deferred-chapters';
+import type { ChapterDeferredState, DeferredChapterTask } from './cx-deferred-chapters';
+
+export type CourseExpiredTaskTarget = { chapterId: string; tabKey: string; jobId: string };
 
 export type CourseDeferredState = {
   scope: string;
-  phase: 'scan' | 'retry' | 'settled';
+  phase: 'scan' | 'retry' | 'late-submit' | 'review' | 'settled';
   chapterIds: string[];
   inspectedChapters: string[];
   inspectedSnapshots?: Record<string, { signature: string; unFinishCount?: number }>;
+  reviewedExpiredTask?: CourseExpiredTaskTarget;
 };
 
 export type CourseChapterMetadata = {
@@ -15,10 +18,12 @@ export type CourseChapterMetadata = {
   normalSignature?: string;
 };
 
-export type CourseChapterDeferredProgress = Pick<ChapterDeferredState, 'phase' | 'tasks'>;
+export type CourseChapterDeferredProgress = Pick<ChapterDeferredState, 'phase' | 'tasks'> &
+  Partial<Pick<ChapterDeferredState, 'inspectedTabs' | 'tabOrder'>>;
 
 export type CourseDeferredAction =
   | { type: 'scan' | 'retry'; chapterId: string }
+  | ({ type: 'submit-late' | 'review-expired' } & CourseExpiredTaskTarget)
   | { type: 'blocked'; reason: 'directory-not-ready' | 'earlier-normal-work' }
   | { type: 'paused' }
   | { type: 'settled' };
@@ -45,9 +50,15 @@ export function readCourseDeferredState(value: unknown, scope: string): CourseDe
   if (!value || typeof value !== 'object' || Array.isArray(value)) return state;
   const record = value as Record<string, unknown>;
   if (record.scope !== scope) return state;
-  if (record.phase === 'retry' || record.phase === 'settled') state.phase = record.phase;
+  if (record.phase === 'retry' || record.phase === 'late-submit' || record.phase === 'review' || record.phase === 'settled') state.phase = record.phase;
   state.chapterIds = uniqueChapterIds(record.chapterIds);
   state.inspectedChapters = uniqueChapterIds(record.inspectedChapters);
+  const reviewed = record.reviewedExpiredTask;
+  if (reviewed && typeof reviewed === 'object' && !Array.isArray(reviewed)) {
+    const { chapterId, tabKey, jobId } = reviewed as Record<string, unknown>;
+    if (typeof chapterId === 'string' && chapterId && typeof tabKey === 'string' && tabKey &&
+      typeof jobId === 'string' && jobId) state.reviewedExpiredTask = { chapterId, tabKey, jobId };
+  }
   if (record.inspectedSnapshots && typeof record.inspectedSnapshots === 'object' && !Array.isArray(record.inspectedSnapshots)) {
     state.inspectedSnapshots = {};
     for (const [id, raw] of Object.entries(record.inspectedSnapshots)) {
@@ -65,6 +76,28 @@ export function markCourseChapterInspected(state: CourseDeferredState, chapterId
     (state.inspectedSnapshots ||= {})[chapterId] = { signature };
     if (unFinishCount !== undefined) state.inspectedSnapshots[chapterId].unFinishCount = unFinishCount;
   }
+}
+
+export function markCourseExpiredTaskReviewed(state: CourseDeferredState, target: CourseExpiredTaskTarget): void {
+  const { chapterId, tabKey, jobId } = target;
+  state.reviewedExpiredTask ??= { chapterId, tabKey, jobId };
+  state.phase = 'settled';
+}
+
+function firstCourseTask(
+  available: readonly CourseChapterMetadata[],
+  chapterStates: Readonly<Record<string, CourseChapterDeferredProgress | undefined>>,
+  matches: (task: DeferredChapterTask) => boolean
+): CourseExpiredTaskTarget | undefined {
+  for (const chapter of available) {
+    const progress = chapterStates[chapter.id];
+    if (!progress) continue;
+    const matching = Object.values(progress.tasks).filter(matches);
+    const tabOrder = progress.tabOrder ?? progress.inspectedTabs;
+    const first = tabOrder?.map((tab) => matching.find((task) => task.tabKey === tab)).find(Boolean) ?? matching[0];
+    if (first) return { chapterId: chapter.id, tabKey: first.tabKey, jobId: first.jobId };
+  }
+  return undefined;
 }
 
 export function chooseCourseDeferredAction(
@@ -112,13 +145,33 @@ export function chooseCourseDeferredAction(
     return { type: 'scan', chapterId: nextNormal.id };
   }
   const nextDeferred = available.find((chapter) => Object.values(chapterStates[chapter.id]?.tasks || {})
-    .some((task) => task.state === 'deferred' && !task.terminalExpired && !task.pauseReason));
+    .some((task) => task.state === 'deferred' && !task.terminalExpired && !task.lateSubmission && !task.pauseReason));
   if (nextDeferred) {
     state.phase = 'retry';
     return { type: 'retry', chapterId: nextDeferred.id };
   }
   if (available.some((chapter) => Object.values(chapterStates[chapter.id]?.tasks || {})
-    .some((task) => task.state === 'deferred' && !task.terminalExpired))) return { type: 'paused' };
+    .some((task) => task.state === 'deferred' && !task.terminalExpired && !task.lateSubmission))) return { type: 'paused' };
+
+  const pendingLate = (task: DeferredChapterTask) =>
+    task.state === 'deferred' && !task.terminalExpired && task.lateSubmission === 'pending';
+  const late = firstCourseTask(available, chapterStates, (task) => pendingLate(task) && !task.pauseReason);
+  if (late) {
+    state.phase = 'late-submit';
+    return { type: 'submit-late', ...late };
+  }
+  if (firstCourseTask(available, chapterStates, pendingLate)) return { type: 'paused' };
+
+  // Once the course has delivered its first deadline reminder, never rotate
+  // to a second one on the next page load (even if the directory changes).
+  if (!state.reviewedExpiredTask) {
+    const review = firstCourseTask(available, chapterStates, (task) =>
+      task.state !== 'complete' && (task.terminalExpired || task.lateSubmission === 'attempted' || task.lateSubmission === 'unavailable'));
+    if (review) {
+      state.phase = 'review';
+      return { type: 'review-expired', ...review };
+    }
+  }
   state.phase = 'settled';
   return { type: 'settled' };
 }

@@ -20,6 +20,11 @@ async function searchFixture(outcome, overrides = {}) {
   let executions = 0;
   const context = vm.createContext({
     $gm: { unsafeWindow: { document: {}, attachments: [attachment] } },
+    readCurrentCourseAttachments: () => [attachment],
+    readCourseWorkFrameIdentity: () => undefined,
+    courseWorkFrameIsVisible: () => true,
+    isChapterTestExpired: () => false,
+    isChapterTestLateSubmissionAllowed: () => false,
     getDeferredChapterContext: () => ({ tabKey: 'tab-1', state: { tasks: {} } }),
     searchIFrame: () => [root],
     domSearch: () => ({ chapterTest: {} }),
@@ -54,7 +59,7 @@ test('disabled real chapter job reports a resumable block instead of a missing j
   assert.equal(result.blocked?.reason, 'disabled');
 });
 
-async function uploadFixture({ autoSubmit = true, actions = {}, expired = false, current = true, retakePrompts = [], holdSubmission = false } = {}) {
+async function uploadFixture({ autoSubmit = true, actions = {}, expired = false, current = true, retakePrompts = [], holdSubmission = false, pageExpired = false } = {}) {
   const source = await readFile('src/projects/cx.ts', 'utf8');
   const ast = ts.createSourceFile('cx.ts', source, ts.ScriptTarget.Latest, true);
   let uploadStatements;
@@ -87,13 +92,14 @@ async function uploadFixture({ autoSubmit = true, actions = {}, expired = false,
   const context = vm.createContext({
     frameWindow, frameDocument: doc, frame, topWindow: frameWindow,
     upload: 'submit', retryableResults: [], cacheableResults: [], deepThinking: false,
-    allowStaticExpiryFallback: true, chapterActionCorrelationId: '',
+    chapterActionCorrelationId: '',
     uploadInProgress: false, sleep: async () => {}, waitForTikuAdapterBalanceRecovery: async () => {},
     assertInitialAnswerRun,
     waitForInitialAnswerRun: async (task) => { assertInitialAnswerRun(); const result = await task; assertInitialAnswerRun(); return result; },
     worker: { uploadHandler: async ({ callback }) => callback(100, true), emit() {} },
     isWindowsAutoSubmitEnabled: () => autoSubmit,
-    isChapterTestExpired: () => false,
+    isChapterTestExpired: () => pageExpired,
+    requireTikuWorkAgreement: async () => {},
     getDeferredChapterContext: () => ({ scope: '["course","class","chapter"]', tabKey: 'tab-1' }),
     chapterTaskContext: { scope: '["course","class","chapter"]', tabKey: 'tab-1' },
     chapterTaskJobId: 'job-1',
@@ -124,6 +130,19 @@ async function uploadFixture({ autoSubmit = true, actions = {}, expired = false,
     cancel() { cancelled = true; }, releaseSubmission, submissionStarted,
     retryWorkers: () => retryWorkers, retryStarts: () => retryStarts };
 }
+
+test('the native closed status prevents both save and submit at the action boundary', async () => {
+  for (const autoSubmit of [true, false]) {
+    let writes = 0;
+    const fixture = await uploadFixture({ autoSubmit, pageExpired: true,
+      actions: { btnBlueSubmit() { writes++; }, submitCheckTimes() { writes++; }, noSubmit() { writes++; } } });
+    const result = await fixture.run();
+    assert.equal(writes, 0);
+    assert.deepEqual(fixture.phases, []);
+    assert.equal(result.expired, true);
+    assert.equal(result.staticExpired, true);
+  }
+});
 
 test('the actual upload callback cannot complete or cache a chapter with no submit functions', async () => {
   const fixture = await uploadFixture();

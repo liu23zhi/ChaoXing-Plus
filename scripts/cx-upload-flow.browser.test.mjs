@@ -50,11 +50,12 @@ before(async () => {
       const frameDocument = frameWindow.document;
       const upload = 'submit';
       const retryableResults = [], cacheableResults = [];
-      const deepThinking = false, allowStaticExpiryFallback = true, chapterActionCorrelationId = '';
+      const deepThinking = false, chapterActionCorrelationId = '';
       let uploadInProgress = false;
       const assertInitialAnswerRun = () => {};
       const waitForInitialAnswerRun = async (task) => task;
       const waitForTikuAdapterBalanceRecovery = async () => {};
+      const requireTikuWorkAgreement = async () => {};
       const isWindowsAutoSubmitEnabled = () => true;
       const isChapterTestExpired = () => false;
       const getDeferredChapterContext = () => ({ scope: '["course","class","cur359531606"]', tabKey: 'tab-A' });

@@ -7,7 +7,8 @@ const source = await readFile('src/projects/cx-deferred-course.ts', 'utf8');
 const code = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
 }).outputText;
-const { createCourseDeferredState, readCourseDeferredState, markCourseChapterInspected, chooseCourseDeferredAction } =
+const { createCourseDeferredState, readCourseDeferredState, markCourseChapterInspected, chooseCourseDeferredAction,
+  markCourseExpiredTaskReviewed } =
   await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 
 const scope = JSON.stringify(['course-1', 'class-1']);
@@ -106,11 +107,114 @@ test('a partially inspected chapter in scan phase still needs its ordinary tabs 
   });
 });
 
-test('terminal expiry flags are never scheduled for retry even in a stale deferred task state', () => {
+test('legacy terminal flags only produce a review action, never another automatic attempt', () => {
   const state = createCourseDeferredState(scope);
   const terminal = deferred();
   terminal.tasks.task.terminalExpired = true;
-  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-1', chapters([1]), { 'chapter-1': terminal }), { type: 'settled' });
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-1', chapters([1]), { 'chapter-1': terminal }), {
+    type: 'review-expired', chapterId: 'chapter-1', tabKey: 'tab-1', jobId: 'job-1'
+  });
+});
+
+test('review waits for remaining ordinary chapters and queued nonexpired work', () => {
+  const state = createCourseDeferredState(scope);
+  const terminal = deferred('abandoned', 'settled');
+  terminal.tasks.task.terminalExpired = true;
+  const available = chapters([1, 1, 1]);
+  const progress = { 'chapter-1': terminal, 'chapter-2': deferred() };
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-2', available, progress, 'next'),
+    { type: 'scan', chapterId: 'chapter-3' });
+  markCourseChapterInspected(state, 'chapter-3');
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-3', available, progress, 'next'),
+    { type: 'retry', chapterId: 'chapter-2' });
+  progress['chapter-2'].tasks.task.pauseReason = 'manual';
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-3', available, progress, 'next'), { type: 'paused' });
+  progress['chapter-2'].tasks.task.state = 'complete';
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-3', available, progress, 'next'), {
+    type: 'review-expired', chapterId: 'chapter-1', tabKey: 'tab-1', jobId: 'job-1'
+  });
+});
+
+test('the first review uses directory and inspected tab order, and only one target is offered per course', () => {
+  const state = createCourseDeferredState(scope);
+  const first = deferred('abandoned', 'settled');
+  first.inspectedTabs = ['tab-1', 'tab-2'];
+  const expired = { ...first.tasks.task, terminalExpired: true };
+  first.tasks = {
+    late: { ...expired, jobId: 'late', tabKey: 'tab-2' },
+    first: { ...expired, jobId: 'first' },
+    second: { ...expired, jobId: 'second' }
+  };
+  const later = deferred('abandoned', 'settled');
+  later.tasks.task.terminalExpired = true;
+  const progress = { 'chapter-2': later, 'chapter-1': first };
+  const expected = { type: 'review-expired', chapterId: 'chapter-1', tabKey: 'tab-1', jobId: 'first' };
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-2', chapters([1, 1]), progress, 'next'), expected);
+  assert.equal(state.phase, 'review');
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-2', chapters([1, 1]), progress, 'manually'), expected);
+  markCourseExpiredTaskReviewed(state, expected);
+  const stored = readCourseDeferredState(JSON.stringify(state), scope);
+  assert.deepEqual(stored.reviewedExpiredTask, { chapterId: 'chapter-1', tabKey: 'tab-1', jobId: 'first' });
+  assert.deepEqual(chooseCourseDeferredAction(stored, 'chapter-1', chapters([1, 1]), progress, 'next'), { type: 'settled' });
+  assert.deepEqual(chooseCourseDeferredAction(stored, 'chapter-2', [{ id: 'chapter-2', unFinishCount: 1 }], progress, 'next'), { type: 'settled' });
+});
+
+test('late slots wait for ordinary scans and retries, then attempted failures join final review in directory order', () => {
+  const state = createCourseDeferredState(scope);
+  const available = chapters([1, 1, 1]);
+  const nearby = deferred('deferred', 'settled');
+  nearby.tasks.task.lateSubmission = 'pending';
+  nearby.tasks.task.jobId = 'late-first';
+  const farther = deferred('deferred', 'settled');
+  farther.tasks.task.lateSubmission = 'pending';
+  farther.tasks.task.jobId = 'late-second';
+  const ordinary = deferred();
+  const progress = { 'chapter-1': nearby, 'chapter-2': farther, 'chapter-3': ordinary };
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-1', [...available, { id: 'chapter-4', unFinishCount: 1 }], progress),
+    { type: 'scan', chapterId: 'chapter-4' });
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-3', available, progress), { type: 'retry', chapterId: 'chapter-3' });
+  ordinary.tasks.task.state = 'complete';
+  const first = chooseCourseDeferredAction(state, 'chapter-3', available, progress);
+  assert.deepEqual(first, { type: 'submit-late', chapterId: 'chapter-1', tabKey: 'tab-1', jobId: 'late-first' });
+  assert.equal(readCourseDeferredState(JSON.stringify(state), scope).phase, 'late-submit');
+  nearby.tasks.task.lateSubmission = 'attempted';
+  nearby.tasks.task.state = 'abandoned';
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-1', available, progress), {
+    type: 'submit-late', chapterId: 'chapter-2', tabKey: 'tab-1', jobId: 'late-second'
+  });
+  farther.tasks.task.lateSubmission = 'attempted';
+  farther.tasks.task.state = 'complete';
+  const reminder = { ...first, type: 'review-expired' };
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-2', available, progress), reminder);
+  markCourseExpiredTaskReviewed(state, reminder);
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-1', available, progress), { type: 'settled' });
+});
+
+test('closed tasks are not late candidates even in a malformed preview', () => {
+  const state = createCourseDeferredState(scope);
+  const terminal = deferred('deferred', 'settled');
+  terminal.tasks.task.terminalExpired = true;
+  terminal.tasks.task.lateSubmission = 'pending';
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-1', chapters([1]), { 'chapter-1': terminal }), {
+    type: 'review-expired', chapterId: 'chapter-1', tabKey: 'tab-1', jobId: 'job-1'
+  });
+});
+
+test('unavailable late work is not rescheduled but remains eligible for the final reminder', () => {
+  const state = createCourseDeferredState(scope);
+  const unavailable = deferred('abandoned', 'settled');
+  unavailable.tasks.task.lateSubmission = 'unavailable';
+  const remaining = deferred('deferred', 'settled');
+  remaining.tasks.task.lateSubmission = 'pending';
+  const progress = { 'chapter-1': unavailable, 'chapter-2': remaining };
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-1', chapters([1, 1]), progress), {
+    type: 'submit-late', chapterId: 'chapter-2', tabKey: 'tab-1', jobId: 'job-1'
+  });
+  remaining.tasks.task.lateSubmission = 'attempted';
+  remaining.tasks.task.state = 'abandoned';
+  assert.deepEqual(chooseCourseDeferredAction(state, 'chapter-2', chapters([1, 1]), progress), {
+    type: 'review-expired', chapterId: 'chapter-1', tabKey: 'tab-1', jobId: 'job-1'
+  });
 });
 
 test('chapter retry attempts and task states are left untouched by course scheduling', () => {

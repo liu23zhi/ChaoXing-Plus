@@ -204,8 +204,8 @@ test('chapter answering checks expiry before processing questions and before sub
 
   assert.match(source, /const expired = isChapterTestExpired\(frameDocument\)/u);
   assert.match(source, /return \{ finished: true, expired: true, staticExpired: true \};/u);
-  assert.match(source, /if \(!allowStaticExpiryFallback && isChapterTestExpired\(frameDocument\)\)/u);
-  assert.match(source, /if \(!allowStaticExpiryFallback && isChapterTestExpired\(frameDocument\)\)[\s\S]*?btnBlueSubmit/u);
+  assert.match(source, /if \(isChapterTestExpired\(frameDocument\)\)/u);
+  assert.match(source, /if \(isChapterTestExpired\(frameDocument\)\)[\s\S]*?btnBlueSubmit/u);
 });
 
 test('expired chapter jobs are skipped for the current scan so other task points can continue', async () => {
@@ -220,7 +220,8 @@ test('expired chapter jobs are skipped for the current scan so other task points
   assert.match(source, /job\.expired = true;/u);
   assert.match(source, /chooseNextDeferredChapterTask/u);
   assert.match(source, /markDeferredChapterAttempt\(deferredContext\.state/u);
-  assert.match(source, /allowStaticExpiryFallback/u);
+  assert.doesNotMatch(source, /allowStaticExpiryFallback/u);
+  assert.match(source, /recordExpiredChapterTask/u);
   assert.match(source, /job\.func\(true\)/u);
   assert.match(source, /recordChapterDeferral/u);
   assert.match(source, /getNextUninspectedChapterTab/u);

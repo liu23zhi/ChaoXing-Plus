@@ -12,6 +12,11 @@ const {
   createChapterDeferredState,
   readChapterDeferredState,
   recordChapterDeferral,
+  recordExpiredChapterTask,
+  recordLateChapterTask,
+  reserveLateChapterSubmission,
+  markLateChapterSubmissionResult,
+  markLateChapterSubmissionUnavailable,
   markChapterTabInspected,
   getNextUninspectedChapterTab,
   chooseNextDeferredChapterTask,
@@ -28,6 +33,91 @@ test('static deferral does not count as answering and survives a JSON round trip
   assert.equal(task.terminalExpired, false);
   assert.equal(task.missingVisits, 0);
   assert.deepEqual(readChapterDeferredState(JSON.stringify(state), state.scope), state);
+});
+
+test('a confirmed deadline is recorded without attempting the job and does not block sibling work', () => {
+  const state = createChapterDeferredState('scope');
+  const expired = recordExpiredChapterTask(state, 'tab-1', 'expired');
+  assert.equal(expired.state, 'abandoned');
+  assert.equal(expired.terminalExpired, true);
+  assert.equal(expired.attempts, 0);
+  assert.equal(markDeferredChapterAttempt(state, 'tab-1', 'expired', 3), false);
+  markChapterTabInspected(state, 'tab-1');
+  assert.equal(getNextUninspectedChapterTab(state, ['tab-1', 'tab-2']), 'tab-2');
+  assert.equal(recordExpiredChapterTask(state, 'tab-1', 'expired'), expired);
+  const restored = readChapterDeferredState(JSON.stringify(state), state.scope);
+  assert.equal(markDeferredChapterAttempt(restored, 'tab-1', 'expired', 3), false);
+});
+
+test('confirming a deadline supersedes a pause but cannot reset attempts or overwrite a completed task', () => {
+  const state = createChapterDeferredState('scope');
+  const prior = recordChapterDeferral(state, 'tab', 'paused');
+  markDeferredChapterAttempt(state, 'tab', 'paused', 3);
+  prior.pauseReason = 'disabled';
+  assert.equal(recordExpiredChapterTask(state, 'tab', 'paused'), prior);
+  assert.equal(prior.attempts, 1);
+  assert.equal(prior.pauseReason, undefined);
+  const complete = recordChapterDeferral(state, 'tab', 'done');
+  markDeferredChapterResult(state, 'tab', 'done', { finished: true }, 3);
+  assert.equal(recordExpiredChapterTask(state, 'tab', 'done'), complete);
+  assert.equal(complete.state, 'complete');
+  assert.equal(complete.terminalExpired, false);
+});
+
+test('late work is isolated from ordinary retries and reserves exactly once across reloads', () => {
+  const state = createChapterDeferredState('scope');
+  const late = recordLateChapterTask(state, 'tab-1', 'late');
+  const ordinary = recordChapterDeferral(state, 'tab-1', 'ordinary');
+  markChapterTabInspected(state, 'tab-1');
+  assert.equal(late.lateSubmission, 'pending');
+  assert.equal(markDeferredChapterAttempt(state, 'tab-1', 'late', 5), false);
+  assert.equal(chooseNextDeferredChapterTask(state, ['tab-1'], 5), ordinary);
+  assert.equal(reserveLateChapterSubmission(state, 'tab-1', 'late'), true);
+  assert.equal(late.attempts, 0, 'the ordinary retry counter is independent');
+  const restored = readChapterDeferredState(JSON.stringify(state), state.scope);
+  assert.equal(reserveLateChapterSubmission(restored, 'tab-1', 'late'), false);
+  assert.equal(recordLateChapterTask(restored, 'tab-1', 'late').state, 'abandoned');
+  assert.equal(recordLateChapterTask(restored, 'tab-1', 'late').lateSubmission, 'attempted');
+  markLateChapterSubmissionResult(restored, 'tab-1', 'late', false);
+  assert.equal(recordLateChapterTask(restored, 'tab-1', 'late').state, 'abandoned');
+  markLateChapterSubmissionResult(restored, 'tab-1', 'late', true);
+  assert.equal(recordLateChapterTask(restored, 'tab-1', 'late').state, 'complete');
+  assert.equal(reserveLateChapterSubmission(restored, 'tab-1', 'late'), false);
+});
+
+test('confirmed closed work and a late slot that closes before reservation cannot be submitted', () => {
+  const state = createChapterDeferredState('scope');
+  const closed = recordExpiredChapterTask(state, 'tab-1', 'closed');
+  assert.equal(recordLateChapterTask(state, 'tab-1', 'closed'), closed);
+  assert.equal(closed.lateSubmission, undefined);
+  assert.equal(reserveLateChapterSubmission(state, 'tab-1', 'closed'), false);
+  const late = recordLateChapterTask(state, 'tab-1', 'closes');
+  recordExpiredChapterTask(state, 'tab-1', 'closes');
+  assert.equal(late.terminalExpired, true);
+  assert.equal(reserveLateChapterSubmission(state, 'tab-1', 'closes'), false);
+  markLateChapterSubmissionResult(state, 'tab-1', 'closes', true);
+  assert.equal(late.state, 'abandoned');
+});
+
+test('unavailable late UI is not a submission attempt and cannot reopen after reload', () => {
+  const state = createChapterDeferredState('scope');
+  const blocked = recordLateChapterTask(state, 'tab-1', 'blocked');
+  blocked.pauseReason = 'disabled';
+  assert.equal(markLateChapterSubmissionUnavailable(state, 'tab-1', 'blocked'), true);
+  assert.equal(blocked.state, 'abandoned');
+  assert.equal(blocked.lateSubmission, 'unavailable');
+  assert.equal(blocked.attempts, 0);
+  const restored = readChapterDeferredState(JSON.stringify(state), state.scope);
+  const same = recordLateChapterTask(restored, 'tab-1', 'blocked');
+  assert.equal(same.lateSubmission, 'unavailable');
+  assert.equal(reserveLateChapterSubmission(restored, 'tab-1', 'blocked'), false);
+  assert.equal(markLateChapterSubmissionUnavailable(restored, 'tab-1', 'blocked'), false);
+  markLateChapterSubmissionResult(restored, 'tab-1', 'blocked', true);
+  assert.equal(same.state, 'abandoned', 'no native acknowledgment was earned');
+  const submitted = recordLateChapterTask(restored, 'tab-1', 'submitted');
+  assert.equal(reserveLateChapterSubmission(restored, 'tab-1', 'submitted'), true);
+  assert.equal(markLateChapterSubmissionUnavailable(restored, 'tab-1', 'submitted'), false);
+  assert.equal(submitted.lateSubmission, 'attempted');
 });
 
 test('scope changes and invalid storage create an independent clean chapter state', () => {

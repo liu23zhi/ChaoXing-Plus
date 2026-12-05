@@ -66,11 +66,17 @@ import { createCxAnswerRunScope } from './cx-answer-run-scope.js';
 import { observeChapterSubmission } from './cx-chapter-submission.js';
 import { dismissChapterSubmissionDialog, submitChapterSubmissionConfirmation } from './cx-chapter-dialog.js';
 import { createChapterConfirmationSession } from './cx-chapter-confirmation.js';
+import { attemptVisibleLateSubmission } from './cx-late-review-ui.js';
 import { initializeCourseSession, type CourseSession } from './cx-course-session.js';
 import { getTabAnswerPauseController } from './tab-answer-pause.js';
 import {
   readChapterDeferredState,
   recordChapterDeferral,
+  recordExpiredChapterTask,
+  recordLateChapterTask,
+  reserveLateChapterSubmission,
+  markLateChapterSubmissionResult,
+  markLateChapterSubmissionUnavailable,
   markChapterTabInspected,
   getNextUninspectedChapterTab,
   chooseNextDeferredChapterTask,
@@ -84,6 +90,8 @@ import {
   readCourseDeferredState,
   markCourseChapterInspected,
   chooseCourseDeferredAction,
+  markCourseExpiredTaskReviewed,
+  type CourseDeferredAction,
   type CourseDeferredState,
   type CourseChapterMetadata
 } from './cx-deferred-course.js';
@@ -768,6 +776,9 @@ type ChapterTaskResult = {
 
 type SearchJobResult = {
   job?: Job;
+  confirmedExpiredJobIds?: string[];
+  lateAllowedJobIds?: string[];
+  unmappedContent?: boolean;
   blocked?: { jobId: string; reason: 'disabled' | 'not-ready' | 'missing' };
   visibleContentState: VisibleContentState;
 };
@@ -3935,7 +3946,10 @@ function getDeferredChapterContext(previous?: DeferredChapterContext): DeferredC
   } catch {
     // Invalid page-local state starts a fresh chapter queue.
   }
-  return { scope, tabKey, tabKeys: previous?.tabKeys || (tabKeys.length ? tabKeys : [tabKey]), state: readChapterDeferredState(saved?.[scope], scope) };
+  const state = readChapterDeferredState(saved?.[scope], scope);
+  const chapterTabs = previous?.tabKeys ?? (tabKeys.length ? tabKeys : [tabKey]);
+  if (previous || tabKeys.length) state.tabOrder = chapterTabs;
+  return { scope, tabKey, tabKeys: chapterTabs, state };
 }
 
 function saveDeferredChapterContext(context: DeferredChapterContext) {
@@ -4013,6 +4027,10 @@ function saveDeferredCourseContext(context: DeferredCourseContext) {
       const parsed = JSON.parse(root.getAttribute(deferredCoursesAttribute) || '{}');
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) saved = parsed;
     } catch { /* Preserve other course scopes when possible. */ }
+    const previous = readCourseDeferredState(saved[context.scope], context.scope);
+    if (previous.reviewedExpiredTask && !context.state.reviewedExpiredTask) {
+      context.state.reviewedExpiredTask = previous.reviewedExpiredTask;
+    }
     saved[context.scope] = context.state;
     root.setAttribute(deferredCoursesAttribute, JSON.stringify(saved));
   } catch { /* A user can leave the course while its task is completing. */ }
@@ -4090,6 +4108,45 @@ async function navigateStudyTarget(
   attempts[key] = (attempts[key] || 0) + 1;
   root.setAttribute('data-chaoxing-plus-navigation-attempts', JSON.stringify(attempts));
   report('before-click', 'click-ready');
+  if (navigationReason === 'submit-late' || navigationReason === 'review-expired') {
+    // Deadline review uses the normal directory/tab control, once. Do not
+    // mistake a click or an unrelated iframe change for reaching the target.
+    const control = 'chapterId' in target
+      ? getDeferredCourseContext(context).chapters.find(chapter => chapter.id === target.chapterId)?.element
+      : getSiblingSubTaskTabs().find((tab, index) =>
+        (tab.getAttribute('id') || tab.getAttribute('cardid') || `tab:${index}`) === target.tabKey);
+    const style = control && ownerDocument.defaultView?.getComputedStyle(control);
+    if (!control || control.isConnected === false ||
+        control.closest?.('[disabled], [aria-disabled="true"], [inert], [hidden], .disabled, .posCatalog_disabled') ||
+        control.getClientRects?.().length === 0 || (style && (style.visibility !== 'visible' || style.pointerEvents === 'none'))) {
+      report('after-click', 'target-unavailable', { outcome: 'paused' });
+      return 'paused';
+    }
+    control.click();
+    for (let check = 0; check <= 20; check++) {
+      if (topWindow.document !== ownerDocument) {
+        report('after-click', 'document-changed-after-click', { clicked: true, outcome: 'stale' });
+        return 'stale';
+      }
+      const latest = getDeferredChapterContext();
+      const reached = 'chapterId' in target
+        ? JSON.parse(latest.scope)[2] === target.chapterId
+        : latest.scope === context.scope && latest.tabKey === target.tabKey;
+      if (reached) {
+        delete attempts[key];
+        root.setAttribute('data-chaoxing-plus-navigation-attempts', JSON.stringify(attempts));
+        report('after-click', 'target-reached', { clicked: true, reached, outcome: 'navigated' });
+        return 'navigated';
+      }
+      if (!isDeferredChapterContextCurrent(context)) {
+        report('after-click', 'context-changed-after-click', { clicked: true, reached: false, outcome: 'stale' });
+        return 'stale';
+      }
+      if (check < 20) await sleep(250);
+    }
+    report('after-click', 'target-not-reached', { clicked: true, reached: false, outcome: 'paused' });
+    return 'paused';
+  }
   const clicked = 'chapterId' in target
     ? switchDeferredCourseChapter(context, target.chapterId)
     : switchDeferredChapterTab(context, target.tabKey);
@@ -4113,49 +4170,203 @@ async function navigateStudyTarget(
   return 'navigated';
 }
 
-async function routeDeferredCourse(context: DeferredChapterContext, opts: StudyOptions): Promise<'scan' | 'retry' | 'settled' | 'none' | 'paused'> {
-  const course = getDeferredCourseContext(context);
-  if (!getNextUninspectedChapterTab(context.state, context.tabKeys)) {
-    const metadata = course.chapters.find((chapter) => chapter.id === course.chapterId);
-    markCourseChapterInspected(course.state, course.chapterId, metadata?.normalSignature, metadata?.unFinishCount);
-    const tasks = Object.values(context.state.tasks);
-    if (tasks.length > 0 && tasks.every((task) => task.state !== 'deferred' || task.terminalExpired)) {
-      context.state.phase = 'settled';
-      saveDeferredChapterContext(context);
-    }
-  }
-  const hasDeferredTasks = Object.values(course.chapterStates).some((chapter) => Object.keys(chapter.tasks).length > 0);
-  if (!hasDeferredTasks) {
-    saveDeferredCourseContext(course);
-    return 'none';
-  }
-  const wasSettled = course.state.phase === 'settled';
-  const action = chooseCourseDeferredAction(course.state, course.chapterId, course.chapters, course.chapterStates, opts.mode);
-  saveDeferredCourseContext(course);
-  if (action.type === 'blocked' || action.type === 'paused') {
-    $console.warn(action.type === 'paused' ? '仍有等待手动处理或设置恢复的任务，已暂停。'
-      : action.reason === 'directory-not-ready' ? '课程目录尚未就绪，已暂停截止任务回访。'
-        : '前面仍有未检查的普通任务，请手动检查后继续；下一节模式不会回跳。');
+// The deadline phase opens only current, matching work frames. A closed
+// task is a location for a reminder, never an authorized submission.
+async function handleCourseDeadlineAction(
+  context: DeferredChapterContext,
+  opts: StudyOptions,
+  course: DeferredCourseContext,
+  action: Extract<CourseDeferredAction, { type: 'submit-late' | 'review-expired' }>
+): Promise<'scan' | 'paused' | 'settled' | 'continue'> {
+  const announce = (message: string) => {
+    showTopCenterNotice(message, { duration: 0, tone: 'warning' });
+    $console.warn(message);
+  };
+  if (action.type === 'submit-late' && opts.mode === 'manually') {
+    announce('其它任务已处理。存在允许补交的截止任务，请手动提交；手动模式不会替你操作。');
     return 'paused';
   }
-  if (action.type === 'settled') {
-    if (!wasSettled) {
-      const abandoned = Object.values(course.chapterStates).some((chapter) => Object.values(chapter.tasks).some((task) => task.state === 'abandoned'));
-      if (CXAnalyses.isFinishedAllChapters()) {
-        void $modal.alert({ content: '全部任务点已完成！', icon: 'success', allowOutsideClick: false, allowEscapeKey: false });
-      } else if (abandoned) $message.warn('其它任务已处理，无法提交的章节测试已放弃。');
-      else $message.success('延期的章节测试已处理完成。');
-      if (opts.backToFirstWhenFinish && course.chapters[0] && course.chapters[0].id !== course.chapterId) {
-        await navigateStudyTarget(context, { chapterId: course.chapters[0].id }, opts, 10000, 'return-first-chapter');
-      }
+  const target = action.chapterId !== course.chapterId ? { chapterId: action.chapterId }
+    : action.tabKey !== context.tabKey ? { tabKey: action.tabKey } : undefined;
+  if (target) {
+    const moved = await navigateStudyTarget(context, target, opts, 5000, action.type);
+    if (moved === 'navigated') return 'scan';
+    if (moved !== 'stale') announce('未能定位截止任务所在页面，已暂停，请检查课程目录并手动查看。');
+    return 'paused';
+  }
+
+  const ownerDocument = topWindow.document;
+  const current = () => {
+    try {
+      return topWindow.document === ownerDocument && isDeferredChapterContextCurrent(context);
+    } catch {
+      return false;
     }
+  };
+  const workFrame = () => {
+    try {
+      return findCourseWorkFrame($gm.unsafeWindow.document, action.jobId);
+    } catch {
+      return undefined;
+    }
+  };
+  let frame = workFrame();
+  for (let check = 0; !frame && check < 20 && current(); check++) {
+    await sleep(250);
+    if (current()) frame = workFrame();
+  }
+  if (!current()) return 'paused';
+  const matchingDoc = frame?.contentDocument;
+  const isCurrent = () => current() && Boolean(frame && matchingDoc && workFrame() === frame && frame.contentDocument === matchingDoc);
+  const isComplete = () => {
+    if (!current()) return false;
+    const attachments = readCurrentCourseAttachments().filter(attachment =>
+      String(attachment.jobid || attachment.property._jobid || '') === action.jobId);
+    return (attachments.length === 1 && attachments[0].isPassed === true) ||
+      (isCurrent() && Array.from(matchingDoc?.querySelectorAll<HTMLElement>(
+        '.newTestCon .testTit_status.testTit_status_complete, .CeYan .testTit_status.testTit_status_complete') ?? [])
+        .some(courseStatusIsVisible));
+  };
+  const sameTask = (task: DeferredChapterTask) => task.tabKey === action.tabKey && task.jobId === action.jobId;
+  const recordCompletion = (): 'continue' | 'paused' => {
+    const latest = getDeferredChapterContext();
+    const task = Object.values(latest.state.tasks).find(sameTask);
+    if (!task || !current()) return 'paused';
+    task.state = 'complete';
+    task.terminalExpired = false;
+    task.missingVisits = 0;
+    if (task.lateSubmission === 'pending') delete task.lateSubmission;
+    delete task.pauseReason;
+    saveDeferredChapterContext(latest);
+    return Object.values(getDeferredChapterContext().state.tasks).find(sameTask)?.state === 'complete' ? 'continue' : 'paused';
+  };
+  if (isComplete()) return recordCompletion();
+
+  if (action.type === 'review-expired') {
+    const latest = getDeferredCourseContext(getDeferredChapterContext());
+    if (latest.state.reviewedExpiredTask) return 'settled';
+    if (frame) scrollToLearningTask(frame);
+    markCourseExpiredTaskReviewed(latest.state, action);
+    saveDeferredCourseContext(latest);
+    announce(frame ? '其它任务已处理，已回到第一项已截止且仍未完成的任务，请手动检查。'
+      : '其它任务已处理，已回到第一项已截止且仍未完成的任务所在页；暂未定位任务点，请手动检查。');
     return 'settled';
   }
-  if (action.chapterId !== course.chapterId) {
-    const navigation = await navigateStudyTarget(context, { chapterId: action.chapterId }, opts, 5000, `course-${action.type}`);
-    return navigation === 'navigated' ? 'scan' : 'paused';
+
+  const canAutoSubmit = () => opts.enableAnswer && opts.enableChapterTest && opts.workOptions?.upload === 'submit'
+    && runtimeStore.get('cx.new.study.enableAnswer', opts.enableAnswer) === true
+    && runtimeStore.get('cx.new.study.enableChapterTest', opts.enableChapterTest) === true
+    && runtimeStore.get('cx.new.study.upload', opts.workOptions.upload) === 'submit'
+    && runtimeStore.get('cx.new.study.mode', opts.mode) !== 'manually'
+    && !isWindowsManualAnswerMode() && isWindowsAutoSubmitEnabled();
+  let reserved = false;
+  const reserve = () => {
+    if (!isCurrent() || !canAutoSubmit()) return false;
+    const latest = getDeferredChapterContext();
+    if (!reserveLateChapterSubmission(latest.state, action.tabKey, action.jobId)) return false;
+    saveDeferredChapterContext(latest);
+    reserved = Object.values(getDeferredChapterContext().state.tasks).find(sameTask)?.lateSubmission === 'attempted';
+    return reserved;
+  };
+
+  if (matchingDoc && canAutoSubmit() && isCurrent() && isChapterTestLateSubmissionAllowed(matchingDoc)
+      && await allowTikuWork() && isCurrent() && canAutoSubmit()) {
+    if (typeof waitForTabAnswerContinue === 'function') {
+      try { await waitForTabAnswerContinue(ownerDocument); } catch {
+        if (!current()) return 'paused';
+        throw new Error('补交等待已中止。');
+      }
+    }
+    if (isCurrent() && !isComplete()) {
+      // Bring the work frame into view by normal scrolling; the submission
+      // helper independently hit-tests the actual control in that viewport.
+      frame?.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'auto' });
+      await sleep(250);
+    }
+    if (isComplete()) return recordCompletion();
+    if (isCurrent() && canAutoSubmit()) {
+      const confirmed = await attemptVisibleLateSubmission(matchingDoc, action.jobId, {
+        isCurrent, isComplete, reserve, wait: sleep,
+        isAllowed: () => canAutoSubmit() && isChapterTestLateSubmissionAllowed(matchingDoc)
+      });
+      if (reserved && confirmed && isCurrent()) {
+        const latest = getDeferredChapterContext(context);
+        markLateChapterSubmissionResult(latest.state, action.tabKey, action.jobId, true);
+        saveDeferredChapterContext(latest);
+      }
+    }
   }
-  return action.type;
+
+  if (!current()) return 'paused';
+  if (!reserved) {
+    const latest = getDeferredChapterContext();
+    if (matchingDoc && isCurrent() && isChapterTestExpired(matchingDoc)) {
+      recordExpiredChapterTask(latest.state, action.tabKey, action.jobId);
+    } else if (!markLateChapterSubmissionUnavailable(latest.state, action.tabKey, action.jobId)) {
+      return 'paused';
+    }
+    saveDeferredChapterContext(latest);
+    const stillPending = Object.values(getDeferredChapterContext().state.tasks).find(sameTask)?.lateSubmission === 'pending';
+    if (stillPending) return 'paused';
+  }
+  return 'continue';
+}
+
+async function routeDeferredCourse(context: DeferredChapterContext, opts: StudyOptions, deadlineOnly = false): Promise<'scan' | 'retry' | 'settled' | 'none' | 'paused'> {
+  while (isDeferredChapterContextCurrent(context)) {
+    const course = getDeferredCourseContext(context);
+    if (!deadlineOnly && !getNextUninspectedChapterTab(context.state, context.tabKeys)) {
+      const metadata = course.chapters.find((chapter) => chapter.id === course.chapterId);
+      markCourseChapterInspected(course.state, course.chapterId, metadata?.normalSignature, metadata?.unFinishCount);
+      const tasks = Object.values(context.state.tasks);
+      if (tasks.length > 0 && tasks.every((task) => task.state !== 'deferred' || task.terminalExpired)) {
+        context.state.phase = 'settled';
+        saveDeferredChapterContext(context);
+      }
+    }
+    const hasDeferredTasks = Object.values(course.chapterStates).some((chapter) => Object.keys(chapter.tasks).length > 0);
+    if (!hasDeferredTasks) {
+      saveDeferredCourseContext(course);
+      return 'none';
+    }
+    const wasSettled = course.state.phase === 'settled';
+    const action = chooseCourseDeferredAction(course.state, course.chapterId, course.chapters, course.chapterStates, opts.mode);
+    if (deadlineOnly && action.type !== 'submit-late' && action.type !== 'review-expired'
+        && action.type !== 'settled') return 'none';
+    saveDeferredCourseContext(course);
+    if (action.type === 'submit-late' || action.type === 'review-expired') {
+      const outcome = await handleCourseDeadlineAction(context, opts, course, action);
+      if (outcome !== 'continue') return outcome;
+      context = getDeferredChapterContext();
+      deadlineOnly = true;
+      continue;
+    }
+    if (action.type === 'blocked' || action.type === 'paused') {
+      $console.warn(action.type === 'paused' ? '仍有等待手动处理或设置恢复的任务，已暂停。'
+        : action.reason === 'directory-not-ready' ? '课程目录尚未就绪，已暂停截止任务回访。'
+          : '前面仍有未检查的普通任务，请手动检查后继续；下一节模式不会回跳。');
+      return 'paused';
+    }
+    if (action.type === 'settled') {
+      if (!wasSettled) {
+        const abandoned = Object.values(course.chapterStates).some((chapter) => Object.values(chapter.tasks).some((task) => task.state === 'abandoned'));
+        if (CXAnalyses.isFinishedAllChapters()) {
+          void $modal.alert({ content: '全部任务点已完成！', icon: 'success', allowOutsideClick: false, allowEscapeKey: false });
+        } else if (abandoned) $message.warn('其它任务已处理，无法提交的章节测试已放弃。');
+        else $message.success('延期的章节测试已处理完成。');
+        if (opts.backToFirstWhenFinish && course.chapters[0] && course.chapters[0].id !== course.chapterId) {
+          await navigateStudyTarget(context, { chapterId: course.chapters[0].id }, opts, 10000, 'return-first-chapter');
+        }
+      }
+      return 'settled';
+    }
+    if (action.chapterId !== course.chapterId) {
+      const navigation = await navigateStudyTarget(context, { chapterId: action.chapterId }, opts, 5000, `course-${action.type}`);
+      return navigation === 'navigated' ? 'scan' : 'paused';
+    }
+    return action.type;
+  }
+  return 'paused';
 }
 
 function resolveForwardStudyChapter(owner: Document, sourceChapterId: string) {
@@ -4302,7 +4513,16 @@ export async function study(opts: StudyOptions) {
       && searchJob(opts, [], task).job?.func) delete task.pauseReason;
   }
   if (Object.keys(studyContext.state.tasks).length || inspectedSnapshot) saveDeferredChapterContext(studyContext);
+  if ((initialCourseContext.state.phase === 'late-submit' || initialCourseContext.state.phase === 'review'
+       || initialCourseContext.state.reviewedExpiredTask) && !hasPendingCurrentPageJobAttachments()) {
+    const resumed = await routeDeferredCourse(studyContext, opts, true);
+    if (resumed !== 'none') {
+      exitReason = 'deadline-review';
+      return;
+    }
+  }
   const maxSubmissionAttempts = 1 + getUnfinishedQuestionRetryAttempts();
+  let unmappedContent = false;
   let manualAnswerPaused = false;
   let searching = true;
   let attachmentCount: number = readCurrentCourseAttachments().length;
@@ -4320,8 +4540,22 @@ export async function study(opts: StudyOptions) {
     scanRound += 1;
     const result = searchJob(opts, searchedJobs);
     visibleContentState = result.visibleContentState;
-    const scanCorrelationId = buildChapterCorrelationId(CXAnalyses.getCurrentChapterStayKey());
+    unmappedContent = result.unmappedContent === true;
     const pageAttachments = readCurrentCourseAttachments();
+    if (result.confirmedExpiredJobIds?.length || result.lateAllowedJobIds?.length) {
+      const context = getDeferredChapterContext(studyContext);
+      const closed = new Set(result.confirmedExpiredJobIds);
+      const deadlineIds = new Set([...closed, ...(result.lateAllowedJobIds ?? [])]);
+      // Keep task-point order within a tab, not separate closed/late groups.
+      const ordered = pageAttachments.map(attachment => String(attachment.jobid || attachment.property._jobid || ''))
+        .filter(id => deadlineIds.delete(id));
+      for (const id of [...ordered, ...deadlineIds]) {
+        const record = closed.has(id) ? recordExpiredChapterTask : recordLateChapterTask;
+        record(context.state, context.tabKey, id);
+      }
+      saveDeferredChapterContext(context);
+    }
+    const scanCorrelationId = buildChapterCorrelationId(CXAnalyses.getCurrentChapterStayKey());
     logDebug('info', '课程学习扫描诊断', {
       studyRunId,
       scanRound,
@@ -4371,9 +4605,14 @@ export async function study(opts: StudyOptions) {
         && (execution.expired || !execution.finished)) {
         const context = getDeferredChapterContext(studyContext);
         const task = recordChapterDeferral(context.state, context.tabKey, job.jobId);
-        if (execution.disposition === 'saved' || execution.disposition === 'disabled' || execution.disposition === 'not-ready') {
+        if (execution.expired || execution.terminalExpired) {
+          if (execution.terminalExpired && !execution.staticExpired) {
+            markDeferredChapterAttempt(context.state, context.tabKey, job.jobId, maxSubmissionAttempts);
+          }
+          recordExpiredChapterTask(context.state, context.tabKey, job.jobId);
+        } else if (execution.disposition === 'saved' || execution.disposition === 'disabled' || execution.disposition === 'not-ready') {
           task.pauseReason = execution.disposition;
-        } else if (!execution.staticExpired) {
+        } else if (execution.disposition !== 'deferred') {
           markDeferredChapterAttempt(context.state, context.tabKey, job.jobId, maxSubmissionAttempts);
           markDeferredChapterResult(context.state, context.tabKey, job.jobId, execution, maxSubmissionAttempts);
         }
@@ -4435,26 +4674,35 @@ export async function study(opts: StudyOptions) {
     return;
   }
   if (typeof waitForTabAnswerContinue === 'function') await waitForTabAnswerContinue();
+  if (!isDeferredChapterContextCurrent(studyContext)) {
+    exitReason = 'page-changed';
+    return;
+  }
   let deferredContext = getDeferredChapterContext();
   const hasDeferredChapterTasks = Object.keys(deferredContext.state.tasks).length > 0;
+  const hasDeadlineChapterTasks = Object.values(deferredContext.state.tasks).some(task =>
+    task.terminalExpired || task.lateSubmission !== undefined);
   const courseContext = getDeferredCourseContext(deferredContext);
   const hasCourseDeferredTasks = Object.values(courseContext.chapterStates).some((chapter) => Object.keys(chapter.tasks).length > 0);
-  if (!getCurrentChapterCompletionDiagnostics().currentChapterFinished) {
+  const chapterFinishedForRouting = getCurrentChapterCompletionDiagnostics().currentChapterFinished;
+  if (!chapterFinishedForRouting || hasCourseDeferredTasks) {
     const deferredJobIds = new Set(Object.values(deferredContext.state.tasks)
       .filter((task) => task.tabKey === deferredContext.tabKey).map((task) => task.jobId));
     const unresolvedAttachments = readCurrentCourseAttachments().some((attachment) => {
       const jobId = String(attachment.jobid || attachment.property._jobid || '');
       return attachment.job === true && attachment.isPassed !== true && !deferredJobIds.has(jobId) && !completedOrdinaryJobIds.has(jobId);
     });
-    if (unresolvedAttachments || (!shouldCheckSiblingSubTasksForState(visibleContentState)
-      && !Object.values(deferredContext.state.tasks).some((task) => task.tabKey === deferredContext.tabKey))) {
+    const hasOrdinaryDeferredOnTab = Object.values(deferredContext.state.tasks).some(task =>
+      task.tabKey === deferredContext.tabKey && !task.terminalExpired && !task.lateSubmission);
+    if (unresolvedAttachments || (!chapterFinishedForRouting && ((hasDeadlineChapterTasks && unmappedContent) ||
+        (!shouldCheckSiblingSubTasksForState(visibleContentState) && !hasOrdinaryDeferredOnTab)))) {
       exitReason = 'unresolved-current-page';
       logDebug('warn', '学习跳转阻断诊断', {
         studyRunId,
         reason: exitReason,
         visibleContentState,
         unresolvedAttachments,
-        currentChapterFinished: false,
+        currentChapterFinished: chapterFinishedForRouting,
         sourcePosition,
         pendingJobs: readCurrentCourseAttachments()
           .filter((item) => item.job === true && item.isPassed !== true).slice(0, 5)
@@ -4471,7 +4719,7 @@ export async function study(opts: StudyOptions) {
   saveDeferredChapterContext(deferredContext);
   if (hasCourseDeferredTasks) {
     const uninspectedTab = getNextUninspectedChapterTab(deferredContext.state, deferredContext.tabKeys,
-      opts.mode === 'next' ? deferredContext.tabKey : undefined);
+      opts.mode === 'next' && !hasDeadlineChapterTasks ? deferredContext.tabKey : undefined);
     if (uninspectedTab) {
       if (opts.mode === 'manually') {
         $message.info('当前页面已处理，截止任务已延期，请手动切换子任务。');
@@ -4501,6 +4749,12 @@ export async function study(opts: StudyOptions) {
       }
 
       const result = searchJob(opts, [], target);
+      if (result.confirmedExpiredJobIds?.includes(target.jobId) || result.lateAllowedJobIds?.includes(target.jobId)) {
+        if (result.confirmedExpiredJobIds?.includes(target.jobId)) recordExpiredChapterTask(deferredContext.state, target.tabKey, target.jobId);
+        else recordLateChapterTask(deferredContext.state, target.tabKey, target.jobId);
+        saveDeferredChapterContext(deferredContext);
+        continue;
+      }
       const job = result.job;
       if (!job?.func) {
         const attachment = readCurrentCourseAttachments()
@@ -4528,7 +4782,11 @@ export async function study(opts: StudyOptions) {
       }
       // Another frame can finish a newer attempt while this request is pending.
       const latestContext = getDeferredChapterContext(deferredContext);
-      markDeferredChapterResult(latestContext.state, target.tabKey, target.jobId, execution || {}, maxSubmissionAttempts);
+      if (execution?.expired || execution?.terminalExpired) {
+        recordExpiredChapterTask(latestContext.state, target.tabKey, target.jobId);
+      } else {
+        markDeferredChapterResult(latestContext.state, target.tabKey, target.jobId, execution || {}, maxSubmissionAttempts);
+      }
       saveDeferredChapterContext(latestContext);
       if (!isDeferredChapterContextCurrent(studyContext)) return;
       if (execution?.manual) return;
@@ -4933,10 +5191,125 @@ function searchIFrame(root: Document) {
   return result;
 }
 
+function courseWorkFrameIsVisible(frame: HTMLIFrameElement, owner: Document): boolean {
+  try {
+    let current = frame;
+    for (;;) {
+      if (current.getClientRects?.().length === 0 || current.closest?.('[hidden], [aria-hidden="true"]')) return false;
+      const doc = current.ownerDocument;
+      const style = doc?.defaultView?.getComputedStyle(current);
+      if (style?.visibility === 'hidden' || style?.visibility === 'collapse') return false;
+      if (!doc || doc === owner) return true;
+      const parent = doc.defaultView?.frameElement;
+      if (parent?.tagName !== 'IFRAME') return false;
+      current = parent as HTMLIFrameElement;
+    }
+  } catch {
+    return false;
+  }
+}
+
+function readCourseWorkFrameIdentity(frame: HTMLIFrameElement, owner: Document): { jobId: string; doc: Document } | undefined {
+  const isWorkPath = (path: string) => path === '/ananas/modules/work/index.html' || path === '/mooc-ans/api/work';
+  try {
+    const doc = frame.contentWindow?.document;
+    if (!doc || doc.readyState === 'loading' || !courseWorkFrameIsVisible(frame, owner)) return undefined;
+    // A declared src can outlive a frame navigation: use the loaded, same-origin work document.
+    const loaded = new URL(doc.URL);
+    if (!['http:', 'https:'].includes(loaded.protocol) || loaded.origin !== new URL(owner.URL).origin ||
+      !isWorkPath(loaded.pathname)) return undefined;
+    const data = frame.getAttribute('data');
+    const metadata = data ? JSON.parse(data) : {};
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
+    const hints: unknown[] = [frame.getAttribute('jobid'), frame.getAttribute('_jobid'),
+      metadata.jobid, metadata._jobid, ...loaded.searchParams.getAll('jobid')];
+    const src = frame.getAttribute('src');
+    if (src) {
+      const declared = new URL(src, frame.ownerDocument.baseURI);
+      if (declared.origin !== loaded.origin) return undefined;
+      if (isWorkPath(declared.pathname)) hints.push(...declared.searchParams.getAll('jobid'));
+    }
+    for (const input of doc.querySelectorAll<HTMLInputElement>('form input[name="jobid"], form input#jobid')) {
+      hints.push(input.value);
+    }
+    const ids = new Set<string>();
+    for (const hint of hints) {
+      if (hint === undefined || hint === null || hint === '') continue;
+      const id = typeof hint === 'string' ? hint : typeof hint === 'number' && Number.isSafeInteger(hint) ? String(hint) : '';
+      if (!/^[a-zA-Z0-9._-]{1,96}$/.test(id)) return undefined;
+      ids.add(id);
+    }
+    const jobId = ids.values().next().value;
+    return ids.size === 1 && jobId ? { jobId, doc } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function findCourseWorkFrame(owner: Document, jobId: string): HTMLIFrameElement | undefined {
+  const matches = searchIFrame(owner).filter(frame => readCourseWorkFrameIdentity(frame, owner)?.jobId === jobId);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function courseStatusIsVisible(element: HTMLElement): boolean {
+  const view = element.ownerDocument.defaultView;
+  if (!view || !element.getClientRects().length ||
+    element.closest('.TiMu, .singleQuesId, script, style, [hidden], [aria-hidden="true"]')) return false;
+  if (view.getComputedStyle(element).visibility !== 'visible') return false;
+  for (let current: HTMLElement | null = element; current; current = current.parentElement) {
+    const style = view.getComputedStyle(current);
+    if (style.display === 'none' || Number(style.opacity) === 0 || style.contentVisibility === 'hidden') return false;
+  }
+  return true;
+}
+
+function isChapterTestLateSubmissionAllowed(doc: ParentNode): boolean {
+  // Never interpret a conflicting closed status as permission.
+  if (isChapterTestExpired(doc)) return false;
+  const allowed = (element: HTMLElement) => {
+    if (!courseStatusIsVisible(element)) return false;
+    const text = (element.innerText || element.textContent || '').replace(/\s+/gu, '');
+    return text === '已截止，但允许补交' || text === '（已截止，但允许补交）';
+  };
+  if (Array.from(doc.querySelectorAll<HTMLElement>('.newTestCon .testTit_status, .CeYan .testTit_status')).some(allowed)) {
+    return true;
+  }
+  return Array.from(doc.querySelectorAll<HTMLElement>('.CeYan .ceyan_name')).some(name => {
+    const paragraphs = Array.from(name.querySelectorAll<HTMLElement>('p'));
+    return (paragraphs.length ? paragraphs : [name]).some(block =>
+      Array.from(block.querySelectorAll<HTMLElement>('span')).some(span =>
+        /^截止时间[:：]/u.test((span.innerText || span.textContent || '').replace(/\s+/gu, ''))) &&
+      Array.from(block.querySelectorAll<HTMLElement>('.orangeColor, .testTit_status')).some(allowed));
+  });
+}
+
 function searchJob(opts: StudyOptions, searchedJobs: Job[], retryTarget?: DeferredChapterTask): SearchJobResult {
   const knowCardWin = $gm.unsafeWindow as Window & Record<string, any>;
   const attachments = readCurrentCourseAttachments();
   const deferredContext = getDeferredChapterContext();
+  const frames = searchIFrame(knowCardWin.document);
+  const workFramesByJob = new Map<string, { frame: HTMLIFrameElement; deadline?: 'closed' | 'late' } | null>();
+  const deadlineObservedJobIds = new Set<string>();
+  for (const frame of frames) {
+    const identity = readCourseWorkFrameIdentity(frame, knowCardWin.document);
+    if (identity) {
+      const deadline = isChapterTestExpired(identity.doc) ? 'closed'
+        : isChapterTestLateSubmissionAllowed(identity.doc) ? 'late' : undefined;
+      if (deadline) deadlineObservedJobIds.add(identity.jobId);
+      workFramesByJob.set(identity.jobId, workFramesByJob.has(identity.jobId) ? null : { frame, deadline });
+    }
+  }
+  const closedFrames = new Map<HTMLIFrameElement, string>();
+  const lateAllowedFrames = new Map<HTMLIFrameElement, string>();
+  for (const [jobId, work] of workFramesByJob) {
+    if (!work) continue;
+    const matching = attachments.filter(item => [item.jobid, item.property._jobid].some(id => id && String(id) === jobId));
+    const attachment = matching[0];
+    if (matching.length !== 1 || attachment.job !== true || attachment.isPassed === true ||
+      (attachment.jobid && attachment.property._jobid && String(attachment.jobid) !== String(attachment.property._jobid))) continue;
+    if (work.deadline === 'closed') closedFrames.set(work.frame, jobId);
+    else if (work.deadline === 'late') lateAllowedFrames.set(work.frame, jobId);
+  }
 
   const searchJobElement = (root: HTMLIFrameElement) => {
     return domSearch(
@@ -4952,16 +5325,21 @@ function searchJob(opts: StudyOptions, searchedJobs: Job[], retryTarget?: Deferr
     );
   };
 
-  const search = (root: HTMLIFrameElement): SearchJobResult => {
+  const search = (root: HTMLIFrameElement, inspectOnly: boolean): SearchJobResult => {
     const win = root.contentWindow;
     const { videojs, read, chapterTest, hyperlink, pptWithAudio, timereader } = searchJobElement(root);
     const workIframeSrc = root.getAttribute('src') || root.getAttribute('_src') || '';
-    const hasVisibleWorkFrame =
-      workIframeSrc.includes('/ananas/modules/work/index.html') ||
-      workIframeSrc.includes('/mooc-ans/api/work') ||
-      Boolean(root.getAttribute('jobid') || root.getAttribute('_jobid'));
+    const knownWorkFrame = workIframeSrc.includes('/ananas/modules/work/index.html') ||
+      workIframeSrc.includes('/mooc-ans/api/work');
+    const hasVisibleWorkFrame = knownWorkFrame || Boolean(root.getAttribute('jobid') || root.getAttribute('_jobid'));
 
     if (win && (videojs || read || chapterTest || hyperlink || pptWithAudio || timereader || hasVisibleWorkFrame)) {
+      // An ambiguous identity must not let a visibly closed or late-only frame
+      // fall back into the normal or retry execution path.
+      if ((chapterTest || knownWorkFrame) && (isChapterTestExpired(win.document) ||
+        isChapterTestLateSubmissionAllowed(win.document))) {
+        return { visibleContentState: 'visible-unmapped' };
+      }
       const frameDataStr =
         win.frameElement?.getAttribute('data') ||
         (win.frameElement as HTMLIFrameElement | null)?.contentWindow?.parent.frameElement?.getAttribute('data') ||
@@ -5007,6 +5385,12 @@ function searchJob(opts: StudyOptions, searchedJobs: Job[], retryTarget?: Deferr
           hasVideojs: Boolean(videojs),
           hasChapterTest: Boolean(chapterTest)
         });
+        return { visibleContentState: 'visible-unmapped' };
+      }
+      // The confirmed frames were excluded from the ordinary search loop.
+      // A leftover view of the same ID is ambiguous, not another runnable job.
+      if (deadlineObservedJobIds.has(String(targetJobId))) {
+        logSearchSkip('deadline-identity-conflict', 'visible-unmapped');
         return { visibleContentState: 'visible-unmapped' };
       }
       if (retryTarget && (retryTarget.tabKey !== deferredContext.tabKey || retryTarget.jobId !== String(targetJobId))) {
@@ -5055,7 +5439,7 @@ function searchJob(opts: StudyOptions, searchedJobs: Job[], retryTarget?: Deferr
       const workType = attachment.job ? 'job' : attachment.isPassed ? 'finished' : 'not-job';
       const status = chapterTest ? win.document.querySelector<HTMLElement>('.testTit_status') : undefined;
       const chapterStatusComplete = status?.classList.contains('testTit_status_complete') === true;
-      if (chapterTest && chapterStatusComplete) {
+      if (chapterTest && chapterStatusComplete && !inspectOnly) {
         uploadVisibleCorrectAnswerEvidence(Array.from(win.document.querySelectorAll<HTMLElement>('.TiMu')), {
           source: 'chaoxing-chapter-result',
           courseName: topWindow.document.querySelector<HTMLElement>('.course-title, .courseName, #courseName')?.innerText?.trim() ?? '',
@@ -5119,6 +5503,7 @@ function searchJob(opts: StudyOptions, searchedJobs: Job[], retryTarget?: Deferr
             : workType === 'finished'
               ? 'finished-job'
               : 'visible-nonjob';
+      if (inspectOnly) return { visibleContentState };
       const visibleContentStateReason = chapterStatusComplete ? 'chapter-test-complete'
         : alreadyProcessedMediaJob ? 'already-searched-media'
           : workType === 'job' ? 'attachment-job'
@@ -5240,7 +5625,7 @@ function searchJob(opts: StudyOptions, searchedJobs: Job[], retryTarget?: Deferr
               $console.log(msg);
               job.expired = false;
               const chapterResult = await JobRunner.chapter(root, opts.workOptions, {
-                allowStaticExpiryFallback: finalAttempt
+                retry: finalAttempt
               });
               if (chapterResult.expired) {
                 job.expired = true;
@@ -5288,7 +5673,7 @@ function searchJob(opts: StudyOptions, searchedJobs: Job[], retryTarget?: Deferr
               $console.log(msg);
               job.expired = false;
               const chapterResult = await JobRunner.chapter(root, opts.workOptions, {
-                allowStaticExpiryFallback: finalAttempt
+                retry: finalAttempt
               });
               if (chapterResult.expired) {
                 job.expired = true;
@@ -5444,16 +5829,26 @@ function searchJob(opts: StudyOptions, searchedJobs: Job[], retryTarget?: Deferr
 
   let visibleContentState: VisibleContentState = 'empty';
   let blocked: SearchJobResult['blocked'];
-  for (const iframe of searchIFrame(knowCardWin.document)) {
-    const result = search(iframe);
-    if (result.job) {
-      return result;
-    }
+  let ordinary: SearchJobResult | undefined;
+  let unmappedContent = false;
+  for (const iframe of frames) {
+    // Even a legacy ordinary retry becomes a typed deadline result; the
+    // course's deferred stage owns any subsequent allowed submission.
+    if (closedFrames.has(iframe) || lateAllowedFrames.has(iframe)) continue;
+    const result = search(iframe, ordinary !== undefined);
+    if (result.job && !ordinary) ordinary = result;
+    if ((result.visibleContentState === 'visible-unmapped' || result.visibleContentState === 'visible-nonjob') &&
+      courseWorkFrameIsVisible(iframe, knowCardWin.document)) unmappedContent = true;
     visibleContentState = mergeVisibleContentState(visibleContentState, result.visibleContentState);
     blocked ??= result.blocked;
   }
 
-  return { visibleContentState, ...(blocked ? { blocked } : {}) };
+  return {
+    ...(ordinary ?? { visibleContentState, ...(blocked ? { blocked } : {}) }),
+    ...(closedFrames.size ? { confirmedExpiredJobIds: [...closedFrames.values()] } : {}),
+    ...(lateAllowedFrames.size ? { lateAllowedJobIds: [...lateAllowedFrames.values()] } : {}),
+    ...(unmappedContent ? { unmappedContent } : {})
+  };
 }
 
 export function fixedVideoProgress() {
@@ -5807,7 +6202,7 @@ const JobRunner = {
   async chapter(
     frame: HTMLIFrameElement,
     options: CommonWorkOptions,
-    expiryOptions: { allowStaticExpiryFallback?: boolean } = {}
+    runOptions: { retry?: boolean } = {}
   ): Promise<ChapterTaskResult> {
     const {
       answererWrappers,
@@ -5823,7 +6218,6 @@ const JobRunner = {
       deepThinking,
       aiFallbackFailureAction
     } = options;
-    const allowStaticExpiryFallback = expiryOptions.allowStaticExpiryFallback === true;
 
     $console.info('开始章节测试');
     const frameWindow = frame.contentWindow;
@@ -5848,7 +6242,7 @@ const JobRunner = {
       return name === 'frame_content' || id === 'frame_content' || /work/i.test(src);
     });
     const expired = isChapterTestExpired(frameDocument);
-    if (expired && !allowStaticExpiryFallback) {
+    if (expired) {
       $console.warn('章节测试已截止，不能作答，已跳过答题和提交。');
       $message.warn('章节测试已截止，不能作答，已跳过答题和提交。');
       return { finished: true, expired: true, staticExpired: true };
@@ -6295,7 +6689,7 @@ const JobRunner = {
     worker.on('close', clearRuntimeControls);
 
     const [decisionCourseId, decisionClassId] = JSON.parse(chapterTaskContext.scope) as string[];
-    const decisionKey = allowStaticExpiryFallback
+    const decisionKey = runOptions.retry
       ? JSON.stringify([chapterTaskContext.scope, chapterTaskContext.tabKey, chapterTaskJobId])
       : undefined;
     const confirmed = await waitForInitialAnswerRun(confirmBeforeAutoAnswer(worker, decisionKey ? {
@@ -6333,7 +6727,7 @@ const JobRunner = {
         await waitForInitialAnswerRun(sleep(stopSecondWhenFinish * 1000));
         await waitForInitialAnswerRun(waitForTikuAdapterBalanceRecovery());
 
-        if (!allowStaticExpiryFallback && isChapterTestExpired(frameDocument)) {
+        if (isChapterTestExpired(frameDocument)) {
           $console.warn('章节测试已截止，不能作答，已跳过答题和提交。');
           $message.warn('章节测试已截止，不能作答，已跳过答题和提交。');
           return { finished: true, expired: true, staticExpired: true };
@@ -6403,6 +6797,7 @@ const JobRunner = {
           await requireTikuWorkAgreement();
           deadline.expiresAt += Date.now() - pausedAt;
           checkChapterTask();
+          if (isChapterTestExpired(frameDocument)) return true;
           if (phase === 'submit' && isSubmissionComplete()) return false;
           const progress = (stage: string, detail: Record<string, unknown> = {}) => logDebug('info', '章节提交阶段诊断', {
             phase, stage, targetJobId: submissionJobId, ...detail
@@ -6454,6 +6849,11 @@ const JobRunner = {
         const saveChapter = async () => {
           if (typeof waitForTabAnswerContinue === 'function') await waitForTabAnswerContinue(frameDocument);
           await requireTikuWorkAgreement();
+          if (isChapterTestExpired(frameDocument)) {
+            chapterExpired = true;
+            chapterStaticExpired = true;
+            return;
+          }
           const action = resolveChapterAction('noSubmit');
           const expiredOnSave = await invokeChapterActionWithExpiryCapture(
             frameWindow as Window & Record<string, any>, frameDocument, action, 0,
@@ -6479,7 +6879,7 @@ const JobRunner = {
           await waitForTikuAdapterBalanceRecovery();
 
           if (shouldSubmit) {
-            if (!allowStaticExpiryFallback && isChapterTestExpired(frameDocument)) {
+            if (isChapterTestExpired(frameDocument)) {
               chapterExpired = true;
               chapterStaticExpired = true;
               $console.warn('章节测试已截止，不能作答，已跳过提交。');
@@ -6541,7 +6941,7 @@ const JobRunner = {
                   await sleep(3000);
                   await waitForTikuAdapterBalanceRecovery();
                   if (autoSubmitEnabled) {
-                    if (!allowStaticExpiryFallback && isChapterTestExpired(frameDocument)) {
+                    if (isChapterTestExpired(frameDocument)) {
                       chapterExpired = true;
                       chapterStaticExpired = true;
                       $console.warn('章节测试已截止，不能作答，已跳过二次提交。');
