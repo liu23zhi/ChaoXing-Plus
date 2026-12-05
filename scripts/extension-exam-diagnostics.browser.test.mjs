@@ -8,6 +8,7 @@ import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs'
 const origin = 'https://fixture.chaoxing.com';
 const answering = '/exam-ans/exam/test/reVersionTestStartNew';
 const preview = '/mooc2/exam/preview';
+const prefixedPreview = '/exam-ans/mooc2/exam/preview';
 const examList = '/exam-ans/exam/list';
 const ordinary = '/owned-extension-fixture';
 const privateMarker = 'synthetic-private-exam-marker';
@@ -65,6 +66,7 @@ test('packed MV3 requires agreement on exam pages without invoking the preview a
   for (const [path, entry, frame] of [
     [`${answering}?enc=${privateMarker}`, 'answering', 'top'],
     [preview, 'preview', 'top'],
+    [`${prefixedPreview}?enc=${privateMarker}`, 'preview', 'top'],
     [ordinary + '?iframe', 'answering', 'iframe']
   ]) {
     const output = await open(path, record => record.event === 'entry-skipped' && record.frame === frame);
@@ -79,6 +81,12 @@ test('packed MV3 requires agreement on exam pages without invoking the preview a
   const list = await open(examList);
   assert.ok(list.some(record => record.event === 'runtime-ready' && record.frame === 'top'), JSON.stringify(list));
   assert.equal(list.some(record => record.event === 'entry-skipped'), false, JSON.stringify(list));
+  const review = await open(prefixedPreview + '-browse', record => record.event === 'entry-skipped');
+  assert.ok(review.some(record => record.event === 'runtime-ready'), JSON.stringify(review));
+  assert.ok(review.some(record => record.event === 'entry-skipped'
+    && record.reason === 'unsupported-preview-path'), JSON.stringify(review));
+  assert.equal(review.some(record => record.event === 'countdown-started' || record.event === 'answer-started'), false, JSON.stringify(review));
+  assert.equal(await page.$('.swal2-confirm'), null);
   assert.deepEqual(await open(ordinary), []);
   assert.deepEqual(searchRequests, []);
   assert.deepEqual(errors, []);

@@ -70,10 +70,10 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     '<label class="answer_p"><input type="radio" name="answer1" value="B">B. Second</label></div>' +
     '</div></div></form></main>';
   const answeringPath = '/exam-ans/exam/test/reVersionTestStartNew';
-  const previewPath = '/mooc2/exam/preview';
-  const examQuestion = (name, preview) => {
-    const heading = `<h3 class="mark_name">1. <span>多选题</span><div>${name}</div></h3>`;
-    return `<div class="singleQuesId">${preview ? heading : '<div class="splitS-left">' + heading + '</div>'}
+  const previewPath = '/exam-ans/mooc2/exam/preview';
+  const legacyPreviewPath = '/mooc2/exam/preview';
+  const examQuestion = name => {
+    return `<div class="singleQuesId"><div class="splitS-left"><h3 class="mark_name">1. <span>多选题</span><div>${name}</div></h3></div>
       <form><input type="hidden" name="type1" value="1"><input type="hidden" id="answer1">
         <div class="answerBg" onclick="selectChoice(this)"><span class="num_option_dx" data="x">A</span><div class="answer_p">First</div></div>
         <div class="answerBg" onclick="selectChoice(this)"><span class="num_option_dx" data="y">B</span><div class="answer_p">Second</div></div>
@@ -86,7 +86,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   };
   const examAnswering = `<!doctype html><meta charset="utf-8"><title>Owned exam</title>
     <div class="mark_info">题量: 1</div><button onclick="topreview();">整卷预览</button>
-    ${examQuestion('Owned exam current question', false)}
+    ${examQuestion('Owned exam current question')}
     <script>function topreview() {
       fetch('/fixture/preview-attempt', { method: 'POST' }).then(response => {
         if (response.ok) location.href = '${previewPath}';
@@ -94,13 +94,33 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     }</script>`;
   const examStepwise = `<!doctype html><meta charset="utf-8"><title>Owned stepwise exam</title>
     <div class="mark_info">不允许整卷预览</div><button onclick="topreview();">整卷预览</button>
-    ${examQuestion('Owned exam stepwise question', false)}
+    ${examQuestion('Owned exam stepwise question')}
     <script>function topreview() { fetch('/fixture/preview-attempt', { method: 'POST' }); }</script>`;
+  const previewOptions = ['A. First', 'B. Second', 'C. Third', 'D. Fourth'];
+  const previewQuestions = ['Owned exam preview question one', 'Owned exam preview question two'];
+  const examPreviewQuestion = (question, index) => {
+    const id = String(index + 1);
+    return `<div class="questionLi scroll_${id} singleQuesId" data="${id}">
+      <h3 class="mark_name colorDeep"><div class="qnoRow"><span class="qnoText">${id}. <span class="colorShallow">多选题</span></span></div>
+        <div style="overflow:hidden">${question}</div>
+      </h3>
+      <input type="hidden" name="type${id}" value="1"><input type="hidden" name="typeName${id}" value="多选题">
+      <input type="hidden" name="answers${id}" id="answer${id}">
+      <div class="stem_answer">${previewOptions.map((option, i) => `<div class="clearfix answerBg" role="checkbox" tabindex="0"
+        onclick="clickSaveMultiSelect(this,'${id}');"><span class="saveMultiSelect choice${id} num_option_dx fl"
+        data="${'xyzw'[i]}" qid="${id}">${option[0]}</span><div class="fl answer_p">${option.slice(3)}</div></div>`).join('')}</div>
+    </div>`;
+  };
   const examPreview = `<!doctype html><meta charset="utf-8"><title>Owned preview</title>
-    ${examQuestion('Owned exam preview question', true)}
+    <form id="submitTest" method="post">${previewQuestions.map(examPreviewQuestion).join('')}</form>
     <button onclick="saveQuestion()" id="save-exam">保存</button><button onclick="submitExam()" id="submit-exam">交卷</button>
     <script>
       window.examWriteCalls = 0;
+      function clickSaveMultiSelect(row, id) {
+        row.firstElementChild.classList.toggle('check_answer_dx');
+        document.querySelector('#answer' + id).value = Array.from(document.querySelectorAll('.choice' + id + '.check_answer_dx'),
+          choice => choice.getAttribute('data')).join('');
+      }
       function saveQuestion() { window.examWriteCalls++; }
       function submitExam() { window.examWriteCalls++; }
     </script>`;
@@ -114,7 +134,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       }
       const routes = { '/mooc2/work/dowork': simpleWorkPage, '/mycourse/studentstudy': course, '/knowledge/cards': card,
         [answeringPath]: url.searchParams.has('stepwise') ? examStepwise : examAnswering,
-        [previewPath]: examPreview,
+        [previewPath]: examPreview, [legacyPreviewPath]: examPreview,
         '/fixture/audio': '<!doctype html><title>Inert local audio</title><audio id="audio" preload="none"></audio>' };
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(routes[path]
         ?? '<!doctype html><title>Owned local fixture</title><main>Owned local fixture</main>');
@@ -319,7 +339,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     return work;
   }
   await protectedOrdinaryEntry(false);
-  for (const path of [answeringPath, previewPath]) {
+  for (const path of [answeringPath, previewPath, legacyPreviewPath]) {
     const exam = await browser.newPage();
     try {
       await exam.goto(new URL(path, ownedPage).href);
@@ -388,11 +408,12 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       await acceptedExam.waitForSelector('.swal2-popup .swal2-confirm');
       assert.deepEqual(examSearches, [], 'a new preview document has its own confirmation');
       await acceptedExam.click('.swal2-popup .swal2-confirm');
-      await acceptedExam.waitForFunction(() => document.querySelector('#answer1')?.value === 'xy');
+      await acceptedExam.waitForFunction(() => document.querySelector('#answer1')?.value === 'xy'
+        && document.querySelector('#answer2')?.value === 'xy');
       await acceptedExam.waitForFunction(() => document.body.textContent.includes('请核对后手动保存或交卷'));
       assert.equal(previewCalls, 1);
       assert.equal(await acceptedExam.evaluate(() => window.examWriteCalls), 0);
-      assert.deepEqual(examSearches, [{ question: 'Owned exam preview question', type: 1, options: ['A. First', 'B. Second'] }]);
+      assert.deepEqual(examSearches, previewQuestions.map(question => ({ question, type: 1, options: previewOptions })));
     } finally { await acceptedExam.close(); }
   });
   await t.test('authorized stepwise exam honors the page-wide preview prohibition', async () => {

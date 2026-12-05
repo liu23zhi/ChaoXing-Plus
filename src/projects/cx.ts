@@ -20,7 +20,7 @@ import { $message, $modal } from '../runtime/message.js';
 import { sleep } from '../runtime/dom.js';
 import { readOrdinaryCourseAttachments } from '../runtime/ordinary-course-attachments.js';
 import { AGREEMENT_REQUIRED_MESSAGE, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
-import { reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
+import { isBrowserExamPreviewPath, reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
 import { usesOrdinaryDeviceAdmission } from '../runtime/device-identity.js';
 import { commonWork, enableCopy, playMedia } from '../utils/index.js';
 import { playbackRate, volume } from '../utils/configs.js';
@@ -3193,8 +3193,9 @@ export const CXProject = Project.create({
       oncomplete() {
         const isExam = /\/exam\/preview/.test(location.href);
         if (usesBrowserAgreementGate() && isExam) {
-          if (location.pathname !== '/mooc2/exam/preview') return;
-          if (usesOrdinaryDeviceAdmission()) void startBrowserExam('preview').catch(reportExamStartupFailure);
+          if (!isBrowserExamPreviewPath(location.pathname)) {
+            reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'preview', reason: 'unsupported-preview-path' });
+          } else if (usesOrdinaryDeviceAdmission()) void startBrowserExam('preview').catch(reportExamStartupFailure);
           else reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'preview', reason: 'unsupported-browser-mode' });
           return;
         }
