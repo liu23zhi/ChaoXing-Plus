@@ -73,11 +73,27 @@ export async function activateScriptSessionFromSettings(settings, options = {}) 
   }
 }
 
+// 心跳应答里的远程自毁指令（TiKuHelper 2026-12-06 远程自毁）。
+//
+// 服务端把「销毁客户端」表达为「撤销会话 + 撤销后的一次心跳应答带回
+// destroy=true」。指令经鉴别后的心跳通道送达 —— 客户端只认这个字段，
+// 不推断、不猜：任何其它形态的失效（心跳失败/到寿/普通撤销）走原有
+// onInvalid 收敛，绝不触发自删。
+export function scriptDestroyRequested(body) {
+  if (!body || typeof body !== 'object') return false;
+  // destroy 的真值只有字面 true：字符串 "true" / 1 等一律不认，
+  // 防止不相关的响应字段被借道触发删除。
+  return body.destroy === true;
+}
+export const REMOTE_DESTRUCT_REASON = 'remote-destruct';
+
 export function startScriptSessionLease(activation, options = {}) {
   const env = dependencies(options);
   const deadline = parseActivationDeadline(activation.expiresAt);
   const onInvalid = options.onInvalid ?? (() => {});
+  const onDestroy = options.onDestroy ?? null;
   let closed = false;
+  let destroying = false;
   let heartbeatTimer;
   let deadlineTimer;
   let inFlight;
@@ -93,6 +109,13 @@ export function startScriptSessionLease(activation, options = {}) {
     close();
     try { Promise.resolve(onInvalid(reason)).catch(() => {}); } catch { /* cleanup stays closed */ }
   };
+  const destroy = () => {
+    if (destroying) return;
+    destroying = true;
+    // 先停心跳与到寿定时器：销毁回调里的 stop() 会再次 close，这里幂等。
+    close();
+    try { Promise.resolve(onDestroy ? onDestroy(REMOTE_DESTRUCT_REASON) : onInvalid('remote-destruct')).catch(() => {}); } catch { /* cleanup stays closed */ }
+  };
   const heartbeat = async () => {
     if (closed) return;
     if (env.now() >= deadline) { invalidate('expired'); return; }
@@ -106,6 +129,12 @@ export function startScriptSessionLease(activation, options = {}) {
           'Cache-Control': 'no-store'
         }
       }, env, inFlight);
+      // 远程自毁指令必须在任何到寿判断之前处理：指令到达时租约已被
+      // 服务端撤销，expiresAt 可能仍在未来（撤销不等待到寿）。
+      if (scriptDestroyRequested(body)) {
+        destroy();
+        return;
+      }
       if (!body || !(parseActivationDeadline(body.expiresAt) > env.now())) throw new Error('invalid heartbeat');
       // The activation deadline is immutable. A heartbeat can keep the lease
       // online, but cannot grant additional runtime.

@@ -17,6 +17,11 @@ static CX_SCRIPT_LEASE lease_current;
 static SRWLOCK lease_lifecycle = SRWLOCK_INIT;
 static HANDLE lease_thread, lease_stop;
 static volatile LONG lease_active, lease_invalid;
+/* 远程自毁指令标记（TiKuHelper 2026-12-06）：心跳线程在应答里看到
+   字面 true 时置位，宿主线程在销毁路径读取。与 lease_invalid 分开：
+   invalid 是「租约失效」（下轮直接失效停心跳），destroy 是「带确认的
+   删除指令」（宿主要执行完整自毁链）。 */
+static volatile LONG lease_destroy;
 
 BOOL cx_script_identity(WCHAR *out, DWORD cap) {
     typedef BOOLEAN (APIENTRY *RANDOM_BYTES)(PVOID, ULONG);
@@ -105,6 +110,7 @@ failed:
 static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
     CX_ADAPTER_REPLY reply; WCHAR authorization[LEASE_TOKEN_CAP + 8], error[256]; BOOL ok;
     JT tokens[32]; int count, value; WCHAR expiresAt[64]; ULONGLONG responseDeadline;
+    int destroy;
     if (now >= lease->deadline) return FALSE;
     if (now < lease->heartbeatAt) return TRUE;
     lstrcpyW(authorization, L"Bearer "); lstrcatW(authorization, lease->token);
@@ -116,6 +122,17 @@ static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
         value = count > 0 ? jkey(reply.body, tokens, 0, "expiresAt") : -1;
         ok = value >= 0 && jwstr(reply.body, tokens, value, expiresAt, 64)
             && lease_parse_deadline(expiresAt, &responseDeadline) && responseDeadline > now;
+        /* 远程自毁（TiKuHelper 2026-12-06）：服务端销毁指令经心跳应答带回。
+           只认 JSON 原始类型（type='p'）的字面 true —— 字符串 "true" 的
+           token 同样指向 4 个字符 'true'，但 type='s'，必须区分，否则一个
+           字符串字段就能借道触发删除。 */
+        destroy = ok ? jkey(reply.body, tokens, 0, "destroy") : -1;
+        if (ok && destroy >= 0 && tokens[destroy].type == 'p') {
+            const char *fragment = reply.body + tokens[destroy].start;
+            DWORD length = (DWORD)(tokens[destroy].end - tokens[destroy].start);
+            if (length == 4 && fragment[0] == 't' && fragment[1] == 'r' && fragment[2] == 'u' && fragment[3] == 'e')
+                InterlockedExchange(&lease_destroy, TRUE);
+        }
     }
     cx_adapter_reply_free(&reply); SecureZeroMemory(authorization, sizeof(authorization));
     if (ok) lease->heartbeatAt = now + LEASE_MINUTE;
@@ -137,7 +154,9 @@ static void lease_join(void) {
     if (lease_stop) { CloseHandle(lease_stop); lease_stop = NULL; }
 }
 static void lease_forget(void) {
-    InterlockedExchange(&lease_active, FALSE); InterlockedExchange(&lease_invalid, FALSE);
+    InterlockedExchange(&lease_active, FALSE);
+    InterlockedExchange(&lease_invalid, FALSE);
+    InterlockedExchange(&lease_destroy, FALSE);
     SecureZeroMemory(&lease_current, sizeof(lease_current));
 }
 
@@ -171,6 +190,7 @@ done:
 }
 
 BOOL cx_script_lease_active(void) { return InterlockedCompareExchange(&lease_active, 0, 0) != 0; }
+BOOL cx_script_lease_destroyed(void) { return InterlockedCompareExchange(&lease_destroy, 0, 0) != 0; }
 static BOOL lease_live_locked(void) {
     return !InterlockedCompareExchange(&lease_invalid, 0, 0)
         && lease_effective_now(&lease_current, lease_now(), GetTickCount()) < lease_current.deadline;
