@@ -9,15 +9,15 @@ async function loadHelperModule() {
   return loadCompiledTypeScriptModule(helperSourcePath, ['cx-manual-state.js', 'projects/cx-manual-state.js']);
 }
 
-function createRoot({ checked = false, ariaChecked = false, textareaValue = '', frameText = '', fillText = '', active = false } = {}) {
+function createRoot({ checked = false, checkedAttribute = false, ariaChecked = false, choiceClass = '', textareaValue = '', frameText = '', fillText = '', active = false } = {}) {
   return {
     querySelectorAll(selector) {
       if (selector === 'input[type="radio"], input[type="checkbox"], label input') {
-        return checked
+        return checked || checkedAttribute
           ? [
               {
-                checked: true,
-                getAttribute: () => null
+                checked,
+                getAttribute: (name) => name === 'checked' && checkedAttribute ? 'checked' : null
               }
             ]
           : [];
@@ -40,6 +40,10 @@ function createRoot({ checked = false, ariaChecked = false, textareaValue = '', 
     querySelector(selector) {
       if (selector === '[aria-checked="true"]') {
         return ariaChecked ? {} : null;
+      }
+
+      if (selector === '.check_answer, .check_answer_dx') {
+        return ['check_answer', 'check_answer_dx'].includes(choiceClass) ? {} : null;
       }
 
       if (selector === '.line_answer_ct .selectBox [class*="active"]') {
@@ -70,7 +74,35 @@ test('automatic completed answers do not become manual just because the DOM is f
   );
 });
 
-test('previous manual state stays true after later automatic updates complete', async () => {
+test('a previously marked manual answer stays manual while queued before search', async () => {
+  const mod = await loadHelperModule();
+
+  assert.equal(
+    mod.resolveManualAnswerState({
+      root: createRoot(),
+      type: 'single',
+      previousManual: true,
+      result: { searching: false, requested: false, resolved: false }
+    }),
+    true
+  );
+});
+
+test('an active search clears a previously marked manual answer before the request returns', async () => {
+  const mod = await loadHelperModule();
+
+  assert.equal(
+    mod.resolveManualAnswerState({
+      root: createRoot({ checked: true }),
+      type: 'single',
+      previousManual: true,
+      result: { searching: true, requested: false, resolved: false }
+    }),
+    false
+  );
+});
+
+test('a completed automatic answer no longer displays its previous manual state', async () => {
   const mod = await loadHelperModule();
 
   assert.equal(
@@ -84,7 +116,34 @@ test('previous manual state stays true after later automatic updates complete', 
         finish: true
       }
     }),
-    true
+    false
+  );
+});
+
+test('a failed search clears a previously marked manual answer even when the DOM retains it', async () => {
+  const mod = await loadHelperModule();
+
+  assert.equal(
+    mod.resolveManualAnswerState({
+      root: createRoot({ textareaValue: '原来的人工答案' }),
+      type: 'completion',
+      previousManual: true,
+      result: { searching: false, requested: true, resolved: true, finish: false }
+    }),
+    false
+  );
+});
+
+test('a retry does not rediscover a manual answer from the DOM when request flags reset', async () => {
+  const mod = await loadHelperModule();
+
+  assert.equal(
+    mod.resolveManualAnswerState({
+      root: createRoot({ checked: true }),
+      type: 'single',
+      result: { retrying: true, requested: false, resolved: false }
+    }),
+    false
   );
 });
 
@@ -104,6 +163,25 @@ test('unfinished filled answers still count as manual intervention before a sear
     }),
     true
   );
+});
+
+test('native choices use live checkedness instead of a stale checked attribute', async () => {
+  const { resolveManualAnswerState } = await loadHelperModule();
+
+  assert.equal(resolveManualAnswerState({ root: createRoot({ checked: true }), type: 'single' }), true);
+  assert.equal(resolveManualAnswerState({ root: createRoot({ checkedAttribute: true }), type: 'single' }), false);
+});
+
+test('work and exam choice markers count as manual selection before search without a checked input', async () => {
+  const { resolveManualAnswerState } = await loadHelperModule();
+
+  for (const [type, choiceClass] of [['single', 'check_answer'], ['multiple', 'check_answer_dx']]) {
+    const root = createRoot({ choiceClass });
+    assert.equal(resolveManualAnswerState({ root, type }), true, choiceClass);
+    assert.equal(resolveManualAnswerState({ root, type, result: { searching: true } }), false, choiceClass);
+  }
+  assert.equal(resolveManualAnswerState({ root: createRoot({ choiceClass: 'check_answer' }), type: 'completion' }), false);
+  assert.equal(resolveManualAnswerState({ root: createRoot({ choiceClass: 'check_answer_hint' }), type: 'single' }), false);
 });
 
 test('requested but unresolved unanswered results do not become manual just because the DOM already has answer widgets', async () => {

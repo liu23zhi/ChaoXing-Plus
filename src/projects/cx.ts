@@ -482,28 +482,135 @@ function triggerSyntheticClick(element: HTMLElement | null | undefined): boolean
   return true;
 }
 
-function isChapterChoiceChecked(option: HTMLElement | null | undefined): boolean {
-  if (!option) {
-    return false;
-  }
-
-  const checkedInput = option.parentElement?.querySelector<HTMLInputElement>('label input');
-  return checkedInput?.checked === true || checkedInput?.getAttribute('checked') === 'checked' || option.parentElement?.getAttribute('aria-checked') === 'true';
+function getCxChoiceStateElements(option: HTMLElement) {
+  const inputSelector = 'input[type="radio"], input[type="checkbox"]';
+  const parent = option.parentElement;
+  // One template places several answer labels in a shared .answerBg; a
+  // sibling label's checked input must not make this option look selected.
+  const control = option.closest('label')?.control;
+  const question = option.closest('.TiMu, .singleQuesId, .questionLi') ?? parent;
+  const linkedInput = control?.matches(inputSelector) && question?.contains(control)
+    ? control as HTMLInputElement : undefined;
+  const hasOwnInput = linkedInput || option.matches(inputSelector) || option.querySelector(inputSelector);
+  const sharedParent = (parent?.querySelectorAll('.answer_p, .after').length ?? 0) > 1;
+  const scope = hasOwnInput || sharedParent ? option : parent ?? option;
+  const inputs = Array.from(scope.querySelectorAll<HTMLInputElement>(inputSelector));
+  if (scope.matches(inputSelector)) inputs.unshift(scope as HTMLInputElement);
+  if (linkedInput && !inputs.includes(linkedInput)) inputs.push(linkedInput);
+  const markerScope = sharedParent ? option : parent ?? option;
+  const markers = [markerScope, ...Array.from(markerScope.querySelectorAll<HTMLElement>('[aria-checked], .check_answer, .check_answer_dx'))];
+  return { inputs, markers };
 }
 
-function isWorkOrExamChoiceChecked(option: HTMLElement | null | undefined): boolean {
-  if (!option) {
-    return false;
-  }
+function isCxChoiceChecked(option: HTMLElement): boolean {
+  const { inputs, markers } = getCxChoiceStateElements(option);
+  return inputs.some((input) => input.checked) ||
+    markers.some((node) => node.getAttribute('aria-checked') === 'true' ||
+      node.classList.contains('check_answer') || node.classList.contains('check_answer_dx'));
+}
 
-  const root = option.parentElement;
-  const checkedInput = root?.querySelector<HTMLInputElement>('input[type="radio"]:checked,input[type="checkbox"]:checked,label input:checked');
-  return Boolean(
-    checkedInput ||
-      root?.querySelector('[class*="check_answer"]') ||
-      root?.querySelector('.check_answer,.check_answer_dx') ||
-      root?.getAttribute('aria-checked') === 'true'
-  );
+function isChapterChoiceChecked(option: HTMLElement): boolean {
+  return isCxChoiceChecked(option);
+}
+
+function isWorkOrExamChoiceChecked(option: HTMLElement): boolean {
+  return isCxChoiceChecked(option);
+}
+
+async function clearCxChoiceOptions(
+  options: HTMLElement[],
+  multiple: boolean,
+  waitForAuthorizedWrite: () => Promise<void>
+): Promise<boolean> {
+  for (const option of options) {
+    await waitForAuthorizedWrite();
+    if (!option.isConnected) return false;
+    if (!isCxChoiceChecked(option)) continue;
+    const { inputs, markers } = getCxChoiceStateElements(option);
+    if (multiple) {
+      // The page's toggle also updates the answer value stored in its form.
+      option.click();
+      if (!isCxChoiceChecked(option)) continue;
+      const input = inputs.find((el) => el.type === 'checkbox' && el.checked);
+      if (input && !option.contains(input)) input.click();
+      if (!isCxChoiceChecked(option)) continue;
+      if (!inputs.some((el) => el.type === 'checkbox')) return false;
+    }
+
+    // Radios cannot toggle themselves off. Clear the old radio/marker
+    // before applying a new choice through the page's normal click handler.
+    const changed = inputs.filter((input) => input.checked);
+    for (const input of inputs) {
+      input.checked = false;
+      input.removeAttribute('checked');
+    }
+    for (const node of markers) {
+      if (node.getAttribute('aria-checked') === 'true') node.setAttribute('aria-checked', 'false');
+      node.classList.remove('check_answer', 'check_answer_dx');
+    }
+    for (const input of changed) {
+      const EventType = input.ownerDocument.defaultView?.Event ?? Event;
+      input.dispatchEvent(new EventType('input', { bubbles: true }));
+      input.dispatchEvent(new EventType('change', { bubbles: true }));
+    }
+    if (isCxChoiceChecked(option)) return false;
+  }
+  return true;
+}
+
+async function replaceCxChoiceAnswers({
+  root, targets, options, multiple, waitForAuthorizedWrite, applyChoice
+}: {
+  root: HTMLElement;
+  targets: HTMLElement[];
+  options: HTMLElement[];
+  multiple: boolean;
+  waitForAuthorizedWrite: () => Promise<void>;
+  applyChoice: (option: HTMLElement) => Promise<void>;
+}): Promise<boolean> {
+  const desired = new Set(targets);
+  if (!desired.size || (!multiple && desired.size !== 1) ||
+      desired.size !== targets.length || targets.some((option) => !options.includes(option))) return false;
+
+  await waitForAuthorizedWrite();
+  const isLive = (option: HTMLElement) => option.isConnected && root.contains(option);
+  if (!options.every(isLive)) return false;
+  const matches = () => options.every((option) => isLive(option) && isCxChoiceChecked(option) === desired.has(option));
+  if (matches()) return true;
+
+  const selected = options.filter(isCxChoiceChecked);
+  const isWritable = (option: HTMLElement) => !option.closest('[inert], [aria-disabled="true"]') &&
+    !getCxChoiceStateElements(option).inputs.some((input) => input.matches(':disabled'));
+  if (![...selected, ...targets].every(isWritable)) return false;
+
+  const previous = new Set(selected);
+  const restore = async () => {
+    // Do not write to another page or bypass a revoked/paused session to
+    // recover a failed native click. Restore only the original live question.
+    await waitForAuthorizedWrite();
+    if (!options.every(isLive)) return;
+    const added = options.filter((option) => !previous.has(option) && isCxChoiceChecked(option));
+    if (!(await clearCxChoiceOptions(added, multiple, waitForAuthorizedWrite))) return;
+    for (const option of selected) {
+      if (!isLive(option)) return;
+      if (!isCxChoiceChecked(option)) await applyChoice(option);
+    }
+  };
+  try {
+    if (await clearCxChoiceOptions(selected, multiple, waitForAuthorizedWrite) &&
+        options.every((option) => isLive(option) && !isCxChoiceChecked(option))) {
+      for (const option of targets) {
+        if (!isLive(option)) break;
+        await applyChoice(option);
+      }
+      if (matches()) return true;
+    }
+  } catch (error) {
+    await restore().catch(() => {});
+    throw error;
+  }
+  await restore();
+  return false;
 }
 
 export type VideoQuizStrategy = 'random' | 'ignore';
@@ -5832,18 +5939,25 @@ const JobRunner = {
               }
             };
 
-            const result = await resolver(searchInfos, resolvedOptions, handler as any);
+            const targets: HTMLElement[] = [];
+            const result = await resolver(searchInfos, resolvedOptions, async (_type, answer, option) => {
+              if (type === 'completion') await handler(type, answer, option);
+              else if (option) targets.push(option);
+            });
+            if (result.finish && type !== 'completion') {
+              if (!(await replaceCxChoiceAnswers({
+                root: ctx.root, targets, options: resolvedOptions, multiple: type === 'multiple', waitForAuthorizedWrite,
+                applyChoice: (option) => handler(type, option.innerText, option)
+              }))) return { finish: false, reason: 'ANSWER_NOT_APPLIED' };
+            }
             logDebug('info', '章节测试单题结果诊断', {
               type,
               finish: result.finish,
               optionCount: resolvedOptions.length,
               requestedAnswerCount: searchInfos.reduce((sum, info) => sum + info.results.length, 0)
             }, undefined, { correlationId: buildChapterCorrelationId(CXAnalyses.getCurrentChapterStayKey()) });
-            return result.finish
-              ? result
-              : ((await runRandomChoiceFallback(type, resolvedOptions, { enableRandomFallbackAnswer }, handler as any)) ?? {
-                  finish: false
-                });
+            if (result.finish || type === 'completion' || resolvedOptions.some(isCxChoiceChecked)) return result;
+            return (await runRandomChoiceFallback(type, resolvedOptions, { enableRandomFallbackAnswer }, handler)) ?? result;
           } else if (type === 'line') {
             for (const answers of searchInfos.map((info) => info.results.map((res) => res.answer))) {
               let ans = answers;
@@ -5869,42 +5983,19 @@ const JobRunner = {
           return { finish: false };
         },
         async onResultsUpdate(curr, currentIndex, res) {
-          const simplified = simplifyWorkResult(res, chapterTestTaskQuestionTitleTransform);
-          const currentSimplified = simplified.filter((_, index) => index === res.indexOf(curr))[0];
-          const currentRoot = questionRoots[currentIndex];
+          if (workerOptions.suppressWorkResultsPanelUpdate) return;
 
-          if (!workerOptions.suppressWorkResultsPanelUpdate) {
-            workResultsMethods().setResults?.(simplified);
-            workResultsMethods().updateWorkStateByResults?.(res);
-
-            const type = currentRoot ? resolveAnswerSearchType(currentRoot) : undefined;
-            const inferredType = currentRoot ? resolveQuestionTypeForWork(currentRoot, {
-              elements: { options: getChapterQuestionOptions(currentRoot) }
-            }) : undefined;
-            if (currentRoot) {
-              const currentResults = workResultsMethods().getResults?.();
-              const previousManual = currentResults?.[currentIndex]?.manual ?? false;
-              const previousType = currentResults?.[currentIndex]?.type;
-              workResultsMethods().patchResult?.(currentIndex, {
-                type: normalizeResultQuestionType(inferredType) ?? normalizeResultQuestionType(type) ?? curr.ctx?.type ?? previousType ?? undefined,
-                manual: detectManualAnswer(currentRoot, type, {
-                  previousManual,
-                  result: curr
-                })
-              });
-            }
-          }
-
+          const simplified = simplifyCxWorkResults(res, chapterTestTaskQuestionTitleTransform);
+          workResultsMethods().setResults?.(simplified);
+          workResultsMethods().updateWorkStateByResults?.(res);
+          const currentSimplified = simplified[currentIndex];
           if (curr.result?.finish && currentSimplified) {
             workerOptions.onCacheableResult?.(currentSimplified);
           }
         },
         async onResultsInitialized(res) {
-          if (workerOptions.suppressWorkResultsPanelUpdate) {
-            return;
-          }
-
-          workResultsMethods().setResults?.(simplifyWorkResult(res, chapterTestTaskQuestionTitleTransform));
+          if (workerOptions.suppressWorkResultsPanelUpdate) return;
+          workResultsMethods().setResults?.(simplifyCxWorkResults(res, chapterTestTaskQuestionTitleTransform));
           workResultsMethods().updateWorkStateByResults?.(res);
         },
         async onElementSearched(elements) {
@@ -7141,12 +7232,19 @@ function workOrExam(
               await sleep(500);
             }
           };
-          const result = await resolver(searchInfos, resolvedOptions, handler);
-          return result.finish
-            ? result
-            : ((await runRandomChoiceFallback(questionType, resolvedOptions, { enableRandomFallbackAnswer }, handler)) ?? {
-                finish: false
-              });
+          const targets: HTMLElement[] = [];
+          const result = await resolver(searchInfos, resolvedOptions, async (_type, answer, option) => {
+            if (questionType === 'completion') await handler(questionType, answer, option);
+            else if (option) targets.push(option);
+          });
+          if (result.finish && questionType !== 'completion') {
+            if (!(await replaceCxChoiceAnswers({
+              root: ctx.root, targets, options: resolvedOptions, multiple: questionType === 'multiple', waitForAuthorizedWrite,
+              applyChoice: (option) => handler(questionType, option.innerText, option)
+            }))) return { finish: false, reason: 'ANSWER_NOT_APPLIED' };
+          }
+          if (result.finish || questionType === 'completion' || resolvedOptions.some(isCxChoiceChecked)) return result;
+          return (await runRandomChoiceFallback(questionType, resolvedOptions, { enableRandomFallbackAnswer }, handler)) ?? result;
         }
 
         if (questionType === 'line') {
@@ -7180,59 +7278,29 @@ function workOrExam(
 
         return { finish: false };
       },
-      async onResultsUpdate(current, currentIndex, res) {
-        const simplified = simplifyWorkResult(res, workOrExamQuestionTitleTransform);
-
-        if (!preview_mode) {
-          if (!workerOptions.suppressWorkResultsPanelUpdate) {
+      async onResultsUpdate(current, _currentIndex, res) {
+        if (!workerOptions.suppressWorkResultsPanelUpdate) {
+          const simplified = simplifyCxWorkResults(res, workOrExamQuestionTitleTransform);
+          if (preview_mode) {
+            workResultsMethods().setResults?.(simplified);
+            workResultsMethods().updateWorkStateByResults?.(res);
+          } else {
             replaceCurrentWorkResults(simplified);
           }
-          if (current.result?.finish) {
-            appsMethods().addQuestionCacheFromWorkResult?.(simplifyWorkResult([current], workOrExamQuestionTitleTransform), deepThinking ? 'deep' : 'normal');
-          }
-          return;
         }
-
-        if (!workerOptions.suppressWorkResultsPanelUpdate) {
-          workResultsMethods().setResults?.(simplified);
-          workResultsMethods().updateWorkStateByResults?.(res);
-
-          const currentRoot = queryWorkOrExamQuestionRoots()[currentIndex];
-          const questionType = currentRoot ? resolveAnswerSearchType(currentRoot) : undefined;
-          const inferredType = currentRoot ? resolveQuestionTypeForWork(currentRoot, {
-            elements: { options: Array.from(currentRoot.querySelectorAll<HTMLElement>('.Py-mian1 .clearfix > div')) }
-          }) : undefined;
-          if (currentRoot) {
-            const currentResults = workResultsMethods().getResults?.();
-            const previousManual = currentResults?.[currentIndex]?.manual ?? false;
-            const previousType = currentResults?.[currentIndex]?.type;
-            workResultsMethods().patchResult?.(currentIndex, {
-              type: normalizeResultQuestionType(inferredType) ?? normalizeResultQuestionType(questionType) ?? current.ctx?.type ?? previousType ?? undefined,
-              manual: detectManualAnswer(currentRoot, questionType, {
-                previousManual,
-                result: current
-              })
-            });
-          }
-        }
-
         if (current.result?.finish) {
           appsMethods().addQuestionCacheFromWorkResult?.(simplifyWorkResult([current], workOrExamQuestionTitleTransform), deepThinking ? 'deep' : 'normal');
         }
       },
       async onResultsInitialized(res) {
-        if (workerOptions.suppressWorkResultsPanelUpdate) {
-          return;
-        }
-
-        const simplified = simplifyWorkResult(res, workOrExamQuestionTitleTransform);
+        if (workerOptions.suppressWorkResultsPanelUpdate) return;
+        const simplified = simplifyCxWorkResults(res, workOrExamQuestionTitleTransform);
         if (preview_mode) {
           workResultsMethods().setResults?.(simplified);
           workResultsMethods().updateWorkStateByResults?.(res);
-          return;
+        } else {
+          workResultsMethods().appendResults?.(simplified);
         }
-
-        workResultsMethods().appendResults?.(simplified);
       }
     })), workerOptions.retainForBalanceRecovery === true));
 
@@ -7870,22 +7938,21 @@ function workOrExam(
   return worker;
 }
 
-function detectManualAnswer(
-  root: HTMLElement,
-  type: ReturnType<typeof getQuestionType>,
-  options?: {
-    previousManual?: boolean;
-    result?: {
-      requested?: boolean;
-      resolved?: boolean;
-      finish?: boolean;
-      result?: {
-        finish?: boolean;
-      };
+function simplifyCxWorkResults(
+  results: Parameters<typeof simplifyWorkResult>[0],
+  titleTransform: NonNullable<Parameters<typeof simplifyWorkResult>[1]>
+): SimplifyWorkResult[] {
+  return simplifyWorkResult(results, titleTransform).map((item, index) => {
+    const ctx = results[index]?.ctx;
+    const root: HTMLElement | undefined = ctx?.root;
+    if (!root) return item;
+    const type = resolveQuestionTypeForWork(root, ctx, false) ?? resolveAnswerSearchType(root, false);
+    return {
+      ...item,
+      type: normalizeResultQuestionType(type) ?? item.type,
+      manual: resolveManualAnswerState({ root, type, result: item })
     };
-  }
-) {
-  return resolveManualAnswerState({ root, type, ...options });
+  });
 }
 
 function getQuestionType(
@@ -7941,11 +8008,12 @@ function getQuestionTypeInput(root: ParentNode): HTMLInputElement | undefined {
   return undefined;
 }
 
-function resolveQuestionType(root: ParentNode): ReturnType<typeof getQuestionType> | 'unknown' {
+function resolveQuestionType(root: ParentNode, logType = true): ReturnType<typeof getQuestionType> | 'unknown' {
   const typeInput = getQuestionTypeInput(root);
   const rawValue = typeInput?.value?.trim() ?? '';
   const parsedValue = /^-?\d+$/u.test(rawValue) ? Number(rawValue) : Number.NaN;
   const questionType = Number.isFinite(parsedValue) ? getQuestionType(parsedValue) : undefined;
+  if (!logType) return questionType ?? 'unknown';
 
   if (!questionType) {
     logDebug('warn', '题目类型诊断', {
@@ -7972,13 +8040,13 @@ function resolveQuestionType(root: ParentNode): ReturnType<typeof getQuestionTyp
   return questionType;
 }
 
-function resolveAnswerSearchType(root: ParentNode): ReturnType<typeof getQuestionType> | undefined {
-  const type = resolveQuestionType(root);
+function resolveAnswerSearchType(root: ParentNode, logType = true): ReturnType<typeof getQuestionType> | undefined {
+  const type = resolveQuestionType(root, logType);
   return type === 'unknown' ? undefined : type;
 }
 
-function resolveQuestionTypeForWork(root: ParentNode, ctx?: { elements?: { options?: HTMLElement[] } }): QuestionTypes {
-  const directType = resolveAnswerSearchType(root);
+function resolveQuestionTypeForWork(root: ParentNode, ctx?: { elements?: { options?: HTMLElement[] } }, logType = true): QuestionTypes {
+  const directType = resolveAnswerSearchType(root, logType);
   if (directType === 'single' || directType === 'multiple' || directType === 'judgement' || directType === 'completion') {
     return directType;
   }

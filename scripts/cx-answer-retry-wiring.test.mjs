@@ -94,19 +94,14 @@ test('cx keeps cache modes separate and only forces a fresh answer for mismatche
   assert.equal(source.split("searchInCaches(title, provider, deepThinking ? 'deep' : 'normal', cacheIdentity)").length - 1, 2);
 });
 
-test('cx syncs manual-answer state back into the common result entries', async () => {
+test('cx initializes and updates manual-answer state on chapter and both work/exam layouts', async () => {
   const source = await readFile(cxProjectPath, 'utf8');
 
   assert.equal(source.includes("import { resolveManualAnswerState } from './cx-manual-state.js';"), true);
-  assert.equal(source.includes('function detectManualAnswer('), true);
-  assert.equal(source.includes('return resolveManualAnswerState({ root, type, ...options });'), true);
-  assert.equal(source.includes('const currentResults = workResultsMethods().getResults?.();'), true);
-  assert.equal(source.includes('const previousManual = currentResults?.[currentIndex]?.manual ?? false;'), true);
-  assert.equal(source.includes('manual: detectManualAnswer(currentRoot, type, {'), true);
-  assert.equal(source.includes('manual: detectManualAnswer(currentRoot, questionType, {'), true);
-  assert.equal(source.includes('result: curr'), true);
-  assert.equal(source.includes('result: current'), true);
-  assert.equal(source.includes('manual: false,'), true);
+  assert.equal(source.includes('function simplifyCxWorkResults('), true);
+  assert.equal(source.includes('manual: resolveManualAnswerState({ root, type, result: item })'), true);
+  assert.equal(source.match(/simplifyCxWorkResults\(res, chapterTestTaskQuestionTitleTransform\)/g)?.length, 2);
+  assert.equal(source.match(/simplifyCxWorkResults\(res, workOrExamQuestionTitleTransform\)/g)?.length, 2);
 });
 
 test('cx asks for a 5 second confirmation before auto answering and pauses on cancel', async () => {
@@ -123,7 +118,6 @@ test('cx asks for a 5 second confirmation before auto answering and pauses on ca
   assert.equal(source.includes('await waitForInitialAnswerRun(confirmBeforeAutoAnswer(worker, decisionKey ? {'), true);
   assert.equal(source.includes('JSON.stringify([chapterTaskContext.scope, chapterTaskContext.tabKey, chapterTaskJobId])'), true);
   assert.equal(source.includes('return result.finish ? result : runRandomChoiceFallback('), false);
-  assert.equal(source.includes(': ((await runRandomChoiceFallback('), true);
   assert.equal(source.includes("const handler = async (resolvedType: QuestionTypes, answer: string, option: HTMLElement | undefined) => {"), true);
   assert.equal(source.includes("const saveButton = option.parentElement?.parentElement?.querySelector('[onclick*=saveQuestion]');"), true);
   assert.equal(source.includes('if (saveButton instanceof HTMLElement) {'), true);

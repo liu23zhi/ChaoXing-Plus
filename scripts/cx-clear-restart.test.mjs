@@ -23,14 +23,16 @@ function deferred() {
 }
 
 async function fixture({ preview = true, pageCount = 2, holdUpload = false, countdownMs = 10000, holdInitialPage = 0,
-  holdNavigationDirection, enforceAgreement = false } = {}) {
-  const [cx, common, scope] = await Promise.all([
+  holdNavigationDirection, enforceAgreement = false, manuallyAnswered = false } = {}) {
+  const [cx, common, scope, manualState, resultStatus] = await Promise.all([
     readFile('src/projects/cx.ts', 'utf8'), readFile('src/projects/common.ts', 'utf8'),
-    readFile('src/projects/cx-answer-run-scope.ts', 'utf8')
+    readFile('src/projects/cx-answer-run-scope.ts', 'utf8'), readFile('src/projects/cx-manual-state.ts', 'utf8'),
+    readFile('src/projects/work-results-status.ts', 'utf8')
   ]);
   const roots = Array.from({ length: pageCount }, (_, index) => {
     const title = { textContent: `Question ${index + 1}`, innerText: `Question ${index + 1}` };
-    return { title, cleared: false, querySelectorAll: () => [title], querySelector: () => null };
+    return { title, cleared: false, querySelectorAll: (selector) => selector?.includes('input[type="radio"]')
+      ? [{ checked: manuallyAnswered && index === 0 }] : [title], querySelector: () => null };
   });
   const state = { workResults: { results: [], runtimeControls: undefined, resetOperation: undefined, currentResultIndex: 0 } };
   const firstAnswer = deferred();
@@ -45,6 +47,7 @@ async function fixture({ preview = true, pageCount = 2, holdUpload = false, coun
   const events = [];
   const invalidNavigations = [];
   const workers = [];
+  const publishedStatuses = [];
   const errors = [];
   let agreementAllowed = true;
   const document = { defaultView: null, querySelectorAll: (selector) => selector === '[onclick]' ? [] : preview ? roots : [roots[currentPage]], querySelector(selector) {
@@ -63,7 +66,8 @@ async function fixture({ preview = true, pageCount = 2, holdUpload = false, coun
   window.parent = window.top = window;
   document.defaultView = window;
   const simplify = (results) => results.map((result) => ({ question: result.ctx.elements.title[0].textContent,
-    requested: result.requested, resolved: result.resolved, finish: result.result?.finish, searchInfos: [], manual: false,
+    requested: result.requested, searching: result.searching, resolved: result.resolved, finish: result.result?.finish,
+    searchInfos: result.requested ? [{ results: [[result.ctx.elements.title[0].textContent, 'Answer', {}]] }] : [], manual: false,
     attempt: result.ctx.attempt }));
   class Worker {
     isRunning = false;
@@ -84,7 +88,11 @@ async function fixture({ preview = true, pageCount = 2, holdUpload = false, coun
         heldPageEntered.resolve();
         await firstAnswer.promise;
       }
-      for (const result of this.results) { result.requested = true; result.resolved = true; result.result = { finish: true }; }
+      if (manuallyAnswered) {
+        for (const result of this.results) result.searching = true;
+        await this.opts.onResultsUpdate?.(this.results[0], 0, this.results);
+      }
+      for (const result of this.results) { result.searching = false; result.requested = true; result.resolved = true; result.result = { finish: true }; }
       await this.opts.onResultsUpdate?.(this.results[0], 0, this.results);
       this.isRunning = false;
       events.push(`answered:${this.id}:${targets.map((root) => root.title.textContent).join(',')}`);
@@ -94,8 +102,8 @@ async function fixture({ preview = true, pageCount = 2, holdUpload = false, coun
   }
   const methods = {
     init() { state.workResults.results = []; },
-    setResults(results) { state.workResults.results = results; },
-    appendResults(results) { state.workResults.results.push(...results); },
+    setResults(results) { state.workResults.results = results; if (results[0]) publishedStatuses.push(context.formatWorkResultStatus(results[0])); },
+    appendResults(results) { state.workResults.results.push(...results); if (results[0]) publishedStatuses.push(context.formatWorkResultStatus(results[0])); },
     getResults: () => state.workResults.results,
     updateWorkStateByResults() {},
     patchResult(index, patch) { if (state.workResults.results[index]) Object.assign(state.workResults.results[index], patch); },
@@ -114,7 +122,7 @@ async function fixture({ preview = true, pageCount = 2, holdUpload = false, coun
     queryWorkOrExamQuestionRoots: () => preview ? roots : [roots[currentPage]], questionTypeInputSelector: 'type',
     workResultsMethods: () => methods, appsMethods: () => ({}), simplifyWorkResult: simplify,
     resolveAnswerSearchType: () => 'single', resolveQuestionTypeForWork: () => 'single', normalizeResultQuestionType: (type) => type,
-    detectManualAnswer: () => false, notifyManualAnswerRequired() {},
+    notifyManualAnswerRequired() {},
     tikuAdapterBalanceRecoveryState: { paused: false }, waitForTikuAdapterBalanceRecovery: async () => {},
     usesBrowserAgreementGate: () => enforceAgreement, requireTikuWorkAgreement: async () => {
       if (!agreementAllowed) throw new Error('agreement changed');
@@ -141,16 +149,29 @@ async function fixture({ preview = true, pageCount = 2, holdUpload = false, coun
     patchWorkResult: (index, patch) => methods.patchResult(index, patch)
   });
   const code = [scope.replace(/^export /gmu, ''), declaration(cx, 'replaceCurrentWorkResults', 'cx.ts'), declaration(cx, 'workOrExam', 'cx.ts'),
+    declaration(cx, 'simplifyCxWorkResults', 'cx.ts'), manualState.replace(/^export /gmu, ''),
+    declaration(resultStatus, 'formatWorkResultStatus', 'work-results-status.ts'),
     declaration(common, 'clearAndRetryWorkResults', 'common.ts')].join('\n');
   vm.runInContext(ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
   context.workOrExam('work', { preview_mode: preview, answererWrappers: [], searchDelaySeconds: 0, thread: 1, upload: 'save',
     stopSecondWhenFinish: 10, redundanceWordsText: '', answerSeparators: '#', answerMatchMode: 'exact',
     enableRandomFallbackAnswer: false, enableAIFallbackAnswer: false, deepThinking: false, aiFallbackFailureAction: 'pause' });
   await new Promise((done) => setImmediate(done));
-  return { context, state, roots, events, workers, errors, firstAnswer, heldPageEntered, countdown, countdownEntered,
+  return { context, state, roots, events, workers, errors, publishedStatuses, firstAnswer, heldPageEntered, countdown, countdownEntered,
     navigationEntered, navigationSleep, invalidNavigations,
     revokeAgreement: () => { agreementAllowed = false; },
     currentPage: () => currentPage, settle: () => new Promise((done) => setImmediate(done)) };
+}
+
+for (const preview of [true, false]) {
+  test(`a prefilled ${preview ? 'preview' : 'stepwise'} answer changes its label when search starts`, async () => {
+    const f = await fixture({ preview, pageCount: 1, manuallyAnswered: true });
+    assert.deepEqual(f.publishedStatuses, ['已人工答题']);
+    f.firstAnswer.resolve();
+    await f.settle();
+    assert.deepEqual(f.publishedStatuses.slice(0, 3), ['已人工答题', '搜题中', '已完成']);
+    assert.deepEqual(f.errors, []);
+  });
 }
 
 test('clearing an active preview run restarts every question and ignores late old results and upload', async () => {

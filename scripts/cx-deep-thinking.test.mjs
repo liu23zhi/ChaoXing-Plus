@@ -272,5 +272,6 @@ test('completed chapter and work or exam answers persist under their search mode
   const workBlock = source.slice(workStart);
   assert.match(chapterBlock, /addQuestionCacheFromWorkResult\?\.\(cacheableResults, deepThinking \? 'deep' : 'normal'\)/);
   const workWrites = workBlock.match(/addQuestionCacheFromWorkResult\?\.\(simplifyWorkResult\(\[current\], workOrExamQuestionTitleTransform\), deepThinking \? 'deep' : 'normal'\)/g) ?? [];
-  assert.equal(workWrites.length, 2);
+  assert.equal(workWrites.length, 1, 'preview and stepwise share the same cache write');
+  assert.match(workBlock, /if \(current.result\?\.finish\) \{\s*appsMethods\(\)\.addQuestionCacheFromWorkResult/);
 });

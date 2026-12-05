@@ -489,12 +489,12 @@ test('cx treats already processed media jobs as finished so completed videos can
   assert.equal(source.includes("return { visibleContentState: chapterStatusComplete ? 'finished-job' : visibleContentState }"), false);
 });
 
-test('cx patches result panel with inferred work type when answer search type is unknown', async () => {
+test('cx publishes inferred work type and manual flag together in result entries', async () => {
   const source = await readFile(cxPath, 'utf8');
 
-  assert.equal(source.includes('const inferredType = currentRoot ? resolveQuestionTypeForWork(currentRoot, {'), true);
-  assert.equal(source.includes('type: normalizeResultQuestionType(inferredType) ?? normalizeResultQuestionType(type) ?? curr.ctx?.type ?? previousType ?? undefined,'), true);
-  assert.equal(source.includes('manual: detectManualAnswer(currentRoot, type, {'), true);
+  assert.equal(source.includes('const type = resolveQuestionTypeForWork(root, ctx, false) ?? resolveAnswerSearchType(root, false);'), true);
+  assert.equal(source.includes('type: normalizeResultQuestionType(type) ?? item.type,'), true);
+  assert.equal(source.includes('manual: resolveManualAnswerState({ root, type, result: item })'), true);
 });
 
 test('cx chapter diagnostics log outer and inner iframe evidence before skipping', async () => {
@@ -623,15 +623,6 @@ test('cx defers chapter cache writes until submit succeeds without a retake prom
   assert.equal(source.includes('workerOptions.onCacheableResult?.(currentSimplified);'), true);
   assert.equal(source.includes("appsMethods().addQuestionCacheFromWorkResult?.(cacheableResults, deepThinking ? 'deep' : 'normal');"), true);
   assert.equal(source.includes('appsMethods().addQuestionCacheFromWorkResult?.(simplified.filter((_, index) => index === res.indexOf(curr)));'), false);
-});
-
-test('cx preserves previously detected question types when later result patches cannot infer them', async () => {
-  const source = await readFile(cxPath, 'utf8');
-
-  assert.equal(source.includes('const currentResults = workResultsMethods().getResults?.();'), true);
-  assert.equal(source.includes('const previousType = currentResults?.[currentIndex]?.type;'), true);
-  assert.equal(source.includes('type: normalizeResultQuestionType(inferredType) ?? normalizeResultQuestionType(type) ?? curr.ctx?.type ?? previousType ?? undefined,'), true);
-  assert.equal(source.includes('type: normalizeResultQuestionType(inferredType) ?? normalizeResultQuestionType(questionType) ?? current.ctx?.type ?? previousType ?? undefined,'), true);
 });
 
 test('common preserves previously detected question types when incoming simplified results omit type', async () => {

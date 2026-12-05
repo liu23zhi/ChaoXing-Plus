@@ -9,7 +9,9 @@ export type CXManualStateQuestionType =
   | undefined;
 
 export type CXManualStateResult = {
+  searching?: boolean;
   requested?: boolean;
+  retrying?: boolean;
   resolved?: boolean;
   finish?: boolean;
   result?: {
@@ -20,10 +22,10 @@ export type CXManualStateResult = {
 function detectAnsweredDomState(root: HTMLElement, type: CXManualStateQuestionType) {
   if (type === 'single' || type === 'multiple' || type === 'judgement') {
     return (
-      Array.from(root.querySelectorAll('input[type="radio"], input[type="checkbox"], label input')).some((input) => {
-        const element = input as HTMLInputElement;
-        return element.checked || element.getAttribute('checked') === 'checked';
-      }) || root.querySelector('[aria-checked="true"]') !== null
+      Array.from(root.querySelectorAll<HTMLInputElement>('input[type="radio"], input[type="checkbox"], label input'))
+        .some((input) => input.checked) ||
+      root.querySelector('[aria-checked="true"]') !== null ||
+      root.querySelector('.check_answer, .check_answer_dx') !== null
     );
   }
 
@@ -42,10 +44,6 @@ function detectAnsweredDomState(root: HTMLElement, type: CXManualStateQuestionTy
   return false;
 }
 
-function hasAutomaticAttempt(result?: CXManualStateResult) {
-  return result?.requested === true;
-}
-
 export function resolveManualAnswerState(options: {
   root: HTMLElement;
   type: CXManualStateQuestionType;
@@ -54,13 +52,10 @@ export function resolveManualAnswerState(options: {
 }) {
   const { root, type, previousManual = false, result } = options;
 
-  if (previousManual) {
-    return true;
-  }
-
-  if (hasAutomaticAttempt(result)) {
+  // From the first search onward, the result owns the status even if the DOM still has an answer.
+  if (result?.searching || result?.requested || result?.retrying) {
     return false;
   }
 
-  return detectAnsweredDomState(root, type);
+  return previousManual || detectAnsweredDomState(root, type);
 }
