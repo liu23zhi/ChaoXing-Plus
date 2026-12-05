@@ -8,19 +8,20 @@ export function mountDeepThinkingDialog(actions: DeepThinkingDialogActions) {
   host.id = 'cx-deep-thinking-guide';
   const shadow = host.attachShadow({ mode: 'open' });
   // Static markup in the isolated world. Native dialog contains keyboard focus and handles Escape.
+  // Use CSS pixels here: rem resolves against the site root even inside this shadow tree.
   shadow.innerHTML = `
     <style>
-      dialog{box-sizing:border-box;width:min(29rem,calc(100% - 2rem));padding:1.5rem;border:1px solid #979db1;border-radius:1rem;color:#202337;background:#fff;font:16px/1.5 system-ui,sans-serif;box-shadow:0 14px 48px #171d3d55}
+      dialog{box-sizing:border-box;width:min(464px,calc(100vw - 32px));max-width:none;max-height:calc(100dvh - 32px);overflow:auto;padding:24px;border:1px solid #979db1;border-radius:16px;color:#202337;background:#fff;font:16px/1.5 system-ui,sans-serif;box-shadow:0 14px 48px #171d3d55}
       dialog::backdrop{background:#171d3d80}
-      h2{font-size:1.3rem;margin:0 2rem 0 0}
-      p{margin:.9rem 0}
-      .close{position:absolute;inset:1rem 1rem auto auto;min-width:2.5rem;padding:.25rem;font-size:1.25rem}
-      .actions{display:flex;justify-content:flex-end;gap:.65rem;flex-wrap:wrap}
-      button{font:inherit;font-weight:600;color:#202337;background:#f6f7fb;min-height:2.5rem;padding:.35rem .9rem;border:1px solid #979db1;border-radius:.5rem;cursor:pointer}
+      h2{font-size:20.8px;margin:0 32px 0 0}
+      p{margin:14.4px 0}
+      .close{position:absolute;inset:16px 16px auto auto;min-width:40px;padding:4px;font-size:20px}
+      .actions{display:flex;justify-content:flex-end;gap:10.4px;flex-wrap:wrap}
+      button{font:inherit;font-weight:600;color:#202337;background:#f6f7fb;min-height:40px;padding:5.6px 14.4px;border:1px solid #979db1;border-radius:8px;cursor:pointer}
       button:focus-visible{outline:3px solid #5039bf;outline-offset:2px}
       button:disabled{opacity:.65;cursor:wait}
       .configure{color:#fff;background:#452bb3;border-color:#452bb3}
-      .notice{color:#99231a;margin:.5rem 0 0}
+      .notice{color:#99231a;margin:8px 0 0}
       .notice:empty{display:none}
     </style>
     <dialog aria-labelledby="guide-title" aria-describedby="guide-description">
