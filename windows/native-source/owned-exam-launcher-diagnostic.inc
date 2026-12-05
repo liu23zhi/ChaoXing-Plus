@@ -22,8 +22,12 @@ static BOOL xld_loopback_pin(const WCHAR *pin) {
 }
 
 /* The isolated fixture accepts only the exact independently pinned loopback. */
+static INT_PTR xld_open_isolated_dialog(HINSTANCE instance,LPCDLGTEMPLATEW layout,HWND parent,DLGPROC proc,LPARAM data) {
+    return DialogBoxIndirectParamW(instance,layout,parent,proc,data);
+}
+
 static BOOL cx_owned_exam_launcher_diagnostic(HWND owner,const WCHAR *loopbackPin,const CX_OWNED_RUN_GRANT *grant,
     CX_OWNED_EXAM_CURRENT current,void *context) {
     return xld_run_dialog(owner,L"第一方启动器诊断（隔离验收）",xld_loopback_pin(loopbackPin)?loopbackPin:NULL,
-        grant,current,context);
+        grant,current,context,xld_open_isolated_dialog);
 }

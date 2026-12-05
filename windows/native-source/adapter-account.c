@@ -1322,6 +1322,10 @@ done:
 #include "owned-exam-consent.inc"
 #include "owned-exam-launcher-ui.inc"
 
+static INT_PTR cx_exam_open_launcher_dialog(HINSTANCE instance,LPCDLGTEMPLATEW layout,HWND parent,DLGPROC proc,LPARAM data) {
+    return DialogBoxIndirectParamW(instance,layout,parent,proc,data);
+}
+
 BOOL cx_owned_exam_diagnostic_dialog(HWND owner, const WCHAR *trustedOrigin,
     const CX_OWNED_RUN_GRANT *grant, CX_OWNED_EXAM_CURRENT current, void *context) {
     WCHAR canonical[1024];
@@ -1330,5 +1334,5 @@ BOOL cx_owned_exam_diagnostic_dialog(HWND owner, const WCHAR *trustedOrigin,
         || lstrcmpW(trustedOrigin,canonical) || lstrcmpW(canonical,grant->service)
         || !current(context,grant)) return FALSE;
     for (i=8;canonical[i];++i) if (canonical[i]==L'/') return FALSE;
-    return xld_run_dialog(owner,L"考试诊断回传",trustedOrigin,grant,current,context);
+    return xld_run_dialog(owner,L"考试诊断回传",trustedOrigin,grant,current,context,cx_exam_open_launcher_dialog);
 }

@@ -122,8 +122,9 @@ static INT_PTR CALLBACK xld_dialog(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
 }
 
 /* Only an origin independently validated by the caller may reach this modal. */
+typedef INT_PTR (*XLD_OPEN_DIALOG)(HINSTANCE,LPCDLGTEMPLATEW,HWND,DLGPROC,LPARAM);
 static BOOL xld_run_dialog(HWND owner,const WCHAR *title,const WCHAR *trustedOrigin,const CX_OWNED_RUN_GRANT *grant,
-    CX_OWNED_EXAM_CURRENT current,void *context) {
+    CX_OWNED_EXAM_CURRENT current,void *context,XLD_OPEN_DIALOG openDialog) {
     union { DWORD alignment; WORD words[320]; } dialog;
     XLD_RUN r={0}; FILETIME now; INT_PTR result;
     if (owner && GetWindowThreadProcessId(owner,NULL)!=GetCurrentThreadId()) return FALSE;
@@ -136,7 +137,7 @@ static BOOL xld_run_dialog(HWND owner,const WCHAR *title,const WCHAR *trustedOri
         }
     }
     xld_layout(dialog.words,title);
-    result=DialogBoxIndirectParamW(GetModuleHandleW(NULL),(const DLGTEMPLATE*)dialog.words,owner,xld_dialog,(LPARAM)&r);
+    result=openDialog(GetModuleHandleW(NULL),(const DLGTEMPLATE*)dialog.words,owner,xld_dialog,(LPARAM)&r);
     cx_owned_exam_consent_destroy(&r.consent);
     SecureZeroMemory(&r,sizeof(r));
     return result==IDCANCEL;
