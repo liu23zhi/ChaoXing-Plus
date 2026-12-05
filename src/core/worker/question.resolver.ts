@@ -40,7 +40,7 @@ function optionLabelScope(option: HTMLElement): Element | null | undefined {
 /** Read one option's visible label, falling back to its own text prefix. */
 function readOptionDisplayLabel(option: HTMLElement): string | undefined {
   const optionRoot = optionLabelScope(option);
-  const visibleLabel = optionRoot?.querySelector<HTMLElement>('.num_option, .option_label, [data-option-label]');
+  const visibleLabel = optionRoot?.querySelector<HTMLElement>('.num_option, .num_option_dx, .option_label, [data-option-label]');
   const explicitLabel = readDisplayLabel(visibleLabel?.textContent || visibleLabel?.innerText || '');
   return explicitLabel ?? readDisplayLabel(option.textContent || option.innerText);
 }
@@ -62,8 +62,8 @@ function warnUnresolvedOptionLabel(reason: string, label: string, options: HTMLE
 /**
  * Find an option by its visible label; Chaoxing data values may be remapped.
  *
- * The visible label (`.num_option` / `.option_label` / `[data-option-label]`) and
- * the platform submit value (`.answerBg[data]`) are different things and may be
+ * The visible label (`.num_option`, `.num_option_dx`, or a label attribute) and
+ * the platform submit value (`data`) are different things and may be
  * misaligned, so an answer letter may only be resolved through a label that was
  * actually read off the page. When no option exposes a label, the array position
  * carries no meaning: returning `options[letter - 65]` used to pick an option

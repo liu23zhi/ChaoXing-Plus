@@ -20,6 +20,10 @@ import { $message, $modal } from '../runtime/message.js';
 import { sleep } from '../runtime/dom.js';
 import { readOrdinaryCourseAttachments } from '../runtime/ordinary-course-attachments.js';
 import { AGREEMENT_REQUIRED_MESSAGE, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
+import { isBrowserExamPreviewPath } from '../extension-exam-preview.js';
+import { reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
+import { requestExamPreviewConfirmation } from '../runtime/browser-exam-preview.js';
+import { usesOrdinaryDeviceAdmission } from '../runtime/device-identity.js';
 import { commonWork, enableCopy, playMedia } from '../utils/index.js';
 import { playbackRate, volume } from '../utils/configs.js';
 import { waitForElement, waitForMedia } from '../utils/study.js';
@@ -370,15 +374,13 @@ AnswerWrapperHandlerConfig.timeout_seconds = Math.max(
   TIKU_ADAPTER_AI_FALLBACK_WORKER_TIMEOUT_SECONDS
 );
 
-function clearTopCenterNotice() {
-  let targetDocument = document;
-  try {
-    targetDocument = (window.top ?? window).document;
-  } catch {
-    targetDocument = topWindow?.document ?? document;
-  }
+function topCenterNoticeDocument() {
+  try { return (window.top ?? window).document; } catch { /* Try the local course frame. */ }
+  try { return topWindow.document; } catch { return document; }
+}
 
-  targetDocument.getElementById(TOP_CENTER_NOTICE_ID)?.remove();
+function clearTopCenterNotice() {
+  topCenterNoticeDocument().getElementById(TOP_CENTER_NOTICE_ID)?.remove();
 }
 
 function showTopCenterNotice(
@@ -388,14 +390,8 @@ function showTopCenterNotice(
   const duration = options.duration ?? 5000;
   const tone = options.tone ?? 'info';
 
-  let targetDocument = document;
-  try {
-    targetDocument = (window.top ?? window).document;
-  } catch {
-    targetDocument = topWindow?.document ?? document;
-  }
-
-  clearTopCenterNotice();
+  const targetDocument = topCenterNoticeDocument();
+  targetDocument.getElementById(TOP_CENTER_NOTICE_ID)?.remove();
   if (getWindowsRuntimeSetting<boolean>('panel-enabled', true) === false) return;
 
   const overlay = targetDocument.createElement('div');
@@ -2141,6 +2137,159 @@ function getWorkOptions(): CommonWorkOptions {
   return settingsMethods().getWorkOptions?.() ?? defaultWorkOptions;
 }
 
+function reportExamStartupFailure(error: unknown) {
+  logDebug('warn', '考试页面初始化失败', { message: error instanceof Error ? error.message : String(error) });
+  showTopCenterNotice('考试答题未能启动，请刷新页面后重试。', { duration: 5000, tone: 'warning' });
+}
+
+async function startBrowserExam(entry: 'answering' | 'preview') {
+  const startDocument = document;
+  const initialUrl = location.href;
+  const isCurrent = () => window.document === startDocument && location.href === initialUrl;
+  const inherited = entry === 'preview' && await requestExamPreviewConfirmation('consume');
+  if (!isCurrent()) return;
+  const logDenied = () => {
+    reportBrowserExamDiagnostic({ event: 'entry-skipped', entry, reason: 'agreement-required' });
+    if (isCurrent()) showTopCenterNotice('请先配置题库并同意当前用户协议，再刷新考试页。', { duration: 5000, tone: 'warning' });
+  };
+  if (runtimeStore.get<boolean>('cx.new.study.enableAnswer', true) === false) {
+    reportBrowserExamDiagnostic({ event: 'entry-skipped', entry, reason: 'auto-answer-disabled' });
+    return;
+  }
+  if (!(await allowTikuWork())) return logDenied();
+  if (!isCurrent()) return;
+  const question = await waitForElement(() => isCurrent() ? queryWorkOrExamQuestionRoots()[0] : undefined, {
+    timeout_seconds: 5, check_period_ms: 100
+  });
+  if (!isCurrent()) return;
+  if (!question) {
+    reportBrowserExamDiagnostic({ event: 'entry-skipped', entry, reason: 'no-questions' });
+    return;
+  }
+
+  if (getTabAnswerPauseController().isPaused()) reportBrowserExamDiagnostic({ event: 'countdown-paused' });
+  await waitForTabAnswerContinue(startDocument);
+  if (!isCurrent()) return;
+  clearWorkResultsOnPageLoad();
+  if (inherited) {
+    reportBrowserExamDiagnostic({ event: 'countdown-inherited' });
+  } else {
+    reportBrowserExamDiagnostic({ event: 'countdown-started' });
+    const accepted = await showAutoAnswerCountdown();
+    if (!isCurrent()) return;
+    reportBrowserExamDiagnostic({ event: 'countdown-ended', accepted });
+    if (!accepted) {
+      getTabAnswerPauseController().setPaused(true);
+      return;
+    }
+  }
+  await waitForTabAnswerContinue(startDocument);
+  if (!(await allowTikuWork())) return logDenied();
+  if (!isCurrent() || getTabAnswerPauseController().isPaused()) return;
+  if (entry === 'answering') {
+    await openExamPreviewOrStartStepwise(true);
+  } else {
+    const workOptions = getWorkOptions();
+    commonWork(CXProject.scripts.work, {
+      workerProvider: (opts) => workOrExam('exam', { ...opts, preview_mode: true, examConfirmed: true })
+    }, workOptions);
+  }
+}
+
+function findExamPreviewControl() {
+  return Array.from(document.querySelectorAll<HTMLElement>('[onclick]')).find((element) =>
+    /^\s*topreview\s*\(\s*\)\s*;?\s*$/.test(element.getAttribute('onclick') ?? '')
+    && !element.matches(':disabled,[disabled],[aria-disabled="true"]')
+    && element.getClientRects().length > 0
+    && getComputedStyle(element).visibility === 'visible'
+  );
+}
+
+async function openExamPreviewOrStartStepwise(browserExam = false) {
+  const pageWindow = $gm.unsafeWindow as Window & { topreview?: () => unknown };
+  const initialUrl = location.href;
+  let leaving = false;
+  const onLeave = () => { leaving = true; };
+  const stillOnExamPage = () => !leaving && location.href === initialUrl;
+  const previewForbidden = () => document.querySelector('.mark_info')?.textContent?.includes('不允许整卷预览');
+  window.addEventListener('pagehide', onLeave, { once: true });
+
+  try {
+    const readyBy = Date.now() + 5000;
+    while (stillOnExamPage() && !previewForbidden()
+      && !(browserExam ? findExamPreviewControl() : typeof pageWindow.topreview === 'function')
+      && Date.now() < readyBy) {
+      await sleep(100);
+    }
+    if (!stillOnExamPage()) return;
+
+    if (!previewForbidden()) {
+      if (browserExam) {
+        await waitForTabAnswerContinue();
+        if (!stillOnExamPage() || getTabAnswerPauseController().isPaused()) return;
+      }
+      const previewControl = previewForbidden() ? undefined : findExamPreviewControl();
+      const hasPageFunction = !browserExam && !previewForbidden() && typeof pageWindow.topreview === 'function';
+      if (hasPageFunction || previewControl) {
+        const remembered = browserExam && await requestExamPreviewConfirmation('remember');
+        if (browserExam) {
+          if (!(await allowTikuWork())) {
+            if (remembered) await requestExamPreviewConfirmation('discard');
+            reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'answering', reason: 'agreement-required' });
+            return;
+          }
+          if (!stillOnExamPage() || getTabAnswerPauseController().isPaused() || previewForbidden()
+            || findExamPreviewControl() !== previewControl) {
+            if (remembered) await requestExamPreviewConfirmation('discard');
+            return;
+          }
+          reportBrowserExamDiagnostic({ event: 'preview-requested' });
+        }
+        $message.info('正在打开整卷预览。');
+        let previewFailed = false;
+        try {
+          if (hasPageFunction && typeof pageWindow.topreview === 'function') {
+            void Promise.resolve(pageWindow.topreview()).catch(() => { previewFailed = true; });
+          } else {
+            previewControl?.click();
+          }
+        } catch {
+          previewFailed = true;
+        }
+
+        // The native handler saves the current question before navigating.
+        const navigationDeadline = Date.now() + 8000;
+        while (stillOnExamPage() && !previewFailed && Date.now() < navigationDeadline) {
+          await sleep(100);
+        }
+        if (remembered && stillOnExamPage()) await requestExamPreviewConfirmation('discard');
+      }
+    }
+    if (!stillOnExamPage()) return;
+
+    if (queryWorkOrExamQuestionRoots().length === 0) {
+      if (browserExam) reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'answering', reason: 'no-questions' });
+      $message.warn('整卷预览未打开，当前页面也没有可识别的题目。');
+      return;
+    }
+    if (browserExam && !(await allowTikuWork())) {
+      reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'answering', reason: 'agreement-required' });
+      return;
+    }
+    $message.warn(previewForbidden() ? '当前考试禁止整卷预览，将按逐题模式运行。' : '整卷预览未打开，将按逐题模式运行。');
+    const workOptions = getWorkOptions();
+    commonWork(CXProject.scripts.work, {
+      start_delay_seconds: browserExam ? 0 : workOptions.searchDelaySeconds,
+      enable_control_panel: true,
+      workerProvider: (opts) => {
+        if (stillOnExamPage()) workOrExam('exam', { ...opts, preview_mode: false, examConfirmed: browserExam });
+      }
+    }, workOptions);
+  } finally {
+    window.removeEventListener('pagehide', onLeave);
+  }
+}
+
 function hasAnyResolvedSearchResults(searchInfos: SearchInformation[]) {
   return searchInfos.some((info) => info.results.length > 0);
 }
@@ -2361,21 +2510,23 @@ async function resumeCurrentStudy() {
   } finally { resumingStudy = false; }
 }
 
+function showAutoAnswerCountdown() {
+  const raw = Number(getWindowsRuntimeSetting('answer-countdown', 5));
+  const seconds = Number.isFinite(raw) ? Math.max(0, Math.min(3600, raw)) : 5;
+  return $modal.confirm({
+    content: `${seconds === 0 ? '点击“立即自动答题”后' : `${seconds} 秒后`}开始自动答题。你可以立即进入自动答题，或取消后暂停程序改为手动答题。`,
+    confirmButtonText: '立即自动答题', cancelButtonText: '手动答题',
+    timer: seconds > 0 ? seconds * 1000 : undefined, timerProgressBar: seconds > 0, defaultConfirmed: seconds > 0,
+    allowOutsideClick: false, allowEscapeKey: false
+  });
+}
+
 function initializeAnswerSession() {
   const initialDocument = document;
   courseSession = initializeCourseSession(window, {
     ownerWindow: topWindow,
     noDiskWrite: () => getWindowsRuntimeSetting<boolean>('no-disk-write', false),
-    async confirm() {
-      const raw = Number(getWindowsRuntimeSetting('answer-countdown', 5));
-      const seconds = Number.isFinite(raw) ? Math.max(0, Math.min(3600, raw)) : 5;
-      return $modal.confirm({
-        content: `${seconds === 0 ? '点击“立即自动答题”后' : `${seconds} 秒后`}开始自动答题。你可以立即进入自动答题，或取消后暂停程序改为手动答题。`,
-        confirmButtonText: '立即自动答题', cancelButtonText: '手动答题',
-        timer: seconds > 0 ? seconds * 1000 : undefined, timerProgressBar: seconds > 0, defaultConfirmed: seconds > 0,
-        allowOutsideClick: false, allowEscapeKey: false
-      });
-    }
+    confirm: showAutoAnswerCountdown
   });
   const controller = getTabAnswerPauseController();
   const unsubscribe = controller.subscribe(() => {
@@ -3059,7 +3210,13 @@ export const CXProject = Project.create({
       },
       oncomplete() {
         const isExam = /\/exam\/preview/.test(location.href);
-        if (usesBrowserAgreementGate() && isExam) return;
+        if (usesBrowserAgreementGate() && isExam) {
+          if (!isBrowserExamPreviewPath(location.pathname)) {
+            reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'preview', reason: 'unsupported-preview-path' });
+          } else if (usesOrdinaryDeviceAdmission()) void startBrowserExam('preview').catch(reportExamStartupFailure);
+          else reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'preview', reason: 'unsupported-browser-mode' });
+          return;
+        }
         clearWorkResultsOnPageLoad();
         commonWork(
           this,
@@ -3163,35 +3320,15 @@ export const CXProject = Project.create({
     },
     examRedirect: {
       name: '考试整卷预览脚本',
-      matches: [
-        ['新版考试页面', 'exam-ans/exam/test/reVersionTestStartNew'],
-        ['新版考试页面2', 'mooc-ans/exam/test/reVersionTestStartNew']
-      ],
+      matches: [['新版考试页面', /^https?:\/\/[^/]+\/(?:exam-ans\/|mooc-ans\/)?exam\/test\/reVersionTestStartNew(?:[?#]|$)/i]],
       hideInPanel: true,
       oncomplete() {
-        if (usesBrowserAgreementGate()) return;
-        const unsafeDocument = ($gm.unsafeWindow as Window & { document?: Document }).document;
-        if (unsafeDocument?.querySelector('.mark_info')?.textContent?.includes('不允许整卷预览')) {
-          $message.warn('当前考试禁止整卷预览，将按逐题模式运行。');
-          const workOptions = getWorkOptions();
-          commonWork(
-            CXProject.scripts.work,
-            {
-              start_delay_seconds: workOptions.searchDelaySeconds,
-              enable_control_panel: true,
-              workerProvider: (opts) => workOrExam('exam', { ...opts, preview_mode: false })
-            },
-            workOptions
-          );
+        if (usesBrowserAgreementGate()) {
+          if (usesOrdinaryDeviceAdmission()) void startBrowserExam('answering').catch(reportExamStartupFailure);
+          else reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'answering', reason: 'unsupported-browser-mode' });
           return;
         }
-        $message.info('即将跳转到整卷预览页面进行考试。');
-        setTimeout(() => {
-          const preview = ($gm.unsafeWindow as Record<string, any>).topreview;
-          if (typeof preview === 'function') {
-            preview();
-          }
-        }, 3000);
+        void openExamPreviewOrStartStepwise().catch(reportExamStartupFailure);
       }
     },
     rateHack: {
@@ -3320,9 +3457,11 @@ export const CXAnalyses = {
     return false;
   },
   getCurrentChapterStayKey() {
-    const chapter = topWindow.document.querySelector<HTMLElement>('.posCatalog_active');
+    let owner = document;
+    try { owner = topWindow.document; } catch { /* The exam may be embedded across origins. */ }
+    const chapter = owner.querySelector<HTMLElement>('.posCatalog_active');
     const chapterId = chapter?.getAttribute('id') || '';
-    const frameCard = topWindow.document.querySelector<HTMLInputElement>('#iframe')?.value || location.href;
+    const frameCard = owner.querySelector<HTMLInputElement>('#iframe')?.value || location.href;
     return `${chapterId}::${frameCard}`;
   },
   getCurrentChapterKey() {
@@ -6347,18 +6486,22 @@ function workOrExam(
     enableAIFallbackAnswer,
     deepThinking,
     aiFallbackFailureAction,
-    preview_mode
+    preview_mode,
+    examConfirmed
   }: CommonWorkOptions & {
     preview_mode: boolean;
+    examConfirmed?: boolean;
   }
 ) {
-  if (usesBrowserAgreementGate() && type === 'exam') return;
+  const browserExam = type === 'exam' && usesBrowserAgreementGate();
+  if (browserExam && !examConfirmed) return;
   const workExamCorrelationId = buildChapterCorrelationId(CXAnalyses.getCurrentChapterStayKey(), {
     targetJobId: type,
     jobName: preview_mode ? `${type}-preview` : `${type}-step-by-step`
   });
   const authorizeManualAnswer = createWindowsManualAnswerGateController([document]);
   const answerRun = createCxAnswerRunScope();
+  if (browserExam) window.addEventListener('pagehide', () => answerRun.cancel(), { once: true });
   const initialAnswerRun = answerRun.capture();
   const assertInitialAnswerRun = () => {
     if (!answerRun.isCurrent(initialAnswerRun)) throw new Error('本轮答题已清空。');
@@ -6394,7 +6537,11 @@ function workOrExam(
   };
 
   function candidateWindowHasFunction(candidateWindow: Window & Record<string, any>, name: string) {
-    return typeof candidateWindow[name] === 'function';
+    try {
+      return typeof candidateWindow[name] === 'function';
+    } catch {
+      return false;
+    }
   }
 
   function pushWorkOrExamRuntimeWindowCandidate(
@@ -6491,20 +6638,30 @@ function workOrExam(
       };
   }
 
-  function navigateWorkOrExamQuestion(direction: -1 | 1) {
-    const runtimeWindow = findWorkOrExamRuntimeWindow(['getTheNextQuestion']).window;
-    if (typeof runtimeWindow.getTheNextQuestion === 'function') {
-      runtimeWindow.getTheNextQuestion(direction);
-      return true;
-    }
-
+  function getWorkOrExamQuestionButton(direction: -1 | 1) {
     const onclick = `getTheNextQuestion(${direction})`;
-    for (const doc of getWorkOrExamActionDocuments()) {
-      const button = Array.from(doc.querySelectorAll<HTMLElement>('[onclick]'))
-        .find((element) => (element.getAttribute('onclick') ?? '').includes(onclick));
-      if (button) {
-        return triggerSyntheticClick(button);
+    for (const doc of browserExam ? [document] : getWorkOrExamActionDocuments()) {
+      const button = doc.querySelector<HTMLElement>(`[onclick="${onclick}"]`)
+        ?? Array.from(doc.querySelectorAll<HTMLElement>('[onclick]')).find((element) =>
+          (element.getAttribute('onclick') ?? '').replace(/\s+/g, '').replace(/;$/, '') === onclick
+        );
+      if (button && (!browserExam || isWorkOrExamClickableElement(button))) return button;
+    }
+    return null;
+  }
+
+  function navigateWorkOrExamQuestion(direction: -1 | 1) {
+    if (!browserExam) {
+      const runtimeWindow = findWorkOrExamRuntimeWindow(['getTheNextQuestion']).window;
+      if (typeof runtimeWindow.getTheNextQuestion === 'function') {
+        runtimeWindow.getTheNextQuestion(direction);
+        return true;
       }
+    }
+    const button = getWorkOrExamQuestionButton(direction);
+    if (button) {
+      button.click();
+      return true;
     }
     return false;
   }
@@ -7145,6 +7302,10 @@ function workOrExam(
 
   async function uploadWorkOrExamResults(results: Awaited<ReturnType<typeof worker.doWork>>) {
     assertInitialAnswerRun();
+    if (browserExam) {
+      showTopCenterNotice('本轮答题已结束，请核对后手动保存或交卷。', { duration: 5000, tone: 'info' });
+      return;
+    }
     await waitForInitialAnswerRun(waitForTikuAdapterBalanceRecovery());
     if (typeof waitForTabAnswerContinue === 'function') await waitForTabAnswerContinue();
     const autoSubmitEnabled = isWindowsAutoSubmitEnabled();
@@ -7288,7 +7449,7 @@ function workOrExam(
 
     worker.on('close', clearRuntimeControls);
     void (async () => {
-      const confirmed = await waitForInitialAnswerRun(confirmBeforeAutoAnswer(worker));
+      const confirmed = browserExam || await waitForInitialAnswerRun(confirmBeforeAutoAnswer(worker));
       if (!confirmed) {
         clearRuntimeControls();
         return;
@@ -7299,6 +7460,7 @@ function workOrExam(
         preview_mode,
         questionCount: liveRoots().length
       }, undefined, { correlationId: workExamCorrelationId });
+      if (browserExam) reportBrowserExamDiagnostic({ event: 'answer-started', strategy: 'preview' });
       try {
         const results = await waitForInitialAnswerRun(worker.doWork());
         const retryableResults = await retryUnfinishedWorkOrExamQuestions(results);
@@ -7334,7 +7496,14 @@ function workOrExam(
       workResultsMethods().refresh?.();
     });
   } else {
-    const getNextBtn = () => document.querySelector('[onclick="getTheNextQuestion(1)"]') as HTMLElement | null;
+    const getNextBtn = () => getWorkOrExamQuestionButton(1);
+    const authorizeStepwiseAction = async () => {
+      await waitForTabAnswerContinue();
+      await requireTikuWorkAgreement();
+      if (document.defaultView?.document !== document || getTabAnswerPauseController().isPaused()) {
+        throw new Error('考试页面已切换或答题已暂停。');
+      }
+    };
     const clearRuntimeControls = () => { if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.(); };
     let stepwiseCurrentIndex = 0;
     let stepwiseTaskActive = true;
@@ -7401,6 +7570,7 @@ function workOrExam(
         while (stepwiseCurrentIndex !== index) {
           assertRetryRun();
           if (typeof waitForTabAnswerContinue === 'function') await answerRun.wait(waitForTabAnswerContinue());
+          if (browserExam) await answerRun.wait(authorizeStepwiseAction());
           assertRetryRun();
           if (!navigateWorkOrExamQuestion(direction)) {
             throw new Error('未找到作业/考试题目切换控件，无法定位待重答题目。');
@@ -7428,6 +7598,7 @@ function workOrExam(
         if (!(await allowTikuAdapterRetryAfterBalanceRecovery())) {
           return undefined;
         }
+        if (browserExam) await answerRun.wait(authorizeStepwiseAction());
         assertRetryRun();
         if (resetAnswer) resetCxQuestionAnswers([root]);
 
@@ -7462,6 +7633,15 @@ function workOrExam(
             assertRetryRun();
           }
           const restoreDirection: -1 | 1 = direction === 1 ? -1 : 1;
+          if (browserExam) {
+            try {
+              await answerRun.wait(authorizeStepwiseAction());
+            } catch {
+              restored = false;
+              break;
+            }
+            assertRetryRun();
+          }
           if (!navigateWorkOrExamQuestion(restoreDirection)) {
             restored = false;
             break;
@@ -7492,12 +7672,14 @@ function workOrExam(
       getQuestions: () => bulkResetQuestions ?? getStepwiseResults().map(({ question, type, searchIdentity }) => ({
         question, type, searchIdentity, requested: false, resolved: false, searchInfos: []
       })),
+      ...(browserExam ? { authorizeReset: authorizeStepwiseAction } : {}),
       clearAnswers: async () => {
         const resetRun = answerRun.capture();
         const assertResetRun = () => { if (!answerRun.isCurrent(resetRun)) throw new Error('清空作答已取消。'); };
         const visited = [] as SimplifyWorkResult[];
         stepwiseNavigationLost = false;
         while (stepwiseCurrentIndex > 0) {
+          if (browserExam) await answerRun.wait(authorizeStepwiseAction());
           assertResetRun();
           if (!navigateWorkOrExamQuestion(-1)) throw new Error('无法返回第一题，已停止清空重答。');
           stepwiseCurrentIndex--;
@@ -7505,6 +7687,7 @@ function workOrExam(
           assertResetRun();
         }
         while (true) {
+          if (browserExam) await answerRun.wait(authorizeStepwiseAction());
           assertResetRun();
           const root = queryWorkOrExamQuestionRoots()[0] ?? null;
           if (!root) break;
@@ -7515,12 +7698,13 @@ function workOrExam(
           });
           const next = getNextBtn();
           if (!next) break;
-          triggerSyntheticClick(next);
+          next.click();
           stepwiseCurrentIndex++;
           await answerRun.wait(sleep(1000));
           assertResetRun();
         }
         while (stepwiseCurrentIndex > 0) {
+          if (browserExam) await answerRun.wait(authorizeStepwiseAction());
           assertResetRun();
           if (!navigateWorkOrExamQuestion(-1)) throw new Error('无法恢复第一题，已停止清空重答。');
           stepwiseCurrentIndex--;
@@ -7547,7 +7731,7 @@ function workOrExam(
     worker.on('close', clearRuntimeControls);
 
     void (async () => {
-      const confirmed = await waitForInitialAnswerRun(confirmBeforeAutoAnswer(worker));
+      const confirmed = browserExam || await waitForInitialAnswerRun(confirmBeforeAutoAnswer(worker));
       if (!confirmed) return;
 
       logDebug('info', '动作节点诊断：开始逐题切换答题', {
@@ -7555,6 +7739,7 @@ function workOrExam(
         preview_mode,
         questionCount: queryWorkOrExamQuestionRoots().length
       }, undefined, { correlationId: workExamCorrelationId });
+      if (browserExam) reportBrowserExamDiagnostic({ event: 'answer-started', strategy: 'stepwise' });
       const accumulatedResults = await collectStepwiseWorkResults({
         runCurrentPage: () => waitForInitialAnswerRun(worker.doWork({ enable_debug: false })),
         hasCurrentPage: () => queryWorkOrExamQuestionRoots().length > 0 && worker.isClose === false,
@@ -7568,20 +7753,34 @@ function workOrExam(
           hasNext
         }, undefined, { correlationId: workExamCorrelationId }),
         advancePage: async (next) => {
+          if (browserExam) {
+            await waitForInitialAnswerRun(authorizeStepwiseAction());
+            if (getNextBtn() !== next) throw new Error('考试下一题控件已变化。');
+          }
           assertInitialAnswerRun();
-          triggerSyntheticClick(next);
+          const currentQuestion = queryWorkOrExamQuestionRoots()[0];
+          const currentTitle = getStepwiseQuestionTitle(currentQuestion ?? null);
+          next.click();
           stepwiseCurrentIndex++;
           await waitForInitialAnswerRun(sleep(1000));
+          const deadline = Date.now() + 9000;
+          while (Date.now() < deadline) {
+            const nextQuestion = queryWorkOrExamQuestionRoots()[0];
+            if (nextQuestion && (nextQuestion !== currentQuestion || getStepwiseQuestionTitle(nextQuestion) !== currentTitle)) return;
+            await waitForInitialAnswerRun(sleep(100));
+          }
+          throw new Error('未确认已切换到下一题，请检查考试页面后重试。');
         }
       });
 
       const retryCount = accumulatedResults.length;
       stepwiseCurrentIndex = Math.max(retryCount - 1, 0);
-      if (retryCount > 0) {
+      if (retryCount > 0 && (!browserExam || accumulatedResults.some((result) => !result.result?.finish))) {
         await waitForInitialAnswerRun(waitForTikuAdapterBalanceRecovery());
         let canRetryFromFirstPage = !tikuAdapterBalanceRecoveryState.paused;
         for (let index = retryCount - 1; index > 0; index--) {
           await waitForInitialAnswerRun(waitForTikuAdapterBalanceRecovery());
+          if (browserExam) await waitForInitialAnswerRun(authorizeStepwiseAction());
           if (tikuAdapterBalanceRecoveryState.paused || !navigateWorkOrExamQuestion(-1)) {
             canRetryFromFirstPage = false;
             break;
@@ -7600,6 +7799,7 @@ function workOrExam(
                   : initialResult;
               },
               async () => {
+                if (browserExam) await waitForInitialAnswerRun(authorizeStepwiseAction());
                 assertInitialAnswerRun();
                 if (!navigateWorkOrExamQuestion(1)) {
                   throw new Error('未找到作业/考试下一题控件，无法继续未完成题重答。');

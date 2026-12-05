@@ -4,7 +4,7 @@ import { createServer } from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import puppeteer from 'puppeteer';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
@@ -13,11 +13,13 @@ const access = 'local-integration-fixture';
 const secondAccess = 'second-owned-fixture';
 const deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 const credential = 'agd_' + 'a'.repeat(43);
+const windowsGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe');
+const openssl = process.platform === 'win32' && existsSync(windowsGit) ? windowsGit : 'openssl';
 const sha = value => createHash('sha256').update(value).digest('hex');
 const body = version => ('测试专用，非正式发布 <img src="/danger"> ' + version + '\n').repeat(150);
 const sha256Spki = certPath => {
-  const pem = execFileSync('openssl', ['x509', '-in', certPath, '-noout', '-pubkey']);
-  const der = execFileSync('openssl', ['pkey', '-pubin', '-outform', 'DER'], { input: pem });
+  const pem = execFileSync(openssl, ['x509', '-in', certPath, '-noout', '-pubkey']);
+  const der = execFileSync(openssl, ['pkey', '-pubin', '-outform', 'DER'], { input: pem });
   return createHash('sha256').update(der).digest('base64');
 };
 const waitUi = (page, text) => page.waitForFunction(values => {
@@ -37,19 +39,21 @@ const enabled = page => page.waitForFunction(() =>
   document.getElementById('cx-plus-agreement')?.shadowRoot.querySelector('.accept').disabled === false);
 const deniedButton = page => page.evaluate(() => document.getElementById('cx-plus-agreement').shadowRoot.querySelector('.accept').disabled);
 
-test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordinary metadata and off switch', { timeout: 120000 }, async t => {
+test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, exam and off switch', { timeout: 150000 }, async t => {
   const output = createTestDirectory('agreement-chrome');
   const profile = join(output, 'profile');
   const extensionPath = join(output, 'extension');
   cpSync(resolve('dist'), extensionPath, { recursive: true });
   const keyPath = join(output, 'tls.key'), certPath = join(output, 'tls.crt');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+  execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,DNS:owned.chaoxing.com,IP:127.0.0.1',
     '-keyout', keyPath, '-out', certPath], { stdio: 'ignore' });
 
   const fixtureSpki = sha256Spki(certPath);
   let version = 'v1', signed = '', reads = 0, publicReads = 0, enrollments = 0, consents = 0;
   let searches = 0, broken = false, unavailable = true, healthHits = 0, holdLookup = false, agreementStatusHits = 0;
+  let previewCalls = 0;
+  const examSearches = [];
   let denyAgreementStatus = false;
   const statusHits = [];
   const course = '<!doctype html><title>Owned course</title><input id="curCourseId" value="course">' +
@@ -65,11 +69,74 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
     '<div class="answerBg"><label class="answer_p"><input type="radio" name="answer1" value="A">A. First</label>' +
     '<label class="answer_p"><input type="radio" name="answer1" value="B">B. Second</label></div>' +
     '</div></div></form></main>';
+  const answeringPath = '/exam-ans/exam/test/reVersionTestStartNew';
+  const previewPath = '/exam-ans/mooc2/exam/preview';
+  const legacyPreviewPath = '/mooc2/exam/preview';
+  const answeringRoute = answeringPath + '?tId=exam-1&id=paper-1';
+  const previewRoute = previewPath + '?examRelationId=exam-1&examRelationAnswerId=paper-1';
+  const examQuestion = name => {
+    return `<div class="singleQuesId"><div class="splitS-left"><h3 class="mark_name">1. <span>多选题</span><div>${name}</div></h3></div>
+      <form><input type="hidden" name="type1" value="1"><input type="hidden" id="answer1">
+        <div class="answerBg" onclick="selectChoice(this)"><span class="num_option_dx" data="x">A</span><div class="answer_p">First</div></div>
+        <div class="answerBg" onclick="selectChoice(this)"><span class="num_option_dx" data="y">B</span><div class="answer_p">Second</div></div>
+      </form></div>
+      <script>function selectChoice(row) {
+        row.firstElementChild.classList.toggle('check_answer_dx');
+        document.querySelector('#answer1').value = Array.from(document.querySelectorAll('.check_answer_dx'),
+          choice => choice.getAttribute('data')).join('');
+      }</script>`;
+  };
+  const examAnswering = `<!doctype html><meta charset="utf-8"><title>Owned exam</title>
+    <div class="mark_info">题量: 1</div><button onclick="topreview();">整卷预览</button>
+    ${examQuestion('Owned exam current question')}
+    <script>function topreview() {
+      fetch('/fixture/preview-attempt', { method: 'POST' }).then(response => {
+        if (response.ok) location.href = '${previewRoute}';
+      });
+    }</script>`;
+  const examStepwise = `<!doctype html><meta charset="utf-8"><title>Owned stepwise exam</title>
+    <div class="mark_info">不允许整卷预览</div><button onclick="topreview();">整卷预览</button>
+    ${examQuestion('Owned exam stepwise question')}
+    <script>function topreview() { fetch('/fixture/preview-attempt', { method: 'POST' }); }</script>`;
+  const previewOptions = ['A. First', 'B. Second', 'C. Third', 'D. Fourth'];
+  const previewQuestions = ['Owned exam preview question one', 'Owned exam preview question two'];
+  const examPreviewQuestion = (question, index) => {
+    const id = String(index + 1);
+    return `<div class="questionLi scroll_${id} singleQuesId" data="${id}">
+      <h3 class="mark_name colorDeep"><div class="qnoRow"><span class="qnoText">${id}. <span class="colorShallow">多选题</span></span></div>
+        <div style="overflow:hidden">${question}</div>
+      </h3>
+      <input type="hidden" name="type${id}" value="1"><input type="hidden" name="typeName${id}" value="多选题">
+      <input type="hidden" name="answers${id}" id="answer${id}">
+      <div class="stem_answer">${previewOptions.map((option, i) => `<div class="clearfix answerBg" role="checkbox" tabindex="0"
+        onclick="clickSaveMultiSelect(this,'${id}');"><span class="saveMultiSelect choice${id} num_option_dx fl"
+        data="${'xyzw'[i]}" qid="${id}">${option[0]}</span><div class="fl answer_p">${option.slice(3)}</div></div>`).join('')}</div>
+    </div>`;
+  };
+  const examPreview = `<!doctype html><meta charset="utf-8"><title>Owned preview</title>
+    <form id="submitTest" method="post">${previewQuestions.map(examPreviewQuestion).join('')}</form>
+    <button onclick="saveQuestion()" id="save-exam">保存</button><button onclick="submitExam()" id="submit-exam">交卷</button>
+    <script>
+      window.examWriteCalls = 0;
+      function clickSaveMultiSelect(row, id) {
+        row.firstElementChild.classList.toggle('check_answer_dx');
+        document.querySelector('#answer' + id).value = Array.from(document.querySelectorAll('.choice' + id + '.check_answer_dx'),
+          choice => choice.getAttribute('data')).join('');
+      }
+      function saveQuestion() { window.examWriteCalls++; }
+      function submitExam() { window.examWriteCalls++; }
+    </script>`;
   const service = createServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, async (req, res) => {
     const url = new URL(req.url, 'https://localhost');
     const path = url.pathname;
     if (!path.startsWith('/api/')) {
+      if (path === '/fixture/preview-attempt' && req.method === 'POST') {
+        previewCalls++;
+        return res.writeHead(204).end();
+      }
       const routes = { '/mooc2/work/dowork': simpleWorkPage, '/mycourse/studentstudy': course, '/knowledge/cards': card,
+        [answeringPath]: url.searchParams.has('stepwise') ? examStepwise : examAnswering,
+        [previewPath]: examPreview, [legacyPreviewPath]: examPreview,
         '/fixture/audio': '<!doctype html><title>Inert local audio</title><audio id="audio" preload="none"></audio>' };
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(routes[path]
         ?? '<!doctype html><title>Owned local fixture</title><main>Owned local fixture</main>');
@@ -106,6 +173,14 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
       return reply({ admitted: true, deviceId: candidate.deviceId });
     }
     if (path === '/api/search' && req.method === 'POST') {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const request = JSON.parse(raw);
+      if (request.question?.startsWith('Owned exam ')) {
+        assert.ok(authorized && signed === version, 'exam lookup requires the current owned agreement');
+        examSearches.push({ question: request.question, type: request.type, options: request.options });
+        return reply({ question: request.question, type: 1, answer: { answerKeyText: 'AB' } });
+      }
       searches++;
       if (holdLookup) return; // Keep the original ordinary run and its controls mounted.
       // No admitted mutation or external answer: only a local count and an empty result.
@@ -266,6 +341,17 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
     return work;
   }
   await protectedOrdinaryEntry(false);
+  for (const path of [answeringPath, previewPath, legacyPreviewPath]) {
+    const exam = await browser.newPage();
+    try {
+      await exam.goto(new URL(path, ownedPage).href);
+      await exam.waitForSelector('#panel-common-work-results');
+      await waitUi(exam, '完整阅读并同意');
+      assert.equal(await exam.$('.swal2-confirm'), null);
+      assert.equal(previewCalls, 0);
+      assert.deepEqual(examSearches, []);
+    } finally { await exam.close(); }
+  }
   assert.equal(searches, 0);
   await first.bringToFront(); await click(first, 'dismiss');
   assert.equal(searches, 0, 'dismiss is not consent');
@@ -302,12 +388,71 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, mounted status, ordin
   assert.equal((await setup.evaluate(keys => chrome.storage.local.get(keys), deviceKeys))[deviceKeys[0]], businessDevice);
   await waitUi(first, '已确认同意'); await waitUi(second, '已确认同意');
   assert.equal(await second.evaluate(() => document.getElementById('cx-plus-agreement').hidden), true);
-  const outOfScope = await browser.newPage();
-  await outOfScope.goto(ownedPage + 'mooc2/exam/preview'); // Owned empty route only; decline unsupported mode.
-  await outOfScope.waitForSelector('#panel-common-work-results');
-  assert.equal(await outOfScope.$('.swal2-confirm'), null);
-  assert.equal(searches, 0);
-  await outOfScope.close();
+  await t.test('authorized exam confirms once across navigation and prompts again on direct entry or refresh', async () => {
+    const exam = await browser.newPage();
+    try {
+      await exam.goto(new URL(answeringRoute, ownedPage).href);
+      await exam.waitForSelector('.swal2-popup .swal2-cancel', { timeout: 8000 });
+      await exam.click('.swal2-popup .swal2-cancel');
+      await exam.waitForSelector('.swal2-popup', { hidden: true });
+      assert.equal(previewCalls, 0);
+      assert.deepEqual(examSearches, []);
+      assert.equal(new URL(exam.url()).pathname, answeringPath);
+    } finally { await exam.close(); }
+
+    const acceptedExam = await browser.newPage();
+    const countdowns = [];
+    acceptedExam.on('console', message => {
+      const marker = '[chaoxing-plus][exam] ';
+      const line = message.text();
+      if (!line.startsWith(marker)) return;
+      const record = JSON.parse(line.slice(marker.length));
+      if (record.event === 'countdown-started') countdowns.push(record.entry);
+    });
+    try {
+      await acceptedExam.goto(new URL(answeringRoute, ownedPage).href);
+      await acceptedExam.waitForSelector('.swal2-popup .swal2-confirm', { timeout: 8000 });
+      assert.equal(previewCalls, 0, 'preview waits for the choice');
+      await Promise.all([acceptedExam.waitForNavigation(), acceptedExam.click('.swal2-popup .swal2-confirm')]);
+      assert.equal(acceptedExam.url(), new URL(previewRoute, ownedPage).href);
+      await acceptedExam.waitForFunction(() => document.querySelector('#answer1')?.value === 'xy'
+        && document.querySelector('#answer2')?.value === 'xy');
+      await acceptedExam.waitForFunction(() => document.body.textContent.includes('请核对后手动保存或交卷'));
+      assert.deepEqual(countdowns, ['answering'], 'native preview navigation must reuse the first confirmation exactly once');
+      assert.equal(previewCalls, 1);
+      assert.equal(await acceptedExam.evaluate(() => window.examWriteCalls), 0);
+      assert.deepEqual(examSearches, previewQuestions.map(question => ({ question, type: 1, options: previewOptions })));
+
+      const assertManualPreview = async (page, cause) => {
+        await page.waitForSelector('.swal2-popup .swal2-cancel', { timeout: 8000 });
+        assert.equal(await page.$eval('#answer1', element => element.value), '', cause);
+        assert.equal(examSearches.length, previewQuestions.length, cause);
+        await page.click('.swal2-popup .swal2-cancel');
+        await page.waitForSelector('.swal2-popup', { hidden: true });
+      };
+      const directExam = await browser.newPage();
+      try {
+        await directExam.goto(new URL(previewRoute, ownedPage).href);
+        await assertManualPreview(directExam, 'a tab that opens preview directly must still confirm');
+      } finally { await directExam.close(); }
+
+      await acceptedExam.reload();
+      await assertManualPreview(acceptedExam, 'reload cannot reuse an already consumed confirmation');
+      assert.deepEqual(countdowns, ['answering', 'preview']);
+    } finally { await acceptedExam.close(); }
+  });
+  await t.test('authorized stepwise exam honors the page-wide preview prohibition', async () => {
+    const exam = await browser.newPage();
+    try {
+      await exam.goto(new URL(answeringPath + '?stepwise=1', ownedPage).href);
+      await exam.waitForSelector('.swal2-popup .swal2-confirm', { timeout: 8000 });
+      await exam.click('.swal2-popup .swal2-confirm');
+      await exam.waitForFunction(() => document.querySelector('#answer1')?.value === 'xy');
+      assert.equal(new URL(exam.url()).pathname, answeringPath);
+      assert.equal(previewCalls, 1);
+      assert.deepEqual(examSearches.at(-1), { question: 'Owned exam stepwise question', type: 1, options: ['A. First', 'B. Second'] });
+    } finally { await exam.close(); }
+  });
   holdLookup = true;
   const previousWorkPage = await protectedOrdinaryEntry(true, true);
   await previousWorkPage.$eval('input[type=radio]', input => { input.checked = true; });

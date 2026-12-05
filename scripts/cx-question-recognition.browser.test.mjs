@@ -38,7 +38,8 @@ before(async () => {
       'inferQuestionTypeFromOptionElements', 'extractQuestionOptionTexts', 'simplifyWorkResult'
     ])
   ].join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
-  const built = await build({ configFile: false, logLevel: 'silent', build: {
+  const built = await build({ configFile: false, logLevel: 'silent',
+    resolve: { extensions: ['.ts', '.mts', '.js', '.mjs', '.json'] }, build: {
     write: false, target: 'es2020', minify: false,
     lib: { entry: 'src/core/index.ts', name: 'QuestionResolverFixture', formats: ['iife'] }
   } });
@@ -92,6 +93,34 @@ test('visible sibling labels take priority over English content and remapped pla
       return { finish: result.finish, selected };
     });
     assert.deepEqual(result, { finish: true, selected: [{ text: 'Beta', value: 'B' }] });
+  });
+});
+
+const multipleChoiceExam = `<div class="singleQuesId"><div class="stem_answer">
+  <div class="clearfix answerBg"><span class="num_option_dx" data="B">A</span><div class="fl answer_p">Alpha</div></div>
+  <div class="clearfix answerBg"><span class="num_option_dx" data="C">B</span><div class="fl answer_p">Beta</div></div>
+  <div class="clearfix answerBg"><span class="num_option_dx" data="A">C</span><div class="fl answer_p">Gamma</div></div>
+</div></div>`;
+
+test('exam multiple-choice searches include the displayed letter for each option', async () => {
+  await withPage(multipleChoiceExam, async (page) => {
+    const options = await page.evaluate(() => extractQuestionOptionTexts([...document.querySelectorAll('.answer_p')]));
+    assert.deepEqual(options, ['A. Alpha', 'B. Beta', 'C. Gamma']);
+  });
+});
+
+test('exam multiple-choice answers resolve displayed letters independently of platform values', async () => {
+  await withPage(multipleChoiceExam, async (page) => {
+    const result = await page.evaluate(async () => {
+      const options = [...document.querySelectorAll('.answer_p')];
+      const selected = [];
+      const result = await QuestionResolverFixture.createDefaultQuestionResolver({ answerMatchMode: 'exact' })
+        .multiple([{ results: [{ answer: 'AC' }] }], options, (_type, _answer, option) => {
+          selected.push(option.closest('.answerBg').querySelector('.num_option_dx').getAttribute('data'));
+        });
+      return { finish: result.finish, selected };
+    });
+    assert.deepEqual(result, { finish: true, selected: ['B', 'A'] });
   });
 });
 
