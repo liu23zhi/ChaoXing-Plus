@@ -289,7 +289,7 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
     const report = lastError ? {queued_batches:n, last_error:lastError} : {queued_batches:n};
     await postStatus(a, report, live, () => data.streams.every(s => !s.snapshot.entries.length || fresh(s.firstAt)));
   }
-  function record(event, duration, at = now()) {
+  function record(event, duration, at = now(), onQueued) {
     const level = LEVELS.get(event), network = networkWindow();
     if (level) producerVersion++; // Include filtered/overflowed events in a concurrent no-source observation.
     if (!level || !Number.isSafeInteger(at) || at < EVENT_TIME_MIN || at >= EVENT_TIME_MAX ||
@@ -321,7 +321,10 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
       if (!live()) return;
       state = 'pending';
       later(retryRemaining(data) || 750);
-      if (added.state === 'queued') await reportPending(a, data, () => live() && network(), undefined, before);
+      if (added.state === 'queued') {
+        onQueued?.();
+        await reportPending(a, data, () => live() && network(), undefined, before);
+      }
     }).finally(() => { queuedRecords--; });
   }
   function wake(popup = false, reconnect = false) {
@@ -464,7 +467,11 @@ export function registerReceiptDiagnostics(api, authority) {
     if (msg.op === 'inspect' && sender.url === api.runtime.getURL('popup.html') && Object.keys(msg).length === 2) work = d.inspectPopup();
     else if (sender.frameId === 0 && Number.isInteger(sender.tab?.id)
       && /^https?:\/\/(?:[a-z0-9-]+\.)*chaoxing\.com(?::[0-9]+)?(?:\/|$)/i.test(sender.url ?? '')) {
-      if (msg.op === 'record') work = d.record(msg.event, msg.duration_ms, msg.event_at ?? null).then(() => null);
+      if (msg.op === 'record') {
+        let recorded = false;
+        work = d.record(msg.event, msg.duration_ms, msg.event_at ?? null, () => { recorded = true; })
+          .then(() => msg.event === 'extension.ready' ? {recorded} : null);
+      }
       else if (msg.op === 'online') work = d.reconnect().then(() => null);
     }
     if (!work) return false;

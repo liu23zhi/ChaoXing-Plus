@@ -167,6 +167,55 @@ test('actual content and worker preserve the event clock across delayed delivery
   assert.equal(JSON.stringify(b.entries[2]),JSON.stringify(b.entries[0]));
   assert.equal(b.store.values[OUTBOX_KEY].streams[0].snapshot.entries.length,0);
 });
+test('a tab opened before consent reports fresh readiness after consent without a reload',async t=>{
+  const b=browser(t);
+  b.env.policy=false;
+  b.env.capable=false;
+  const messages=[], pending=[];
+  const window={addEventListener(){}};
+  window.top=window.self=window;
+  const context=vm.createContext({
+    window, mountCxAgreement(){}, location:{href:b.content.url}, btoa, Event, CustomEvent, setTimeout, clearTimeout,
+    Date:{now:()=>b.env.now},
+    document:{
+      documentElement:{dataset:{},setAttribute(){},removeAttribute(){},appendChild(){}}, readyState:'complete',
+      addEventListener(){},dispatchEvent(){},querySelectorAll:()=>[],querySelector:()=>null,
+      getElementById:()=>null,createElement:()=>({dataset:{},appendChild(){}}),
+    },
+    chrome:{
+      runtime:{...b.runtime,sendMessage(message, reply) {
+        if (message.kind !== kind) return reply?.(null);
+        const {op,...fields}=structuredClone(message);
+        delete fields.kind;
+        messages.push({op,...fields});
+        pending.push(b.message(op,b.content,fields).then(reply));
+      }},
+      storage:{onChanged:b.api.storage.onChanged,local:{get(_keys, reply){reply({});}}},
+    },
+  });
+  vm.runInContext(await readFile(new URL('../src/extension-entry.js',import.meta.url),'utf8'),context);
+  await context.__CXPLUS_EXTENSION_BOOT__;
+  await Promise.all(pending.splice(0));
+  await b.message('online',b.content);
+  assert.equal(b.store.values[OUTBOX_KEY],undefined,'no pre-consent event may be retained');
+  assert.deepEqual(b.entries,[]);
+  assert.equal(messages.filter(m=>m.event==='extension.ready').length,1);
+
+  b.env.now+=1000;
+  b.env.policy=true;
+  const view='agreement.view.v1';
+  const accept=()=>b.api.storage.onChanged.emit({[view]:{oldValue:{phase:'pending'},newValue:{phase:'accepted'}}},'local');
+  accept();
+  await Promise.all(pending.splice(0));
+  await b.message('online',b.content);
+  t.diagnostic('authorized entries: '+JSON.stringify(b.entries.flatMap(p=>p.entries.map(e=>e.event))));
+  assert.deepEqual(b.entries.flatMap(p=>p.entries.map(e=>[e.event,e.time])),
+    [['extension.ready',new Date(b.env.now).toISOString()]]);
+  accept();
+  await Promise.all(pending.splice(0));
+  await b.message('online',b.content);
+  assert.equal(b.entries.length,1,'presentation refresh cannot duplicate a queued readiness event');
+});
 test('worker does not substitute receipt time for invalid or missing producer time',async t=>{
   const b=browser(t);
   for(const invalid of [undefined,null,NaN,Infinity,1.5,'123',-1,Number.MAX_SAFE_INTEGER]) {

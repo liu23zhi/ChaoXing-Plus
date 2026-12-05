@@ -58,7 +58,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
   await cp(resolve('dist'), ext, {recursive: true});
   const tls = await tlsFixture(root);
   const packets = [], durable = new Map(), deniedPolicies = [], errors = [];
-  let adminEnabled = true, consent = false, lost = false, policies = 0, forbiddenCalls = 0, hold = false;
+  let adminEnabled = true, consent = false, acceptedAt = 0, lost = false, policies = 0, forbiddenCalls = 0, hold = false;
   const routeCounts = new Map();
   const server = createServer({cert: tls.cert, key: tls.key}, async (req, res) => {
     const reply = (contents, code = 200) =>
@@ -95,6 +95,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
       if (at.pathname === '/api/agreements/consents') {
         assert.ok(authorized, 'consent reached using authorized fixture identity');
         assert.deepEqual(await data(), {version:'v1.0'});
+        acceptedAt = Date.now();
         consent = true;
         return reply({deviceId:agreementDevice, accepted:true, version:'v1.0', acceptedAt:'2026-11-28T06:00:00.000Z'});
       }
@@ -159,8 +160,6 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
     'lookup before consent not observed');
   assert.equal(await popup.evaluate(k => chrome.storage.local.get(k).then(v => Object.hasOwn(v,k)), outboxKey), false);
   assert.deepEqual([packets.length,durable.size,forbiddenCalls], [0,0,0]);
-  await preConsent.close();
-
   stage = 'manual consent';
   const reader = await browser.newPage(); await reader.goto(internal('extension-agreement.html'));
   await reader.bringToFront();
@@ -176,17 +175,15 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
     {polling: 80, timeout: 12000});
   await reader.click('pierce/.accept');
   await eventually(() => consent, 'manual consent never reached the owned fixture');
-  await status(popup, '已启用');
-  assert.deepEqual([packets.length,durable.size], [0,0], 'popup and consent establish policy only, not a batch');
-
-  stage = 'first delivery with lost receipt';
-  const page = await openDiagnosticPage(browser);
-  await eventually(() => packets.length >= 2, 'no actual retry after loss of response');
+  stage = 'first delivery from the already-open page with lost receipt';
+  const page = preConsent;
+  await eventually(() => packets.length >= 2, 'the already-open page did not emit fresh readiness and retry after consent');
   assert.deepEqual(packets[1], packets[0]);
   assert.equal(durable.size,1);
   const initial = packets[0];
   assert.equal(initial.entries[0].event,'extension.ready');
   assert.match(initial.entries[0].time, /\.\d{3}Z$/);
+  assert.ok(Date.parse(initial.entries[0].time) >= acceptedAt, 'must not retain a pre-consent event');
   const pendingCount = p => p.evaluate(k => chrome.storage.local.get(k)
     .then(v => (v[k]?.streams ?? []).reduce((n,s) => n+s.snapshot.entries.length,0)), outboxKey);
   await eventually(async () => await pendingCount(popup) === 0, 'matching acknowledgement did not clear queue');

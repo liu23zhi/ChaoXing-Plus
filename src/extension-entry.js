@@ -12,13 +12,25 @@
   if (!root) { finishBoot?.(false); return; }
 
   // Extension-owned events only: no URL, page payload, console arguments or credentials.
-  const diagnostic = (event, duration_ms) => {
-    if (!chrome.runtime?.id || !chrome.runtime.sendMessage || window !== window.top) return;
+  const diagnostic = (event, duration_ms, done) => {
+    if (!chrome.runtime?.id || !chrome.runtime.sendMessage || window !== window.top) { done?.(false); return; }
     try {
       chrome.runtime.sendMessage({ kind: 'chaoxing-plus:extension-diagnostics', op: 'record', event, duration_ms,
         event_at: Date.now() },
-        () => { void chrome.runtime.lastError; });
-    } catch { /* A suspended/reloaded extension must not interrupt normal use. */ }
+        response => { const failed = chrome.runtime.lastError; done?.(!failed && response?.recorded === true); });
+    } catch { done?.(false); /* A suspended/reloaded extension must not interrupt normal use. */ }
+  };
+  let ready = false, recorded = false, readyInFlight = false, needsReadyCheck = false, readyScope = 0;
+  const reportReadiness = () => {
+    if (!ready || recorded || window !== window.top) return;
+    if (readyInFlight) { needsReadyCheck = true; return; }
+    const scope = readyScope;
+    readyInFlight = true;
+    diagnostic('extension.ready', undefined, queued => {
+      readyInFlight = false;
+      if (scope === readyScope && queued) recorded = true;
+      if (needsReadyCheck) { needsReadyCheck = false; reportReadiness(); }
+    });
   };
   window.addEventListener('offline', () => diagnostic('network.offline'));
   window.addEventListener('online', () => {
@@ -269,6 +281,15 @@
 
       applySharedStoreValues(nextValues);
       reloadForExtensionSwitch(changes?.[extensionEnabledKey]);
+      // The first event can correctly be refused while this page is waiting
+      // for consent or a device. Emit a fresh event after a trusted transition;
+      // the worker still verifies current policy and credentials before keeping it.
+      const view = changes?.['agreement.view.v1']?.newValue;
+      const optOut = changes?.['extension.diagnostics.enabled.v2'];
+      const fence = changes?.['agreement.diagnostics-withdrawal-fence.v1'];
+      const scopeChanged = optOut || fence || [...privateKeys].some(key => Object.hasOwn(changes ?? {}, key));
+      if (scopeChanged) { readyScope++; recorded = false; needsReadyCheck = false; }
+      if (!fence && optOut?.newValue !== false && (scopeChanged || view?.phase === 'accepted')) reportReadiness();
     });
   }
 
@@ -414,13 +435,14 @@
       return;
     }
 
-    diagnostic('extension.ready');
     await Promise.all([hydrateTabPause(), hydrateReady]);
 
     root.dataset[injectedMarkerKey] = frameMarker;
     window[injectedWindowKey] = frameMarker;
 
     injectStyle();
+    ready = true;
+    reportReadiness();
     if (isolated) { finishBoot(true); return; }
     void ensureSwalRuntime();
 
