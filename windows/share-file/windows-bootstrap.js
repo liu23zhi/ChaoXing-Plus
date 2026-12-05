@@ -61,6 +61,8 @@
   var PANEL_HOLD_ATTR = 'data-cx-win-panel-hold';
   var PANEL_VISIBLE_ATTR = 'data-cx-win-panel-visible';
   var PANEL_HOLD_STYLE_ID = 'chaoxing-plus-windows-panel-hold-style';
+  var HELD_NOTICE_ID = 'chaoxing-plus-windows-held-notice';
+  var PANEL_HOLD_ENTER_EVENT = 'chaoxing-plus:windows-panel-hold-enter';
   // 合成的键盘事件带这个标记，避免本文件的监听把自家派发的事件当成真实按键（会重复放行）。
   var SYNTHETIC_FLAG = '__cxWinSyntheticKey';
   var MODIFIER_ALIASES = { ctrl: 'ctrl', control: 'ctrl', alt: 'alt', shift: 'shift', meta: 'meta', win: 'meta', windows: 'meta', command: 'meta' };
@@ -126,9 +128,12 @@
   }
 
   function panelHoldStyleText() {
-    // 只在“按住显示”模式且未按下时隐藏；显示时不写任何 display 规则，
-    // 免得把业务面板自己的布局（flex/grid）改坏。
-    return 'html[' + PANEL_HOLD_ATTR + ']:not([' + PANEL_VISIBLE_ATTR + ']) [id^="panel-"]{display:none !important}';
+    var hold = 'html[' + PANEL_HOLD_ATTR + ']';
+    var hidden = hold + ':not([' + PANEL_VISIBLE_ATTR + ']) ';
+    // One key controls the panel and its non-modal notices. Do not hide the
+    // SweetAlert modal host: real confirmations must remain visible and usable.
+    return hidden + '[id^="panel-"],' + hidden + '#cx-plus-top-center-notice{display:none !important}' +
+      hold + '[' + PANEL_VISIBLE_ATTR + '] #' + HELD_NOTICE_ID + '{display:block !important}';
   }
 
   function ensurePanelHoldStyleFor(targetDocument) {
@@ -188,10 +193,18 @@
     if (!panelHoldMode()) {
       try { root.removeAttribute(PANEL_HOLD_ATTR); } catch (error) { /* ignore */ }
       try { root.removeAttribute(PANEL_VISIBLE_ATTR); } catch (error2) { /* ignore */ }
+      try {
+        var notice = targetDocument.getElementById(HELD_NOTICE_ID);
+        if (notice && notice.parentNode) notice.parentNode.removeChild(notice);
+      } catch (error3) { /* ignore */ }
       return false;
     }
+    var enteringHold = root.getAttribute(PANEL_HOLD_ATTR) !== '1';
     try { root.setAttribute(PANEL_HOLD_ATTR, '1'); } catch (error3) { /* ignore */ }
     ensurePanelHoldStyleFor(targetDocument);
+    if (enteringHold) {
+      try { targetDocument.dispatchEvent(new win.Event(PANEL_HOLD_ENTER_EVENT)); } catch (error4) { /* ignore */ }
+    }
     return true;
   }
 
@@ -1393,12 +1406,12 @@ function isExamRelatedUrl(url) {
         config = merge(config, values);
       }
       noDiskWriteEnabled = config[NO_DISK_WRITE_KEY] === true;
+      // Hydration can synchronously publish notices; apply visibility before it.
+      if (previousPanelShortcut !== config[PANEL_SHORTCUT_KEY]) hideHeldPanel();
+      applyPanelHoldMode();
       // Hydrate the current write policy before runtimeStore handles removals.
       applySharedValues(values, true);
       removeSharedValues(removedKeys);
-      // 面板显示模式/按键可能被宿主热更新：重算属性，必要时补挂面板壳。
-      if (previousPanelShortcut !== config[PANEL_SHORTCUT_KEY]) hideHeldPanel();
-      applyPanelHoldMode();
       mountPanelShell();
       // 宿主补推设置后（例如激活完成才拿到会话令牌），重新上报一次有无凭据。
       if (isTopWindow()) {

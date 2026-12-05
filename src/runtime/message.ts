@@ -8,6 +8,7 @@ const swalStyleId = 'chaoxing-plus-swal-style-reset';
 const swalFireKey = '__chaoxing_plus_fire_swal__';
 const swalBridgeNamespace = 'chaoxing-plus:swal';
 const swalBridgeWaitMs = 2500;
+const nativePanelHoldEnter = 'chaoxing-plus:windows-panel-hold-enter';
 // 弹窗必须严格高于所有面板：z-index 上限是 2147483647，
 // 因此把面板栈整体压到 2147483646 及以下（见 panel.ts / common.ts / cx.ts），
 // 只把最高位留给弹窗，保证弹窗永远压在主面板之上。
@@ -111,10 +112,27 @@ function getOrCreateSwalTarget(targetDocument: Document) {
 function fireLocalSwal(options: SwalFireOptions) {
   const { runtimeSwal, targetDocument } = getSwalRuntime();
   ensureSwalStyleReset(targetDocument);
-  return runtimeSwal.fire({
+  const result = runtimeSwal.fire({
     ...options,
     target: getOrCreateSwalTarget(targetDocument)
   });
+  const owner = targetDocument.defaultView as SwalOwnerWindow | null;
+  if (!owner?.__CX_WIN_HOST__ || options.showCancelButton || options.toast ||
+      typeof runtimeSwal.getPopup !== 'function') return result;
+  const popup = runtimeSwal.getPopup();
+  if (!popup) return result;
+  // Retire only this informational popup on a hot switch. Closing through
+  // SweetAlert releases its focus, aria-hidden and scroll state.
+  const dismissForHold = () => {
+    if (targetDocument.documentElement?.getAttribute('data-cx-win-panel-hold') !== '1' ||
+        runtimeSwal.getPopup() !== popup) return;
+    popup.style.animation = 'none';
+    popup.style.transition = 'none';
+    runtimeSwal.close();
+  };
+  targetDocument.addEventListener(nativePanelHoldEnter, dismissForHold, { once: true });
+  if (targetDocument.documentElement?.getAttribute('data-cx-win-panel-hold') === '1') dismissForHold();
+  return Promise.resolve(result).finally(() => targetDocument.removeEventListener(nativePanelHoldEnter, dismissForHold));
 }
 
 function isSwalBridgeChild(event: MessageEvent) {
@@ -270,6 +288,95 @@ export const $message = {
   }
 };
 
+const heldNoticeId = 'chaoxing-plus-windows-held-notice';
+
+function hasWindowsHoldMode(owner: Window) {
+  try {
+    const host = (owner as Window & {
+      __CX_WIN_HOST__?: { getConfig?: () => Record<string, unknown> };
+    }).__CX_WIN_HOST__;
+    return host?.getConfig?.()?.['script.ui.panelMode'] === 'hold';
+  } catch {
+    return false;
+  }
+}
+
+function heldNoticeDocument() {
+  const local = hasWindowsHoldMode(window);
+  try {
+    const top = window.top;
+    if (top && hasWindowsHoldMode(top) && top.document.documentElement) return top.document;
+  } catch {
+    // Restricted frames use their own injected document and key state.
+  }
+  return local ? document : undefined;
+}
+
+// A notice in hold mode may remain hidden indefinitely. It must not install
+// a modal backdrop, take focus, or wait for an acknowledgment before work resumes.
+function offerHeldNotice(content: string, options: {
+  icon: SweetAlertOptions['icon'];
+  duration?: number;
+  actionLabel?: string;
+  onAction?: () => Promise<void> | void;
+}): boolean {
+  const target = heldNoticeDocument();
+  if (!target) return false;
+  const parent = target.body || target.documentElement;
+  if (!parent) return true;
+  target.getElementById(heldNoticeId)?.remove();
+
+  const card = target.createElement('aside');
+  card.id = heldNoticeId;
+  Object.assign(card.style, {
+    display: 'none', // the native bootstrap only shows this while the key is down
+    position: 'fixed',
+    top: '16px',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    zIndex: '2147483646',
+    width: 'calc(100% - 32px)',
+    maxWidth: '560px',
+    maxHeight: 'calc(100vh - 32px)',
+    overflow: 'auto',
+    boxSizing: 'border-box',
+    padding: '16px',
+    borderRadius: '12px',
+    border: '1px solid #ddd',
+    boxShadow: '0 6px 24px rgba(0,0,0,.18)',
+    background: '#fff',
+    color: '#1f1f1f',
+    fontSize: '16px',
+    lineHeight: '1.5'
+  });
+  const text = target.createElement('div');
+  text.setAttribute('role', 'status');
+  text.style.whiteSpace = 'pre-wrap';
+  text.style.overflowWrap = 'anywhere';
+  if (options.icon === 'error' || options.icon === 'warning') text.style.color = '#8a5a00';
+  text.textContent = content;
+  card.appendChild(text);
+
+  function button(label: string, action?: () => Promise<void> | void) {
+    const node = card.ownerDocument.createElement('button');
+    node.type = 'button';
+    node.textContent = label;
+    node.style.margin = '10px 8px 0 0';
+    node.addEventListener('click', () => {
+      card.remove();
+      if (action) void Promise.resolve().then(action).catch(() => {});
+    });
+    card.appendChild(node);
+  }
+
+  const duration = options.duration ?? 0;
+  if (duration <= 0) button('知道了');
+  if (options.actionLabel) button(options.actionLabel, options.onAction);
+  parent.appendChild(card);
+  if (duration > 0) target.defaultView?.setTimeout(() => card.remove(), duration);
+  return true;
+}
+
 export const $modal = {
   async alert(args: {
     content: string;
@@ -285,6 +392,7 @@ export const $modal = {
     const allowEscapeKey = typeof args === 'string' ? undefined : args.allowEscapeKey;
     const denyButtonText = typeof args === 'string' ? undefined : args.denyButtonText;
     const onDeny = typeof args === 'string' ? undefined : args.onDeny;
+    if (offerHeldNotice(content, { icon, actionLabel: denyButtonText, onAction: onDeny })) return;
     const result = await fireSwal({ icon, text: content, confirmButtonText: '知道了', showConfirmButton: true, showDenyButton: Boolean(denyButtonText), denyButtonText, allowOutsideClick, allowEscapeKey });
 
     if (result.isDenied) {
@@ -295,6 +403,7 @@ export const $modal = {
     const content = typeof args === 'string' ? args : args.content;
     const duration = typeof args === 'string' ? 3000 : args.duration ?? 3000;
     const icon = typeof args === 'string' ? 'info' : args.icon ?? 'info';
+    if (offerHeldNotice(content, { icon, duration })) return;
     await fireSwal({
       icon,
       text: content,

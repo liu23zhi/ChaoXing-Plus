@@ -872,7 +872,9 @@ test('按住显示面板：未按下隐藏、按下显示、松开/失焦收起'
   assert.match(css, /data-cx-win-panel-hold/u);
   assert.match(css, /data-cx-win-panel-visible/u);
   assert.match(css, /display:none !important/u);
-  assert.doesNotMatch(css, /display:block/u, '显示时不能覆写业务面板自己的 display');
+  assert.doesNotMatch(css, /\[id\^="panel-"\][^}]*display\s*:\s*block/u, '显示时不能覆写业务面板自己的 display');
+  assert.match(css, /#cx-plus-top-center-notice\{display:none/u);
+  assert.match(css, /#chaoxing-plus-windows-held-notice\{display:block/u);
 
   harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), '1',
