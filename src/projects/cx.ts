@@ -20,7 +20,9 @@ import { $message, $modal } from '../runtime/message.js';
 import { sleep } from '../runtime/dom.js';
 import { readOrdinaryCourseAttachments } from '../runtime/ordinary-course-attachments.js';
 import { AGREEMENT_REQUIRED_MESSAGE, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
-import { isBrowserExamPreviewPath, reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
+import { isBrowserExamPreviewPath } from '../extension-exam-preview.js';
+import { reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
+import { requestExamPreviewConfirmation } from '../runtime/browser-exam-preview.js';
 import { usesOrdinaryDeviceAdmission } from '../runtime/device-identity.js';
 import { commonWork, enableCopy, playMedia } from '../utils/index.js';
 import { playbackRate, volume } from '../utils/configs.js';
@@ -2144,6 +2146,8 @@ async function startBrowserExam(entry: 'answering' | 'preview') {
   const startDocument = document;
   const initialUrl = location.href;
   const isCurrent = () => window.document === startDocument && location.href === initialUrl;
+  const inherited = entry === 'preview' && await requestExamPreviewConfirmation('consume');
+  if (!isCurrent()) return;
   const logDenied = () => {
     reportBrowserExamDiagnostic({ event: 'entry-skipped', entry, reason: 'agreement-required' });
     if (isCurrent()) showTopCenterNotice('请先配置题库并同意当前用户协议，再刷新考试页。', { duration: 5000, tone: 'warning' });
@@ -2167,13 +2171,17 @@ async function startBrowserExam(entry: 'answering' | 'preview') {
   await waitForTabAnswerContinue(startDocument);
   if (!isCurrent()) return;
   clearWorkResultsOnPageLoad();
-  reportBrowserExamDiagnostic({ event: 'countdown-started' });
-  const accepted = await showAutoAnswerCountdown();
-  if (!isCurrent()) return;
-  reportBrowserExamDiagnostic({ event: 'countdown-ended', accepted });
-  if (!accepted) {
-    getTabAnswerPauseController().setPaused(true);
-    return;
+  if (inherited) {
+    reportBrowserExamDiagnostic({ event: 'countdown-inherited' });
+  } else {
+    reportBrowserExamDiagnostic({ event: 'countdown-started' });
+    const accepted = await showAutoAnswerCountdown();
+    if (!isCurrent()) return;
+    reportBrowserExamDiagnostic({ event: 'countdown-ended', accepted });
+    if (!accepted) {
+      getTabAnswerPauseController().setPaused(true);
+      return;
+    }
   }
   await waitForTabAnswerContinue(startDocument);
   if (!(await allowTikuWork())) return logDenied();
@@ -2218,16 +2226,25 @@ async function openExamPreviewOrStartStepwise(browserExam = false) {
     if (!previewForbidden()) {
       if (browserExam) {
         await waitForTabAnswerContinue();
-        if (!(await allowTikuWork())) {
-          reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'answering', reason: 'agreement-required' });
-          return;
-        }
         if (!stillOnExamPage() || getTabAnswerPauseController().isPaused()) return;
       }
       const previewControl = previewForbidden() ? undefined : findExamPreviewControl();
       const hasPageFunction = !browserExam && !previewForbidden() && typeof pageWindow.topreview === 'function';
       if (hasPageFunction || previewControl) {
-        if (browserExam) reportBrowserExamDiagnostic({ event: 'preview-requested' });
+        const remembered = browserExam && await requestExamPreviewConfirmation('remember');
+        if (browserExam) {
+          if (!(await allowTikuWork())) {
+            if (remembered) await requestExamPreviewConfirmation('discard');
+            reportBrowserExamDiagnostic({ event: 'entry-skipped', entry: 'answering', reason: 'agreement-required' });
+            return;
+          }
+          if (!stillOnExamPage() || getTabAnswerPauseController().isPaused() || previewForbidden()
+            || findExamPreviewControl() !== previewControl) {
+            if (remembered) await requestExamPreviewConfirmation('discard');
+            return;
+          }
+          reportBrowserExamDiagnostic({ event: 'preview-requested' });
+        }
         $message.info('正在打开整卷预览。');
         let previewFailed = false;
         try {
@@ -2245,6 +2262,7 @@ async function openExamPreviewOrStartStepwise(browserExam = false) {
         while (stillOnExamPage() && !previewFailed && Date.now() < navigationDeadline) {
           await sleep(100);
         }
+        if (remembered && stillOnExamPage()) await requestExamPreviewConfirmation('discard');
       }
     }
     if (!stillOnExamPage()) return;

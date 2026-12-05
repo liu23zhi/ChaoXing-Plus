@@ -72,6 +72,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const answeringPath = '/exam-ans/exam/test/reVersionTestStartNew';
   const previewPath = '/exam-ans/mooc2/exam/preview';
   const legacyPreviewPath = '/mooc2/exam/preview';
+  const answeringRoute = answeringPath + '?tId=exam-1&id=paper-1';
+  const previewRoute = previewPath + '?examRelationId=exam-1&examRelationAnswerId=paper-1';
   const examQuestion = name => {
     return `<div class="singleQuesId"><div class="splitS-left"><h3 class="mark_name">1. <span>多选题</span><div>${name}</div></h3></div>
       <form><input type="hidden" name="type1" value="1"><input type="hidden" id="answer1">
@@ -89,7 +91,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     ${examQuestion('Owned exam current question')}
     <script>function topreview() {
       fetch('/fixture/preview-attempt', { method: 'POST' }).then(response => {
-        if (response.ok) location.href = '${previewPath}';
+        if (response.ok) location.href = '${previewRoute}';
       });
     }</script>`;
   const examStepwise = `<!doctype html><meta charset="utf-8"><title>Owned stepwise exam</title>
@@ -386,10 +388,10 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   assert.equal((await setup.evaluate(keys => chrome.storage.local.get(keys), deviceKeys))[deviceKeys[0]], businessDevice);
   await waitUi(first, '已确认同意'); await waitUi(second, '已确认同意');
   assert.equal(await second.evaluate(() => document.getElementById('cx-plus-agreement').hidden), true);
-  await t.test('authorized exam honors the choice before previewing and searches visible choices', async () => {
+  await t.test('authorized exam confirms once across navigation and prompts again on direct entry or refresh', async () => {
     const exam = await browser.newPage();
     try {
-      await exam.goto(new URL(answeringPath, ownedPage).href);
+      await exam.goto(new URL(answeringRoute, ownedPage).href);
       await exam.waitForSelector('.swal2-popup .swal2-cancel', { timeout: 8000 });
       await exam.click('.swal2-popup .swal2-cancel');
       await exam.waitForSelector('.swal2-popup', { hidden: true });
@@ -399,21 +401,44 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     } finally { await exam.close(); }
 
     const acceptedExam = await browser.newPage();
+    const countdowns = [];
+    acceptedExam.on('console', message => {
+      const marker = '[chaoxing-plus][exam] ';
+      const line = message.text();
+      if (!line.startsWith(marker)) return;
+      const record = JSON.parse(line.slice(marker.length));
+      if (record.event === 'countdown-started') countdowns.push(record.entry);
+    });
     try {
-      await acceptedExam.goto(new URL(answeringPath, ownedPage).href);
+      await acceptedExam.goto(new URL(answeringRoute, ownedPage).href);
       await acceptedExam.waitForSelector('.swal2-popup .swal2-confirm', { timeout: 8000 });
       assert.equal(previewCalls, 0, 'preview waits for the choice');
       await Promise.all([acceptedExam.waitForNavigation(), acceptedExam.click('.swal2-popup .swal2-confirm')]);
-      assert.equal(new URL(acceptedExam.url()).pathname, previewPath);
-      await acceptedExam.waitForSelector('.swal2-popup .swal2-confirm');
-      assert.deepEqual(examSearches, [], 'a new preview document has its own confirmation');
-      await acceptedExam.click('.swal2-popup .swal2-confirm');
+      assert.equal(acceptedExam.url(), new URL(previewRoute, ownedPage).href);
       await acceptedExam.waitForFunction(() => document.querySelector('#answer1')?.value === 'xy'
         && document.querySelector('#answer2')?.value === 'xy');
       await acceptedExam.waitForFunction(() => document.body.textContent.includes('请核对后手动保存或交卷'));
+      assert.deepEqual(countdowns, ['answering'], 'native preview navigation must reuse the first confirmation exactly once');
       assert.equal(previewCalls, 1);
       assert.equal(await acceptedExam.evaluate(() => window.examWriteCalls), 0);
       assert.deepEqual(examSearches, previewQuestions.map(question => ({ question, type: 1, options: previewOptions })));
+
+      const assertManualPreview = async (page, cause) => {
+        await page.waitForSelector('.swal2-popup .swal2-cancel', { timeout: 8000 });
+        assert.equal(await page.$eval('#answer1', element => element.value), '', cause);
+        assert.equal(examSearches.length, previewQuestions.length, cause);
+        await page.click('.swal2-popup .swal2-cancel');
+        await page.waitForSelector('.swal2-popup', { hidden: true });
+      };
+      const directExam = await browser.newPage();
+      try {
+        await directExam.goto(new URL(previewRoute, ownedPage).href);
+        await assertManualPreview(directExam, 'a tab that opens preview directly must still confirm');
+      } finally { await directExam.close(); }
+
+      await acceptedExam.reload();
+      await assertManualPreview(acceptedExam, 'reload cannot reuse an already consumed confirmation');
+      assert.deepEqual(countdowns, ['answering', 'preview']);
     } finally { await acceptedExam.close(); }
   });
   await t.test('authorized stepwise exam honors the page-wide preview prohibition', async () => {

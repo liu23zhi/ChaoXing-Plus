@@ -5,7 +5,7 @@ const files = [
   'answer-judgement-synonyms', 'answer-text-matching', 'check-coverage', 'coverage-ts-scope',
   'question-resolver', 'tiku-adapter-config',
   'device-identity', 'device-identity-conflict', 'device-identity-headers', 'device-quota', 'extension-agreement', 'extension-agreement-content-refresh', 'extension-agreement-device-init', 'extension-agreement-trust', 'd04-build-origin', 'extension-d04-admission', 'extension-diagnostic-status', 'd04-native-transport', 'diagnostic-outbox', 'extension-diagnostic-receipt',
-  'cx-incident-announcement', 'extension-diagnostics', 'ime-spoofing-freeze', 'manifest-permissions', 'motion-preference', 'ordinary-device-admission-request', 'ordinary-native-activation', 'ordinary-native-authority', 'owned-script-authority',
+  'cx-incident-announcement', 'extension-diagnostics', 'extension-exam-preview', 'ime-spoofing-freeze', 'manifest-permissions', 'motion-preference', 'ordinary-device-admission-request', 'ordinary-native-activation', 'ordinary-native-authority', 'owned-script-authority',
   'panel-glass-dry', 'panel-runtime', 'pink-panel-ui', 'panel-status-tab', 'panel-status-visibility', 'panel-ui-contrast', 'panel-visibility',
   'runtime-request-error-classification', 'runtime-request-retry', 'runtime-store',
   'status-panel', 'status-panel-http', 'test-temp-directories',
