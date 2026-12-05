@@ -4129,6 +4129,88 @@ async function routeDeferredCourse(context: DeferredChapterContext, opts: StudyO
   return action.type;
 }
 
+function resolveForwardStudyChapter(owner: Document, sourceChapterId: string) {
+  if (!sourceChapterId) return;
+  const directory = Array.from(owner.querySelectorAll<HTMLElement>('.posCatalog_select'));
+  const activeIndex = directory.findIndex(row =>
+    row.classList.contains('posCatalog_active') && row.getAttribute('id') === sourceChapterId);
+  if (activeIndex < 0) return;
+
+  // Find the adjacent row before checking clickability; never skip a locked
+  // chapter to reach a later one. Both inline and delegated page handlers work.
+  const row = directory[activeIndex + 1];
+  const chapterId = row?.getAttribute('id');
+  const control = row?.querySelector<HTMLElement>('.posCatalog_name') ??
+    row?.querySelector<HTMLElement>('[onclick^="getTeacherAjax"]');
+  if (!chapterId || chapterId === sourceChapterId || !control || !control.isConnected ||
+      control.closest('[disabled], [aria-disabled="true"], [inert], [hidden], .disabled, .posCatalog_disabled') ||
+      control.getClientRects().length === 0) return;
+  const style = owner.defaultView?.getComputedStyle(control);
+  if (style && (style.visibility !== 'visible' || style.pointerEvents === 'none')) return;
+  return { chapterId, control };
+}
+
+async function navigateForwardStudyChapter(
+  owner: Document,
+  context: DeferredChapterContext,
+  sourceChapterId: string,
+  targetChapterId: string,
+  sourceStayKey: string,
+  checkBreakingMode: boolean,
+  studyRunId: string
+) {
+  const cause = buildChapterCorrelationId(sourceStayKey);
+  const sourceIsCurrent = () => {
+    try {
+      return topWindow.document === owner && CXAnalyses.getCurrentChapterStayKey() === sourceStayKey &&
+        isDeferredChapterContextCurrent(context);
+    } catch {
+      return false;
+    }
+  };
+  if (!sourceIsCurrent()) return 'navigation-cancelled-page-changed';
+  const breakingBlocked = checkBreakingMode && await CXAnalyses.isStuckInBreakingMode();
+  if (!sourceIsCurrent()) return 'navigation-cancelled-page-changed';
+  if (breakingBlocked) return 'navigation-blocked-breaking-mode';
+  if (typeof waitForTabAnswerContinue === 'function') {
+    try {
+      await waitForTabAnswerContinue(owner);
+    } catch (error) {
+      if (sourceIsCurrent()) throw error;
+      return 'navigation-cancelled-page-changed';
+    }
+  }
+  if (!sourceIsCurrent()) return 'navigation-cancelled-page-changed';
+  if (!getCurrentChapterCompletionDiagnostics().currentChapterFinished && hasPendingCurrentPageJobAttachments()) {
+    return 'navigation-blocked-current-page';
+  }
+  const target = resolveForwardStudyChapter(owner, sourceChapterId);
+  if (!target || target.chapterId !== targetChapterId) return 'navigation-target-unavailable';
+  const detail = { studyRunId, mode: 'next', sourceChapterId, targetChapterId };
+  logDebug('info', '动作节点诊断：执行下一章跳转', detail, undefined, { correlationId: cause });
+  try {
+    target.control.click(); // only the site's normal directory action, exactly once
+  } catch {
+    return 'navigation-dispatch-failed';
+  }
+  logDebug('info', '动作节点诊断：下一章跳转已调用', detail, undefined, { correlationId: cause });
+
+  // Directory activation can follow the click asynchronously. A click, a
+  // card URL change, or an unrelated document replacement is not arrival.
+  for (let check = 0; check <= 20; check++) {
+    try {
+      const latest = topWindow.document;
+      const activeId = latest.querySelector('.posCatalog_active')?.getAttribute('id');
+      if (activeId === targetChapterId) return 'automatic-navigation';
+      if (activeId && activeId !== sourceChapterId) return 'navigation-cancelled-page-changed';
+    } catch {
+      return 'navigation-cancelled-page-changed';
+    }
+    if (check < 20) await sleep(250);
+  }
+  return 'navigation-target-not-reached';
+}
+
 function buildVisibleContentRecoverySignature() {
   const chapterKey = CXAnalyses.getCurrentChapterKey() || 'unknown-chapter';
   return `${chapterKey}::url=${topWindow.location.href}`;
@@ -4599,40 +4681,7 @@ export async function study(opts: StudyOptions) {
           scheduleChapterClick(nextChapter.querySelector<HTMLElement>('.posCatalog_name'), 'advance-unfinished-chapter', 1000);
         }
       }
-    } else if (opts.mode === 'next') {
-      const curCourseId = topWindow.document.querySelector<HTMLInputElement>('#curCourseId');
-      const curChapterId = topWindow.document.querySelector<HTMLInputElement>('#curChapterId');
-      const curClazzId = topWindow.document.querySelector<HTMLInputElement>('#curClazzId');
-      const count = Array.from(topWindow.document.querySelectorAll('#prev_tab .prev_ul li'));
-
-      if (curChapterId && curCourseId && curClazzId) {
-        (topWindow as Record<string, any>)._preChapterId = curChapterId.value;
-        CXAnalyses.scrollToActiveChapter();
-        await sleep(200);
-        const nextFn = (topWindow as Record<string, any>).PCount?.next;
-        if (typeof nextFn === 'function') {
-          logDebug('info', '动作节点诊断：执行下一章跳转', {
-            mode: opts.mode,
-            count: count.length,
-            curChapterId: curChapterId.value,
-            curCourseId: curCourseId.value,
-            curClazzId: curClazzId.value
-          }, undefined, { correlationId: buildChapterCorrelationId(CXAnalyses.getCurrentChapterStayKey()) });
-          nextFn(count.length.toString(), curChapterId.value, curCourseId.value, curClazzId.value, '');
-          logDebug('info', '动作节点诊断：下一章跳转已调用', {
-            studyRunId,
-            mode: opts.mode,
-            sourcePosition,
-            requestedChapterId: curChapterId.value,
-            phase: 'call-dispatched'
-          }, undefined, { correlationId: chapterCorrelationId });
-        } else {
-          $console.warn('参数错误，无法跳转下一章，请尝试手动切换。');
-        }
-      } else {
-        $console.warn('参数错误，无法跳转下一章，请尝试手动切换。');
-      }
-    } else {
+    } else if (opts.mode !== 'next') {
       $console.warn('未知的跳转模式，请联系作者反馈');
     }
   };
@@ -4735,10 +4784,35 @@ export async function study(opts: StudyOptions) {
   }
 
   if (opts.mode !== 'manually') {
-    exitReason = 'automatic-navigation';
     const msg = '页面任务点已完成，即将跳转。';
     const jumpGuardKey = CXAnalyses.getCurrentChapterStayKey();
     const jumpCorrelationId = buildChapterCorrelationId(jumpGuardKey || chapterStayState.chapterStayKey);
+    const owner = topWindow.document;
+    const sourceChapterId = CXAnalyses.getCurrentChapterKey();
+    const forward = opts.mode === 'next' && !CXAnalyses.isInFinalChapter();
+    const target = forward ? resolveForwardStudyChapter(owner, sourceChapterId) : undefined;
+    const reportForwardFailure = (reason: string) => {
+      exitReason = reason;
+      const warning = reason === 'navigation-target-unavailable'
+        ? '未找到可进入的下一章，已暂停自动跳转，请手动检查课程目录。'
+        : reason === 'navigation-cancelled-page-changed'
+          ? '检测到页面已切换，本次自动跳转已取消。'
+          : reason === 'navigation-blocked-breaking-mode'
+            ? '检测到课程可能处于闯关模式，已暂停跳转，请先手动检查当前章节。'
+            : reason === 'navigation-blocked-current-page'
+              ? '当前页面仍有未处理任务，已暂停跳转，请手动检查。'
+              : '未能进入下一章，已停止自动跳转，请手动切换。';
+      logDebug('warn', '课程目录跳转诊断', {
+        studyRunId, sourceChapterId, targetChapterId: target?.chapterId ?? null, reason
+      }, undefined, { correlationId: jumpCorrelationId });
+      showTopCenterNotice(warning, { duration: 0, tone: 'warning' });
+      $console.warn(warning);
+    };
+    if (forward && !target) {
+      reportForwardFailure('navigation-target-unavailable');
+      return;
+    }
+    exitReason = forward ? 'navigation-pending' : 'automatic-navigation';
     logDebug('info', '自动跳转守卫诊断', {
       jumpGuardKey,
       visibleContentState,
@@ -4771,6 +4845,16 @@ export async function study(opts: StudyOptions) {
       showTopCenterNotice(cancelMsg, { duration: 5000, tone: 'warning' });
       $message.warn(cancelMsg);
       $console.warn(cancelMsg);
+      return;
+    }
+    if (target) {
+      exitReason = await navigateForwardStudyChapter(owner, deferredContext, sourceChapterId, target.chapterId,
+        jumpGuardKey, CXAnalyses.isInFinalTab() || hasDeferredChapterTasks, studyRunId);
+      if (exitReason !== 'automatic-navigation') reportForwardFailure(exitReason);
+      return;
+    }
+    if (opts.mode === 'next' && !CXAnalyses.isInFinalChapter()) {
+      reportForwardFailure('navigation-target-unavailable');
       return;
     }
     await next();

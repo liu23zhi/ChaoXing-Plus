@@ -18,7 +18,8 @@ before(async () => {
   const names = new Set([
     'getDeferredChapterContext', 'saveDeferredChapterContext', 'isDeferredChapterContextCurrent',
     'switchDeferredChapterTab', 'getDeferredCourseContext', 'saveDeferredCourseContext',
-    'switchDeferredCourseChapter', 'navigateStudyTarget', 'routeDeferredCourse'
+    'switchDeferredCourseChapter', 'navigateStudyTarget', 'routeDeferredCourse',
+    'resolveForwardStudyChapter', 'navigateForwardStudyChapter'
   ]);
   const declarations = parsed.statements.filter((node) => ts.isFunctionDeclaration(node) && names.has(node.name?.text));
   assert.equal(declarations.length, names.size);
@@ -44,11 +45,16 @@ before(async () => {
     const triggerSyntheticClick = (element) => { if (window.syntheticClickFailed) return false; element.click(); return true; };
     const sleep = async (ms) => { window.onNavigationWait?.(ms); await new Promise((resolve) => setTimeout(resolve, 0)); };
     const showTopCenterNotice = () => {};
+    const buildChapterCorrelationId = () => 'fixture-ordinary-next';
+    const getCurrentChapterCompletionDiagnostics = () => ({ currentChapterFinished: !window.pendingNewAttachment });
+    const hasPendingCurrentPageJobAttachments = () => Boolean(window.pendingNewAttachment);
     const $console = { warn: (text) => events.push(text) };
     const $message = { warn: () => {}, success: () => {}, info: () => {} };
     const $modal = { alert: async () => {} };
     const CXAnalyses = {
       getCurrentChapterKey: () => document.querySelector('.posCatalog_active')?.id,
+      getCurrentChapterStayKey: () => [document.querySelector('.posCatalog_active')?.id,
+        document.querySelector('.prev_ul .active')?.id].join(':'),
       getChapterStayState: () => window.navigationStay || ({ returnedToSameChapter: false, repeatCount: 0 }),
       getChapterSubTaskProgress: () => window.subTaskProgress || ({ attempts: 0 }),
       setChapterSubTaskProgress: (progress) => { window.subTaskProgress = progress; },
@@ -65,6 +71,9 @@ before(async () => {
       context: getDeferredChapterContext,
       next: (context) => getNextUninspectedChapterTab(context.state, context.tabKeys, context.tabKey),
       navigate: navigateStudyTarget,
+      resolveForward: resolveForwardStudyChapter,
+      advanceForward: navigateForwardStudyChapter,
+      currentStayKey: CXAnalyses.getCurrentChapterStayKey,
       switchSibling: () => CXAnalyses.trySwitchToNextUnvisitedSubTask(),
       route: routeDeferredCourse,
       inspect: (context) => { markChapterTabInspected(context.state, context.tabKey); saveDeferredChapterContext(context); },
@@ -340,5 +349,58 @@ test('Chromium navigation diagnostics report a missing requested tab without cla
     assert.equal(outcome.targetTabKey, 'missing-tab');
     assert.equal(outcome.clicked, false);
     assert.equal(outcome.reached, false);
+  } finally { await page.close(); }
+});
+
+
+test('Chromium ordinary next uses the real adjacent directory click once and confirms delayed arrival', async () => {
+  const page = await pageFixture();
+  try {
+    const result = await page.evaluate(async () => {
+      const api = window.navigationTest;
+      const target = api.resolveForward(document, 'chapter-1');
+      if (!target) return { missing: true };
+      window.blockNavigation = true;
+      let polls = 0;
+      window.onNavigationWait = () => {
+        if (window.chapterClicks === 1 && ++polls === 3) {
+          document.querySelector('.posCatalog_active').classList.remove('posCatalog_active');
+          document.getElementById('chapter-2').classList.add('posCatalog_active');
+        }
+      };
+      const outcome = await api.advanceForward(document, api.context(), 'chapter-1',
+        target.chapterId, api.currentStayKey(), true, 'fixture');
+      return { outcome, target: target.chapterId, chapter: document.querySelector('.posCatalog_active').id,
+        clicks: window.chapterClicks, polls, usesPrivateNext: Boolean(window.PCount) };
+    });
+    assert.deepEqual(result, { outcome: 'automatic-navigation', target: 'chapter-2', chapter: 'chapter-2',
+      clicks: 1, polls: 3, usesPrivateNext: false });
+  } finally { await page.close(); }
+});
+
+test('Chromium ordinary next does not skip a locked row or click after new pending tasks appear', async () => {
+  const page = await pageFixture();
+  try {
+    const result = await page.evaluate(async () => {
+      const api = window.navigationTest;
+      const row = document.getElementById('chapter-2');
+      const third = document.createElement('div');
+      third.id = 'chapter-3';
+      third.className = 'posCatalog_select';
+      third.innerHTML = '<a href="#" class="posCatalog_name">Three</a>';
+      row.after(third);
+      row.setAttribute('aria-disabled', 'true');
+      const skippedLock = api.resolveForward(document, 'chapter-1')?.chapterId ?? null;
+      row.removeAttribute('aria-disabled');
+      row.style.display = 'none';
+      const skippedHidden = api.resolveForward(document, 'chapter-1')?.chapterId ?? null;
+      row.style.display = '';
+      window.pendingNewAttachment = true;
+      const outcome = await api.advanceForward(document, api.context(), 'chapter-1', 'chapter-2',
+        api.currentStayKey(), true, 'fixture');
+      return { skippedLock, skippedHidden, outcome, clicks: window.chapterClicks };
+    });
+    assert.deepEqual(result, { skippedLock: null, skippedHidden: null,
+      outcome: 'navigation-blocked-current-page', clicks: 0 });
   } finally { await page.close(); }
 });

@@ -7,10 +7,10 @@ import ts from '@typescript/typescript6';
 const source = await readFile('src/projects/cx.ts', 'utf8');
 const parsed = ts.createSourceFile('cx.ts', source, ts.ScriptTarget.Latest, true);
 const helperNames = new Set([
-  'hasPendingCurrentPageJobAttachments', 'getDeferredChapterContext',
+  'readCurrentCourseAttachments', 'hasPendingCurrentPageJobAttachments', 'getDeferredChapterContext',
   'saveDeferredChapterContext', 'isDeferredChapterContextCurrent',
   'switchDeferredChapterTab', 'getDeferredCourseContext', 'saveDeferredCourseContext',
-  'switchDeferredCourseChapter', 'navigateStudyTarget', 'routeDeferredCourse', 'buildVisibleContentRecoverySignature', 'study'
+  'switchDeferredCourseChapter', 'navigateStudyTarget', 'routeDeferredCourse', 'resolveForwardStudyChapter', 'navigateForwardStudyChapter', 'buildVisibleContentRecoverySignature', 'study'
 ]);
 const declarations = parsed.statements.filter((node) => ts.isFunctionDeclaration(node) && helperNames.has(node.name?.text));
 assert.equal(declarations.length, helperNames.size, 'extract the current study implementation and all queue context helpers');
@@ -37,7 +37,7 @@ function task(jobId, retryResults = [{ finished: true }], extra = {}) {
 function fixture(tabTasks, options = {}) {
   const shared = {
     tabTasks, activeTab: 0, chapterId: 'chapter-1', courseId: 'course-1', classId: 'class-1',
-    attributes: new Map(), events: [], warnings: [], diagnostics: [], retryCount: new Map(), normalCount: new Map(),
+    attributes: new Map(), events: [], warnings: [], notices: [], diagnostics: [], retryCount: new Map(), normalCount: new Map(),
     runtimeCount: 0, ...options
   };
   if (options.chapters && !options.chapterId) shared.chapterId = options.chapters[0].id;
@@ -65,6 +65,9 @@ function fixture(tabTasks, options = {}) {
     : chapter.tabTasks.flat().filter((item) => !item.complete).length);
   const chapterInfos = () => shared.chapters.map((chapter) => {
     const element = {
+      isConnected: true,
+      getClientRects: () => chapter.hidden ? [] : [{}],
+      closest(selector) { return chapter.disabled && selector.includes('aria-disabled') ? parentElement : null; },
       getAttribute(name) {
         if (name === 'chapterid') return chapter.id;
         if (name === 'id') return `catalog-${chapter.id}`;
@@ -92,9 +95,9 @@ function fixture(tabTasks, options = {}) {
       setAttribute(name, value) { shared.attributes.set(name, value); }
     },
     querySelector(selector) {
-      if (selector === '#curCourseId') return { value: shared.courseId };
-      if (selector === '#curClazzId') return { value: shared.classId };
-      if (selector === '#curChapterId') return { value: shared.chapterId };
+      if (selector === '#curCourseId') return shared.noLegacyNavigation ? null : { value: shared.courseId };
+      if (selector === '#curClazzId') return shared.noLegacyNavigation ? null : { value: shared.classId };
+      if (selector === '#curChapterId') return shared.noLegacyNavigation ? null : { value: shared.chapterId };
       if (shared.chapters) {
         const entries = chapterInfos();
         if (selector === '.posCatalog_active') return entries.find((entry) => entry.chapterId === shared.chapterId)?.element.parentElement;
@@ -120,7 +123,7 @@ function fixture(tabTasks, options = {}) {
   const topWindow = {
     document,
     location: { pathname: '/mycourse/studentstudy', href: 'https://example.test/mycourse/studentstudy', reload() { shared.events.push('reload'); } },
-    PCount: { next() {
+    PCount: shared.noLegacyNavigation ? undefined : { next() {
       if (!shared.chapters) { shared.events.push('next-chapter'); return; }
       const index = shared.chapters.findIndex((chapter) => chapter.id === shared.chapterId);
       const next = shared.chapters[index + 1];
@@ -136,7 +139,7 @@ function fixture(tabTasks, options = {}) {
     const stayKey = () => `${shared.chapterId}:${tabKeys()[shared.activeTab]}`;
     const log = { error: noop, warn: (message) => shared.warnings.push(message), info: noop, log: noop };
     const sandbox = {
-      ...ledger, ...courseLedger, topWindow, $gm: { unsafeWindow },
+      ...ledger, ...courseLedger, topWindow, $gm: { unsafeWindow }, usesBrowserAgreementGate: () => false,
       deferredChaptersAttribute: attribute,
       deferredCoursesAttribute: courseAttribute,
       siblingSubTaskRefreshDelayMs: 0,
@@ -159,7 +162,7 @@ function fixture(tabTasks, options = {}) {
       logDebug(level, label, detail) { shared.diagnostics.push({ level, label, detail: JSON.parse(JSON.stringify(detail)) }); },
       $console: log, $message: { ...log, success: noop },
       $modal: { alert: async () => {}, notice: async () => {} },
-      showTopCenterNotice: noop, settingsMethods: () => ({}), workResultsMethods: () => ({}),
+      showTopCenterNotice: (message) => shared.notices.push(message), settingsMethods: () => ({}), workResultsMethods: () => ({}),
       shouldCheckSiblingSubTasksForState: (state) => Boolean(shared.chapters) && (state === 'empty' || state === 'finished-job'),
       isVisibleQuestionFallbackState: () => false,
       getCurrentChapterCompletionDiagnostics: () => ({ currentChapterFinished: !shared.chapters || unfinishedCount(currentChapter()) === 0 }),
@@ -389,6 +392,71 @@ test('next also advances same-chapter ordinary subtasks when no task was deferre
   await f.run('next');
   assert.equal(f.shared.activeTab, 1);
   assert.equal(f.shared.chapterId, 'chapter-1');
+});
+
+test('ordinary next clicks the immediate course-directory chapter without private inputs or PCount', async () => {
+  const f = fixture([], { noLegacyNavigation: true, chapters: [
+    { id: 'chapter-1', complete: true, visibleContentState: 'empty', tabTasks: [[]] },
+    { id: 'chapter-2', complete: true, tabTasks: [[]] },
+    { id: 'chapter-3', complete: true, tabTasks: [[]] }
+  ] });
+  await f.run('next');
+  assert.equal(f.shared.chapterId, 'chapter-2');
+  assert.equal(f.shared.navigationClicks, 1);
+  const exit = f.shared.diagnostics.find((item) => item.label === '学习流程退出诊断').detail;
+  assert.equal(exit.reason, 'automatic-navigation');
+  assert.equal(exit.sourcePosition.chapterId, 'chapter-1');
+  assert.equal(exit.currentPosition.chapterId, 'chapter-2');
+});
+
+test('ordinary next waits for delayed arrival without clicking twice, and reports a no-op instead of success', async () => {
+  for (const shouldReach of [true, false]) {
+    let polls = 0;
+    const f = fixture([], { noLegacyNavigation: true, blockNavigation: true, chapters: [
+      { id: 'chapter-1', complete: true, visibleContentState: 'empty', tabTasks: [[]] },
+      { id: 'chapter-2', complete: true, tabTasks: [[]] }
+    ], onSleep(_ms, shared) {
+      if (shouldReach && shared.navigationClicks === 1 && ++polls === 3) shared.chapterId = 'chapter-2';
+    } });
+    await f.run('next');
+    assert.equal(f.shared.navigationClicks, 1);
+    assert.equal(f.shared.chapterId, shouldReach ? 'chapter-2' : 'chapter-1');
+    const exit = f.shared.diagnostics.find((item) => item.label === '学习流程退出诊断').detail;
+    assert.equal(exit.reason, shouldReach ? 'automatic-navigation' : 'navigation-target-not-reached');
+    if (!shouldReach) assert.match(f.shared.notices.at(-1), /未能进入下一章.*手动/);
+  }
+});
+
+test('ordinary next does not skip the immediate chapter if its directory entry is disabled or hidden', async () => {
+  for (const condition of ['disabled', 'hidden']) {
+    const f = fixture([], { chapters: [
+      { id: 'chapter-1', complete: true, visibleContentState: 'empty', tabTasks: [[]] },
+      { id: 'chapter-2', [condition]: true, complete: true, tabTasks: [[]] },
+      { id: 'chapter-3', complete: true, tabTasks: [[]] }
+    ] });
+    await f.run('next');
+    assert.equal(f.shared.chapterId, 'chapter-1');
+    assert.equal(f.shared.navigationClicks || 0, 0);
+    const exit = f.shared.diagnostics.find((item) => item.label === '学习流程退出诊断').detail;
+    assert.equal(exit.reason, 'navigation-target-unavailable');
+    assert.match(f.shared.notices.at(-1), /下一章.*手动/);
+  }
+});
+
+test('ordinary next keeps the manual-switch and breaking-mode guards', async () => {
+  for (const guard of ['manual', 'breaking']) {
+    const f = fixture([], { noLegacyNavigation: true, breakingBlocked: guard === 'breaking', chapters: [
+      { id: 'chapter-1', complete: true, visibleContentState: 'empty', tabTasks: [[]] },
+      { id: 'chapter-2', complete: true, tabTasks: [[]] },
+      { id: 'chapter-3', complete: true, tabTasks: [[]] }
+    ], onSleep(ms, shared) {
+      if (guard === 'manual' && ms === 5000) shared.chapterId = 'chapter-3';
+    } });
+    await f.run('next');
+    assert.equal(f.shared.navigationClicks || 0, 0);
+    const exit = f.shared.diagnostics.find((item) => item.label === '学习流程退出诊断').detail;
+    assert.equal(exit.reason, guard === 'manual' ? 'navigation-cancelled-page-changed' : 'navigation-blocked-breaking-mode');
+  }
 });
 
 test('a newly added ordinary tab invalidates a previously inspected chapter before retry', async () => {

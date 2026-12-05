@@ -315,7 +315,8 @@ test('cx prioritizes next-section mode over sibling sub-task recovery', async ()
   assert.equal(source.includes("const shouldCheckSiblingSubTasks = !hasDeferredChapterTasks && opts.mode !== 'next' && !currentChapterFinished && siblingSubTaskDiagnostics.hasSiblingSubTasks && (shouldCheckSiblingSubTasksForState(visibleContentState) || canCheckSiblingSubTasksAfterProcessedJobs || (siblingSubTaskProgress.attempts > 0 && isVisibleQuestionFallbackState(visibleContentState)));"), true);
   assert.match(source, /const shouldWaitBeforeSiblingSubTaskCheck =\r?\n\s+opts\.mode !== 'next' &&/);
   assert.equal(source.includes("if (opts.mode === 'next') {"), true);
-  assert.equal(source.includes("nextFn(count.length.toString(), curChapterId.value, curCourseId.value, curClazzId.value, '');"), true);
+  assert.equal(source.includes('resolveForwardStudyChapter(owner, sourceChapterId)'), true);
+  assert.equal(source.includes("exitReason = await navigateForwardStudyChapter("), true);
 });
 
 test('cx does not refresh unknown visible content after sibling switching has started', async () => {
