@@ -388,6 +388,72 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   assert.equal((await setup.evaluate(keys => chrome.storage.local.get(keys), deviceKeys))[deviceKeys[0]], businessDevice);
   await waitUi(first, '已确认同意'); await waitUi(second, '已确认同意');
   assert.equal(await second.evaluate(() => document.getElementById('cx-plus-agreement').hidden), true);
+  await t.test('the ordinary panel opens answer settings in the same tab row and preserves the setting', async () => {
+    const root = '#panel-common-work-results';
+    const bar = root + ' [data-cx-panel-tab-bar][role="tablist"]';
+    const answerPanel = root + ' [data-cx-panel-tab-panel="answer"]';
+    const preference = 'cx.new.study.upload';
+    const before = await setup.evaluate(key => chrome.storage.local.get(key), preference);
+    const searchCount = searches;
+    await first.bringToFront();
+    await first.waitForSelector(bar, { visible: true, timeout: 6000 });
+    assert.deepEqual(await first.$$eval(bar + ' [role="tab"]', tabs => tabs.map(tab => tab.textContent.trim())),
+      ['结果', '题库配置', '题库状态', '缓存', '学习设置', '答题设置']);
+    assert.equal(await first.$(root + ' details[data-cx-panel-settings]'), null,
+      'the ordinary extension has no separate collapsible answer settings entry');
+
+    const chooseTab = async id => {
+      await first.click(bar + ' [data-cx-panel-tab="' + id + '"]');
+      await first.waitForSelector(root + ' [data-cx-panel-tab-panel="' + id + '"]', { visible: true, timeout: 6000 });
+      assert.deepEqual(await first.$$eval(bar + ' [aria-selected="true"]', tabs => tabs.map(tab => tab.dataset.cxPanelTab)), [id]);
+      assert.deepEqual(await first.$$eval(root + ' [role="tabpanel"]', panels =>
+        panels.filter(panel => panel.getClientRects().length > 0).map(panel => panel.dataset.cxPanelTabPanel)), [id]);
+      assert.equal(await first.$eval(root, panel => Array.from(panel.querySelectorAll('button')).some(button =>
+        ['暂停答题', '继续答题'].includes(button.textContent.trim()) && button.getClientRects().length > 0
+        && !button.closest('[role="tabpanel"]'))), true, 'the primary answer control remains visible outside the tabs');
+    };
+    const chooseAction = async label => {
+      const option = await first.evaluateHandle((selector, text) => Array.from(document.querySelectorAll(selector))
+        .find(button => button.textContent.trim() === text), answerPanel + ' button[aria-pressed]', label);
+      try {
+        assert.ok(option.asElement(), 'answer setting option: ' + label);
+        await option.asElement().click();
+      } finally { await option.dispose(); }
+    };
+    const viewport = first.viewport();
+    try {
+      await first.setViewport({ ...viewport, width: 320 });
+      await chooseTab('answer');
+      assert.equal(await first.$eval(bar, element => {
+        const selected = element.querySelector('[aria-selected="true"]').getBoundingClientRect();
+        const bounds = element.getBoundingClientRect();
+        return element.scrollWidth > element.clientWidth && selected.left >= bounds.left - 1 && selected.right <= bounds.right + 1;
+      }), true, 'the last tab remains visible after selecting it on a narrow panel');
+    } finally {
+      await first.setViewport(viewport);
+    }
+    const labels = await first.$$eval(answerPanel + ' label', entries => entries.map(entry => entry.textContent.trim()));
+    for (const label of ['自动答题', 'AI 兜底搜题', 'AI 兜底失败后行为', '完成后动作', '考试自动交卷', '日志窗口', '本地题库缓存']) {
+      assert.ok(labels.includes(label), 'answer settings still expose ' + label);
+    }
+    try {
+      await chooseAction('自动保存');
+      await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key] === 'save', { timeout: 6000 }, preference);
+      await chooseTab('overview');
+      await chooseTab('answer');
+      assert.equal(await first.$$eval(answerPanel + ' button[aria-pressed="true"]', buttons =>
+        buttons.some(button => button.textContent.trim() === '自动保存')), true);
+    } finally {
+      await chooseTab('answer');
+      await chooseAction(before[preference] === 'save' ? '自动保存' : '自动提交');
+      if (!Object.hasOwn(before, preference)) {
+        await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key] === 'submit', { timeout: 6000 }, preference);
+        await setup.evaluate(key => chrome.storage.local.remove(key), preference);
+      }
+      await chooseTab('overview');
+    }
+    assert.equal(searches, searchCount, 'settings changes do not start a search on a passive page');
+  });
   await t.test('a signed provider outage keeps the panel open without extra requests from other tabs', async () => {
     const work = await browser.newPage(), other = await browser.newPage(), review = await browser.newPage();
     const before = { reads, consents, searches };

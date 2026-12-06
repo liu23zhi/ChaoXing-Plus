@@ -89,6 +89,8 @@ export interface CommonWorkOptions {
   aiFallbackFailureAction: 'pause' | 'skip';
 }
 
+declare const __CXPLUS_ORDINARY_NATIVE__: boolean;
+
 type WorkResultsRuntimeControls = {
   ownerDocument?: Document;
   isRunning: () => boolean;
@@ -2828,6 +2830,10 @@ function createWorkResultsPanel() {
 
   // Windows 端只保留考试/答题相关功能；扩展端保持完整面板。
   const windowsExamOnly = isWindowsHostRuntime();
+  // Only the ordinary browser build moves this group. Keep the original
+  // disclosure in both native builds (including the injected Windows bundle).
+  const answerSettingsInTab = !windowsExamOnly
+    && typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && !__CXPLUS_ORDINARY_NATIVE__;
 
   const stats = getWorkResultStats();
 
@@ -3046,44 +3052,28 @@ function createWorkResultsPanel() {
     running: isRunning
   });
 
-  // hero 保持与既有结构一致（状态 + 答题设置 + 指标 + 主操作都在里面），
-  // 因为既有回归按这条调用串断言「AI 兜底 / 考试开关都在面板 hero 里」。
-  // 避免长滚动不靠搬走控件，而靠把设置区默认折叠（见下面 heroSettings）。
-  hero.append(heroTop, aiAnswerRow, actionModeRow, examAndDebugRow, metricRow, heroActions);
-
-  // 答题设置收进默认折叠的 details：这是本次「避免长滚动」的实际手段。
-  // 控件仍在 hero 里（既有回归要求），但首屏只占一行摘要，主操作与状态条不会被挤下去。
-  const heroSettings = createElement('details');
-  heroSettings.dataset.cxPanelSettings = 'true';
-  const heroSettingsSummary = createElement('summary', {
-    text: windowsExamOnly ? '答题设置（AI 搜题 / 考试 / 缓存）' : '答题设置（自动答题 / AI 兜底 / 完成动作 / 缓存）'
-  });
-  heroSettingsSummary.style.cursor = 'pointer';
-  heroSettingsSummary.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
-  heroSettingsSummary.style.lineHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
-  heroSettingsSummary.style.fontSize = '13px';
-  heroSettingsSummary.style.fontWeight = '700';
-  heroSettingsSummary.style.color = panelPinkTheme.text;
-  heroSettingsSummary.style.padding = '0 2px';
-  const heroSettingsBody = createElement('div');
-  heroSettingsBody.style.display = 'grid';
-  heroSettingsBody.style.gap = '12px';
-  heroSettingsBody.style.paddingTop = '10px';
-  heroSettings.append(heroSettingsSummary, heroSettingsBody);
-
-  // 用 order 把「状态 → 主操作 → 指标 → 设置」排成固定顺序：
-  // 用户先看到「现在在做什么」，再看按钮，最后才是设置。
-  heroTop.style.order = '0';
-  statusStrip.style.order = '1';
-  heroActions.style.order = '2';
-  metricRow.style.order = '3';
-  heroSettings.style.order = '4';
-  // 注意：aiAnswerRow / actionModeRow / examAndDebugRow 已经在上面 hero.append 里，
-  // 这里再把它们移进 heroSettingsBody，最终只留在设置区（DOM 移动，不复制）。
-  heroSettingsBody.append(aiAnswerRow, actionModeRow, examAndDebugRow);
-  hero.insertBefore(heroSettings, metricRow);
-  // 状态条紧跟标题下方。
-  hero.insertBefore(statusStrip, heroTop.nextSibling);
+  hero.append(heroTop, statusStrip, heroActions, metricRow);
+  const answerSettings = createElement('div');
+  answerSettings.style.display = 'grid';
+  answerSettings.style.gap = '12px';
+  answerSettings.append(aiAnswerRow, actionModeRow, examAndDebugRow);
+  if (!answerSettingsInTab) {
+    const heroSettings = createElement('details');
+    heroSettings.dataset.cxPanelSettings = 'true';
+    const summary = createElement('summary', {
+      text: windowsExamOnly ? '答题设置（AI 搜题 / 考试 / 缓存）' : '答题设置（自动答题 / AI 兜底 / 完成动作 / 缓存）'
+    });
+    summary.style.cursor = 'pointer';
+    summary.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
+    summary.style.lineHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
+    summary.style.fontSize = '13px';
+    summary.style.fontWeight = '700';
+    summary.style.color = panelPinkTheme.text;
+    summary.style.padding = '0 2px';
+    answerSettings.style.paddingTop = '10px';
+    heroSettings.append(summary, answerSettings);
+    hero.append(heroSettings);
+  }
 
   container.append(hero);
 
@@ -3323,11 +3313,11 @@ function createWorkResultsPanel() {
 
   // ---- 页签组装 ----
   //
-  // 面板原本把这五个板块纵向堆在一个 grid 里，实测要滚很远才能到设置区。
+  // 面板原本把这些板块纵向堆在一个 grid 里，实测要滚很远才能到设置区。
   // 现在按「你在做什么」分成互斥页签：查看结果、改答题设置、配题库、清缓存、改学习设置。
   //
   // 关键约束：
-  // - overview 必须包含「状态条 + 主操作」，首屏就能暂停/继续/清空，不因切页签而失去操作入口；
+  // - 状态条与主操作常驻，不因切页签而失去暂停/继续/清空入口；
   // - Windows 端是考试专用，没有 study 页签（学习设置在那端被裁掉）；
   // - 已保存的 activeTab 若落在当前端不存在的页签上，回落 overview，不渲染空白面板。
 
@@ -3338,10 +3328,9 @@ function createWorkResultsPanel() {
   // 顺序即页签顺序。这里用本地字面量而不是 import 的 WORK_RESULTS_PANEL_TABS：
   // 部分测试从 common.ts 抽取函数重新拼装最小运行时，模块级常量不会跟着过去，
   // 引用它会抛 ReferenceError，进而让整块面板渲染失败。
-  const allTabs: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study'];
-  const availableTabs: WorkResultsPanelTab[] = windowsExamOnly
-    ? allTabs.filter((tab) => tab !== 'study' && tab !== 'cache')
-    : allTabs.slice();
+  const allTabs: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study', 'answer'];
+  const availableTabs = allTabs.filter((tab) => tab === 'answer'
+    ? answerSettingsInTab : !windowsExamOnly || (tab !== 'study' && tab !== 'cache'));
 
   // 同 renderWorkResultsPanel：ui 状态内联容错，不引用本文件其它符号
   // （部分回归只抽取本函数重新编译，引用外部 helper 会 ReferenceError）。
@@ -3359,7 +3348,8 @@ function createWorkResultsPanel() {
     tiku: '题库配置',
     status: '题库状态',
     cache: '缓存',
-    study: '学习设置'
+    study: '学习设置',
+    answer: '答题设置'
   };
 
   // hero（状态条 + 暂停/继续 + 切换视图 + 清空结果 + 指标）**不进任何页签**，
@@ -3441,6 +3431,11 @@ function createWorkResultsPanel() {
     studyPanel.append(createStudySettingsPanel());
     container.append(studyPanel);
   }
+  if (answerSettingsInTab) {
+    const answerPanel = createPanelTabPanel('answer', activeTab);
+    answerPanel.append(answerSettings);
+    container.append(answerPanel);
+  }
 
   return container;
 }
@@ -3460,6 +3455,9 @@ function renderWorkResultsPanel() {
   if (workResultsUi) workResultsUi.pendingTabScrollReset = false;
   const rootScrollTop = resetScroll ? 0 : panel.root.scrollTop;
   const bodyScrollTop = resetScroll ? 0 : panel.body.scrollTop;
+  // A narrow tab bar can be scrolled to the last tab. Keep that tab in view
+  // when choosing it or when the settings update reconstructs the panel.
+  const tabsScrollLeft = panel.body.querySelector<HTMLElement>('[data-cx-panel-tab-bar]')?.scrollLeft ?? 0;
   const workResultsListScrollTop = panel.body.querySelector<HTMLElement>('[data-work-results-list="true"]')?.scrollTop ?? 0;
   // ⚠️ `display:none` 的容器没有布局，浏览器会把 `scrollTop` 夹成 0（读出来也是 0）。
   // 所以切走页签的那一次渲染读到的是 0，把这个 0 写回去就把用户真实的位置抹掉了 ——
@@ -3522,6 +3520,8 @@ function renderWorkResultsPanel() {
   if (hostLogList) hostLogList.scrollTop = hostLogScrollTop;
   panel.root.scrollTop = rootScrollTop;
   panel.body.scrollTop = bodyScrollTop;
+  const nextTabBar = panel.body.querySelector<HTMLElement>('[data-cx-panel-tab-bar]');
+  if (nextTabBar) nextTabBar.scrollLeft = tabsScrollLeft;
 
   // 用「可见时记下的」位置恢复，而不是刚读到的那个（切页签时它已被夹成 0）。
   // 切页签那一次（resetScroll）刻意恢复 0：新页签是一屏新内容，停在旧位置会看到半截。

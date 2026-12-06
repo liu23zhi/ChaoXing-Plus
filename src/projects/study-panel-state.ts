@@ -11,12 +11,13 @@ export type StudyAutomationFlags = {
 // - status：服务器状态（24 小时成功率色带 + 逐分钟明细，见 status-panel.ts）
 // - cache：本地题库缓存
 // - study：学习设置（仅扩展端；Windows 端是考试专用，没有这个页签）
+// - answer：答题设置（仅普通浏览器扩展；原生模式保留原折叠区）
 //
 // status 放在 cache/study 之前、tiku 之后：它属于「看数据」而不是「改设置」，
 // 且 Windows 端会裁掉 cache/study，此时页签收成「结果 / 题库配置 / 状态」仍连续。
-export type WorkResultsPanelTab = 'overview' | 'tiku' | 'status' | 'cache' | 'study';
+export type WorkResultsPanelTab = 'overview' | 'tiku' | 'status' | 'cache' | 'study' | 'answer';
 
-export const WORK_RESULTS_PANEL_TABS: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study'];
+export const WORK_RESULTS_PANEL_TABS: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study', 'answer'];
 
 export type WorkResultsPanelUiState = {
   collapsed: boolean;

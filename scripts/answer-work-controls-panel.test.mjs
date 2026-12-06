@@ -112,7 +112,7 @@ test('common exposes exam auto-submit and debug log switches in the panel', asyn
   assert.equal(source.includes("const debugLogPanelToggleField = createConfigField(studyScript, 'enableDebugLogPanel', {"), true);
   assert.equal(source.includes("const examAndDebugRow = createElement('div');"), true);
   assert.equal(source.includes('examAndDebugRow.append(examAutoSubmitToggleField, debugLogPanelToggleField, localQuestionCacheToggleField);'), true);
-  assert.equal(source.includes('hero.append(heroTop, aiAnswerRow, actionModeRow, examAndDebugRow, metricRow, heroActions);'), true);
+  assert.equal(source.includes('answerSettings.append(aiAnswerRow, actionModeRow, examAndDebugRow);'), true);
 });
 
 test('common exposes a default-enabled local question cache switch and gates cache reads', async () => {
@@ -144,7 +144,7 @@ test('common hydrates question caches from another page and invalidates stale in
   assert.equal(source.includes('renderWorkResultsPanel();'), true);
 });
 
-test('common moves AI fallback controls from the study settings section into the work results control hero', async () => {
+test('common keeps the AI fallback controls in the answer settings group', async () => {
   const source = await readCommonSource();
 
   assert.equal(source.includes("const aiFallbackToggleField = createConfigField(studyScript, 'enableAIFallbackAnswer', {"), true);
@@ -157,7 +157,7 @@ test('common moves AI fallback controls from the study settings section into the
   assert.equal(source.includes("['skip', '继续后续流程']"), true);
   assert.equal(source.includes("const isCompactChoiceField = key === 'aiFallbackFailureAction' || key === 'upload';"), true);
   assert.equal(source.includes("optionGrid.style.gridTemplateColumns = '1fr';"), true);
-  assert.equal(source.includes('hero.append(heroTop, aiAnswerRow, actionModeRow, examAndDebugRow, metricRow, heroActions);'), true);
+  assert.equal(source.includes('answerSettings.append(aiAnswerRow, actionModeRow, examAndDebugRow);'), true);
   assert.equal(source.includes("const taskKeys = [\n    'enableMedia',\n    'enablePPT',\n    'enableChapterTest',\n    'enableRandomFallbackAnswer',\n    'enableAIFallbackAnswer'"), false);
   assert.equal(source.includes("const taskKeys = [\n    'enableMedia',\n    'enablePPT',\n    'enableChapterTest',\n    'enableRandomFallbackAnswer',\n    'aiFallbackFailureAction'"), false);
 });

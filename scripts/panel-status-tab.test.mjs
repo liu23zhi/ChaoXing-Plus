@@ -35,16 +35,17 @@ function buildExtractedRuntime(source) {
   return declarations;
 }
 
-function runExtractedPanel(declarations, { windowsExamOnly }) {
+function runExtractedPanel(declarations, { windowsExamOnly, ordinaryNative = false, activeTab = 'overview' }) {
   const preamble = `
     const PANEL_TOUCH_TARGET_MIN_HEIGHT = '32px';
     const PANEL_SCROLL_STYLE_ID = 'chaoxing-plus-panel-scroll-style';
     const panelPinkTheme = new Proxy({}, { get: () => '#e5e7eb' });
     const panelShadowColor = () => 'transparent';
     const isWindowsHostRuntime = () => ${windowsExamOnly ? 'true' : 'false'};
+    const __CXPLUS_ORDINARY_NATIVE__ = ${ordinaryNative};
     const getWorkResultStats = () => ({ totalQuestionCount: 0, requestedCount: 0, resolvedCount: 0 });
     const getStudySettingValue = (_name, fallback) => fallback;
-    const createConfigField = () => document.createElement('label');
+    const createConfigField = (_script, _key, definition) => createElement('label', { text: definition.label });
     const createMetricChip = (label, value) => createElement('span', { text: label + value });
     const createTikuAdapterConfigSection = () => document.createElement('section');
     const createStudySettingsPanel = () => document.createElement('section');
@@ -81,7 +82,7 @@ function runExtractedPanel(declarations, { windowsExamOnly }) {
     const $message = { error() {} };
     const state = {
       workResultsPanelWidth: 360,
-      workResults: { results: [], type: 'numbers', currentResultIndex: 0, ui: { activeTab: 'overview', collapsed: false } },
+      workResults: { results: [], type: 'numbers', currentResultIndex: 0, ui: { activeTab: ${JSON.stringify(activeTab)}, collapsed: false } },
       apps: { localQuestionCaches: [] }
     };
     ${declarations.map((node) => node.getText()).join('\n')}
@@ -177,18 +178,33 @@ function collectTabs(root) {
   };
 }
 
-test('抽取式运行时下，五个页签都渲染出来（allTabs 必须是字面量，不能 import）', async () => {
+test('普通扩展把原答题设置放进同排独立页签，顶部操作继续常驻', async () => {
   const source = normalize(await readFile(commonPath, 'utf8'));
   const declarations = buildExtractedRuntime(source);
 
-  const { root } = runExtractedPanel(declarations, { windowsExamOnly: false });
+  const { root } = runExtractedPanel(declarations, { windowsExamOnly: false, activeTab: 'answer' });
   const tabs = collectTabs(root);
 
-  assert.deepEqual(tabs.tabIds, ['overview', 'tiku', 'status', 'cache', 'study'],
-    `扩展端必须有五个页签且顺序固定，实际 ${JSON.stringify(tabs.tabIds)}`);
-  assert.deepEqual(tabs.labels, ['结果', '题库配置', '题库状态', '缓存', '学习设置'],
-    `中文标签必须完整，实际 ${JSON.stringify(tabs.labels)}`);
-  assert.deepEqual(tabs.activeIds, ['overview'], '默认只激活第一个页签');
+  assert.deepEqual(tabs.tabIds, ['overview', 'tiku', 'status', 'cache', 'study', 'answer']);
+  assert.deepEqual(tabs.labels, ['结果', '题库配置', '题库状态', '缓存', '学习设置', '答题设置']);
+  assert.deepEqual(tabs.activeIds, ['answer']);
+  assert.deepEqual(tabs.panels.filter((item) => item.display !== 'none').map((item) => item.id), ['answer']);
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
+  const hero = flatten(root.children[0]);
+  assert.ok(hero.some((node) => node.textContent === '暂停答题'));
+  assert.ok(!hero.some((node) => node.dataset.cxPanelSettings));
+  const fields = flatten(root.children.find((item) => item.dataset.cxPanelTabPanel === 'answer'));
+  assert.deepEqual(fields.filter(node => node.tagName === 'LABEL').map(node => node.textContent),
+    ['自动答题', 'AI 兜底搜题', 'AI 兜底失败后行为', '完成后动作', '考试自动交卷', '日志窗口', '本地题库缓存']);
+});
+
+test('普通原生扩展保留折叠入口，遇到普通浏览器的答题页签标识时回到结果', async () => {
+  const source = normalize(await readFile(commonPath, 'utf8'));
+  const { root } = runExtractedPanel(buildExtractedRuntime(source), { windowsExamOnly: false, ordinaryNative: true, activeTab: 'answer' });
+  const tabs = collectTabs(root);
+  assert.deepEqual(tabs.tabIds, ['overview', 'tiku', 'status', 'cache', 'study']);
+  assert.deepEqual(tabs.activeIds, ['overview']);
+  assert.ok(root.children[0].children.some((node) => node.dataset.cxPanelSettings));
 });
 
 test('Windows 端保留 status，裁掉 cache / study', async () => {
@@ -212,12 +228,12 @@ test('页签互斥：同一时刻只有一个 panel 可见，且切走后仍保�
   const { root } = runExtractedPanel(declarations, { windowsExamOnly: false });
   const tabs = collectTabs(root);
 
-  assert.deepEqual(tabs.panels.map((panel) => panel.id), ['overview', 'tiku', 'status', 'cache', 'study'],
-    '五个 tabpanel 都必须存在（用 display:none 而不是不渲染）');
+  assert.deepEqual(tabs.panels.map((panel) => panel.id), ['overview', 'tiku', 'status', 'cache', 'study', 'answer'],
+    '六个 tabpanel 都必须存在（用 display:none 而不是不渲染）');
   const visible = tabs.panels.filter((panel) => panel.display !== 'none');
   assert.deepEqual(visible.map((panel) => panel.id), ['overview'],
     `同一时刻只能有一个 tabpanel 可见，实际 ${JSON.stringify(visible.map((panel) => panel.id))}`);
-  // 其余四个必须是 display:none —— 这正是「切回来滚动位置不变」的机制：
+  // 其余页签必须是 display:none —— 这正是「切回来滚动位置不变」的机制：
   // 节点从未被销毁，scrollTop 自然保留。
   for (const panel of tabs.panels.filter((item) => item.id !== 'overview')) {
     assert.equal(panel.display, 'none', `${panel.id} 必须用 display:none 保留在 DOM 里`);
@@ -238,23 +254,15 @@ test('状态页签在两端都挂上了内容容器（不能是空页签）', as
   }
 });
 
-test('study-panel-state 的类型与数组都加上了 status，且两者一致', async () => {
-  const source = normalize(await readFile(studyStatePath, 'utf8'));
-
-  assert.ok(source.includes("export type WorkResultsPanelTab = 'overview' | 'tiku' | 'status' | 'cache' | 'study';"),
-    '联合类型必须含 status');
-  assert.ok(source.includes("export const WORK_RESULTS_PANEL_TABS: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study'];"),
-    'WORK_RESULTS_PANEL_TABS 必须与类型同步');
-
-  // 用真实模块验证 isWorkResultsPanelTab 认 status —— 类型与数组漏一处就会 false。
+test('study-panel-state 识别答题设置，并在不支持的模式中回落结果页', async () => {
   const { loadCompiledTypeScriptModule } = await import('./test-helpers/load-compiled-typescript.mjs');
   const mod = await loadCompiledTypeScriptModule(studyStatePath, ['study-panel-state.js', 'projects/study-panel-state.js']);
-  assert.equal(mod.isWorkResultsPanelTab('status'), true);
-  for (const tab of ['overview', 'tiku', 'status', 'cache', 'study']) {
+  for (const tab of ['overview', 'tiku', 'status', 'cache', 'study', 'answer']) {
     assert.equal(mod.isWorkResultsPanelTab(tab), true, `${tab} 必须被识别为合法页签`);
   }
   assert.equal(mod.isWorkResultsPanelTab('nope'), false);
   assert.equal(mod.clampWorkResultsPanelTab('status', ['overview', 'tiku', 'status']), 'status');
+  assert.equal(mod.clampWorkResultsPanelTab('answer', ['overview', 'tiku', 'status']), 'overview');
 });
 
 test('common.ts 的 allTabs 是字面量，不是 import 的 WORK_RESULTS_PANEL_TABS（这条钉住那条注释的原因）', async () => {
@@ -265,7 +273,7 @@ test('common.ts 的 allTabs 是字面量，不是 import 的 WORK_RESULTS_PANEL_
   assert.notEqual(end, -1);
   const body = source.slice(start, end);
 
-  assert.ok(body.includes("const allTabs: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study'];"),
+  assert.ok(body.includes("const allTabs: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study', 'answer'];"),
     'allTabs 必须是完整字面量（含 status）');
 
   // 注释里提到常量名是**说明**，不是引用。要判断真实引用必须去掉注释再查，
