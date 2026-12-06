@@ -11,7 +11,7 @@ import puppeteer from 'puppeteer';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 
 const keys = ['deepThinkingEnabled', 'hasPromptedDeepThinking', 'cx.new.study.deepThinking'];
-const dialog = '#cx-deep-thinking-guide';
+const dialog = '#cx-plus-deep-thinking-dialog';
 const agree = '#cx-plus-agreement';
 const hash = value => createHash('sha256').update(value);
 const body = '本地引导测试专用协议。\n'.repeat(400);
@@ -85,11 +85,18 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   assert.equal(await internal.$(dialog), null, 'no guide on the extension agreement page');
   const url = 'https://guide.chaoxing.com:' + port + '/';
   const trustedUrl = new URL('extension-deep-thinking-settings.html', internalUrl).href;
-  const isGuide = target => target.type() === 'page' && target.url() === trustedUrl;
-  const popupTargets = () => browser.targets().filter(isGuide);
+  const isGuideUrl = url => url.split(/[?#]/)[0] === trustedUrl;
+  const popupTargets = () => browser.targets().filter(target => target.type() === 'page' && isGuideUrl(target.url()));
+  const isGuide = frame => isGuideUrl(frame.url());
+  const hosts = new Set();
   let first = await browser.newPage();
   const errors = [];
-  const observe = page => page.on('pageerror', error => errors.push(error.message));
+  const observe = page => {
+    hosts.add(page);
+    page.on('pageerror', error => errors.push(error.message));
+  };
+  const embeddedGuides = () => [...hosts].filter(page => !page.isClosed())
+    .flatMap(page => page.frames().filter(isGuide));
   observe(first);
   await first.bringToFront();
   await first.goto(url);
@@ -100,6 +107,7 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
       throw error;
     });
   assert.equal(popupTargets().length, 0, 'guide may not cover unsigned agreement');
+  assert.equal(embeddedGuides().length, 0, 'unsigned agreement cannot mount a choice frame');
   assert.equal(await first.$(dialog), null);
   await first.evaluate(selector => {
     const el = document.querySelector(selector).shadowRoot.querySelector('.body');
@@ -124,48 +132,68 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   const assertState = async value => assert.deepEqual(await read(), {
     [keys[0]]: value, [keys[1]]: true, [keys[2]]: value
   });
-  async function guide() {
-    const confirmation = await (await browser.waitForTarget(isGuide, { timeout: 12000 })).page();
-    await confirmation.bringToFront();
+  async function guide(page) {
+    const confirmation = await page.waitForFrame(isGuide, { timeout: 12000 }).catch(async error => {
+      const surfaces = await Promise.all([...hosts].filter(host => !host.isClosed()).map(host => host.evaluate(selector => ({
+        visible: document.visibilityState, shell: Boolean(document.querySelector(selector)),
+        agreement: document.querySelector('#cx-plus-agreement')?.shadowRoot.querySelector('.status').textContent
+      }), dialog)));
+      const active = await settings.evaluate(async () => Object.entries((await chrome.storage.session.get('deep-thinking.inline-dialogs'))
+        ['deep-thinking.inline-dialogs'] ?? {}).map(([tab, grant]) => ({ tab, bound: Boolean(grant.frameDocument) })));
+      throw new Error('Waiting for a same-page deep-thinking frame: ' + JSON.stringify({ surfaces, active, preference: await read() }), { cause: error });
+    });
     await confirmation.waitForSelector('.swal2-popup', { visible: true, timeout: 12000 });
+    assert.equal(confirmation.parentFrame(), page.mainFrame(), 'the same top-level page owns the choice frame');
+    assert.equal(popupTargets().length, 0, 'do not open a standalone settings page');
+    assert.deepEqual(await page.$eval(dialog, shell => ({
+      closedShadow: shell.shadowRoot === null,
+      leakedSwal: Boolean(document.querySelector('.swal2-popup')),
+    })), { closedShadow: true, leakedSwal: false });
     return confirmation;
   }
   async function noGuide() {
-    for (let attempt = 0; attempt < 120 && popupTargets().length; attempt++) await sleep(50);
+    for (let attempt = 0; attempt < 120 && embeddedGuides().length; attempt++) await sleep(50);
+    assert.equal(embeddedGuides().length, 0);
     assert.equal(popupTargets().length, 0);
   }
   async function reloadHost(page) {
     await page.bringToFront();
     await page.reload({ waitUntil: 'domcontentloaded', timeout: 12000 });
   }
-  async function popupInput(action) {
-    // The popup can close before Chromium acknowledges the last input event.
+  async function modalInput(action) {
+    // The iframe can be removed before Chromium acknowledges the last input event.
     try { await action(); } catch (error) {
-      if (!/Target closed/.test(error.message)) throw error;
+      if (!/Target closed|detached|Execution context was destroyed/i.test(error.message)) throw error;
     }
+  }
+  async function escape(confirmation) {
+    const page = confirmation.page();
+    await page.bringToFront();
+    await confirmation.focus('.swal2-popup');
+    await modalInput(() => page.keyboard.press('Escape'));
   }
   async function openSettings(page) {
     await page.bringToFront();
+    const windows = () => settings.evaluate(async () => (await chrome.windows.getAll()).map(item => item.id).sort());
+    const before = { windows: await windows(), pages: (await browser.pages()).length };
     await page.click('[data-cx-deep-thinking-toggle]');
-    const confirmation = await guide();
-    observe(confirmation);
-    await confirmation.waitForSelector('#deep-thinking-settings', { visible: true });
+    const confirmation = await guide(page);
+    assert.deepEqual({ windows: await windows(), pages: (await browser.pages()).length }, before,
+      'the production toggle reuses the current page and window');
     const surface = await confirmation.evaluate(() => ({
       protocol: location.protocol,
       topLevel: window === window.top,
       noOpener: window.opener === null,
       costNotice: document.getElementById('deep-thinking-description').textContent.includes('费用也可能更高'),
-      notExposed: !chrome.runtime.getManifest().web_accessible_resources
-        .some(item => item.resources.some(resource => resource === 'extension-deep-thinking-settings.html' || resource.includes('*')))
     }));
-    assert.deepEqual(surface, { protocol: 'chrome-extension:', topLevel: true, noOpener: true, costNotice: true, notExposed: true });
+    assert.deepEqual(surface, { protocol: 'chrome-extension:', topLevel: false, noOpener: true, costNotice: true });
     return confirmation;
   }
   async function confirm(confirmation, value) {
     const button = value ? '#deep-thinking-enable' : '#deep-thinking-disable';
-    await confirmation.bringToFront();
+    await confirmation.page().bringToFront();
     await confirmation.waitForSelector(button + ':enabled', { timeout: 12000 });
-    await popupInput(() => confirmation.click(button));
+    await modalInput(() => confirmation.click(button));
     await settings.waitForFunction((storageKeys, expected) => chrome.storage.local.get(storageKeys)
       .then(record => record[storageKeys[0]] === expected && record[storageKeys[1]] === true
         && record[storageKeys[2]] === expected), { timeout: 12000, polling: 60 }, keys, value);
@@ -223,6 +251,9 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     assert.equal(await settings.evaluate(() => chrome.runtime.id), id);
     assert.equal(upgradeAgreementTabs.size, 0, 'extension upgrade must not open the agreement reader');
     assert.equal(await readInstallState(), 'complete', 'extension upgrade must not reset completed onboarding');
+    // Previous builds may have opened their own top-level guide before upgrading.
+    // It is not part of the candidate's page and must not survive into its assertion.
+    for (const target of popupTargets()) await (await target.page())?.close();
     first = await browser.newPage();
     observe(first);
     await first.bringToFront();
@@ -231,42 +262,44 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     assert.equal(consents, 1, 'the same-scope accepted page did not need another consent submission');
     t.diagnostic('T02 fixture: real same-ID upgrade preserved completed T04 without an agreement tab; target page remains accepted');
   }
-  let offered = await guide();
+  let offered = await guide(first);
   assert.equal(upgradeAgreementTabs.size, 0, 'no delayed agreement tab while the accepted target and guide start');
   t.diagnostic('T02 fixture: guide opened');
   const initialChoice = oldDist ? { [keys[2]]: false } : {};
   assert.deepEqual(await read(), initialChoice);
-  assert.equal(await first.$(dialog), null, 'the website cannot host the choice UI');
-  assert.equal(await first.frames()[1].$(dialog), null, 'never mounts in a child frame');
+  for (const frame of first.frames().filter(frame => frame !== first.mainFrame() && frame !== offered)) {
+    assert.equal(await frame.$(dialog), null, 'never mounts in an ordinary child frame');
+  }
   await first.waitForSelector('#panel-common-work-results');
   await checked(first, false);
   assert.deepEqual(await offered.$$eval('.swal2-confirm, .swal2-deny',
     buttons => buttons.map(button => button.textContent.trim())), ['立即开启', '暂不开启']);
   await offered.evaluate(() => document.querySelector('.swal2-confirm').click());
   assert.deepEqual(await read(), initialChoice, 'synthetic click does not save');
-  await offered.mouse.click(5, 5);
+  await first.mouse.click(5, 5);
   assert.deepEqual(await read(), initialChoice, 'backdrop interaction writes nothing');
-  await popupInput(() => offered.keyboard.press('Escape'));
+  await escape(offered);
   await noGuide();
   assert.deepEqual(await read(), initialChoice, 'Escape does not save');
   await reloadHost(first);
-  offered = await guide();
-  await popupInput(() => offered.click('.swal2-close'));
+  offered = await guide(first);
+  await modalInput(() => offered.click('.swal2-close'));
   await noGuide();
   assert.deepEqual(await read(), initialChoice, 'close button does not save');
   await reloadHost(first);
-  offered = await guide();
+  offered = await guide(first);
   const second = await browser.newPage();
   observe(second);
   await second.bringToFront();
   await second.goto(url);
   await checked(second, false);
-  assert.equal(popupTargets().length, 1, 'tabs share one choice popup');
-  await offered.close();
-  assert.deepEqual(await read(), initialChoice, 'window close does not save');
+  assert.deepEqual(embeddedGuides(), [offered], 'only one tab may automatically present the choice');
+  await escape(offered);
+  await noGuide();
+  assert.deepEqual(await read(), initialChoice, 'dismissal after changing tabs does not save');
   await reloadHost(first);
-  await confirm(await guide(), false);
-  t.diagnostic('T02 fixture: trusted popup decline');
+  await confirm(await guide(first), false);
+  t.diagnostic('T02 fixture: trusted in-tab decline');
   await Promise.all([checked(first, false), checked(second, false)]);
   await assertState(false);
   await reloadHost(first);
@@ -274,10 +307,13 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   await checked(first, false);
   await noGuide();
 
+  // Reset the fixture with no Chaoxing tab visible; the current tab would
+  // otherwise legitimately acquire the single automatic guide before reload.
+  await settings.bringToFront();
   await clear(); // Simulates a fresh preference while retaining the agreement.
   await reloadHost(second);
-  await confirm(await guide(), true);
-  t.diagnostic('T02 fixture: trusted popup opt-in');
+  await confirm(await guide(second), true);
+  t.diagnostic('T02 fixture: trusted in-tab opt-in');
   await Promise.all([checked(first, true), checked(second, true)]);
   await assertState(true);
   await first.evaluate(selector => {
@@ -287,7 +323,7 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
       'cx.new.study.deepThinking': false, 'common.settings.work-options': { deepThinking: true },
       deepThinkingEnabled: false, hasPromptedDeepThinking: false
     }}));
-    if (document.querySelector(selector)?.shadowRoot.querySelector('dialog[open]')) throw Error('unexpected guide');
+    if (document.querySelector(selector)) throw Error('unexpected guide');
   }, dialog);
   await assertState(true);
   assert.equal(await settings.evaluate(async () => (await chrome.storage.local.get('common.settings.work-options'))['common.settings.work-options']), undefined);
@@ -308,7 +344,7 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   await manualOn.waitForSelector('#deep-thinking-enable:enabled', { timeout: 12000 });
   await manualOn.evaluate(() => document.getElementById('deep-thinking-enable').click());
   await assertState(false);
-  await manualOn.close(); // Cancel manual enable; no write.
+  await escape(manualOn); // Cancel manual enable; no write.
   await noGuide();
   await assertState(false);
   await confirm(await openSettings(first), true);
@@ -316,19 +352,21 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   await assertState(true);
   t.diagnostic('T02 fixture: manual switch synced both directions');
 
+  await settings.bringToFront();
   await clear();
   await set({ [keys[2]]: true, 'common.settings.work-options': { deepThinking: false } });
   await reloadHost(first);
   await checked(first, true);
-  offered = await guide();
+  offered = await guide(first);
   assert.deepEqual(await read(), { [keys[2]]: true }, 'legacy true preserved but not inferred to be an explicit recorded choice');
-  await offered.close();
+  await modalInput(() => offered.click('.swal2-close'));
+  await noGuide();
   await first.close();
   await set({ [keys[0]]: 'false', [keys[1]]: true, [keys[2]]: 'true', 'common.settings.work-options': { deepThinking: 'true' } });
   await reloadHost(second);
-  offered = await guide();
+  offered = await guide(second);
   await checked(second, false);
-  await offered.close();
+  await modalInput(() => offered.click('.swal2-close'));
   const outside = await browser.newPage();
   await outside.goto('https://outside.test:' + port + '/');
   assert.equal(await outside.$(dialog), null);

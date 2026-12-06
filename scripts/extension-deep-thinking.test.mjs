@@ -12,9 +12,60 @@ const enabled = 'deepThinkingEnabled';
 const prompted = 'hasPromptedDeepThinking';
 const view = 'agreement.view.v1';
 const ext = 'extension';
-const target = { id: ext, frameId: 0, tab: { id: 1 }, url: 'https://owned.chaoxing.com:123/settings' };
-const extensionURL = page => 'chrome-extension://' + ext + '/' + page;
-const trusted = { ...target, url: extensionURL('extension-deep-thinking-settings.html') };
+const origin = 'https://owned.chaoxing.com:123';
+const extensionOrigin = 'chrome-extension://' + ext;
+const extensionURL = page => extensionOrigin + '/' + page;
+const settingsPage = 'extension-deep-thinking-settings.html';
+const webDocument = (id = 1) => ({ id: ext, frameId: 0, origin, documentId: 'top-' + id,
+  tab: { id, url: origin + '/settings' }, url: origin + '/settings' });
+const embeddedDocument = (id = 1) => ({ ...webDocument(id), frameId: 3, documentId: 'settings-' + id,
+  origin: extensionOrigin, url: extensionURL(settingsPage) });
+const target = webDocument();
+const trusted = embeddedDocument();
+const providerKey = 'common.settings.tiku-adapter.key';
+
+function workerFixture({ accepted = true, useSession = true } = {}) {
+  const values = { [view]: { phase: accepted ? 'accepted' : 'pending', scope: 'owned-scope',
+    document: { hash: 'owned-agreement-hash' } }, [providerKey]: 'owned-provider-key' };
+  const writes = [];
+  const windows = [];
+  const session = {};
+  let onMessage, onRemoved, failRead = false, failWrite = false;
+  const chrome = {
+    runtime: { id: ext, getURL: extensionURL, onMessage: { addListener(listener) { onMessage = listener; } } },
+    windows: { create() { windows.push('create'); throw Error('settings must stay in the current page'); } },
+    tabs: { onRemoved: { addListener(listener) { onRemoved = listener; } } },
+    storage: {
+      local: {
+        async get(keys) {
+          if (failRead) { failRead = false; throw Error('owned read failure'); }
+          return Object.fromEntries(keys.map(key => [key, values[key]]));
+        },
+        async set(patch) {
+          if (failWrite) { failWrite = false; throw Error('owned write failure'); }
+          writes.push(patch);
+          Object.assign(values, patch);
+        },
+      },
+      ...(useSession ? { session: {
+        async get(name) { return { [name]: structuredClone(session[name]) }; },
+        async set(patch) { Object.assign(session, structuredClone(patch)); },
+      } } : {}),
+    },
+  };
+  const bind = () => registerDeepThinking(chrome);
+  bind();
+  const send = (body, sender) => new Promise(resolve => {
+    if (!onMessage({ kind: DEEP_THINKING_KIND, ...body }, sender, resolve)) resolve(undefined);
+  });
+  const open = (sender = target, operation = 'open') => send({ operation }, sender);
+  const inspect = (token, sender = trusted) => send({ operation: 'inspect', token }, sender);
+  const choice = (token, value, sender = trusted) => send({ operation: 'choose', token, enabled: value }, sender);
+  const change = (token, value, expected, sender = trusted) => send({ operation: 'change', token, enabled: value, expected }, sender);
+  const release = (token, sender = target) => send({ operation: 'release', token }, sender);
+  return { values, writes, windows, bind, send, open, inspect, choice, change, release, remove: id => onRemoved(id),
+    failRead() { failRead = true; }, failWrite() { failWrite = true; } };
+}
 
 test('strict booleans distinguish old defaults, effective legacy true, explicit false and corrupt pairs', () => {
   for (const [raw, active, done] of [
@@ -35,67 +86,40 @@ test('strict booleans distinguish old defaults, effective legacy true, explicit 
 });
 
 test('worker serializes fresh choices, applies one atomic write, protects later switch and retries failures', async () => {
-  const values = { [view]: { phase: 'pending' } };
-  const writes = [];
-  let onMessage;
-  let failRead = false;
-  let failWrite = false;
-  const chrome = {
-    runtime: { id: ext, getURL: extensionURL, onMessage: { addListener(listener) { onMessage = listener; } } },
-    storage: { local: {
-      async get(keys) {
-        if (failRead) { failRead = false; throw Error('owned read failure'); }
-        return Object.fromEntries(keys.map(key => [key, values[key]]));
-      },
-      async set(patch) {
-        if (failWrite) { failWrite = false; throw Error('owned write failure'); }
-        writes.push(patch);
-        Object.assign(values, patch);
-      }
-    } }
-  };
-  bind();
-  function bind() { registerDeepThinking(chrome); }
-  const send = (message, sender = trusted) => new Promise(resolve => {
-    const handled = onMessage({ kind: DEEP_THINKING_KIND, ...message }, sender, resolve);
-    if (!handled) resolve(undefined);
-  });
-  const choice = value => ({ operation: 'choose', enabled: value });
-  const change = (value, expected) => ({ operation: 'change', enabled: value, expected });
-  for (const sender of [
-    { ...trusted, id: 'external' }, { ...trusted, frameId: 1 }, target,
-    { ...trusted, url: extensionURL('popup.html') }, { ...trusted, url: extensionURL('popup.html#deep-thinking') },
-    { ...trusted, url: extensionURL('extension-agreement.html') },
-    { ...trusted, url: 'about:blank' }, { ...trusted, tab: undefined }
-  ]) assert.equal(await send(choice(true), sender), undefined);
-  assert.equal(await send(choice('true')), undefined);
-  assert.equal(await send({ operation: 'change', enabled: true }), undefined);
-  assert.deepEqual(await send(choice(true)), { saved: false });
+  const worker = workerFixture({ accepted: false });
+  const { values, writes, open, inspect, choice, change } = worker;
+  assert.deepEqual(await open(), { opened: false });
 
   values[view].phase = 'accepted';
   values['common.settings.device-instance'] = 'owned-host-marker';
-  assert.deepEqual(await send(choice(true)), { saved: false });
+  assert.deepEqual(await open(), { opened: false });
   delete values['common.settings.device-instance'];
   values['common.settings.extension-enabled'] = false;
-  assert.deepEqual(await send(choice(true)), { saved: false });
+  assert.deepEqual(await open(), { opened: false });
   delete values['common.settings.extension-enabled'];
-  failRead = true;
-  assert.deepEqual(await send(choice(true)), { saved: false });
-  failWrite = true;
-  assert.deepEqual(await send(choice(true)), { saved: false });
+  const { token } = await open();
+  assert.deepEqual(await inspect(token), { allowed: true, enabled: false, prompted: false });
+  worker.failRead();
+  assert.deepEqual(await choice(token, true), { saved: false });
+  worker.failWrite();
+  assert.deepEqual(await choice(token, true), { saved: false });
   assert.deepEqual(writes, []);
   assert.equal(Object.hasOwn(values, prompted), false);
-  assert.deepEqual(await send(change(true, false)), { saved: false });
+  assert.deepEqual(await change(token, true, false), { saved: false });
 
-  assert.deepEqual(await Promise.all([send(choice(false)), send(choice(true), { ...trusted, tab: { id: 2 } })]),
-    [{ saved: true }, { saved: true }]); // both receive confirmed state, only the first choice writes
+  const second = embeddedDocument(2);
+  const { token: another } = await open(webDocument(2));
+  assert.deepEqual(await inspect(another, second), { allowed: true, enabled: false, prompted: false });
+  assert.deepEqual(await Promise.all([choice(token, false), choice(another, true, second)]),
+    [{ saved: true }, { saved: true }]); // Both receive confirmed state; only the first choice writes.
   assert.deepEqual(writes, [{ [enabled]: false, [prompted]: true, [legacy]: false }]);
-  bind(); // MV3 worker restarted; durable choice still wins over a stale prompt.
-  await send(choice(true));
+  worker.bind(); // The session retains the exact frame grant; the durable first choice still wins.
+  assert.deepEqual(await choice(token, true), { saved: true });
   assert.equal(writes.length, 1);
-  assert.deepEqual(await send(change(true, true)), { saved: false }, 'stale panel switch cannot revert another tab');
-  assert.deepEqual(await send(change(true, false)), { saved: true });
+  assert.deepEqual(await change(another, true, true, second), { saved: false }, 'stale panel switch cannot revert another tab');
+  assert.deepEqual(await change(token, true, false), { saved: true });
   assert.deepEqual(writes[1], { [enabled]: true, [prompted]: true, [legacy]: true });
+  assert.deepEqual(worker.windows, []);
 });
 
 test('actual getWorkOptions consumes the same canonical ordinary preference as the production control', () => {
@@ -134,56 +158,89 @@ test('actual getWorkOptions consumes the same canonical ordinary preference as t
 });
 
 
-test('web documents can request one trusted popup but cannot persist a preference', async () => {
-  let listener;
-  let persisted = false;
-  let openId;
-  const values = { [view]: { phase: 'pending' } };
-  const session = {};
-  const opened = [];
-  const focused = [];
-  const chrome = {
-    runtime: { id: ext, getURL: extensionURL, onMessage: { addListener(fn) { listener = fn; } } },
-    windows: {
-      async create(config) {
-        opened.push(config);
-        openId = opened.length;
-        return { id: openId };
-      },
-      async get(id) { if (openId !== id) throw Error('Closed'); },
-      async update(id, config) { await this.get(id); focused.push(config); },
-    },
-    storage: {
-      local: { async get() { return values; }, async set() { persisted = true; } },
-      session: { async get() { return session; }, async set(patch) { Object.assign(session, patch); } },
-    },
-  };
-  registerDeepThinking(chrome);
-  const send = (body, sender = target) => new Promise(resolve => {
-    if (!listener({ kind: DEEP_THINKING_KIND, ...body }, sender, resolve)) resolve(undefined);
-  });
-  const direct = await send({ operation: 'choose', enabled: true });
-  const mixed = await send({ operation: 'open', enabled: true });
-  assert.equal(direct, undefined);
-  assert.equal(mixed, undefined);
-  assert.deepEqual(await send({ operation: 'prompt' }), { opened: false });
-  values[view].phase = 'accepted';
-  const prompt = { operation: 'prompt' };
-  assert.deepEqual(await Promise.all([send(prompt), send(prompt, { ...target, tab: { id: 2 } })]),
-    [{ opened: true }, { opened: true }]);
-  const expected = { url: extensionURL('extension-deep-thinking-settings.html'), type: 'popup', width: 520, height: 400 };
-  assert.deepEqual(opened, [expected]);
-  registerDeepThinking(chrome); // Worker reactivation must not create another popup.
-  assert.deepEqual(await send({ operation: 'open' }), { opened: true });
-  assert.deepEqual(opened, [expected]);
-  assert.deepEqual(focused, [{ focused: true }]);
-  openId = undefined;
-  assert.deepEqual(await send(prompt), { opened: true });
-  assert.deepEqual(opened, [expected, expected]);
+test('one automatic dialog holds a lease; only its bound extension document can mutate', async () => {
+  const worker = workerFixture();
+  const { values, send, open, inspect, choice, release } = worker;
+  assert.equal(await send({ operation: 'open', enabled: true }, target), undefined);
+  for (const sender of [
+    { ...target, origin: 'https://another.invalid' },
+    { ...target, url: 'https://outside.invalid/settings', origin: 'https://outside.invalid' },
+    { ...target, id: 'another-extension' },
+    { ...target, frameId: 2 },
+    { ...target, documentId: undefined },
+    { ...target, documentLifecycle: 'prerender' },
+  ]) assert.equal(await open(sender), undefined);
+
+  const [first, second] = await Promise.all([open(target, 'prompt'), open(webDocument(2), 'prompt')]);
+  assert.equal(first.opened, true);
+  assert.match(first.token, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(second, { opened: false });
+  const { token } = first;
+  assert.deepEqual(worker.windows, []);
+  assert.deepEqual(await choice(token, true), { saved: false }, 'Writes never bind an unverified frame');
+  assert.equal(await inspect('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'), null, 'Arbitrary embeds do not inherit an active first-party grant');
+  assert.equal(await inspect(token, embeddedDocument(2)), null, 'Grants do not cross tab IDs');
+  assert.equal(await inspect(token, { ...trusted, tab: { id: 1, url: 'https://other.chaoxing.com/settings' } }), null,
+    'An allowed but different host origin cannot redeem this grant');
+  assert.equal(await inspect(token, { ...trusted, tab: { id: 1, url: 'https://outside.invalid/' } }), undefined);
+  for (const sender of [
+    { ...trusted, id: 'external' }, { ...trusted, frameId: 0 }, target,
+    { ...trusted, origin }, { ...trusted, url: extensionURL('popup.html') },
+    { ...trusted, url: extensionURL(settingsPage + '#copy') }, { ...trusted, url: 'about:blank' },
+    { ...trusted, tab: undefined }, { ...trusted, documentId: undefined },
+    { ...trusted, documentLifecycle: 'cached' },
+  ]) assert.equal(await inspect(token, sender), undefined);
+  assert.equal(await choice(token, 'true'), undefined);
+  assert.equal(await send({ operation: 'change', token, enabled: true }, trusted), undefined);
+  assert.equal(await send({ operation: 'choose', enabled: true }, trusted), undefined);
+  assert.equal(await send({ operation: 'choose', token, enabled: true }, target), undefined);
+
+  assert.deepEqual(await inspect(token), { allowed: true, prompted: false, enabled: false });
+  const frameCopy = { ...trusted, frameId: 4, documentId: 'wrong-frame-document' };
+  assert.equal(await inspect(token, frameCopy), null);
+  assert.deepEqual(await choice(token, true, frameCopy), { saved: false });
+  await release(token, { ...target, documentId: 'wrong-top-document' });
+  worker.bind();
+  assert.deepEqual(await inspect(token), { allowed: true, prompted: false, enabled: false },
+    'Session restore retains the exact lease; a different top document cannot release it');
+
+  values[providerKey] = 'changed-provider-key';
+  assert.deepEqual(await inspect(token), { allowed: false, prompted: false, enabled: false });
+  assert.deepEqual(await choice(token, true), { saved: false }, 'Old rendered choices cannot be applied to a new scope');
+  await release(token);
+  assert.equal(await inspect(token), null, 'An exact release revokes the frame permit');
+  const fresh = await open(webDocument(2), 'prompt');
+  assert.equal(fresh.opened, true);
+  assert.deepEqual(await inspect(fresh.token, embeddedDocument(2)), { allowed: true, prompted: false, enabled: false });
+  worker.remove(2);
+  assert.equal(await inspect(fresh.token, embeddedDocument(2)), null, 'Closing the owning tab revokes the permit');
   values[prompted] = true;
   values[enabled] = false;
-  assert.deepEqual(await send(prompt), { opened: false }, 'automatic choice is already recorded');
-  assert.equal(persisted, false);
+  assert.deepEqual(await open(target, 'prompt'), { opened: false }, 'An existing choice suppresses the automatic guide');
+  assert.deepEqual(worker.writes, []);
+  assert.deepEqual(worker.windows, []);
+});
+
+test('same-tab navigation replaces an abandoned mount and accepts an exact pagehide release', async () => {
+  const worker = workerFixture();
+  const stale = await worker.open(target, 'prompt');
+  const nextPage = { ...target, documentId: 'new-top-document' };
+  const fresh = await worker.open(nextPage, 'prompt');
+  assert.equal(fresh.opened, true, 'the old document may disappear before its frame mounts');
+  assert.notEqual(fresh.token, stale.token);
+  assert.equal(await worker.inspect(stale.token), null);
+  await worker.release(fresh.token, { ...nextPage, documentLifecycle: 'pending_deletion' });
+  assert.equal((await worker.open(webDocument(2), 'prompt')).opened, true);
+});
+
+test('if session storage is unavailable an MV3 restart cannot revive an in-memory permit', async () => {
+  const worker = workerFixture({ useSession: false });
+  const { token } = await worker.open();
+  assert.deepEqual(await worker.inspect(token), { allowed: true, prompted: false, enabled: false });
+  worker.bind();
+  assert.equal(await worker.inspect(token), null);
+  assert.deepEqual(await worker.choice(token, true), { saved: false });
+  assert.deepEqual(worker.writes, []);
 });
 
 test('effective preference is invalidated on relevant change and BFCache restore until authoritative read succeeds', async () => {
@@ -264,25 +321,52 @@ test('automatic choice waits for consent and a visible tab, and opens at most on
   } }).outputText;
   const window = new EventTarget();
   window.top = window;
-  const document = Object.assign(new EventTarget(), { visibilityState: 'hidden' });
+  const mounted = [];
+  const frames = [];
+  const sentToFrame = [];
+  const shadowModes = [];
+  const element = tag => {
+    const node = Object.assign(new EventTarget(), {
+      tag, children: [], append(...children) { this.children.push(...children); }, setAttribute() {},
+      remove() { mounted.splice(mounted.indexOf(node), 1); },
+      attachShadow({ mode }) { shadowModes.push(mode); return element('shadow'); },
+      showModal() { node.open = true; },
+      close() { node.open = false; },
+    });
+    if (tag === 'iframe') {
+      node.contentWindow = { postMessage: (...args) => sentToFrame.push(args) };
+      frames.push(node);
+    }
+    return node;
+  };
+  const document = Object.assign(new EventTarget(), {
+    visibilityState: 'hidden', documentElement: {}, body: { append: node => mounted.push(node) }, createElement: element,
+  });
+  class MutationObserver { observe() {} disconnect() {} }
   const presentation = new EventTarget();
   let accepted = false;
   let canOpen = false;
   presentation.isAccepted = () => accepted;
   const operations = [];
+  const tokens = [];
   const api = {};
   runInNewContext(compiled, {
-    exports: api, window, document, location: { href: target.url }, setTimeout, clearTimeout,
+    exports: api, window, document, location: { href: target.url }, setTimeout, clearTimeout, MutationObserver,
     __CXPLUS_AGREEMENT_PRESENTATION__: presentation,
     chrome: {
       storage: { local: { get: async () => ({}) }, onChanged: { addListener() {}, removeListener() {} } },
-      runtime: { sendMessage: async ({ operation }) => { operations.push(operation); return { opened: canOpen }; } },
+      runtime: { async sendMessage({ operation, token }) {
+        operations.push(operation);
+        if (operation === 'release') { tokens.push(token); return null; }
+        return canOpen ? { opened: true, token: 'owned-inline-permit' } : { opened: false };
+      } },
     },
     require(name) {
       if (name === '../extension-deep-thinking.js') return {
-        DEEP_THINKING_KIND, DEEP_THINKING_KEYS: [], isDeepThinkingTarget: () => true, readDeepThinkingState,
+        DEEP_THINKING_KIND, DEEP_THINKING_KEYS: [], DEEP_THINKING_SETTINGS_PAGE: settingsPage,
+        isDeepThinkingTarget: () => true, readDeepThinkingState,
       };
-      if (name === './agreement-gate.js') return { browserExtensionRuntime: () => ({}) };
+      if (name === './agreement-gate.js') return { browserExtensionRuntime: () => ({ getURL: extensionURL }) };
       throw new Error('unexpected import: ' + name);
     },
   });
@@ -294,16 +378,36 @@ test('automatic choice waits for consent and a visible tab, and opens at most on
   document.visibilityState = 'visible';
   document.dispatchEvent(new Event('visibilitychange'));
   window.dispatchEvent(new Event('focus'));
-  assert.deepEqual(operations, ['prompt'], 'simultaneous events may only request one popup');
+  assert.deepEqual(operations, ['prompt'], 'simultaneous events may only request one dialog');
   await new Promise(resolve => setImmediate(resolve));
   canOpen = true;
   window.dispatchEvent(new Event('focus'));
   await new Promise(resolve => setImmediate(resolve));
   presentation.dispatchEvent(new Event('change'));
   assert.deepEqual(operations, ['prompt', 'prompt'], 'focus can retry one failed attempt, not a successful one');
+  assert.equal(mounted.length, 1);
+  assert.deepEqual(shadowModes, ['closed']);
+  assert.equal(frames[0].src, extensionURL(settingsPage), 'no activation token is put in the URL');
+  frames[0].dispatchEvent(new Event('load'));
+  assert.equal(sentToFrame.length, 1);
+  assert.equal(sentToFrame[0][0].token, 'owned-inline-permit');
+  assert.equal(sentToFrame[0][1], extensionOrigin);
   assert.equal(await api.openBrowserDeepThinkingSettings(), true);
-  assert.deepEqual(operations, ['prompt', 'prompt', 'open']);
+  assert.deepEqual(operations, ['prompt', 'prompt'], 'manual open reuses the already mounted dialog');
+  const message = (messageOrigin, source, action) => window.dispatchEvent(Object.assign(new Event('message'), {
+    origin: messageOrigin, source, data: { kind: DEEP_THINKING_KIND, action },
+  }));
+  message(origin, frames[0].contentWindow, 'close');
+  message(extensionOrigin, {}, 'close');
+  assert.equal(mounted.length, 1, 'ignores close messages without exact frame and origin');
+  message(extensionOrigin, frames[0].contentWindow, 'close');
+  assert.equal(mounted.length, 0);
+  assert.deepEqual(tokens, ['owned-inline-permit']);
+  assert.equal(await api.openBrowserDeepThinkingSettings(), true);
+  assert.deepEqual(operations, ['prompt', 'prompt', 'release', 'open']);
   window.dispatchEvent(new Event('pagehide'));
+  assert.equal(mounted.length, 0);
+  assert.deepEqual(operations, ['prompt', 'prompt', 'release', 'open', 'release']);
 });
 
 

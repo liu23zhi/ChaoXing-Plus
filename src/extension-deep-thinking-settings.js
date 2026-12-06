@@ -1,73 +1,117 @@
-import { AGREEMENT_VIEW_KEY } from './extension-agreement-core.js';
-import { DEEP_THINKING_KEYS, DEEP_THINKING_KIND, DEEP_THINKING_SETTINGS_PAGE } from './extension-deep-thinking.js';
+import { AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY } from './extension-agreement-core.js';
+import {
+  DEEP_THINKING_KEYS, DEEP_THINKING_KIND, DEEP_THINKING_SETTINGS_PAGE, isDeepThinkingTarget
+} from './extension-deep-thinking.js';
 
-const section = document.getElementById('deep-thinking-settings');
-if (section && window === window.top && location.href === chrome.runtime.getURL(DEEP_THINKING_SETTINGS_PAGE)) {
+if (window.parent !== window && window.parent === window.top
+  && location.href === chrome.runtime.getURL(DEEP_THINKING_SETTINGS_PAGE)) {
   const Swal = window.Swal;
   const description = document.getElementById('deep-thinking-description');
-  const status = document.getElementById('deep-thinking-status');
-  const notice = document.getElementById('deep-thinking-notice');
-  let state, generation = 0, pending = false, active = false, opened = false;
-  let trustedChoice;
+  const watched = [...DEEP_THINKING_KEYS, AGREEMENT_VIEW_KEY, ...AGREEMENT_CONFIG_KEYS];
+  let token, parentOrigin, state, observer, observedPopup, visibleSince;
+  let active = false, opened = false, pending = false;
+  let trustedChoice, readyTimer, generation = 0;
 
-  function render() {
-    status.textContent = !state ? '正在读取设置，或暂时无法读取。'
-      : !state.allowed ? '当前无法更改。请先在扩展中确认用户协议，并确保扩展已启用。'
-      : !state.prompted ? '尚未记录明确选择。'
-      : state.enabled ? '深度思考已开启。' : '深度思考已关闭。';
+  function notify(action) {
+    window.parent.postMessage({ kind: DEEP_THINKING_KIND, action }, parentOrigin);
+  }
+  function refreshButtons() {
+    if (pending) return;
+    const ready = visibleSince !== undefined && performance.now() - visibleSince >= 500;
+    for (const button of [Swal.getConfirmButton(), Swal.getDenyButton()]) {
+      if (button) button.disabled = !ready;
+    }
+  }
+  function stopVisibility() {
+    clearTimeout(readyTimer);
+    visibleSince = undefined;
+    observer?.disconnect();
+  }
+  function finish() {
+    if (!active) return;
+    active = false;
+    ++generation;
+    stopVisibility();
+    chrome.storage.onChanged.removeListener(changed);
+    Swal.close();
+    notify('close');
   }
   async function refresh() {
     if (!active) return;
     const request = ++generation;
-    state = undefined;
-    render();
     let savedState;
     try {
-      savedState = await chrome.runtime.sendMessage({ kind: DEEP_THINKING_KIND, operation: 'inspect' });
+      savedState = await chrome.runtime.sendMessage({ kind: DEEP_THINKING_KIND, operation: 'inspect', token });
     } catch { /* No choice is available without a successful read. */ }
     if (!active || request !== generation) return;
     state = savedState;
-    render();
-    if (state?.allowed === true && !opened) void showChoice();
+    if (state?.allowed !== true) finish();
+    else if (!opened) void showChoice();
+  }
+
+  function updateVisibility(entries) {
+    for (const entry of entries) {
+      if (entry.target !== observedPopup) continue;
+      if (entry.isVisible !== true || entry.intersectionRatio < 0.99) {
+        visibleSince = undefined;
+        clearTimeout(readyTimer);
+      } else if (visibleSince === undefined) {
+        visibleSince = performance.now();
+        readyTimer = setTimeout(refreshButtons, 510);
+      }
+    }
+    refreshButtons();
+  }
+  function watchVisibility(popup) {
+    stopVisibility();
+    observedPopup = popup;
+    refreshButtons();
+    // The host controls the embedding page. Require the browser's visibility
+    // signal for the actual notice and buttons, not geometry alone.
+    if (typeof IntersectionObserverEntry === 'undefined' || !('isVisible' in IntersectionObserverEntry.prototype)) {
+      Swal.showValidationMessage('浏览器无法验证弹窗是否完整可见，暂不能更改。');
+      return;
+    }
+    observer = new IntersectionObserver(updateVisibility, { trackVisibility: true, delay: 100, threshold: [0.99] });
+    observer.observe(popup);
+  }
+  function canChoose() {
+    if (observer) updateVisibility(observer.takeRecords());
+    return active && !pending && state?.allowed === true && navigator.onLine
+      && document.visibilityState === 'visible' && document.hasFocus()
+      && visibleSince !== undefined && performance.now() - visibleSince >= 500;
   }
   async function choose(enabled) {
     const trusted = trustedChoice === enabled;
     trustedChoice = undefined;
-    if (!trusted || !active || pending) return false;
+    if (!trusted || !canChoose()) return false;
     Swal.resetValidationMessage();
-    if (state?.allowed !== true) {
-      Swal.showValidationMessage('当前无法更改，请稍后重试。');
-      return false;
-    }
     const record = state;
-    if (record.prompted && record.enabled === enabled) {
-      notice.textContent = '当前已是此设置，可以关闭此页。';
-      return true;
-    }
+    if (record.prompted && record.enabled === enabled) return true;
     pending = true;
     const closeButton = Swal.getCloseButton();
     closeButton.disabled = true;
-    notice.textContent = '';
     let saved = false;
     try {
-      const response = await chrome.runtime.sendMessage({ kind: DEEP_THINKING_KIND,
-        operation: record.prompted ? 'change' : 'choose', expected: record.enabled, enabled });
+      const response = await chrome.runtime.sendMessage({ kind: DEEP_THINKING_KIND, token, enabled,
+        ...(record.prompted ? { operation: 'change', expected: record.enabled } : { operation: 'choose' }) });
       saved = response?.saved === true;
     } catch { /* Report failure and wait for another explicit choice. */ }
     pending = false;
     closeButton.disabled = false;
-    await refresh();
-    notice.textContent = saved ? '已同步共享设置，可以关闭此页。' : '未能保存选择，请重试。';
-    if (!saved && active) Swal.showValidationMessage(notice.textContent);
+    if (!saved && active) {
+      await refresh();
+      if (active) Swal.showValidationMessage('未能保存选择，请重试。');
+    }
     return saved;
   }
 
   function guardChoice(button, id, enabled) {
     button.id = id;
-    // SweetAlert2's preConfirm/preDeny receive a value, not the click event.
-    // Guard the original event here; keyboard activation of a button is trusted too.
+    // Guard the original click (trusted keyboard activation is a click too),
+    // before SweetAlert2's preConfirm/preDeny invoke the worker.
     button.addEventListener('click', event => {
-      if (event.isTrusted) trustedChoice = enabled;
+      if (event.isTrusted && canChoose()) trustedChoice = enabled;
       else {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -78,7 +122,7 @@ if (section && window === window.top && location.href === chrome.runtime.getURL(
   async function showChoice() {
     opened = true;
     try {
-      const result = await Swal.fire({
+      await Swal.fire({
         titleText: '深度思考设置',
         text: description.textContent,
         width: 'min(464px, calc(100vw - 32px))',
@@ -98,31 +142,33 @@ if (section && window === window.top && location.href === chrome.runtime.getURL(
           guardChoice(Swal.getConfirmButton(), 'deep-thinking-enable', true);
           guardChoice(Swal.getDenyButton(), 'deep-thinking-disable', false);
         },
+        didOpen(popup) {
+          watchVisibility(popup);
+          notify('ready');
+        },
         preConfirm: () => choose(true),
         preDeny: () => choose(false),
       });
-      if (result.isDismissed && !pending) notice.textContent = '没有更改设置，可以关闭此页。';
-      if (!pending && (result.isConfirmed || result.isDenied || result.isDismissed)) window.close();
-    } catch {
-      notice.textContent = '未能显示设置弹窗，请关闭此页后重试。';
+    } finally {
+      finish();
     }
   }
-  const watched = [...DEEP_THINKING_KEYS, AGREEMENT_VIEW_KEY, 'common.settings.extension-enabled',
-    'common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
+
   const changed = (changes, area) => {
     if (area === 'local' && watched.some(key => key in changes)) void refresh();
   };
-  function mount() {
+  window.addEventListener('message', event => {
+    if (token || event.source !== window.parent || !isDeepThinkingTarget(event.origin)
+      || event.data?.kind !== DEEP_THINKING_KIND || event.data.action !== 'mount'
+      || typeof event.data.token !== 'string' || !/^[a-f0-9-]{36}$/.test(event.data.token)) return;
+    token = event.data.token;
+    parentOrigin = event.origin;
     active = true;
     chrome.storage.onChanged.addListener(changed);
     void refresh();
-  }
-  window.addEventListener('focus', refresh);
-  window.addEventListener('pagehide', () => {
-    active = false;
-    ++generation;
-    chrome.storage.onChanged.removeListener(changed);
   });
-  window.addEventListener('pageshow', event => { if (event.persisted) mount(); });
-  mount();
+  window.addEventListener('resize', () => {
+    if (active && observedPopup) watchVisibility(observedPopup);
+  });
+  window.addEventListener('pagehide', finish);
 }

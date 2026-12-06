@@ -52,7 +52,10 @@ function copyStaticFiles() {
         js: ['extension-course-metadata.js'], run_at: 'document_start', all_frames: true }
     ],
     web_accessible_resources: [
-      ...(!ordinaryNative ? [{ matches: chaoxingHosts, resources: ['extension-tiku-settings.html'] }] : []),
+      ...(!ordinaryNative ? [
+        { matches: chaoxingHosts, resources: ['extension-tiku-settings.html'] },
+        { matches: chaoxingHosts, resources: ['extension-deep-thinking-settings.html'] }
+      ] : []),
       {
         matches: ['<all_urls>'],
         resources: ['vendor/sweetalert2.min.css', 'vendor/sweetalert2.all.min.js']

@@ -2015,7 +2015,7 @@ function createConfigField(
       toggle.dataset.cxDeepThinkingToggle = 'true';
       toggle.setAttribute('aria-label', '深度思考');
       toggle.setAttribute('aria-pressed', String(checked));
-      stateDesc.textContent = '在扩展设置中更改';
+      stateDesc.textContent = '在当前页面确认更改';
     }
     toggle.onclick = (event) => {
       if (browserDeepThinking) {

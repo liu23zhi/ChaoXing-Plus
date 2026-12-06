@@ -1,83 +1,121 @@
-import { AGREEMENT_VIEW_KEY } from './extension-agreement-core.js';
+import { AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, digest } from './extension-agreement-core.js';
 import {
   DEEP_THINKING_KIND, DEEP_THINKING_KEYS, DEEP_THINKING_SETTINGS_PAGE,
   deepThinkingChoice, isDeepThinkingTarget, readDeepThinkingState
 } from './extension-deep-thinking.js';
 
-const modeKeys = ['common.settings.extension-enabled', 'common.settings.device-instance',
-  'common.settings.tiku-adapter.script-identity'];
-const popupKey = 'deep-thinking.popup-window';
+const [baseKey, keyKey, deviceKey, instanceKey, scriptKey, enabledKey] = AGREEMENT_CONFIG_KEYS;
+const sessionKey = 'deep-thinking.inline-dialogs';
+const tokenPattern = /^[a-f0-9-]{36}$/;
+const mountLeaseMs = 10000;
+const choiceLeaseMs = 10 * 60 * 1000;
+const sameDocument = (sender, grant) => sender.documentId === grant;
 
 export function registerDeepThinking(chrome) {
+  const extensionOrigin = chrome.runtime.getURL('').replace(/\/$/, '');
   const settingsUrl = chrome.runtime.getURL(DEEP_THINKING_SETTINGS_PAGE);
+  const session = chrome.storage.session;
+  let inMemory = {};
   let pending = Promise.resolve();
-  let pendingPopup = Promise.resolve();
-  let popupId;
   async function inspect() {
-    const values = await chrome.storage.local.get([...DEEP_THINKING_KEYS, AGREEMENT_VIEW_KEY, ...modeKeys]);
-    const allowed = values[modeKeys[0]] !== false && !modeKeys.slice(1).some(key => values[key])
-      && values[AGREEMENT_VIEW_KEY]?.phase === 'accepted';
-    return { ...readDeepThinkingState(values), allowed };
+    const values = await chrome.storage.local.get([...DEEP_THINKING_KEYS, AGREEMENT_VIEW_KEY, ...AGREEMENT_CONFIG_KEYS]);
+    const view = values[AGREEMENT_VIEW_KEY];
+    const allowed = values[enabledKey] !== false && !values[instanceKey] && !values[scriptKey] && view?.phase === 'accepted';
+    const scope = allowed ? await digest(JSON.stringify([
+      values[baseKey], values[keyKey], values[deviceKey], view.scope, view.document?.hash
+    ])) : null;
+    return { state: { ...readDeepThinkingState(values), allowed }, scope };
   }
-  function enqueue(message) {
-    // The first successful explicit choice wins. A stale settings tab cannot overwrite it;
-    // a later change must be based on the current, already-prompted value.
-    const task = pending.then(async () => {
-      const state = await inspect();
-      if (!state.allowed) return { saved: false };
-      if (message.operation === 'choose' && state.prompted) return { saved: true };
-      if (message.operation === 'change' && (!state.prompted || message.expected !== state.enabled)) {
-        return { saved: false };
-      }
-      await chrome.storage.local.set(deepThinkingChoice(message.enabled));
-      return { saved: true };
-    });
-    pending = task.catch(() => ({ saved: false }));
-    return pending;
+
+  async function grants() {
+    const saved = session ? (await session.get(sessionKey))[sessionKey] : inMemory;
+    return Object.fromEntries(Object.entries(saved ?? {}).filter(([, grant]) => grant?.expires > Date.now()));
   }
-  function open(automatic) {
-    // Serialize requests from tabs, and remember the existing popup across MV3 worker restarts.
-    pendingPopup = pendingPopup.then(async () => {
-      const state = await inspect();
-      if (!state.allowed || (automatic && state.prompted)) return { opened: false };
-      const session = chrome.storage.session;
-      if (popupId === undefined && session) {
-        try { popupId = (await session.get(popupKey))[popupKey]; } catch { /* use in-memory state */ }
-      }
-      if (Number.isInteger(popupId)) {
-        try {
-          if (automatic) await chrome.windows.get(popupId);
-          else await chrome.windows.update(popupId, { focused: true });
-          return { opened: true };
-        } catch { /* The previous popup was closed. */ }
-      }
-      const popup = await chrome.windows.create({ url: settingsUrl, type: 'popup', width: 520, height: 400 });
-      popupId = popup.id;
-      if (Number.isInteger(popupId) && session) {
-        try { await session.set({ [popupKey]: popupId }); } catch { /* use in-memory state */ }
-      }
-      return { opened: true };
-    }).catch(() => ({ opened: false }));
-    return pendingPopup;
+  async function store(value) {
+    if (session) await session.set({ [sessionKey]: value });
+    else inMemory = value;
+  }
+  function enqueue(work) {
+    const task = pending.then(work).catch(() => null);
+    pending = task;
+    return task;
   }
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (message?.kind !== DEEP_THINKING_KIND || sender.id !== chrome.runtime.id || sender.frameId !== 0
-      || !Number.isInteger(sender.tab?.id)) return false;
-    const op = message.operation;
-    if ((op === 'open' || op === 'prompt') && isDeepThinkingTarget(sender.url) && Object.keys(message).length === 2) {
-      void open(op === 'prompt').then(respond);
+    const op = message?.operation;
+    if (message?.kind !== DEEP_THINKING_KIND || sender.id !== chrome.runtime.id
+      || !Number.isInteger(sender.tab?.id) || typeof sender.documentId !== 'string' || !sender.documentId
+      || (op !== 'release' && sender.documentLifecycle && sender.documentLifecycle !== 'active')) return false;
+    const tab = sender.tab.id;
+    const top = sender.frameId === 0 && isDeepThinkingTarget(sender.url)
+      && sender.origin === new URL(sender.url).origin;
+    const embedded = sender.frameId > 0 && sender.origin === extensionOrigin && sender.url === settingsUrl
+      && isDeepThinkingTarget(sender.tab.url);
+    const token = message.token;
+    if ((op === 'open' || op === 'prompt') && top && Object.keys(message).length === 2) {
+      void enqueue(async () => {
+        const { state, scope } = await inspect();
+        const active = await grants();
+        const replaced = active[tab] && !sameDocument(sender, active[tab].topDocument);
+        if (replaced) delete active[tab]; // The previous document may disappear before sending release.
+        if (!state.allowed || (op === 'prompt' && (state.prompted || Object.keys(active).length > 0))) {
+          if (replaced) await store(active);
+          return { opened: false };
+        }
+        const token = crypto.randomUUID();
+        active[tab] = { token, topDocument: sender.documentId, origin: sender.origin, scope, expires: Date.now() + mountLeaseMs };
+        await store(active);
+        return { opened: true, token };
+      }).then(value => respond(value ?? { opened: false }));
       return true;
     }
-    // Even an isolated content script from a target website cannot inspect or write through this route.
-    if (sender.url !== settingsUrl) return false;
-    if (op === 'inspect') {
-      void inspect().then(respond, () => respond(null));
+    if (typeof token !== 'string' || !tokenPattern.test(token)) return false;
+    if (op === 'release' && top && Object.keys(message).length === 3) {
+      void enqueue(async () => {
+        const active = await grants(), grant = active[tab];
+        if (grant?.token === token && sameDocument(sender, grant.topDocument)) {
+          delete active[tab];
+          await store(active);
+        }
+        return null;
+      }).then(respond);
       return true;
     }
-    if (typeof message.enabled !== 'boolean' || (op !== 'choose'
-      && !(op === 'change' && typeof message.expected === 'boolean'))) return false;
-    void enqueue(message).then(respond);
+    if (!embedded || (op === 'inspect' ? Object.keys(message).length !== 3
+      : typeof message.enabled !== 'boolean' || (op === 'choose' ? Object.keys(message).length !== 4
+        : op !== 'change' || typeof message.expected !== 'boolean' || Object.keys(message).length !== 5))) return false;
+
+    void enqueue(async () => {
+      const active = await grants(), grant = active[tab];
+      if (grant?.token !== token || new URL(sender.tab.url).origin !== grant.origin
+        || (grant.frameDocument ? !sameDocument(sender, grant.frameDocument) : op !== 'inspect')) return null;
+      const { state, scope } = await inspect();
+      const allowed = state.allowed && scope === grant.scope;
+      if (op === 'inspect') {
+        if (!allowed) return { ...state, allowed: false };
+        if (!grant.frameDocument) {
+          grant.frameDocument = sender.documentId;
+          grant.expires = Date.now() + choiceLeaseMs;
+          await store(active);
+        }
+        return state;
+      }
+      if (!allowed) return { saved: false };
+      // First explicit choice wins. Later changes have to match the value read by this dialog.
+      if (op === 'choose' && state.prompted) return { saved: true };
+      if (op === 'change' && (!state.prompted || message.expected !== state.enabled)) return { saved: false };
+      await chrome.storage.local.set(deepThinkingChoice(message.enabled));
+      return { saved: true };
+    }).then(value => respond(value ?? (op === 'inspect' ? null : { saved: false })));
     return true;
+  });
+
+  chrome.tabs?.onRemoved?.addListener(tab => {
+    void enqueue(async () => {
+      const active = await grants();
+      if (!Object.hasOwn(active, tab)) return;
+      delete active[tab];
+      await store(active);
+    });
   });
 }

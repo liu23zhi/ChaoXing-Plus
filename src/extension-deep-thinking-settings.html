@@ -6,25 +6,14 @@
     <title>深度思考设置 · 超星学习助手</title>
     <link rel="stylesheet" href="./vendor/sweetalert2.min.css" />
     <style>
-      :root { color-scheme: light; font-family: system-ui, sans-serif; color: #202337; background: #f6f5fc; }
-      body { margin: 0; padding: clamp(1rem, 5vw, 3rem); }
-      main {
-        box-sizing: border-box; margin: 0 auto; max-width: 36rem; padding: 1.5rem;
-        border: 1px solid #979db1; border-radius: 1rem; background: #fff;
-      }
-      h1 { margin-top: 0; font-size: 1.4rem; }
-      p { line-height: 1.6; }
+      :root { color-scheme: light; font-family: system-ui, sans-serif; color: #202337; background: transparent; }
+      body { margin: 0; }
       .swal2-popup { max-height: calc(100dvh - 32px); overflow: auto; }
-      .note { color: #4e5066; }
     </style>
   </head>
   <body>
-    <main id="deep-thinking-settings" aria-labelledby="deep-thinking-title">
-      <h1 id="deep-thinking-title">深度思考设置</h1>
+    <main id="deep-thinking-settings" hidden>
       <p id="deep-thinking-description">开启后，AI 可能进行多轮模型调用与联网搜索，等待时间会更长，费用也可能更高。设置在已打开的超星标签页之间共享。</p>
-      <p id="deep-thinking-status" role="status">正在读取设置…</p>
-      <p id="deep-thinking-notice" role="status"></p>
-      <p class="note">不想更改时直接关闭此页。</p>
     </main>
     <script src="./vendor/sweetalert2.all.min.js"></script>
     <script type="module" src="./extension-deep-thinking-settings.js"></script>

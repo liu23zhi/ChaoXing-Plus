@@ -75,3 +75,10 @@ test('the inline settings document is web-accessible only on the existing Chaoxi
     assert.equal(await readFile(resolve('dist', name), 'utf8'), await readFile(resolve('src', name), 'utf8'));
   }
 });
+
+test('only the embedded deep-thinking document is accessible to the existing Chaoxing hosts', async () => {
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const resources = manifest.web_accessible_resources.filter(entry =>
+    entry.resources.some(resource => resource.startsWith('extension-deep-thinking')));
+  assert.deepEqual(resources, [{ matches: expectedChaoxingHosts, resources: ['extension-deep-thinking-settings.html'] }]);
+});
