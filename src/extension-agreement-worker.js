@@ -11,10 +11,10 @@ function isOrdinaryDeviceContent(sender) {
     && typeof sender.origin === 'string' && isNativeContent({ ...sender, url: sender.origin + '/' });
 }
 
-export function registerAgreement(chrome, defaultBase, { ordinaryNative = false, timeoutMs, d04ProviderOrigin = '' } = {}) {
+export function registerAgreement(chrome, defaultBase, { ordinaryNative = false, timeoutMs, d04ProviderOrigin = '', request } = {}) {
   const writes = chrome.storage.local;
   const controller = createAgreementController({
-    read: keys => writes.get(keys), write: data => writes.set(data), remove: keys => writes.remove(keys), defaultBase,
+    read: keys => writes.get(keys), write: data => writes.set(data), remove: keys => writes.remove(keys), defaultBase, request,
     d04ProviderOrigin: ordinaryNative ? '' : d04ProviderOrigin
   });
   const internalPage = chrome.runtime.getURL('extension-agreement.html');
@@ -148,7 +148,16 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
       if (settings['common.settings.device-instance'] || settings['common.settings.tiku-adapter.script-identity']) return;
       await controller.run('install');
       if (settings['common.settings.extension-enabled'] === false) return;
-      // Incomplete remains set if Chrome refuses the tab or it is dismissed.
+      // An outage or unverified response is not a signing prompt. Reuse the
+      // normal retry/validation path; the toolbar can always open the reader.
+      const view = await refresh(false);
+      if (view?.phase !== 'pending' || !view.canSign || !view.document
+        || view.pendingVersion !== view.document.version || globalThis.navigator?.onLine === false) return;
+      const latest = await writes.get([...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY]);
+      const current = latest[AGREEMENT_VIEW_KEY];
+      if (AGREEMENT_CONFIG_KEYS.some(key => latest[key] !== settings[key])
+        || current?.phase !== 'pending' || !current.canSign || current.scope !== view.scope
+        || current.pendingVersion !== view.pendingVersion || current.document?.hash !== view.document.hash) return;
       await chrome.tabs.create({ url: internalPage }).catch(() => {});
     })().catch(() => {});
   });

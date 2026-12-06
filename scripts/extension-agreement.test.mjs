@@ -440,37 +440,62 @@ test('reader limits actual streamed UTF-8 bytes, not just untrusted Content-Leng
   await assert.rejects(readAgreementJSON(bad, 1024));
 });
 
-test('browser installation opens onboarding; an extension update leaves prior consent alone', async () => {
+test('browser installation opens only verified pending onboarding; an update leaves prior consent alone', async () => {
   const { registerAgreement } = await import('../src/extension-agreement-worker.js');
-  const values = {};
-  const slots = {};
-  const tabs = [];
-  const bind = name => ({ addListener: listener => { slots[name] = listener; } });
-  const chrome = {
-    storage: {
-      local: {
-        get: async keys => Object.fromEntries(keys.map(key => [key, values[key]])),
-        set: async value => { Object.assign(values, value); },
-        remove: async keys => { for (const key of keys) delete values[key]; }
+  const content = 'Fixture only';
+  const status = { version: 'v1', deviceId, content_hash: hash(content), needsAcceptance: true };
+  function installFixture(available) {
+    const values = {};
+    const slots = {};
+    const tabs = [];
+    const bind = name => ({ addListener: listener => { slots[name] = listener; } });
+    const chrome = {
+      storage: {
+        local: {
+          get: async keys => Object.fromEntries(keys.map(key => [key, values[key]])),
+          set: async value => { Object.assign(values, value); },
+          remove: async keys => { for (const key of keys) delete values[key]; }
+        },
+        onChanged: bind('storage')
       },
-      onChanged: bind('storage')
-    },
-    runtime: {
-      id: 'test-extension', getURL: path => 'chrome-extension://test-extension/' + path,
-      onMessage: bind('message'), onInstalled: bind('installed')
-    },
-    tabs: {
-      onRemoved: bind('removed'),
-      create: async data => { tabs.push(data.url); throw Error('tab refused'); }
-    }
-  };
-  registerAgreement(chrome, base);
+      runtime: {
+        id: 'test-extension', getURL: path => 'chrome-extension://test-extension/' + path,
+        onMessage: bind('message'), onInstalled: bind('installed')
+      },
+      tabs: {
+        onRemoved: bind('removed'),
+        create: async data => { tabs.push(data.url); throw Error('tab refused'); }
+      }
+    };
+    registerAgreement(chrome, base, { request: async url => {
+      if (!available) throw new TypeError('provider unreachable');
+      const endpoint = new URL(url).pathname.split('/').at(-1);
+      if (endpoint === 'devices') return Response.json({ deviceId, deviceCredential: secret });
+      if (endpoint === 'status') return Response.json(status);
+      assert.equal(endpoint, 'current');
+      return Response.json({ ...status, type: 'user_agreement', body: content, summary: 'test-only',
+        publishedAt: '2026-01-01T00:00:00Z' });
+    } });
+    return { values, slots, tabs };
+  }
   const settle = () => new Promise(resolve => setImmediate(resolve));
+  async function settled(condition) {
+    for (let i = 0; i < 100 && !condition(); i++) await settle();
+    assert.ok(condition());
+  }
+  const outage = installFixture(false);
+  outage.slots.installed({ reason: 'install' });
+  await settled(() => outage.values['agreement.view.v1']?.phase === 'unavailable');
+  assert.equal(outage.values['agreement.install.v1'], 'incomplete');
+  assert.deepEqual(outage.tabs, [], 'the offline reader must not open automatically');
+
+  const { slots, values, tabs } = installFixture(true);
   slots.installed({ reason: 'chrome_update' }); await settle();
   assert.deepEqual(tabs, []);
-  slots.installed({ reason: 'install' }); await settle();
+  slots.installed({ reason: 'install' });
+  await settled(() => tabs.length === 1);
   assert.equal(values['agreement.install.v1'], 'incomplete');
-  assert.equal(tabs.length, 1);
+  assert.equal(values['agreement.view.v1'].pendingVersion, 'v1');
   for (const installState of ['complete', 'incomplete']) {
     const view = installState === 'complete'
       ? { phase: 'accepted', acceptedVersion: 'v1', installState }

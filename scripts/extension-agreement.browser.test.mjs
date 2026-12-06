@@ -30,6 +30,10 @@ const visibleReader = page => page.waitForFunction(() => {
   const host = document.getElementById('cx-plus-agreement');
   return !!host && !host.hidden && !host.shadowRoot.querySelector('.card').hidden;
 });
+const hiddenReader = page => page.waitForFunction(() => {
+  const host = document.getElementById('cx-plus-agreement');
+  return !!host && host.hidden && host.getClientRects().length === 0;
+}, { timeout: 12000 });
 const click = (page, cls) => page.click('pierce/.' + cls);
 const bottom = page => page.evaluate(() => {
   const node = document.getElementById('cx-plus-agreement').shadowRoot.querySelector('.body');
@@ -237,11 +241,43 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       '--host-resolver-rules=MAP owned.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1']
   });
   t.after(() => browser.close());
-  const internalTarget = await browser.waitForTarget(target => target.type() === 'page' && target.url().endsWith('/extension-agreement.html'));
-  const page = await internalTarget.page();
+  const startupWorker = await browser.waitForTarget(target => target.type() === 'service_worker'
+    && target.url().endsWith('/extension-worker.js'), { timeout: 12000 });
+  const readerURL = new URL('extension-agreement.html', startupWorker.url()).href;
+  const ownedPage = 'https://owned.chaoxing.com:' + port + '/';
+  const automaticallyOpened = new Set();
+  const recordAutomaticReader = target => {
+    if (target.type() === 'page' && target.url() === readerURL) automaticallyOpened.add(target);
+  };
+  browser.on('targetcreated', recordAutomaticReader);
+  browser.on('targetchanged', recordAutomaticReader);
+  browser.targets().forEach(recordAutomaticReader);
   const agreementViewKey = 'agreement.view.v1';
-  await page.waitForFunction(async key => (await chrome.storage.local.get(key))[key]?.phase === 'unavailable',
+  const setup = await browser.newPage();
+  await setup.goto(new URL('popup.html', readerURL).href);
+  const cold = await browser.newPage();
+  await cold.goto(ownedPage);
+  await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key]?.phase === 'unavailable',
     { timeout: 12000 }, agreementViewKey);
+  assert.ok(outageHits > 0, 'fresh install actually checked the unavailable provider');
+  await hiddenReader(cold);
+  browser.targets().forEach(recordAutomaticReader);
+  assert.equal(automaticallyOpened.size, 0, 'a first-install outage must not open the private reader automatically');
+  browser.off('targetcreated', recordAutomaticReader);
+  browser.off('targetchanged', recordAutomaticReader);
+  await cold.close();
+
+  async function openPrivateReader() {
+    await setup.bringToFront();
+    const existing = new Set(browser.targets());
+    const opening = browser.waitForTarget(target => !existing.has(target)
+      && target.type() === 'page' && target.url() === readerURL, { timeout: 12000 });
+    const [target] = await Promise.all([opening, setup.click('#open-agreement')]);
+    return target.page();
+  }
+  // The toolbar link, not the site, opens the private reader during an outage.
+  const page = await openPrivateReader();
+  await visibleReader(page);
   await waitUi(page, '请检查网络、题库服务及 HTTPS 证书。');
   const firstOffline = await page.evaluate(async key => {
     const current = (await chrome.storage.local.get(key))[key];
@@ -296,11 +332,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     'cx.new.study.useAsyncTikuSearch': false, 'cx.new.study.enableAIFallbackAnswer': false,
     'cx.new.study.enableMedia': false, 'cx.new.study.mode': 'manually'
   }), { base, access });
-  const setup = await browser.newPage();
-  await setup.goto(new URL('popup.html', page.url()).href);
-  await page.close(); // Ignore the automatic installation tab.
+  await page.close();
   const first = await browser.newPage(), second = await browser.newPage();
-  const ownedPage = 'https://owned.chaoxing.com:' + port + '/';
   await first.goto(ownedPage); await second.goto(ownedPage);
   await visibleReader(first); await visibleReader(second);
   await waitUi(second, '完整阅读并同意');
@@ -311,6 +344,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     work.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
     work.on('pageerror', error => errors.push(error.stack));
     try {
+      const priorSearches = searches;
       await work.goto(workUrl);
       await work.waitForSelector('#panel-common-work-results', { timeout: 12000 });
       const leaked = await work.evaluate(() => ({
@@ -322,8 +356,17 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       if (!expectSearch) {
         // CDP's shared-origin offline state can apply to the newly-opened
         // tab as well. Either offline or unreachable must remain fail-closed.
-        await waitUi(work, unavailable ? ['暂时无法确认', '当前离线'] : signed && signed !== version && broken ? '摘要未通过校验'
-          : signed && signed !== version ? '协议已更新' : '完整阅读并同意');
+        if (unavailable) {
+          await hiddenReader(work);
+          assert.equal(searches, priorSearches, 'an unreachable provider cannot release an ordinary lookup');
+        } else if (signed && signed !== version && broken) {
+          await waitUi(work, '摘要未通过校验');
+          await hiddenReader(work);
+          assert.equal(searches, priorSearches, 'a broken document cannot release an ordinary lookup');
+        } else {
+          await visibleReader(work);
+          await waitUi(work, signed && signed !== version ? '协议已更新' : '完整阅读并同意');
+        }
         assert.equal(await work.$('.swal2-confirm'), null);
       } else {
         await work.waitForSelector('.swal2-popup .swal2-confirm');
@@ -461,10 +504,10 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       unavailable = true;
       await work.bringToFront();
       await work.goto(workUrl);
-      await waitUi(work, '已保留此前签署状态');
-      await setup.waitForFunction(async () =>
-        (await chrome.alarms.get('agreement.offline-recheck'))?.periodInMinutes === 5,
-        { timeout: 6000 });
+      await hiddenReader(work);
+      await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key]?.phase === 'accepted-offline'
+        && (await chrome.alarms.get('agreement.offline-recheck'))?.periodInMinutes === 5,
+      { timeout: 6000 }, agreementViewKey);
       const panel = '#panel-common-work-results';
       await work.waitForSelector(panel, { timeout: 6000 });
       assert.ok(await work.$eval(panel, node => node.getClientRects().length > 0));
@@ -474,8 +517,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       assert.equal(await work.$('.swal2-confirm'), null);
       const failed = outageHits;
       await other.goto(ownedPage);
-      await waitUi(other, '已保留此前签署状态');
-      assert.equal(await other.$eval('#cx-plus-agreement', host => host.hidden), true);
+      await hiddenReader(other);
       await work.bringToFront();
       await work.setOfflineMode(true);
       await work.waitForFunction(() => !navigator.onLine && document.getElementById('cx-plus-agreement').hidden);
@@ -588,12 +630,20 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   version = 'v2'; broken = true;
   await protectedOrdinaryEntry(false);
   assert.equal(searches, searchesBeforeVersion, 'invalid document blocks the actual runtime');
-  await waitUi(first, '摘要未通过校验');
-  assert.match(await first.evaluate(() => document.getElementById('cx-plus-agreement').shadowRoot.querySelector('.body').textContent), / v1/);
+  await hiddenReader(first);
+  const invalidReader = await openPrivateReader();
+  try {
+    await visibleReader(invalidReader);
+    await waitUi(invalidReader, '摘要未通过校验');
+    assert.match(await invalidReader.$eval('pierce/.body', node => node.textContent), / v1/,
+      'the private reader alone can show the previously verified document');
+    assert.equal(await deniedButton(invalidReader), true);
+  } finally { await invalidReader.close(); }
   broken = false;
   await first.bringToFront();
   await first.setOfflineMode(true);
-  await waitUi(first, '当前离线');
+  await first.waitForFunction(() => !navigator.onLine);
+  await hiddenReader(first);
   await first.setOfflineMode(false);
   await waitUi(first, '协议已更新'); await waitUi(second, '协议已更新');
   assert.equal(await deniedButton(first), true);
@@ -625,7 +675,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   await first.bringToFront();
   unavailable = true;
   await first.setOfflineMode(true);
-  await waitUi(first, '当前离线');
+  await first.waitForFunction(() => !navigator.onLine);
+  await hiddenReader(first);
   await protectedOrdinaryEntry(false);
   assert.equal(searches, searchesBeforeVersion, 'unreachable authority cannot release a new ordinary lookup');
   assert.equal(consents, 1);
@@ -637,8 +688,12 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     await waitUi(first, '协议已更新');
   } catch {
     // Per-tab DevTools network emulation need not deliver both events to a backgrounded window.
-    // After the server backoff, exercise the real user-facing retry on its newly online tab.
-    await click(first, 'retry');
+    // Passive pages no longer offer a network-error popup; retry in the private reader.
+    const review = await openPrivateReader();
+    try {
+      await click(review, 'retry');
+      await waitUi(review, '协议已更新');
+    } finally { await review.close(); }
     await waitUi(first, '协议已更新');
   }
   await second.close();

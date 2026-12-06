@@ -4,6 +4,46 @@ import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { setImmediate as next } from 'node:timers/promises';
 
+test('passive pages show only a verified online pending agreement, not a network error', async () => {
+  const code = await readFile(new URL('../src/extension-agreement-view.js', import.meta.url), 'utf8');
+  function makeSurface(internal) {
+    const nodes = [];
+    const node = () => ({
+      style: {}, dataset: {}, append() {}, setAttribute() {}, addEventListener() {},
+      attachShadow: () => node()
+    });
+    const document = { body: { append: host => nodes.push(host) }, createElement: () => node() };
+    const navigator = { onLine: true };
+    const view = vm.runInNewContext(code + '\nmountCxAgreement({ internal, send });', {
+      document, navigator, internal, send: async () => null,
+      CSSStyleSheet: class { replaceSync() {} }, requestAnimationFrame() {}
+    });
+    return { view, host: nodes[0], navigator };
+  }
+  const doc = { version: 'v1.0', hash: 'fixture-hash', summary: '测试协议', body: '仅供测试' };
+  const passive = makeSurface(false), manual = makeSurface(true);
+  const outage = { phase: 'unavailable', document: doc, acceptedVersion: 'v1.0', canSign: false };
+  // A legacy cache can retain the read-only document even without an offline proof.
+  passive.view.render(outage);
+  assert.equal(passive.host.hidden, true, 'temporary failure with a cached body must not open the overlay');
+  manual.view.render(outage);
+  assert.equal(manual.host.hidden, false, 'an explicitly opened reader still shows the failure');
+  for (const phase of ['offline', 'accepted-offline', 'contract', 'configuration', 'version-changed', 'not-published', 'submit-failed']) {
+    passive.view.render({ ...outage, phase });
+    assert.equal(passive.host.hidden, true, phase);
+  }
+  passive.view.render(null);
+  assert.equal(passive.host.hidden, true, 'do not flash a loading overlay');
+  passive.view.render({ phase: 'pending', document: doc, pendingVersion: 'v2', canSign: true });
+  assert.equal(passive.host.hidden, true, 'an inconsistent pending document is not a prompt');
+  const pending = { phase: 'pending', document: doc, pendingVersion: 'v1.0', canSign: true };
+  passive.view.render(pending);
+  assert.equal(passive.host.hidden, false, 'a verified pending version can still invite signing');
+  passive.navigator.onLine = false;
+  passive.view.render(pending);
+  assert.equal(passive.host.hidden, true, 'a stale pending view cannot reopen after disconnect');
+});
+
 test('a saved source causes a fresh render without requiring a changed view value in storage', async () => {
   const code = await readFile(new URL('../src/extension-agreement-content.js',import.meta.url),'utf8');
   const path='chrome-extension://fixture/extension-agreement.html';

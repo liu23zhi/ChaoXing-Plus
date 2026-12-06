@@ -222,6 +222,12 @@
         filter: brightness(1.03);
       }
 
+      #open-agreement {
+        display: grid;
+        place-items: center;
+        text-decoration: none;
+      }
+
       @media (max-width: 480px) {
         body {
           width: 100%;
@@ -288,6 +294,7 @@
         <div class="note" id="diagnostics-hint">确认当前用户协议且服务允许后默认回传，可在这里关闭。仅授权排障管理员可查看；不含访问凭据、页面地址、题目、答案或自由文本。</div>
       </section>
       <button id="open-chaoxing" class="button" type="button">打开超星官网</button>
+      <a id="open-agreement" class="button" href="./extension-agreement.html" target="_blank" rel="noopener" hidden>查看用户协议</a>
     </section>
     <script type="module" src="./popup.js"></script>
   </body>

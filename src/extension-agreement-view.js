@@ -2,6 +2,7 @@
 const mountCxAgreement = ({ internal, send }) => {
   const host = document.createElement('div');
   host.id = 'cx-plus-agreement';
+  host.hidden = !internal;
   const shadow = host.attachShadow({ mode: 'open' });
   const styles = new CSSStyleSheet();
   styles.replaceSync(`
@@ -189,7 +190,11 @@ const mountCxAgreement = ({ internal, send }) => {
     const phase = state?.phase;
     const signed = phase === 'accepted' && navigator.onLine;
     const signedOffline = phase === 'accepted-offline' && Boolean(nextDoc);
-    host.hidden = !internal && (signed || signedOffline || phase === 'host' || phase === 'disabled');
+    // Keep network/loading/diagnostic states in the manually opened reader.
+    // Neither missing proof nor cached read-only text is a reason to cover a page.
+    const mayInvite = navigator.onLine && phase === 'pending' && next?.canSign === true
+      && nextDoc && next.pendingVersion === nextDoc.version;
+    host.hidden = !internal && !(mayInvite || (navigator.onLine && phase === 'host-pending'));
     reopen.hidden = !collapsed;
     card.hidden = collapsed;
     body.hidden = !nextDoc;

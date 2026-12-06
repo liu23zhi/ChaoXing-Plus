@@ -123,11 +123,14 @@ test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP
     const worker = await browser.waitForTarget(target => target.type() === 'service_worker' &&
       /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()), { timeout: 15000 });
     const readerURL = new URL('extension-agreement.html', worker.url()).href;
-    const page = await (await browser.waitForTarget(target => target.type() === 'page' && target.url() === readerURL,
-      { timeout: 15000 })).page();
     const settings = await browser.newPage();
     await settings.goto(new URL('extension-tiku-settings.html', readerURL).href);
     await settings.waitForSelector('.source-save:enabled', { visible: true, timeout: wait.timeout });
+    assert.equal(browser.targets().some(target => target.type() === 'page' && target.url() === readerURL), false,
+      'an unconfirmed loopback source must not open an onboarding tab');
+    const page = await browser.newPage();
+    await page.goto(readerURL);
+    await settings.bringToFront();
     assert.equal(await page.$('pierce/.source-save'), null);
     const refresh = () => page.evaluate(() => chrome.runtime.sendMessage({
       kind: 'chaoxing-plus:agreement', operation: 'refresh', online: true

@@ -122,6 +122,8 @@ document.getElementById('open-chaoxing')?.addEventListener('click', () => {
 
 const refreshExtension = bindPreference('extension-enabled', extensionEnabledKey, '扩展');
 const ordinaryNative = chrome.runtime.getManifest?.()?.version_name === '普通 Windows 原生通道 v1';
+const agreementLink = document.getElementById('open-agreement');
+if (agreementLink) agreementLink.hidden = ordinaryNative;
 let refreshDiagnostics;
 if (ordinaryNative) {
   document.getElementById('diagnostics-control').hidden = true;
