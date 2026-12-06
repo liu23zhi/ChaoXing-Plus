@@ -310,3 +310,50 @@ test('main.mjs wires lease destruction to a forced stop without a second confirm
   // 客户端不再询问（脚本启动本身已带 selfDestructConfirm=false）。
   assert.match(source, /onDestroy: \(reason\) => stop\(reason, true\)/);
 });
+
+test('a plaintext-channel destroy directive is ignored, not executed and not treated as failure', async () => {
+  assert.equal(lease.DESTROY_REJECTED_INSECURE, 'destroy-rejected-insecure-transport');
+  const time = clock();
+  const destroyed = [];
+  const rejected = [];
+  const failures = [];
+  const calls = [];
+  // 非 HTTPS 心跳：即使应答是合法信封里的 destroy:true，也必须整条忽略。
+  lease.startScriptSessionLease(grant({ heartbeatUrl: 'http://insecure.example/api/script-command/a/heartbeat' }), {
+    ...time,
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return Response.json({ expiresAt: '2099-01-01T00:00:00Z', destroy: true });
+    },
+    onDestroy: (reason) => destroyed.push(reason),
+    onDestroyRejected: (reason) => rejected.push(reason),
+    onInvalid: (reason) => failures.push(reason)
+  });
+  await time.advance(start + 60000);
+  assert.deepEqual(destroyed, [], 'plaintext destroy must never run the self-destruct path');
+  assert.deepEqual(failures, [], 'plaintext destroy must not be treated as a lease failure');
+  assert.deepEqual(rejected, [lease.DESTROY_REJECTED_INSECURE], 'the ignored directive is reported once');
+  // 会话继续：下一分钟仍在正常心跳，说明指令被忽略而不是把客户端停掉。
+  await time.advance(start + 120000);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(rejected, [lease.DESTROY_REJECTED_INSECURE], 'the rejection is reported only once');
+  assert.deepEqual(destroyed, []);
+});
+
+test('the destroy path never gains the ability to execute remote content', async () => {
+  const fs = await import('node:fs/promises');
+  const source = await fs.readFile(new URL('../windows/node-source/script-lease.mjs', import.meta.url), 'utf8');
+  // 心跳模块必须是纯网络模块：一旦出现执行能力，"远程销毁"就变成远程命令执行。
+  for (const forbidden of ['child_process', 'spawn(', 'spawnSync', 'exec(', 'execFile', 'eval(', 'new Function', 'shell:']) {
+    assert.equal(source.includes(forbidden), false, `script-lease.mjs 不得包含 ${forbidden}`);
+  }
+  // 服务端下发的 destroyReason / message 只能被类型校验，绝不能驱动任何动作。
+  assert.doesNotMatch(source, /onDestroy\([^)]*destroyReason/u);
+  assert.doesNotMatch(source, /onDestroy\([^)]*\bmessage\b/u);
+  const main = await fs.readFile(new URL('../windows/node-source/main.mjs', import.meta.url), 'utf8');
+  assert.match(main, /onDestroy: \(reason\) => stop\(reason, true\)/);
+  // 清理范围：绝不允许把宿主数据目录指成程序根本身（否则一条远程指令可删光程序根）。
+  const cleanup = await fs.readFile(new URL('../windows/node-source/program-cleanup.mjs', import.meta.url), 'utf8');
+  assert.match(cleanup, /if \(!isInside\(root, dataRoot\)\) return \[\];/);
+  assert.doesNotMatch(cleanup, /root === dataRoot|path\.resolve\(root\) === dataRoot/);
+});

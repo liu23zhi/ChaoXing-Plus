@@ -580,6 +580,7 @@ static BOOL h_silent_done = FALSE;
 static volatile LONG h_silent_destruct_requested = FALSE;
 static CX_CLEANUP_PLAN *h_silent_plan = NULL;
 static DWORD h_silent_next_tick = 0;
+static BOOL h_destroy_ignored_reported = FALSE;
 static WCHAR h_silent_parked[CX_CLEANUP_PATH_CAP];
 
 static BOOL h_silent_join(WCHAR *dst, DWORD cap, const WCHAR *base, const WCHAR *suffix) {
@@ -2463,6 +2464,12 @@ static void h_silent_tick(void) {
         h_report.stopReason = "remote-destruct";
         h_silent_begin_destruct(FALSE);
         return;
+    }
+    /* 明文（HTTP）通道收到的销毁指令已由租约层整条忽略；这里只记一条审计，
+       不做任何动作。远程自毁要求 HTTPS，诊断里必须能看到「指令被拒收」。 */
+    if (cx_script_lease_destroy_ignored() && !h_destroy_ignored_reported) {
+        h_destroy_ignored_reported = TRUE;
+        h_audit_event("warn", "self-destruct", "Ignored a plaintext remote destruct directive; remote destruct requires HTTPS");
     }
     if (h_client_pid && !proc_alive(h_client_pid)) cx_silent_client_exited(&h_silent, h_client_pid);
     if (h_silent.state == CX_SILENT_DESTRUCT_REQUESTED) { h_silent_begin_destruct(FALSE); return; }

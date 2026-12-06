@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { listProgramFiles, createProgramCleanupController } from '../windows/node-source/program-cleanup.mjs';
+import { listProgramFiles, listHostDataFiles, createProgramCleanupController } from '../windows/node-source/program-cleanup.mjs';
 import { createSelfDestructController } from '../windows/node-source/self-destruct-control.mjs';
 import { parseHostArgs } from '../windows/node-source/options.mjs';
 
@@ -70,6 +70,29 @@ test('非发布布局拒绝真实删除程序文件，只清理宿主数据', as
     assert.equal(await fs.readFile(path.join(root, 'main.mjs'), 'utf8'), '// no sums\n');
     await assert.rejects(fs.access(path.join(dataDirectory, 'config.json')));
     await controller.close();
+  } finally {
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelayMs: 100 });
+  }
+});
+
+test('自毁删除范围锁死在程序根内的数据子目录，绝不接受根目录本身', async () => {
+  // dataDir 可由服务端下发的 bootstrap 指定；若允许 dataRoot === appRoot，
+  // 一条远程自毁指令就会删光程序根下所有非保护文件（EXE 常在桌面/文档）。
+  const root = await tempRoot();
+  try {
+    const { dataDirectory } = await writeReleaseLayout(root);
+    // 根目录本身：拒绝（返回空，不删任何东西）。
+    assert.deepEqual(await listHostDataFiles(root, root), []);
+    // .. 跳出去的路径：拒绝。
+    assert.deepEqual(await listHostDataFiles(root, path.join(root, '..')), []);
+    // 根内子目录：允许，且只列出该目录下的文件（绝不包含根目录里的程序文件）。
+    await fs.writeFile(path.join(dataDirectory, 'config.json'), '{}', 'utf8');
+    const files = await listHostDataFiles(root, dataDirectory);
+    assert.ok(files.length > 0);
+    assert.ok(files.every((file) => path.resolve(file).startsWith(path.resolve(dataDirectory) + path.sep)),
+      '数据清理只能落在数据子目录内');
+    assert.ok(files.some((file) => file.endsWith('config.json')));
+    assert.equal(files.some((file) => file.endsWith('main.mjs') || file.endsWith('SHA256SUMS.txt')), false);
   } finally {
     await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelayMs: 100 });
   }

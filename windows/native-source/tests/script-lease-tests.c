@@ -64,6 +64,9 @@ static void test_control_rejection(void) {
         lstrcpyW(lease.origin, L"https://example.test");
         lstrcpyW(lease.path, L"/api/script-command/a/heartbeat");
         lstrcpyW(lease.token, L"sr_fixture");
+        /* 这一组只测「信封合法性」：把通道钉成安全传输，避免把「明文忽略」的
+           分支混进来，否则用例会因为传输层而非信封层通过。 */
+        lease.secure = TRUE;
         lease.heartbeatAt = now;
         lease.deadline = now + LEASE_MINUTE;
         malformed = FALSE;
@@ -171,6 +174,21 @@ void ScriptLeaseTestMain(void) {
     check(lease_poll(&lease, now + 600000000ULL) && requests == 1, "string destroy heartbeat answered");
     check(!cx_script_lease_destroyed(), "string destroy values never mark the directive");
     lease_stop_locked();
+    destroyBody = FALSE;
+
+    /* 明文 HTTP 通道上的销毁指令：整条忽略 —— 不置 destroy（不删文件），也
+       不判心跳失败（本产品「停止」本身就走清理链，判失败等于照样删光），只留
+       一个诊断标记，心跳继续。远程自毁要求 HTTPS。 */
+    malformed = FALSE; destroyBody = TRUE; destroyLiteralTrue = TRUE; requests = 0;
+    lease_forget();
+    check(lease_configure(&lease, L"http://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
+        L"2030-01-02T03:07:05.123+08:00", now, error, 256), "plaintext fixture lease configured");
+    check(!lease.secure, "an http origin is not a secure transport");
+    check(lease_poll(&lease, now + 600000000ULL) && requests == 1, "plaintext destroy heartbeat still succeeds");
+    check(!cx_script_lease_destroyed(), "a plaintext destroy directive never triggers destruction");
+    check(cx_script_lease_destroy_ignored(), "a plaintext destroy directive is recorded as ignored");
+    lease_forget();
+    check(!cx_script_lease_destroy_ignored(), "forgetting the lease clears the ignored flag");
     destroyBody = FALSE;
 
     test_control_rejection();

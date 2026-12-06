@@ -11,6 +11,10 @@ typedef struct CX_SCRIPT_LEASE {
     ULONGLONG deadline, heartbeatAt;
     ULONGLONG startedAt;
     DWORD startedTick;
+    /* 心跳是否走加密通道（origin 为 https://）。销毁指令只在此为真时执行：
+       明文通道可被中间人原样注入 destroy:true，而本产品的「停止」本身就走
+       完整清理链，所以明文销毁指令只能整条忽略，不能执行。 */
+    BOOL secure;
 } CX_SCRIPT_LEASE;
 
 static CX_SCRIPT_LEASE lease_current;
@@ -22,6 +26,23 @@ static volatile LONG lease_active, lease_invalid;
    invalid 是「租约失效」（下轮直接失效停心跳），destroy 是「带确认的
    删除指令」（宿主要执行完整自毁链）。 */
 static volatile LONG lease_destroy;
+/* 明文通道上收到（因而被忽略的）销毁指令：仅供诊断上报，不参与任何动作。 */
+static volatile LONG lease_destroy_ignored;
+
+/* origin 是否以 https:// 开头（大小写不敏感）。只做前缀判断，不解析 URL ——
+   path/origin 的一致性已由 cx_adapter_same_origin_path 校验。 */
+static BOOL lease_secure_origin(const WCHAR *origin) {
+    static const WCHAR scheme[] = L"https://";
+    DWORD i;
+    if (!origin) return FALSE;
+    for (i = 0; scheme[i]; ++i) {
+        WCHAR c = origin[i];
+        if (!c) return FALSE;
+        if (c >= L'A' && c <= L'Z') c = (WCHAR)(c - L'A' + L'a');
+        if (c != scheme[i]) return FALSE;
+    }
+    return TRUE;
+}
 
 BOOL cx_script_identity(WCHAR *out, DWORD cap) {
     typedef BOOLEAN (APIENTRY *RANDOM_BYTES)(PVOID, ULONG);
@@ -99,6 +120,7 @@ static BOOL lease_configure(CX_SCRIPT_LEASE *lease, const WCHAR *origin, const W
     for (i = 0; token[i]; ++i) if (token[i] < 33 || token[i] > 126) goto failed;
     for (i = 0; i < 64; ++i) if (!((identity[i] >= L'0' && identity[i] <= L'9') || (identity[i] >= L'a' && identity[i] <= L'f'))) goto failed;
     lstrcpyW(lease->origin, origin); lstrcpyW(lease->token, token); lstrcpyW(lease->identity, identity);
+    lease->secure = lease_secure_origin(origin);
     lease->startedAt = now; lease->startedTick = GetTickCount();
     lease->heartbeatAt = now + LEASE_MINUTE; return TRUE;
 failed:
@@ -133,7 +155,7 @@ static BOOL lease_fixed_control_fields(const char *body, const JT *tokens, int c
 static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
     CX_ADAPTER_REPLY reply; WCHAR authorization[LEASE_TOKEN_CAP + 8], error[256]; BOOL ok;
     JT tokens[32]; int count, value; WCHAR expiresAt[64]; ULONGLONG responseDeadline;
-    int destroy;
+    int destroy; BOOL destroyDirective = FALSE;
     if (now >= lease->deadline) return FALSE;
     if (now < lease->heartbeatAt) return TRUE;
     lstrcpyW(authorization, L"Bearer "); lstrcatW(authorization, lease->token);
@@ -147,18 +169,25 @@ static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
             && lease_parse_deadline(expiresAt, &responseDeadline) && responseDeadline > now;
         /* 远程自毁（TiKuHelper 2026-12-06）：服务端销毁指令经心跳应答带回。
            只认 JSON 原始类型（type='p'）的字面 true —— 字符串 "true" 的
-           token 同样指向 4 个字符 'true'，但 type='s'，必须区分，否则一个
-           字符串字段就能借道触发删除。 */
+           token 同样指向 4 个字符 'true'，但 type='s'，必须区分；另外整个
+           应答必须是扁平、无重复、无未知键的固定控制信封（lease_fixed_control_fields）。 */
         destroy = ok ? jkey(reply.body, tokens, 0, "destroy") : -1;
         if (ok && destroy >= 0 && tokens[destroy].type == 'p'
             && lease_fixed_control_fields(reply.body, tokens, count)) {
             const char *fragment = reply.body + tokens[destroy].start;
             DWORD length = (DWORD)(tokens[destroy].end - tokens[destroy].start);
             if (length == 4 && fragment[0] == 't' && fragment[1] == 'r' && fragment[2] == 'u' && fragment[3] == 'e')
-                InterlockedExchange(&lease_destroy, TRUE);
+                destroyDirective = TRUE;
         }
     }
     cx_adapter_reply_free(&reply); SecureZeroMemory(authorization, sizeof(authorization));
+    /* 明文通道的销毁指令整条忽略：既不能执行（会被中间人伪造），也不能当作
+       失效（本产品「停止」本身就走完整清理链，等于照样删光）。只留一个诊断
+       标记，心跳照常继续，客户端不受任何影响。远程自毁因此要求 HTTPS。 */
+    if (destroyDirective) {
+        if (lease->secure) InterlockedExchange(&lease_destroy, TRUE);
+        else InterlockedExchange(&lease_destroy_ignored, TRUE);
+    }
     if (ok) lease->heartbeatAt = now + LEASE_MINUTE;
     return ok;
 }
@@ -181,6 +210,7 @@ static void lease_forget(void) {
     InterlockedExchange(&lease_active, FALSE);
     InterlockedExchange(&lease_invalid, FALSE);
     InterlockedExchange(&lease_destroy, FALSE);
+    InterlockedExchange(&lease_destroy_ignored, FALSE);
     SecureZeroMemory(&lease_current, sizeof(lease_current));
 }
 
@@ -215,6 +245,7 @@ done:
 
 BOOL cx_script_lease_active(void) { return InterlockedCompareExchange(&lease_active, 0, 0) != 0; }
 BOOL cx_script_lease_destroyed(void) { return InterlockedCompareExchange(&lease_destroy, 0, 0) != 0; }
+BOOL cx_script_lease_destroy_ignored(void) { return InterlockedCompareExchange(&lease_destroy_ignored, 0, 0) != 0; }
 static BOOL lease_live_locked(void) {
     return !InterlockedCompareExchange(&lease_invalid, 0, 0)
         && lease_effective_now(&lease_current, lease_now(), GetTickCount()) < lease_current.deadline;

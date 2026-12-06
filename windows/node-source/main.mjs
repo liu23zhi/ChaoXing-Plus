@@ -1011,7 +1011,9 @@ async function main() {
         // 远程自毁（TiKuHelper 2026-12-06）：服务端销毁指令经心跳应答送达。
         // 收到即视为**用户已确认**——确认动作发生在服务端（弹窗按钮），
         // 客户端不再二次询问；forceStopClient=true 连同客户端进程一并终止。
-        onDestroy: (reason) => stop(reason, true)
+        onDestroy: (reason) => stop(reason, true),
+        // 明文 HTTP 心跳不可信：销毁指令一律忽略并留痕（远程自毁要求 HTTPS）。
+        onDestroyRejected: (reason) => logger.warn('[script] ' + reason + '：已忽略明文通道的远程自毁指令')
       });
       onScriptSessionExpired = createScriptSessionExpiryHandler(scriptActivation.expiresAt,
         () => { void stop('script-session:expired', true); });

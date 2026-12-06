@@ -106,14 +106,24 @@ export function scriptDestroyRequested(body) {
     && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(body.expiresAt);
 }
 export const REMOTE_DESTRUCT_REASON = 'remote-destruct';
+// 销毁指令只在加密通道上执行。明文 HTTP 心跳可被中间人原样注入 destroy:true，
+// 但「停止客户端」在本产品里本身会走完整清理链（finalPass），所以明文指令既
+// 不能执行、也不能当作失效处理 —— 只能整条忽略并继续正常心跳，同时上报一个
+// 可见的拒绝原因。远程自毁因此要求 HTTPS 通道。
+export const DESTROY_REJECTED_INSECURE = 'destroy-rejected-insecure-transport';
 
 export function startScriptSessionLease(activation, options = {}) {
   const env = dependencies(options);
   const deadline = parseActivationDeadline(activation.expiresAt);
   const onInvalid = options.onInvalid ?? (() => {});
   const onDestroy = options.onDestroy ?? null;
+  // 明文通道收到销毁指令时的可见上报（不改变任何本地状态）。
+  const onDestroyRejected = options.onDestroyRejected ?? (() => {});
+  // 只读一次：heartbeatUrl 在激活时已由 httpUrl() 限定为 http/https。
+  const secureTransport = new URL(activation.heartbeatUrl).protocol === 'https:';
   let closed = false;
   let destroying = false;
+  let reportedInsecureDestroy = false;
   let heartbeatTimer;
   let deadlineTimer;
   let inFlight;
@@ -157,8 +167,17 @@ export function startScriptSessionLease(activation, options = {}) {
       if (!(parseActivationDeadline(body.expiresAt) > observedAt)) throw new Error('invalid heartbeat deadline');
       if (body.destroy === true) {
         if (!scriptDestroyRequested(body)) throw new Error('invalid heartbeat control');
-        destroy();
-        return;
+        if (!secureTransport) {
+          // 明文通道：整条忽略销毁指令，不停止、不清理，继续正常心跳。
+          // 只上报一次，避免每轮心跳刷屏。
+          if (!reportedInsecureDestroy) {
+            reportedInsecureDestroy = true;
+            try { Promise.resolve(onDestroyRejected(DESTROY_REJECTED_INSECURE)).catch(() => {}); } catch { /* reporting cannot break the lease */ }
+          }
+        } else {
+          destroy();
+          return;
+        }
       }
       // The activation deadline is immutable. A heartbeat can keep the lease
       // online, but cannot grant additional runtime.

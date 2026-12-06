@@ -89,7 +89,12 @@ export async function listProgramFiles(appRoot) {
 export async function listHostDataFiles(appRoot, dataDirectory) {
   const root = path.resolve(appRoot);
   const dataRoot = path.resolve(dataDirectory);
-  if (!isInside(root, dataRoot) && path.resolve(root) !== dataRoot) return [];
+  // 数据目录必须严格位于程序根之下。绝不接受 dataRoot === root：
+  // dataDir 可由服务端下发的 bootstrap（--options-json / dataDir）指定，
+  // 若允许等于程序根，一条远程指令就能把「删除本程序数据」放大成
+  // 「删除程序根目录下的全部非保护文件」（用户可能把 EXE 放在桌面或
+  // 文档目录，那等于删光用户文件）。少删是安全侧，多删不是。
+  if (!isInside(root, dataRoot)) return [];
   const files = await walkFiles(dataRoot);
   return files.filter((filePath) => !isProtectedPath(filePath)).sort();
 }
