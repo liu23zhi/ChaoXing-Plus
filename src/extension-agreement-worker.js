@@ -1,5 +1,7 @@
-import { AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, createAgreementController } from './extension-agreement-core.js';
+import { AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, AGREEMENT_VIEW_KEY, createAgreementController } from './extension-agreement-core.js';
 import { isNativeContent, readNativeAuthorization } from './ordinary-native-authority.js';
+
+const RECOVERY_ALARM = 'agreement.offline-recheck';
 
 function isOrdinaryDeviceContent(sender) {
   if (isNativeContent(sender)) return true;
@@ -20,11 +22,15 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
   const settingsPage = chrome.runtime.getURL('extension-tiku-settings.html');
   const isChaoxingPage = url => /^https?:\/\/(?:[^/]+\.)?chaoxing\.com(?::\d+)?(?:\/|$)/i.test(url ?? '');
   const id = sender => [sender.tab?.id ?? -1, sender.frameId ?? 0, sender.documentId ?? sender.url].join(':');
-  let refreshInProgress;
+  let refreshInProgress, forcedRefreshInProgress;
   function refresh(online) {
     // A restored link requests a new observation, not an older in-flight ordinary refresh.
-    if (online) return controller.run('refresh', { online: true });
-    refreshInProgress ??= controller.run('refresh', { online }).finally(() => { refreshInProgress = undefined; });
+    if (online) {
+      forcedRefreshInProgress ??= controller.run('refresh', { online: true }).finally(() => { forcedRefreshInProgress = undefined; });
+      return forcedRefreshInProgress;
+    }
+    if (forcedRefreshInProgress) return forcedRefreshInProgress;
+    refreshInProgress ??= controller.run('refresh').finally(() => { refreshInProgress = undefined; });
     return refreshInProgress;
   }
   const authorizations = new Map();
@@ -99,9 +105,36 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
   });
 
   if (ordinaryNative) return async () => null;
+  const alarms = chrome.alarms;
+  let alarmQueue = Promise.resolve();
+  let observedViewChange = false;
+  function updateRecoveryAlarm(view) {
+    if (!alarms?.onAlarm) return;
+    alarmQueue = alarmQueue.then(async () => {
+      if (view?.phase === 'accepted-offline') {
+        if (!await alarms.get(RECOVERY_ALARM)) await alarms.create(RECOVERY_ALARM, { periodInMinutes: 5 });
+      } else {
+        await alarms.clear(RECOVERY_ALARM);
+      }
+    }).catch(() => {});
+  }
+  if (alarms?.onAlarm) {
+    alarms.onAlarm.addListener(alarm => {
+      if (alarm.name === RECOVERY_ALARM) void refresh(false);
+    });
+    // A sleeping worker (or restart with alarms cleared) can recover the schedule.
+    void writes.get([AGREEMENT_VIEW_KEY]).then(values => {
+      if (!observedViewChange) updateRecoveryAlarm(values[AGREEMENT_VIEW_KEY]);
+    }).catch(() => {});
+  }
   chrome.tabs.onRemoved.addListener(tab => controller.abandonTab(tab));
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !AGREEMENT_CONFIG_KEYS.some(key => key in changes)) return;
+    if (area !== 'local') return;
+    if (changes[AGREEMENT_VIEW_KEY]) {
+      observedViewChange = true;
+      updateRecoveryAlarm(changes[AGREEMENT_VIEW_KEY].newValue);
+    }
+    if (!AGREEMENT_CONFIG_KEYS.some(key => key in changes)) return;
     controller.changed(changes);
     // Queue behind (not share) any in-flight refresh that used the previous configuration.
     void controller.run('refresh');

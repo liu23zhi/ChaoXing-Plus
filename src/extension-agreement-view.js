@@ -188,7 +188,8 @@ const mountCxAgreement = ({ internal, send }) => {
     paintWithdrawal();
     const phase = state?.phase;
     const signed = phase === 'accepted' && navigator.onLine;
-    host.hidden = !internal && (signed || phase === 'host' || phase === 'disabled');
+    const signedOffline = phase === 'accepted-offline' && Boolean(nextDoc);
+    host.hidden = !internal && (signed || signedOffline || phase === 'host' || phase === 'disabled');
     reopen.hidden = !collapsed;
     card.hidden = collapsed;
     body.hidden = !nextDoc;
@@ -197,7 +198,8 @@ const mountCxAgreement = ({ internal, send }) => {
     dismiss.hidden = internal || signed;
     const onlineRequired = '首次必须联网获取并签署当前协议，确认前无法使用受限功能。';
     const offlineStatus = nextDoc ? '当前离线，已缓存的协议仅供阅读；无法签署或使用受限功能。' : onlineRequired;
-    status.textContent = !navigator.onLine ? offlineStatus : ({
+    status.textContent = signedOffline ? '暂时无法复核协议，已保留此前签署状态。本地面板可用；联网功能仍需服务端确认。'
+      : !navigator.onLine ? offlineStatus : ({
       accepted: '服务端已确认同意当前版本。',
       pending: next?.acceptedVersion ? '协议已更新，请重新阅读并签署后再使用题库。' : '请完整阅读并同意后再使用题库。',
       'not-published': '服务端尚未发布协议。请稍后重试；暂不能签署或使用受限功能。',

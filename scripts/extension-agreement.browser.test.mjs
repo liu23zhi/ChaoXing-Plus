@@ -54,7 +54,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   let searches = 0, broken = false, unavailable = true, healthHits = 0, holdLookup = false, agreementStatusHits = 0;
   let previewCalls = 0;
   const examSearches = [];
-  let denyAgreementStatus = false;
+  let denyAgreementStatus = false, outageHits = 0;
   const statusHits = [];
   const course = '<!doctype html><title>Owned course</title><input id="curCourseId" value="course">' +
     '<input id="curClazzId" value="class"><input id="curChapterId" value="chapter">' +
@@ -146,7 +146,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance, Idempotency-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
-    if (unavailable && path.startsWith('/api/agreements/')) return res.destroy();
+    if (unavailable && path.startsWith('/api/agreements/')) { outageHits++; return res.destroy(); }
     const reply = (data, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
     const second = req.headers.host.startsWith('127.0.0.1:');
     const authorized = req.headers.authorization === 'Bearer ' + (second ? secondAccess : access);
@@ -388,6 +388,50 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   assert.equal((await setup.evaluate(keys => chrome.storage.local.get(keys), deviceKeys))[deviceKeys[0]], businessDevice);
   await waitUi(first, '已确认同意'); await waitUi(second, '已确认同意');
   assert.equal(await second.evaluate(() => document.getElementById('cx-plus-agreement').hidden), true);
+  await t.test('a signed provider outage keeps the panel open without extra requests from other tabs', async () => {
+    const work = await browser.newPage(), other = await browser.newPage(), review = await browser.newPage();
+    const before = { reads, consents, searches };
+    try {
+      unavailable = true;
+      await work.bringToFront();
+      await work.goto(workUrl);
+      await waitUi(work, '已保留此前签署状态');
+      await setup.waitForFunction(async () =>
+        (await chrome.alarms.get('agreement.offline-recheck'))?.periodInMinutes === 5,
+        { timeout: 6000 });
+      const panel = '#panel-common-work-results';
+      await work.waitForSelector(panel, { timeout: 6000 });
+      assert.ok(await work.$eval(panel, node => node.getClientRects().length > 0));
+      await work.click(panel + ' [data-cx-panel-tab="tiku"]');
+      await work.waitForSelector(panel + ' [data-cx-panel-tab-panel="tiku"]', { visible: true, timeout: 6000 });
+      assert.equal(await work.$eval('#cx-plus-agreement', host => host.hidden), true);
+      assert.equal(await work.$('.swal2-confirm'), null);
+      const failed = outageHits;
+      await other.goto(ownedPage);
+      await waitUi(other, '已保留此前签署状态');
+      assert.equal(await other.$eval('#cx-plus-agreement', host => host.hidden), true);
+      await work.bringToFront();
+      await work.setOfflineMode(true);
+      await work.waitForFunction(() => !navigator.onLine && document.getElementById('cx-plus-agreement').hidden);
+      assert.equal(outageHits, failed, 'mounting and switching tabs share the failed-provider backoff');
+      assert.deepEqual({ reads, consents, searches }, before);
+      unavailable = false;
+      await work.setOfflineMode(false);
+      await work.waitForFunction(() => navigator.onLine);
+      await waitUi(work, '已确认同意');
+      await setup.waitForFunction(async () => !await chrome.alarms.get('agreement.offline-recheck'), { timeout: 6000 });
+      assert.deepEqual({ reads, consents, searches }, before, 'same version does not re-download the body or re-consent');
+    } finally {
+      unavailable = false;
+      await work.setOfflineMode(false).catch(() => {});
+      // A diagnostic assertion should not leave later cases in outage backoff.
+      await review.goto(new URL('extension-agreement.html', setup.url()).href).catch(() => {});
+      await review.evaluate(() => chrome.runtime.sendMessage({
+        kind: 'chaoxing-plus:agreement', operation: 'refresh', online: true
+      })).catch(() => {});
+      await Promise.all([work.close(), other.close(), review.close()]);
+    }
+  });
   await t.test('authorized exam confirms once across navigation and prompts again on direct entry or refresh', async () => {
     const exam = await browser.newPage();
     try {

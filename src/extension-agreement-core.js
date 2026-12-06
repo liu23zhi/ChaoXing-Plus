@@ -15,6 +15,7 @@ const D04_DOCUMENT = { version: 'v1.1', hash: 'e9c967cd8432aa719b6f3055548dbd7ec
 const D04_SUMMARY = '用户协议与必要运行日志告知';
 const D04_ADMISSION = '/api/extension-logs/status/admission?mode=extension';
 const D04_ERRORS = new Set(['network.timeout', 'network.offline', 'runtime.error', 'sync.failed']);
+const OFFLINE_RECHECK_MS = 5 * 60 * 1000;
 const HOST_MODE_KEYS = ['common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
 export const AGREEMENT_CONFIG_KEYS = [BASE, KEY, LOCAL_DEVICE, ...HOST_MODE_KEYS, 'common.settings.extension-enabled'];
 
@@ -183,9 +184,16 @@ export function createAgreementController({
   async function api(cfg, endpoint, { method = 'GET', headers = {}, body, max = 16384, signal: cancel } = {}) {
     const timeout = AbortSignal.timeout(8500);
     const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout;
-    const response = await request(cfg.base + '/api/agreements/' + endpoint, {
-      method, headers, body, signal, redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
-    });
+    let response;
+    try {
+      response = await request(cfg.base + '/api/agreements/' + endpoint, {
+        method, headers, body, signal, redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
+      });
+    } catch (cause) {
+      // Fetch cannot distinguish a broken connection from a TLS rejection here.
+      // This signal can retain local presentation only; it never trusts the connection.
+      throw Object.assign(new Error('unavailable', { cause }), { temporary: !cancel?.aborted });
+    }
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       const retry = response.headers.get('Retry-After');
@@ -193,9 +201,12 @@ export function createAgreementController({
       const wait = retry === null ? 0 : Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retry) - now();
       const code = response.status === 404 ? 'not-published' : response.status === 409 ? 'version-changed'
         : response.status === 401 || response.status === 403 ? 'configuration' : 'unavailable';
-      throw Object.assign(new Error(code), { status: response.status, wait: Math.min(Math.max(0, wait) || 0, 300000) });
+      throw Object.assign(new Error(code), { status: response.status,
+        temporary: response.status === 408 || response.status === 429 || response.status >= 500,
+        wait: Math.min(Math.max(0, wait) || 0, 300000) });
     }
-    return readAgreementJSON(response, max);
+    try { return await readAgreementJSON(response, max); }
+    catch (cause) { throw new Error('contract', { cause }); }
   }
   async function admissionSourceMatches(cfg, data) {
     return cfg.mode === 'extension' && Boolean(cfg.base) && /^[!-~]{1,1024}$/.test(cfg.key)
@@ -390,7 +401,7 @@ export function createAgreementController({
       await write({ [credentialsKey]: { deviceId: value.deviceId, deviceCredential: value.deviceCredential } });
     }
     if (!uuidOK(value.deviceId) || !/^agd_[A-Za-z0-9_-]{43}$/.test(text(value.deviceCredential))) throw new Error('configuration');
-    return { deviceId: value.deviceId, headers: {
+    return { deviceId: value.deviceId, deviceCredential: value.deviceCredential, headers: {
       'X-Agreement-Device': value.deviceCredential,
       ...(cfg.key ? { Authorization: 'Bearer ' + cfg.key } : {})
     } };
@@ -538,7 +549,7 @@ export function createAgreementController({
     if (loadedCache?.scope === cfg.scope) return loadedCache.data;
     const { cacheKey } = names(cfg);
     const data = (await read([cacheKey]))[cacheKey];
-    const verified = validDocument(data?.document) && await digest(data.document.body) === data.document.hash
+    const verified = data?.document?.offlineOnly !== true && validDocument(data?.document) && await digest(data.document.body) === data.document.hash
       && uuidOK(data.deviceId);
     const result = verified ? data : {};
     loadedCache = { scope: cfg.scope, data: result };
@@ -548,6 +559,27 @@ export function createAgreementController({
     await ensureCurrent(cfg);
     await write({ [names(cfg).cacheKey]: data });
     loadedCache = { scope: cfg.scope, data };
+  }
+  async function invalidateOffline(cfg, data) {
+    if (!data.document || data.offlineProof === null) return data;
+    const invalidated = { ...data, offlineProof: null };
+    await replaceCache(cfg, invalidated);
+    return invalidated;
+  }
+  const offlineProof = (cfg, secret, fence) => digest(JSON.stringify([cfg.keyHash, secret, fence ?? null]));
+  async function retainsLocalPanel(cfg, data) {
+    if (!data.document || data.acceptedVersion !== data.document.version || data.offlineProof === null) return false;
+    const { credentialsKey } = names(cfg);
+    const values = await read([credentialsKey, AGREEMENT_INSTALL_KEY, DIAGNOSTICS_WITHDRAWAL_FENCE]);
+    const saved = values[credentialsKey], fence = values[DIAGNOSTICS_WITHDRAWAL_FENCE];
+    if (values[AGREEMENT_INSTALL_KEY] !== 'complete' || saved?.deviceId !== data.deviceId
+      || !/^agd_[A-Za-z0-9_-]{43}$/.test(text(saved.deviceCredential))) return false;
+    if (data.offlineProof === undefined) {
+      // Old caches did not record the key proof. Only an already confirmed
+      // ordinary admission can tie one to the current settings without the network.
+      return fence === undefined && Boolean(recordedDevice(cfg, cfg.keyHash));
+    }
+    return data.offlineProof === await offlineProof(cfg, saved.deviceCredential, fence);
   }
   async function display(cfg, data, phase, pendingVersion = null) {
     if (cfg?.scope) await ensureCurrent(cfg);
@@ -585,17 +617,22 @@ export function createAgreementController({
   async function refresh(cfg, online = false) {
     if (cfg.mode !== 'extension') return display(null, null, cfg.mode);
     if (!cfg.scope) return display(cfg, null, cfg.base ? 'device-unavailable' : 'configuration');
-    const previous = await cache(cfg);
-    if (offline()) return display(cfg, previous, 'offline');
+    let previous = await cache(cfg);
     const { retryKey } = names(cfg);
-    const lastFailure = (await read([retryKey]))[retryKey];
+    const storedFailure = (await read([retryKey]))[retryKey];
+    const lastFailure = storedFailure?.keyHash === undefined || storedFailure.keyHash === cfg.keyHash ? storedFailure : undefined;
+    const local = () => retainsLocalPanel(cfg, previous);
+    const mayRetain = !lastFailure || (lastFailure.phase === 'unavailable' && lastFailure.temporary !== false);
+    if (offline()) {
+      return display(cfg, previous, mayRetain && await local() ? 'accepted-offline' : 'offline');
+    }
     if (lastFailure && now() < lastFailure.until && (!online || lastFailure.limited)) {
       if (lastFailure.phase === 'configuration' && lastView?.publicReadOnly
         && lastView.scope === cfg.scope && lastViewContext?.revision === cfg.revision
         && lastViewContext?.keyHash === cfg.keyHash && lastView.document) {
         return display(cfg, lastView, lastFailure.phase);
       }
-      return display(cfg, previous, lastFailure.phase);
+      return display(cfg, previous, mayRetain && await local() ? 'accepted-offline' : lastFailure.phase);
     }
     let sourceReady = false;
     try {
@@ -610,6 +647,13 @@ export function createAgreementController({
       if (previous.document?.version === status.version && previous.document.hash !== status.content_hash) {
         throw new Error('contract'); // Published version identifiers are immutable.
       }
+      if (status.needsAcceptance || (previous.document && (previous.document.version !== status.version || previous.deviceId !== credential.deviceId))) {
+        // Record the negative before reading a new body. A failed download or
+        // a worker restart must not revive the previously accepted version.
+        previous = await invalidateOffline(cfg, previous);
+      }
+      const fence = (await read([DIAGNOSTICS_WITHDRAWAL_FENCE]))[DIAGNOSTICS_WITHDRAWAL_FENCE];
+      const panelProof = status.needsAcceptance ? null : await offlineProof(cfg, credential.deviceCredential, fence);
       let current = previous;
       if (current.deviceId !== credential.deviceId || current.document?.version !== status.version || current.document?.hash !== status.content_hash) {
         const value = await api(cfg, 'current?version=' + encodeURIComponent(status.version), { headers: credential.headers, max: MAX_DOCUMENT_JSON });
@@ -626,7 +670,8 @@ export function createAgreementController({
             || await digest(staged.body) !== staged.hash) throw new Error('contract');
           current = {
             document: staged, deviceId: credential.deviceId,
-            acceptedVersion: status.needsAcceptance ? previous.acceptedVersion ?? null : status.version
+            acceptedVersion: status.needsAcceptance ? previous.acceptedVersion ?? null : status.version,
+            offlineProof: panelProof
           };
           await replaceCache(cfg, current);
         } finally {
@@ -634,25 +679,31 @@ export function createAgreementController({
         }
       }
       const acceptedVersion = status.needsAcceptance ? (current.acceptedVersion === status.version ? null : current.acceptedVersion) : status.version;
-      if (current.acceptedVersion !== acceptedVersion) {
-        current = { ...current, acceptedVersion };
+      if (current.acceptedVersion !== acceptedVersion || current.offlineProof !== panelProof) {
+        current = { ...current, acceptedVersion, offlineProof: panelProof };
         await replaceCache(cfg, current);
       }
+      previous = current;
       await ensureCurrent(cfg);
       if (!status.needsAcceptance && (await read([AGREEMENT_INSTALL_KEY]))[AGREEMENT_INSTALL_KEY] !== 'complete') {
         await write({ [AGREEMENT_INSTALL_KEY]: 'complete' });
       }
-      if (lastFailure) await remove([retryKey]).catch(() => {});
+      if (storedFailure) await remove([retryKey]).catch(() => {});
       resetObsoleteReaders(cfg, current.document);
       return display(cfg, current, status.needsAcceptance ? 'pending' : 'accepted', status.needsAcceptance ? status.version : null);
     } catch (error) {
       await ensureCurrent(cfg);
       const phase = ['not-published', 'version-changed', 'configuration', 'contract', 'source-unconfirmed'].includes(error?.message)
         ? error.message : 'unavailable';
+      const temporary = phase === 'unavailable' && error?.temporary === true;
+      if (!temporary) previous = await invalidateOffline(cfg, previous);
       if (phase === 'source-unconfirmed') return display(cfg, previous, phase);
+      const retained = temporary && await local();
       const failures = (lastFailure?.failures ?? 0) + 1;
-      await write({ [retryKey]: { failures, phase, limited: error?.status === 429 || Boolean(error?.wait),
-        until: now() + Math.max(error?.wait ?? 0, Math.min(300000, 5000 * 2 ** Math.min(failures - 1, 6))) } }).catch(() => {});
+      await write({ [retryKey]: { failures, phase, temporary, keyHash: cfg.keyHash,
+        limited: error?.status === 429 || Boolean(error?.wait),
+        until: now() + Math.max(retained ? OFFLINE_RECHECK_MS : 0, error?.wait ?? 0,
+          Math.min(300000, 5000 * 2 ** Math.min(failures - 1, 6))) } }).catch(() => {});
       // Published text is public. A rejected device proof or token must not hide it,
       // but this view never updates the device-scoped cache or permits signing.
       if (sourceReady && phase === 'configuration') {
@@ -660,7 +711,7 @@ export function createAgreementController({
         const document = await readPublicDocument(cfg, previous.document).catch(() => null);
         if (document) return display(cfg, { document, publicReadOnly: true }, phase);
       }
-      return display(cfg, previous, phase);
+      return display(cfg, previous, retained ? 'accepted-offline' : phase);
     }
   }
   function matches(current, view) {

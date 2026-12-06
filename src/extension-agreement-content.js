@@ -20,6 +20,11 @@
     } catch { return Promise.resolve(null); }
   };
   function render(next) {
+    // A tab may observe the disconnect before the service worker. Keep its
+    // last confirmed presentation, but never leave online-only controls enabled.
+    if (!navigator.onLine && next?.phase === 'accepted' && next.document && next.document.offlineOnly !== true) {
+      next = { ...next, phase: 'accepted-offline', canSign: false, canWithdraw: false };
+    }
     current = next;
     view?.render(next);
     presentation.dispatchEvent(new Event('change'));
@@ -46,8 +51,10 @@
   function onOffline(event) {
     if (!event.isTrusted) return;
     refreshSerial++;
-    render(current ? { ...current, phase: 'offline', canSign: false } : null);
+    const retained = current?.phase === 'accepted-offline' || (current?.phase === 'accepted' && current.document);
+    render(current ? { ...current, phase: retained ? 'accepted-offline' : 'offline', canSign: false, canWithdraw: false } : null);
     void send('abandon');
+    void refresh();
   }
   function onVisible() { if (document.visibilityState === 'visible') void refresh(); }
 
@@ -61,7 +68,7 @@
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     document.addEventListener('visibilitychange', onVisible);
-    poll = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 60000);
+    poll = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 5 * 60 * 1000);
     void refresh();
   }
   function unmount() {

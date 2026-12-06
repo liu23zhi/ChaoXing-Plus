@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createAgreementController, readAgreementJSON } from '../src/extension-agreement-core.js';
 
 const base = 'https://tiku.fixture.test/sub';
@@ -79,7 +80,7 @@ function fixture({ decisions = false } = {}) {
     const result = out[endpoint]?.();
     return result ? Response.json(result) : new Response('{"code":"version_conflict"}', { status: 409 });
   };
-  const controller = createAgreementController({
+  const makeController = () => createAgreementController({
     read: async names => Object.fromEntries(names.map(name => [name, structuredClone(memory[name])])),
     write: async values => {
       writes.push(values);
@@ -91,9 +92,10 @@ function fixture({ decisions = false } = {}) {
     defaultBase: base,
     now: () => time, offline: () => browserOffline
   });
+  let controller = makeController();
   const run = (op, data = {}, reader = 'tab1') => controller.run(op, data, reader);
   const advance = by => { time += by; };
-  return { run, reads, writes, memory, advance, publish: version => { published = version; },
+  return { run, reads, writes, memory, advance, restart: () => { controller = makeController(); }, publish: version => { published = version; },
     offline: () => { disconnected = true; }, online: () => { disconnected = false; browserOffline = false; },
     setBrowserOffline: () => { browserOffline = true; },
     failStage: enabled => { stageFailure = enabled; }, omitHash: () => { statusMode = 'no-hash'; },
@@ -215,6 +217,130 @@ test('same profile shares consent; tabs have their own timers, teardown and pend
   const states = await Promise.all([f.run('accept', grip(view), 'tab1'), f.run('accept', grip(view), 'tab2')]);
   assert.equal(f.reads.filter(x => x.endpoint === 'consents').length, 1);
   assert.ok(states.every(s => s.acceptedVersion === 'v1'));
+});
+
+async function acceptCurrent(f) {
+  const pending = await f.run('refresh');
+  await f.run('prepare', grip(pending));
+  f.advance(5000);
+  const accepted = await f.run('accept', grip(pending));
+  assert.equal(accepted.phase, 'accepted');
+  return accepted;
+}
+
+test('signed offline presentation survives worker restart, throttles retries, and is never authority', async () => {
+  const f = fixture({ decisions: true });
+  const signed = await acceptCurrent(f);
+  f.setBrowserOffline();
+  f.restart();
+  const before = f.reads.length;
+  const local = await f.run('refresh');
+  assert.equal(local.phase, 'accepted-offline');
+  assert.equal(local.acceptedVersion, signed.document.version);
+  assert.equal(local.document.hash, signed.document.hash);
+  assert.equal(local.canSign, false);
+  assert.equal(local.canWithdraw, false);
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+  assert.equal(f.reads.length, before);
+
+  f.online();
+  f.offline(); // A broken provider need not change navigator.onLine.
+  assert.equal((await f.run('refresh')).phase, 'accepted-offline');
+  const attempts = f.reads.length;
+  f.advance(299999);
+  f.restart();
+  assert.equal((await f.run('refresh')).phase, 'accepted-offline');
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+  assert.equal(f.reads.length, attempts);
+  f.online();
+  assert.equal((await f.run('refresh', { online: true })).phase, 'accepted');
+  assert.deepEqual(f.reads.slice(attempts).map(call => call.endpoint), ['status']);
+});
+
+test('offline presentation cannot cross key, device, or an observed newer agreement', async () => {
+  const f = fixture();
+  await acceptCurrent(f);
+  const deviceKey = 'common.settings.device-id';
+  const keyName = 'common.settings.tiku-adapter.key';
+  f.setBrowserOffline();
+  f.memory[keyName] = 'other-key';
+  assert.equal((await f.run('refresh')).phase, 'offline');
+  f.memory[keyName] = key;
+  f.memory[deviceKey] = 'another-device';
+  assert.equal((await f.run('refresh')).phase, 'offline');
+  f.memory[deviceKey] = 'fixture-browser';
+  f.online();
+  f.publish('v2');
+  f.duringCurrent(() => { throw new TypeError('connection lost after status'); });
+  assert.notEqual((await f.run('refresh')).phase, 'accepted-offline');
+  f.setBrowserOffline();
+  f.restart();
+  assert.notEqual((await f.run('refresh')).phase, 'accepted-offline');
+});
+
+test('definitive server rejection stays blocked after reconnect failure or going offline', async () => {
+  for (const status of [400, 401, 403, 404, 409]) {
+    const f = fixture();
+    await acceptCurrent(f);
+    f.rejectStatus({ status });
+    assert.notEqual((await f.run('refresh')).phase, 'accepted-offline', String(status));
+    f.setBrowserOffline();
+    f.restart();
+    assert.notEqual((await f.run('refresh')).phase, 'accepted-offline', String(status));
+  }
+});
+
+test('upgraded caches need a matching previous admission, and a withdrawal blocks offline retention', async () => {
+  const f = fixture({ decisions: true });
+  const signed = await acceptCurrent(f);
+  const cacheKey = 'agreement.cache.' + signed.scope;
+  delete f.memory[cacheKey].offlineProof;
+  f.memory['agreement.device-admission.v1'] = { base, keyHash: proof, deviceId: 'fixture-browser' };
+  f.setBrowserOffline();
+  f.restart();
+  assert.equal((await f.run('refresh')).phase, 'accepted-offline');
+  f.memory['agreement.device-admission.v1'].keyHash = hash('other-key');
+  assert.equal((await f.run('refresh')).phase, 'offline');
+  f.online();
+  assert.equal((await f.run('refresh')).phase, 'accepted');
+  const prepared = await f.run('prepare-withdraw', grip(signed));
+  assert.equal(prepared.withdrawReady, true);
+  f.offline(); // The final click was made, but its receipt and status are unreachable.
+  assert.notEqual((await f.run('withdraw', grip(signed))).phase, 'accepted-offline');
+  f.setBrowserOffline();
+  f.restart();
+  assert.equal((await f.run('refresh')).phase, 'offline');
+});
+
+test('the worker restores one five-minute alarm for a retained panel and clears it after recovery', async () => {
+  const { registerAgreement } = await import('../src/extension-agreement-worker.js');
+  const viewKey = 'agreement.view.v1';
+  let alarm, listener, storageChanged;
+  let scheduled = 0;
+  const ignoreListener = { addListener() {} };
+  registerAgreement({
+    storage: {
+      local: { get: async () => ({ [viewKey]: { phase: 'accepted-offline' } }) },
+      onChanged: { addListener: fn => { storageChanged = fn; } }
+    },
+    alarms: {
+      onAlarm: { addListener: fn => { listener = fn; } },
+      get: async () => alarm,
+      create: async (name, options) => { scheduled++; alarm = { name, ...options }; },
+      clear: async () => { alarm = undefined; }
+    },
+    runtime: { getURL: path => 'chrome-extension://fixture/' + path, onMessage: ignoreListener, onInstalled: ignoreListener },
+    tabs: { onRemoved: ignoreListener }
+  }, base);
+  await nextTurn();
+  assert.equal(typeof listener, 'function');
+  assert.deepEqual(alarm, { name: 'agreement.offline-recheck', periodInMinutes: 5 });
+  storageChanged({ [viewKey]: { newValue: { phase: 'accepted-offline' } } }, 'local');
+  await nextTurn();
+  assert.equal(scheduled, 1);
+  storageChanged({ [viewKey]: { newValue: { phase: 'accepted' } } }, 'local');
+  await nextTurn();
+  assert.equal(alarm, undefined);
 });
 
 test('network or cache failure preserves old display but cannot grant permission or adopt a new pending version', async () => {
