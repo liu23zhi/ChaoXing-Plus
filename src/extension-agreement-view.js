@@ -203,7 +203,8 @@ const mountCxAgreement = ({ internal, send }) => {
     dismiss.hidden = internal || signed;
     const onlineRequired = '首次必须联网获取并签署当前协议，确认前无法使用受限功能。';
     const offlineStatus = nextDoc ? '当前离线，已缓存的协议仅供阅读；无法签署或使用受限功能。' : onlineRequired;
-    status.textContent = signedOffline ? '暂时无法复核协议，已保留此前签署状态。本地面板可用；联网功能仍需服务端确认。'
+    status.textContent = phase === 'sync-pending' ? '已在本机记录同意，等待同步。服务端确认前，搜题等联网功能仍不可用。'
+      : signedOffline ? '暂时无法复核协议，已保留此前签署状态。本地面板可用；联网功能仍需服务端确认。'
       : !navigator.onLine ? offlineStatus : ({
       accepted: '服务端已确认同意当前版本。',
       pending: next?.acceptedVersion ? '协议已更新，请重新阅读并签署后再使用题库。' : '请完整阅读并同意后再使用题库。',

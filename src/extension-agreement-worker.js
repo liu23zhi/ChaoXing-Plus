@@ -1,4 +1,7 @@
-import { AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, AGREEMENT_VIEW_KEY, createAgreementController } from './extension-agreement-core.js';
+import {
+  AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, AGREEMENT_PENDING_CONSENT_KEY, AGREEMENT_VIEW_KEY,
+  createAgreementController, needsAgreementRecheck
+} from './extension-agreement-core.js';
 import { isNativeContent, readNativeAuthorization } from './ordinary-native-authority.js';
 
 const RECOVERY_ALARM = 'agreement.offline-recheck';
@@ -20,6 +23,7 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
   const internalPage = chrome.runtime.getURL('extension-agreement.html');
   const internalOrigin = internalPage.slice(0, internalPage.lastIndexOf('/'));
   const settingsPage = chrome.runtime.getURL('extension-tiku-settings.html');
+  const panelPage = chrome.runtime.getURL('extension-agreement-panel.html');
   const isChaoxingPage = url => /^https?:\/\/(?:[^/]+\.)?chaoxing\.com(?::\d+)?(?:\/|$)/i.test(url ?? '');
   const id = sender => [sender.tab?.id ?? -1, sender.frameId ?? 0, sender.documentId ?? sender.url].join(':');
   let refreshInProgress, forcedRefreshInProgress;
@@ -43,6 +47,9 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     const settings = sender.url === settingsPage && sender.origin === internalOrigin
       && Number.isInteger(sender.tab?.id) && typeof sender.documentId === 'string' && sender.documentId
       && (sender.frameId === 0 || (sender.frameId > 0 && isChaoxingPage(sender.tab.url)));
+    const panel = sender.url === panelPage && sender.origin === internalOrigin && sender.frameId > 0
+      && Number.isInteger(sender.tab?.id) && isChaoxingPage(sender.tab.url)
+      && typeof sender.documentId === 'string' && sender.documentId;
     let result;
     if (ordinaryNative) {
       // On a native build never fall back to an extension-side consent, identity or log sender.
@@ -55,6 +62,14 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
         }));
       } else if (op === 'abandon') {
         result = Promise.resolve(null);
+      }
+    } else if (panel) {
+      // The in-page reader cannot prepare, sign or withdraw; those paths stay
+      // separate from a read-only document surfaced inside a website.
+      if (op === 'refresh' && Object.keys(message).every(key => ['kind', 'operation', 'online'].includes(key))) {
+        result = refresh(message.online === true);
+      } else if (op === 'panel-view' && Object.keys(message).length === 2) {
+        result = controller.run(op);
       }
     } else if (op === 'admit-device') {
       if (!(internal || isOrdinaryDeviceContent(sender)) || typeof message.base !== 'string' || message.base.length > 2048
@@ -107,11 +122,13 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
   if (ordinaryNative) return async () => null;
   const alarms = chrome.alarms;
   let alarmQueue = Promise.resolve();
-  let observedViewChange = false;
-  function updateRecoveryAlarm(view) {
+  function updateRecoveryAlarm() {
     if (!alarms?.onAlarm) return;
     alarmQueue = alarmQueue.then(async () => {
-      if (view?.phase === 'accepted-offline') {
+      const values = await writes.get([AGREEMENT_VIEW_KEY, AGREEMENT_PENDING_CONSENT_KEY]);
+      // Schedule from the private write too: the worker may have stopped
+      // between persisting the explicit click and publishing the sync view.
+      if (needsAgreementRecheck(values[AGREEMENT_VIEW_KEY]) || values[AGREEMENT_PENDING_CONSENT_KEY]) {
         if (!await alarms.get(RECOVERY_ALARM)) await alarms.create(RECOVERY_ALARM, { periodInMinutes: 5 });
       } else {
         await alarms.clear(RECOVERY_ALARM);
@@ -123,17 +140,13 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
       if (alarm.name === RECOVERY_ALARM) void refresh(false);
     });
     // A sleeping worker (or restart with alarms cleared) can recover the schedule.
-    void writes.get([AGREEMENT_VIEW_KEY]).then(values => {
-      if (!observedViewChange) updateRecoveryAlarm(values[AGREEMENT_VIEW_KEY]);
-    }).catch(() => {});
+    updateRecoveryAlarm();
+    chrome.runtime.onStartup?.addListener(updateRecoveryAlarm);
   }
   chrome.tabs.onRemoved.addListener(tab => controller.abandonTab(tab));
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    if (changes[AGREEMENT_VIEW_KEY]) {
-      observedViewChange = true;
-      updateRecoveryAlarm(changes[AGREEMENT_VIEW_KEY].newValue);
-    }
+    if (changes[AGREEMENT_VIEW_KEY] || changes[AGREEMENT_PENDING_CONSENT_KEY]) updateRecoveryAlarm();
     if (!AGREEMENT_CONFIG_KEYS.some(key => key in changes)) return;
     controller.changed(changes);
     // Queue behind (not share) any in-flight refresh that used the previous configuration.

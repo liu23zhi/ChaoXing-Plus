@@ -24,12 +24,15 @@ const ui = (page, value) => page.waitForFunction(text =>
   document.querySelector('#cx-plus-agreement')?.shadowRoot?.querySelector('.status').textContent.includes(text),
   { timeout: 12000, polling: 100 }, value);
 const visible = (page, target) => page.waitForSelector('pierce/.' + target,{visible:true,timeout:12000});
-const sign = async page => {
+const clickAccept = async page => {
   await page.bringToFront();
   await page.$eval('pierce/.body', el => { el.scrollTop=el.scrollHeight; });
   await page.waitForFunction(() => document.querySelector('#cx-plus-agreement')?.shadowRoot?.querySelector('.accept').disabled===false,
     { timeout:12000, polling:100 });
   await click(page,'accept');
+};
+const sign = async page => {
+  await clickAccept(page);
   await ui(page,'服务端已确认同意当前版本');
 };
 
@@ -55,7 +58,7 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
     '-addext','subjectAltName=IP:127.0.0.1','-keyout',keyFile,'-out',certFile], {stdio:'ignore',windowsHide:true});
   const cert=await readFile(certFile), key=await readFile(keyFile);
   const pin=createHash('sha256').update(new X509Certificate(cert).publicKey.export({type:'spki',format:'der'})).digest('base64');
-  let accepted=false, epoch=0, decisionReads=0, legacyWrites=0;
+  let accepted=false, epoch=0, decisionReads=0, legacyWrites=0, cutNextAccept=false;
   const observed=[], fixtureErrors=[];
   listener=createServer({cert,key}, async (req,res) => {
     const reply=(obj, code=200)=>res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(obj));
@@ -88,6 +91,10 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
       assert.equal(intent.epoch,epoch);
       assert.ok(['accept','withdraw'].includes(intent.action));
       observed.push(intent);
+      if (cutNextAccept && intent.action === 'accept') {
+        cutNextAccept = false;
+        return reply({ code: 'unavailable' }, 503);
+      }
       accepted=intent.action==='accept';epoch++;
       return reply({...state(),request_id:intent.request_id,decidedAt:date});
     } catch(error){fixtureErrors.push(error);if(!res.headersSent)reply({},400);}
@@ -132,8 +139,33 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   await Promise.all([ui(tabA,'完整阅读并同意'),ui(tabB,'完整阅读并同意')]);
   assert.deepEqual(observed.map(x=>[x.action,x.epoch]),[['accept',0],['withdraw',1]]);
   assert.equal(accepted,false);
-  await sign(reader);
-  assert.deepEqual(observed.map(x=>[x.action,x.epoch]),[['accept',0],['withdraw',1],['accept',2]]);
+  cutNextAccept = true;
+  await clickAccept(reader);
+  await ui(reader, '已在本机记录同意').catch(async error => {
+    const evidence = await reader.evaluate(async key => {
+      const stored = await chrome.storage.local.get([key, 'agreement.view.v1']);
+      const view = stored['agreement.view.v1'];
+      return { pending: Boolean(stored[key]), phase: view?.phase, version: view?.document?.version };
+    }, 'agreement.pending-consent.v1');
+    throw new Error('Expected the durable sync phase: ' + JSON.stringify({ evidence, accepted, epoch, attempts: observed.length }), { cause: error });
+  });
+  assert.equal(accepted, false, 'a lost connection before commit is not a consent receipt');
+  const alarm = 'agreement.offline-recheck', intentKey = 'agreement.pending-consent.v1';
+  await reader.waitForFunction(async name => (await chrome.alarms.get(name))?.periodInMinutes === 5,
+    { timeout: 12000 }, alarm);
+  // Advance only this owned fixture's scheduled retry rather than sleeping
+  // five minutes. The extension's real alarm handler must perform the sync.
+  const queued = await reader.evaluate(async ({ key, name }) => {
+    const intent = (await chrome.storage.local.get(key))[key];
+    await chrome.storage.local.set({ [key]: { ...intent, retryAt: Date.now() - 1 } });
+    await chrome.alarms.create(name, { when: Date.now() + 500 });
+    return intent;
+  }, { key: intentKey, name: alarm });
+  assert.equal(queued.requestId, observed[2].request_id);
+  await ui(reader, '服务端已确认同意当前版本');
+  assert.deepEqual(observed.map(x=>[x.action,x.epoch]),[['accept',0],['withdraw',1],['accept',2],['accept',2]]);
+  assert.deepEqual(observed[2], observed[3], 'the alarm sent the same pending decision, not a new one');
+  assert.equal(await reader.evaluate(async key => (await chrome.storage.local.get(key))[key], intentKey), undefined);
   assert.equal(accepted,true);
   assert.equal(legacyWrites,0);
   assert.deepEqual(fixtureErrors,[]);

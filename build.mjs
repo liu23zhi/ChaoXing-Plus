@@ -54,6 +54,7 @@ function copyStaticFiles() {
     web_accessible_resources: [
       ...(!ordinaryNative ? [
         { matches: chaoxingHosts, resources: ['extension-tiku-settings.html'] },
+        { matches: chaoxingHosts, resources: ['extension-agreement-panel.html'] },
         { matches: chaoxingHosts, resources: ['extension-deep-thinking-settings.html'] }
       ] : []),
       {
@@ -81,7 +82,8 @@ function copyStaticFiles() {
   }
 
   if (!ordinaryNative) {
-    for (const file of ['extension-tiku-settings.html', 'extension-tiku-settings.css', 'extension-tiku-settings.js']) {
+    for (const file of ['extension-tiku-settings.html', 'extension-tiku-settings.css', 'extension-tiku-settings.js',
+      'extension-agreement-panel.html', 'extension-agreement-panel.js']) {
       copyFileSync('src/' + file, output(file));
     }
   }

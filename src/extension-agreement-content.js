@@ -52,7 +52,8 @@
     if (!event.isTrusted) return;
     refreshSerial++;
     const retained = current?.phase === 'accepted-offline' || (current?.phase === 'accepted' && current.document);
-    render(current ? { ...current, phase: retained ? 'accepted-offline' : 'offline', canSign: false, canWithdraw: false } : null);
+    const phase = current?.phase === 'sync-pending' ? 'sync-pending' : retained ? 'accepted-offline' : 'offline';
+    render(current ? { ...current, phase, canSign: false, canWithdraw: false } : null);
     void send('abandon');
     void refresh();
   }

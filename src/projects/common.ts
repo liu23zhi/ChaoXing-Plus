@@ -2832,7 +2832,7 @@ function createWorkResultsPanel() {
   const windowsExamOnly = isWindowsHostRuntime();
   // Only the ordinary browser build moves this group. Keep the original
   // disclosure in both native builds (including the injected Windows bundle).
-  const answerSettingsInTab = !windowsExamOnly
+  const ordinaryBrowserTabs = !windowsExamOnly
     && typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && !__CXPLUS_ORDINARY_NATIVE__;
 
   const stats = getWorkResultStats();
@@ -3057,7 +3057,7 @@ function createWorkResultsPanel() {
   answerSettings.style.display = 'grid';
   answerSettings.style.gap = '12px';
   answerSettings.append(aiAnswerRow, actionModeRow, examAndDebugRow);
-  if (!answerSettingsInTab) {
+  if (!ordinaryBrowserTabs) {
     const heroSettings = createElement('details');
     heroSettings.dataset.cxPanelSettings = 'true';
     const summary = createElement('summary', {
@@ -3328,9 +3328,9 @@ function createWorkResultsPanel() {
   // 顺序即页签顺序。这里用本地字面量而不是 import 的 WORK_RESULTS_PANEL_TABS：
   // 部分测试从 common.ts 抽取函数重新拼装最小运行时，模块级常量不会跟着过去，
   // 引用它会抛 ReferenceError，进而让整块面板渲染失败。
-  const allTabs: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study', 'answer'];
-  const availableTabs = allTabs.filter((tab) => tab === 'answer'
-    ? answerSettingsInTab : !windowsExamOnly || (tab !== 'study' && tab !== 'cache'));
+  const allTabs: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study', 'answer', 'agreement'];
+  const availableTabs = allTabs.filter((tab) => tab === 'answer' || tab === 'agreement'
+    ? ordinaryBrowserTabs : !windowsExamOnly || (tab !== 'study' && tab !== 'cache'));
 
   // 同 renderWorkResultsPanel：ui 状态内联容错，不引用本文件其它符号
   // （部分回归只抽取本函数重新编译，引用外部 helper 会 ReferenceError）。
@@ -3349,7 +3349,8 @@ function createWorkResultsPanel() {
     status: '题库状态',
     cache: '缓存',
     study: '学习设置',
-    answer: '答题设置'
+    answer: '答题设置',
+    agreement: '用户协议'
   };
 
   // hero（状态条 + 暂停/继续 + 切换视图 + 清空结果 + 指标）**不进任何页签**，
@@ -3431,10 +3432,31 @@ function createWorkResultsPanel() {
     studyPanel.append(createStudySettingsPanel());
     container.append(studyPanel);
   }
-  if (answerSettingsInTab) {
+  if (ordinaryBrowserTabs) {
     const answerPanel = createPanelTabPanel('answer', activeTab);
     answerPanel.append(answerSettings);
     container.append(answerPanel);
+
+    const agreementPanel = createPanelTabPanel('agreement', activeTab);
+    // Do not load the reader just because the result panel rerenders.
+    if (activeTab === 'agreement') {
+      const url = typeof browserExtensionRuntime === 'function'
+        ? browserExtensionRuntime()?.getURL?.('extension-agreement-panel.html') : undefined;
+      if (url) {
+        const frame = document.createElement('iframe');
+        frame.src = url;
+        frame.title = '本设备用户协议';
+        frame.dataset.cxAgreementFrame = 'true';
+        frame.style.width = '100%';
+        frame.style.height = 'min(52vh, 440px)';
+        frame.style.minHeight = '230px';
+        frame.style.border = '0';
+        agreementPanel.append(frame);
+      } else {
+        agreementPanel.append(createElement('div', { text: '暂时无法加载协议页，请重新加载扩展。' }));
+      }
+    }
+    container.append(agreementPanel);
   }
 
   return container;
@@ -3491,18 +3513,31 @@ function renderWorkResultsPanel() {
   }
   if (rendered) {
     const current = panel.body.firstElementChild;
-    const oldTab = current?.querySelector<HTMLElement>('[data-cx-panel-tab-panel="tiku"]');
-    const newTab = rendered.querySelector<HTMLElement>('[data-cx-panel-tab-panel="tiku"]');
-    if (current && oldTab?.parentElement === current && newTab?.parentElement === rendered
-      && oldTab.querySelector('[data-cx-tiku-settings-frame]') && newTab.querySelector('[data-cx-tiku-settings-frame]')) {
-      // Keep the iframe mounted while answers/settings rerender the other
-      // tabs. Detaching it also destroys the extension-owned input state.
-      const children = Array.from(rendered.children);
-      const index = children.indexOf(newTab);
-      for (const child of Array.from(current.children)) if (child !== oldTab) child.remove();
-      oldTab.before(...children.slice(0, index));
-      oldTab.after(...children.slice(index + 1));
-      oldTab.style.display = newTab.style.display;
+    const retained = new Map<HTMLElement, HTMLElement>();
+    for (const tab of ['tiku', 'agreement']) {
+      const selector = `[data-cx-panel-tab-panel="${tab}"]`;
+      const oldTab = current?.querySelector<HTMLElement>(selector);
+      if (!oldTab || oldTab.parentElement !== current) continue;
+      const newTab: HTMLElement | null = rendered.querySelector<HTMLElement>(selector);
+      if (!newTab || newTab.parentElement !== rendered) continue;
+      const frame = tab === 'tiku' ? '[data-cx-tiku-settings-frame]' : '[data-cx-agreement-frame]';
+      if (oldTab.querySelector(frame) && (tab === 'agreement' || newTab.querySelector(frame))) retained.set(newTab, oldTab);
+    }
+    if (current && retained.size) {
+      // Keep extension frames connected to preserve inputs, scroll and the
+      // reader lifetime. Move only the newly rendered siblings around them.
+      const keep = new Set(retained.values());
+      for (const child of Array.from(current.children)) if (!keep.has(child as HTMLElement)) child.remove();
+      const insert: Element[] = [];
+      for (const child of Array.from(rendered.children)) {
+        const saved = retained.get(child as HTMLElement);
+        if (!saved) insert.push(child);
+        else {
+          saved.before(...insert.splice(0));
+          saved.style.display = (child as HTMLElement).style.display;
+        }
+      }
+      current.append(...insert);
     } else {
       panel.body.replaceChildren(rendered);
     }

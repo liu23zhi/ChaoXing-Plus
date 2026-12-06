@@ -82,3 +82,14 @@ test('only the embedded deep-thinking document is accessible to the existing Cha
     entry.resources.some(resource => resource.startsWith('extension-deep-thinking')));
   assert.deepEqual(resources, [{ matches: expectedChaoxingHosts, resources: ['extension-deep-thinking-settings.html'] }]);
 });
+
+test('expose only the read-only agreement pane, never the signing document', async () => {
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const agreement = manifest.web_accessible_resources.filter(entry =>
+    entry.resources.some(resource => resource.startsWith('extension-agreement')));
+  assert.deepEqual(agreement, [{ matches: expectedChaoxingHosts, resources: ['extension-agreement-panel.html'] }]);
+  for (const ext of ['html', 'js']) {
+    const name = 'extension-agreement-panel.' + ext;
+    assert.equal(await readFile(resolve('dist', name), 'utf8'), await readFile(resolve('src', name), 'utf8'));
+  }
+});

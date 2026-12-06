@@ -43,6 +43,7 @@ function runExtractedPanel(declarations, { windowsExamOnly, ordinaryNative = fal
     const panelShadowColor = () => 'transparent';
     const isWindowsHostRuntime = () => ${windowsExamOnly ? 'true' : 'false'};
     const __CXPLUS_ORDINARY_NATIVE__ = ${ordinaryNative};
+    const browserExtensionRuntime = () => ({ getURL: path => 'chrome-extension://fixture/' + path });
     const getWorkResultStats = () => ({ totalQuestionCount: 0, requestedCount: 0, resolvedCount: 0 });
     const getStudySettingValue = (_name, fallback) => fallback;
     const createConfigField = (_script, _key, definition) => createElement('label', { text: definition.label });
@@ -185,8 +186,8 @@ test('普通扩展把原答题设置放进同排独立页签，顶部操作继�
   const { root } = runExtractedPanel(declarations, { windowsExamOnly: false, activeTab: 'answer' });
   const tabs = collectTabs(root);
 
-  assert.deepEqual(tabs.tabIds, ['overview', 'tiku', 'status', 'cache', 'study', 'answer']);
-  assert.deepEqual(tabs.labels, ['结果', '题库配置', '题库状态', '缓存', '学习设置', '答题设置']);
+  assert.deepEqual(tabs.tabIds, ['overview', 'tiku', 'status', 'cache', 'study', 'answer', 'agreement']);
+  assert.deepEqual(tabs.labels, ['结果', '题库配置', '题库状态', '缓存', '学习设置', '答题设置', '用户协议']);
   assert.deepEqual(tabs.activeIds, ['answer']);
   assert.deepEqual(tabs.panels.filter((item) => item.display !== 'none').map((item) => item.id), ['answer']);
   const flatten = node => [node, ...node.children.flatMap(flatten)];
@@ -196,6 +197,18 @@ test('普通扩展把原答题设置放进同排独立页签，顶部操作继�
   const fields = flatten(root.children.find((item) => item.dataset.cxPanelTabPanel === 'answer'));
   assert.deepEqual(fields.filter(node => node.tagName === 'LABEL').map(node => node.textContent),
     ['自动答题', 'AI 兜底搜题', 'AI 兜底失败后行为', '完成后动作', '考试自动交卷', '日志窗口', '本地题库缓存']);
+});
+
+test('普通扩展仅打开用户协议页签时创建扩展源阅读框', async () => {
+  const source = normalize(await readFile(commonPath, 'utf8'));
+  const declarations = buildExtractedRuntime(source);
+  for (const activeTab of ['overview', 'agreement']) {
+    const { root } = runExtractedPanel(declarations, { windowsExamOnly: false, activeTab });
+    const pane = root.children.find(node => node.dataset.cxPanelTabPanel === 'agreement');
+    const iframe = pane.children.find(node => node.tagName === 'IFRAME');
+    assert.equal(iframe?.src, activeTab === 'agreement' ? 'chrome-extension://fixture/extension-agreement-panel.html' : undefined);
+    assert.deepEqual(collectTabs(root).activeIds, [activeTab]);
+  }
 });
 
 test('普通原生扩展保留折叠入口，遇到普通浏览器的答题页签标识时回到结果', async () => {
@@ -228,8 +241,8 @@ test('页签互斥：同一时刻只有一个 panel 可见，且切走后仍保�
   const { root } = runExtractedPanel(declarations, { windowsExamOnly: false });
   const tabs = collectTabs(root);
 
-  assert.deepEqual(tabs.panels.map((panel) => panel.id), ['overview', 'tiku', 'status', 'cache', 'study', 'answer'],
-    '六个 tabpanel 都必须存在（用 display:none 而不是不渲染）');
+  assert.deepEqual(tabs.panels.map((panel) => panel.id), ['overview', 'tiku', 'status', 'cache', 'study', 'answer', 'agreement'],
+    '七个 tabpanel 都必须存在（用 display:none 而不是不渲染）');
   const visible = tabs.panels.filter((panel) => panel.display !== 'none');
   assert.deepEqual(visible.map((panel) => panel.id), ['overview'],
     `同一时刻只能有一个 tabpanel 可见，实际 ${JSON.stringify(visible.map((panel) => panel.id))}`);
@@ -257,7 +270,7 @@ test('状态页签在两端都挂上了内容容器（不能是空页签）', as
 test('study-panel-state 识别答题设置，并在不支持的模式中回落结果页', async () => {
   const { loadCompiledTypeScriptModule } = await import('./test-helpers/load-compiled-typescript.mjs');
   const mod = await loadCompiledTypeScriptModule(studyStatePath, ['study-panel-state.js', 'projects/study-panel-state.js']);
-  for (const tab of ['overview', 'tiku', 'status', 'cache', 'study', 'answer']) {
+  for (const tab of ['overview', 'tiku', 'status', 'cache', 'study', 'answer', 'agreement']) {
     assert.equal(mod.isWorkResultsPanelTab(tab), true, `${tab} 必须被识别为合法页签`);
   }
   assert.equal(mod.isWorkResultsPanelTab('nope'), false);
@@ -273,7 +286,7 @@ test('common.ts 的 allTabs 是字面量，不是 import 的 WORK_RESULTS_PANEL_
   assert.notEqual(end, -1);
   const body = source.slice(start, end);
 
-  assert.ok(body.includes("const allTabs: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study', 'answer'];"),
+  assert.ok(body.includes("const allTabs: WorkResultsPanelTab[] = ['overview', 'tiku', 'status', 'cache', 'study', 'answer', 'agreement'];"),
     'allTabs 必须是完整字面量（含 status）');
 
   // 注释里提到常量名是**说明**，不是引用。要判断真实引用必须去掉注释再查，

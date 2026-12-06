@@ -13,6 +13,8 @@ const access = 'local-integration-fixture';
 const secondAccess = 'second-owned-fixture';
 const deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 const credential = 'agd_' + 'a'.repeat(43);
+const acceptedAt = '2026-11-01T00:00:00Z';
+const statusWithAcceptance = 'application/vnd.tikuhelper.agreement-status+json';
 const windowsGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe');
 const openssl = process.platform === 'win32' && existsSync(windowsGit) ? windowsGit : 'openssl';
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -58,7 +60,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   let searches = 0, broken = false, unavailable = true, healthHits = 0, holdLookup = false, agreementStatusHits = 0;
   let previewCalls = 0;
   const examSearches = [];
-  let denyAgreementStatus = false, outageHits = 0;
+  let denyAgreementStatus = false, outageHits = 0, acceptanceMetadataHits = 0, lastEnrollmentFailureAt = 0;
   const statusHits = [];
   const course = '<!doctype html><title>Owned course</title><input id="curCourseId" value="course">' +
     '<input id="curClazzId" value="class"><input id="curChapterId" value="chapter">' +
@@ -150,7 +152,11 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance, Idempotency-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
-    if (unavailable && path.startsWith('/api/agreements/')) { outageHits++; return res.destroy(); }
+    if (unavailable && path.startsWith('/api/agreements/')) {
+      outageHits++;
+      if (path === '/api/agreements/devices') lastEnrollmentFailureAt = Date.now();
+      return res.destroy();
+    }
     const reply = (data, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
     const second = req.headers.host.startsWith('127.0.0.1:');
     const authorized = req.headers.authorization === 'Bearer ' + (second ? secondAccess : access);
@@ -207,8 +213,10 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     const state = { version, content_hash: sha(body(version)), needsAcceptance: signed !== version };
     if (path === '/api/agreements/status') {
       agreementStatusHits++;
-      return denyAgreementStatus ? reply({ operation: 'status', code: 'proof_required' }, 401)
-        : reply({ ...state, deviceId });
+      if (denyAgreementStatus) return reply({ operation: 'status', code: 'proof_required' }, 401);
+      const includeAcceptedAt = req.headers.accept === statusWithAcceptance && signed === version;
+      if (includeAcceptedAt) acceptanceMetadataHits++;
+      return reply({ ...state, deviceId, ...(includeAcceptedAt ? { acceptedAt } : {}) });
     }
     if (path === '/api/agreements/current') {
       reads++;
@@ -223,7 +231,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       assert.deepEqual(Object.keys(data), ['version']);
       consents++;
       signed = data.version;
-      return reply({ accepted: true, version, deviceId, acceptedAt: '2026-11-01T00:00:00Z' });
+      return reply({ accepted: true, version, deviceId, acceptedAt });
     }
     return reply({ code: 'not_found' }, 404);
   });
@@ -244,6 +252,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const startupWorker = await browser.waitForTarget(target => target.type() === 'service_worker'
     && target.url().endsWith('/extension-worker.js'), { timeout: 12000 });
   const readerURL = new URL('extension-agreement.html', startupWorker.url()).href;
+  const panelURL = new URL('extension-agreement-panel.html', startupWorker.url()).href;
   const ownedPage = 'https://owned.chaoxing.com:' + port + '/';
   const automaticallyOpened = new Set();
   const recordAutomaticReader = target => {
@@ -253,14 +262,43 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   browser.on('targetchanged', recordAutomaticReader);
   browser.targets().forEach(recordAutomaticReader);
   const agreementViewKey = 'agreement.view.v1';
+  const recheckAlarm = 'agreement.offline-recheck';
   const setup = await browser.newPage();
   await setup.goto(new URL('popup.html', readerURL).href);
+  async function agreementPane(site) {
+    const panel = '#panel-common-work-results';
+    await site.bringToFront();
+    const pagesBefore = (await browser.pages()).length;
+    await site.waitForSelector(panel + ' [data-cx-panel-tab="agreement"]', { visible: true, timeout: 12000 });
+    await site.click(panel + ' [data-cx-panel-tab="agreement"]');
+    const section = panel + ' [data-cx-panel-tab-panel="agreement"]';
+    await site.waitForSelector(section + ' iframe', { visible: true, timeout: 12000 });
+    const frame = await site.waitForFrame(candidate => candidate.url() === panelURL, { timeout: 12000 });
+    assert.equal(frame.parentFrame(), site.mainFrame(), 'the current page owns the embedded reader');
+    assert.equal((await browser.pages()).length, pagesBefore, 'selecting the agreement pane does not open a tab');
+    assert.equal(await site.$eval(section + ' iframe', element => element.contentDocument), null,
+      'the site cannot read the extension-origin document');
+    return frame;
+  }
+  async function assertReadOnlyPane(frame) {
+    assert.equal(await frame.$('pierce/.accept'), null, 'the embedded reader has no signing control');
+    assert.equal(await frame.$('pierce/.withdraw-start'), null, 'the embedded reader has no withdrawal control');
+  }
   const cold = await browser.newPage();
   await cold.goto(ownedPage);
-  await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key]?.phase === 'unavailable',
-    { timeout: 12000 }, agreementViewKey);
+  await setup.waitForFunction(async (key, alarm) => (await chrome.storage.local.get(key))[key]?.phase === 'unavailable'
+    && (await chrome.alarms.get(alarm))?.periodInMinutes === 5, { timeout: 12000 }, agreementViewKey, recheckAlarm);
   assert.ok(outageHits > 0, 'fresh install actually checked the unavailable provider');
   await hiddenReader(cold);
+  const coldPane = await agreementPane(cold);
+  await coldPane.waitForSelector('pierce/a[href$="extension-agreement.html"]', { visible: true, timeout: 12000 });
+  await assertReadOnlyPane(coldPane);
+  assert.equal(await coldPane.$eval('pierce/a[href$="extension-agreement.html"]', link => link.href), readerURL,
+    'manual review is available through the official private reader');
+  assert.equal(await coldPane.$('pierce/.acceptance-time time'), null, 'no recorded acceptance on first-run outage');
+  const coldBody = await coldPane.$('pierce/.body');
+  assert.equal(coldBody ? (await coldBody.evaluate(node => node.textContent.trim())) : '', '',
+    'a cold offline pane has no bundled agreement');
   browser.targets().forEach(recordAutomaticReader);
   assert.equal(automaticallyOpened.size, 0, 'a first-install outage must not open the private reader automatically');
   browser.off('targetcreated', recordAutomaticReader);
@@ -288,12 +326,14 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   assert.deepEqual(firstOffline, { document: null, pendingVersion: null, canSign: false,
     hasBodyText: false, acceptHidden: true }, 'first launch without a live provider has no readable or signable agreement');
   assert.deepEqual({ reads, enrollments, consents, searches }, { reads: 0, enrollments: 0, consents: 0, searches: 0 });
-  unavailable = false;
   await page.waitForFunction(async () => Object.entries(await chrome.storage.local.get(null))
-    .every(([key, state]) => !key.startsWith('agreement.retry.') || Date.now() >= state.until),
+    .some(([key, state]) => key.startsWith('agreement.retry.') && Date.now() < state.until),
     { timeout: 12000, polling: 75 });
-  await page.bringToFront();
+  // Manual retry bypasses passive status backoff, not the separate enrollment rate guard.
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, lastEnrollmentFailureAt + 5200 - Date.now())));
   denyAgreementStatus = true;
+  unavailable = false;
+  await page.bringToFront();
   await click(page, 'retry');
   await waitUi(page, '已获取当前协议正文');
   assert.equal(await deniedButton(page), true);
@@ -398,6 +438,13 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   assert.equal(searches, 0);
   await first.bringToFront(); await click(first, 'dismiss');
   assert.equal(searches, 0, 'dismiss is not consent');
+  const pendingPane = await agreementPane(first);
+  await pendingPane.waitForSelector('pierce/.body', { visible: true, timeout: 12000 });
+  assert.equal(await pendingPane.$eval('pierce/.body', node => node.textContent), body('v1'));
+  await assertReadOnlyPane(pendingPane);
+  assert.equal(await pendingPane.$('pierce/.acceptance-time time'), null, 'pending agreement has no acceptance time');
+  assert.deepEqual({ consents, searches }, { consents: 0, searches: 0 });
+  await first.click('#panel-common-work-results [data-cx-panel-tab="overview"]');
   await click(first, 'reopen');
   await bottom(first);
   assert.equal(await deniedButton(first), true, 'bottom alone is insufficient');
@@ -431,6 +478,17 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   assert.equal((await setup.evaluate(keys => chrome.storage.local.get(keys), deviceKeys))[deviceKeys[0]], businessDevice);
   await waitUi(first, '已确认同意'); await waitUi(second, '已确认同意');
   assert.equal(await second.evaluate(() => document.getElementById('cx-plus-agreement').hidden), true);
+  await t.test('the agreement pane displays the verified document and the server-confirmed acceptance time', async () => {
+    const frame = await agreementPane(first);
+    await frame.waitForSelector('pierce/.acceptance-time time[datetime="' + acceptedAt + '"]', { visible: true, timeout: 12000 });
+    await assertReadOnlyPane(frame);
+    assert.match(await frame.$eval('pierce/.acceptance-time', node => node.textContent), /同意时间/);
+    assert.equal(await frame.$eval('pierce/.body', node => node.textContent), body('v1'));
+    assert.equal(await frame.$('pierce/.body img'), null, 'trusted text must not execute provider markup');
+    assert.ok(acceptanceMetadataHits > 0, 'the extension opted into authoritative acceptance metadata');
+    assert.equal(consents, 1, 'opening a read-only panel cannot sign a second time');
+    await first.click('#panel-common-work-results [data-cx-panel-tab="overview"]');
+  });
   await t.test('the ordinary panel opens answer settings in the same tab row and preserves the setting', async () => {
     const root = '#panel-common-work-results';
     const bar = root + ' [data-cx-panel-tab-bar][role="tablist"]';
@@ -441,7 +499,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     await first.bringToFront();
     await first.waitForSelector(bar, { visible: true, timeout: 6000 });
     assert.deepEqual(await first.$$eval(bar + ' [role="tab"]', tabs => tabs.map(tab => tab.textContent.trim())),
-      ['结果', '题库配置', '题库状态', '缓存', '学习设置', '答题设置']);
+      ['结果', '题库配置', '题库状态', '缓存', '学习设置', '答题设置', '用户协议']);
     assert.equal(await first.$(root + ' details[data-cx-panel-settings]'), null,
       'the ordinary extension has no separate collapsible answer settings entry');
 

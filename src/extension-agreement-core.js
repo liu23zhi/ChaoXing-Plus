@@ -1,6 +1,8 @@
 export const AGREEMENT_KIND = 'chaoxing-plus:agreement';
 export const AGREEMENT_VIEW_KEY = 'agreement.view.v1';
 export const AGREEMENT_INSTALL_KEY = 'agreement.install.v1';
+export const AGREEMENT_STATUS_ACCEPT = 'application/vnd.tikuhelper.agreement-status+json';
+export const AGREEMENT_PENDING_CONSENT_KEY = 'agreement.pending-consent.v1';
 export const DIAGNOSTICS_OPT_OUT = 'extension.diagnostics.enabled.v2';
 export const DIAGNOSTICS_WITHDRAWAL_FENCE = 'agreement.diagnostics-withdrawal-fence.v1';
 const BASE = 'common.settings.tiku-adapter.baseurl';
@@ -16,6 +18,13 @@ const D04_SUMMARY = '用户协议与必要运行日志告知';
 const D04_ADMISSION = '/api/extension-logs/status/admission?mode=extension';
 const D04_ERRORS = new Set(['network.timeout', 'network.offline', 'runtime.error', 'sync.failed']);
 const OFFLINE_RECHECK_MS = 5 * 60 * 1000;
+const PENDING_CONSENT_MAX_AGE = 24 * 60 * 60 * 1000;
+const onboardingRecoveryPhases = new Set(['offline', 'unavailable', 'contract', 'not-published', 'version-changed']);
+
+export function needsAgreementRecheck(view) {
+  return view?.phase === 'accepted-offline' || view?.phase === 'sync-pending'
+    || (view?.installState === 'incomplete' && onboardingRecoveryPhases.has(view.phase));
+}
 const HOST_MODE_KEYS = ['common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
 export const AGREEMENT_CONFIG_KEYS = [BASE, KEY, LOCAL_DEVICE, ...HOST_MODE_KEYS, 'common.settings.extension-enabled'];
 
@@ -33,6 +42,8 @@ const businessDeviceOK = value => typeof value === 'string' && /^[a-zA-Z0-9_.:-]
 const samePending = (a, b) => Boolean(a && b && a.base === b.base && a.keyHash === b.keyHash
   && a.d04 === b.d04 && a.previous === b.previous && a.device === b.device && a.rotated === b.rotated && a.stopped === b.stopped);
 const dateOK = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
+const receiptTimeOK = value => dateOK(value)
+  && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value);
 export const digest = async value => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes(value))),
   b => b.toString(16).padStart(2, '0')).join('');
 
@@ -96,8 +107,11 @@ export function createAgreementController({
   const diagnosticInstance = crypto.randomUUID();
   const admissionInstance = crypto.randomUUID(); // A copied persistent profile must not copy its running instance.
   let enrollmentWait = 0; // The server also rate-limits registration across all configured deployments.
+  let pendingConsentInvalidated = false;
 
   function changed(changes) {
+    if (AGREEMENT_CONFIG_KEYS.some(key => changes && key in changes && (key !== LOCAL_DEVICE || text(changes[key]?.oldValue))
+      && changes[key]?.oldValue !== changes[key]?.newValue)) pendingConsentInvalidated = true;
     // The first business ID can be replaced before a queued read sees it.
     // Use the trusted storage event's old value so a T07 replacement cannot inherit the fresh alias.
     if (HOST_MODE_KEYS.some(key => text(changes?.[key]?.oldValue) || text(changes?.[key]?.newValue))
@@ -114,6 +128,7 @@ export function createAgreementController({
   async function publish(view) {
     if (!lastView || view.document !== lastView.document || view.phase !== lastView.phase || view.scope !== lastView.scope
       || view.pendingVersion !== lastView.pendingVersion || view.acceptedVersion !== lastView.acceptedVersion
+      || view.acceptedAt !== lastView.acceptedAt
       || view.installState !== lastView.installState || view.serviceBase !== lastView.serviceBase
       || view.canWithdraw !== lastView.canWithdraw || view.publicReadOnly !== lastView.publicReadOnly) {
       await write({ [AGREEMENT_VIEW_KEY]: view });
@@ -584,10 +599,13 @@ export function createAgreementController({
   async function display(cfg, data, phase, pendingVersion = null) {
     if (cfg?.scope) await ensureCurrent(cfg);
     const install = (await read([AGREEMENT_INSTALL_KEY]))[AGREEMENT_INSTALL_KEY] ?? 'incomplete';
+    const showReceipt = (phase === 'accepted' || phase === 'accepted-offline') && receiptTimeOK(data?.acceptedAt)
+      && data.document?.version === data.acceptedVersion;
     const view = await publish({
       phase, pendingVersion,
       installState: install,
       acceptedVersion: data?.acceptedVersion ?? null,
+      ...(showReceipt ? { acceptedAt: data.acceptedAt } : {}),
       // A first install must fetch a verified provider document; the bundle has no agreement.
       document: data?.document ?? null,
       ...(data?.publicReadOnly ? { publicReadOnly: true } : {}),
@@ -614,7 +632,91 @@ export function createAgreementController({
       || (previous?.version === doc.version && previous.hash !== doc.hash)) return null;
     return doc;
   }
+  async function readPendingConsent(cfg) {
+    const credentialsKey = cfg.scope && names(cfg).credentialsKey;
+    const saved = await read([AGREEMENT_PENDING_CONSENT_KEY, DIAGNOSTICS_WITHDRAWAL_FENCE,
+      ...(credentialsKey ? [credentialsKey] : [])]);
+    const intent = saved[AGREEMENT_PENDING_CONSENT_KEY];
+    if (intent === undefined) { pendingConsentInvalidated = false; return null; }
+    const device = saved[credentialsKey];
+    if (!pendingConsentInvalidated && cfg.mode === 'extension' && cfg.scope
+      && intent?.scope === cfg.scope && intent.deviceId === device?.deviceId && uuidOK(intent.deviceId)
+      && intent.action === 'accept' && uuidOK(intent.requestId) && versionOK(intent.version) && hashOK(intent.hash)
+      && Number.isSafeInteger(intent.epoch) && intent.epoch >= 0 && intent.epoch < Number.MAX_SAFE_INTEGER
+      && Number.isFinite(intent.recordedAt) && now() >= intent.recordedAt && now() - intent.recordedAt < PENDING_CONSENT_MAX_AGE
+      && Number.isFinite(intent.retryAt) && /^agd_[A-Za-z0-9_-]{43}$/.test(text(device?.deviceCredential))
+      && intent.binding === await offlineProof(cfg, device.deviceCredential, saved[DIAGNOSTICS_WITHDRAWAL_FENCE])) return intent;
+    await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+    pendingConsentInvalidated = false;
+    return null;
+  }
+  async function recordPendingConsent(cfg, doc, prior) {
+    const { credentialsKey } = names(cfg);
+    const saved = await read([credentialsKey, DIAGNOSTICS_WITHDRAWAL_FENCE]);
+    const device = saved[credentialsKey];
+    await ensureCurrent(cfg);
+    if (device?.deviceId !== prior.deviceId || !/^agd_[A-Za-z0-9_-]{43}$/.test(text(device?.deviceCredential))) {
+      throw new Error('decision-changed');
+    }
+    const binding = await offlineProof(cfg, device.deviceCredential, saved[DIAGNOSTICS_WITHDRAWAL_FENCE]);
+    await ensureCurrent(cfg);
+    pendingConsentInvalidated = false;
+    // This is the explicitly clicked decision, not a local consent receipt.
+    // Save only the exact version/epoch/ID and a binding, not the secret or text.
+    await write({ [AGREEMENT_PENDING_CONSENT_KEY]: {
+      scope: cfg.scope, version: doc.version, hash: doc.hash, deviceId: prior.deviceId,
+      action: 'accept', epoch: prior.epoch, requestId: prior.requestId, binding, recordedAt: now(), retryAt: 0
+    } });
+  }
+  async function readStatus(cfg, credential) {
+    const status = await api(cfg, 'status', { headers: { ...credential.headers, Accept: AGREEMENT_STATUS_ACCEPT } });
+    if (!versionOK(status?.version) || !hashOK(status.content_hash) || status.deviceId !== credential.deviceId
+      || typeof status.needsAcceptance !== 'boolean') throw new Error('contract');
+    return status;
+  }
+  async function syncPendingConsent(cfg, credential, status, intent, online) {
+    if (intent.version !== status.version || intent.hash !== status.content_hash || intent.deviceId !== status.deviceId) {
+      await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+      return { status };
+    }
+    if (intent.retryAt > now() && (!online || intent.limited)) return { status, pending: intent };
+    const doc = { version: intent.version, hash: intent.hash };
+    // Mark the attempt before network I/O so restart does not defeat backoff.
+    const attempt = { ...intent, retryAt: now() + OFFLINE_RECHECK_MS, limited: false };
+    await ensureCurrent(cfg);
+    await write({ [AGREEMENT_PENDING_CONSENT_KEY]: attempt });
+    try {
+      const decision = await api(cfg, 'decisions', { headers: credential.headers });
+      const same = await readPendingConsent(cfg);
+      if (same?.requestId !== intent.requestId || !decisionMatches(decision, doc, credential.deviceId)
+        || (decision.accepted ? decision.epoch !== intent.epoch + 1 : decision.epoch !== intent.epoch)) {
+        await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+        return { status: await readStatus(cfg, credential) };
+      }
+      await sendDecision(cfg, doc, intent, credential);
+      const confirmed = await readStatus(cfg, credential);
+      await ensureCurrent(cfg);
+      await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+      return { status: confirmed, committed: !confirmed.needsAcceptance
+        && confirmed.version === doc.version && confirmed.content_hash === doc.hash ? intent : null };
+    } catch (error) {
+      await ensureCurrent(cfg);
+      // A definitive conflict or revoked scope requires user interaction. Never
+      // substitute a different epoch or silently fall back to legacy consents.
+      if (error?.message === 'decision-changed' || (error?.status >= 400 && error.status < 500 && !error.temporary)) {
+        await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+        const latest = await readStatus(cfg, credential);
+        return { status: latest };
+      }
+      const pending = { ...attempt, retryAt: Math.max(attempt.retryAt, now() + (error?.wait ?? 0)),
+        limited: error?.status === 429 || Boolean(error?.wait) };
+      await write({ [AGREEMENT_PENDING_CONSENT_KEY]: pending });
+      // Even a lost receipt cannot manufacture a new accepted UI state.
+      return { status, pending };
+    }
+  }
   async function refresh(cfg, online = false) {
+    let pending = await readPendingConsent(cfg);
     if (cfg.mode !== 'extension') return display(null, null, cfg.mode);
     if (!cfg.scope) return display(cfg, null, cfg.base ? 'device-unavailable' : 'configuration');
     let previous = await cache(cfg);
@@ -624,15 +726,16 @@ export function createAgreementController({
     const local = () => retainsLocalPanel(cfg, previous);
     const mayRetain = !lastFailure || (lastFailure.phase === 'unavailable' && lastFailure.temporary !== false);
     if (offline()) {
-      return display(cfg, previous, mayRetain && await local() ? 'accepted-offline' : 'offline');
+      return display(cfg, previous, pending ? 'sync-pending' : mayRetain && await local() ? 'accepted-offline' : 'offline');
     }
+    if (pending?.retryAt > now() && (!online || pending.limited)) return display(cfg, previous, 'sync-pending');
     if (lastFailure && now() < lastFailure.until && (!online || lastFailure.limited)) {
       if (lastFailure.phase === 'configuration' && lastView?.publicReadOnly
         && lastView.scope === cfg.scope && lastViewContext?.revision === cfg.revision
         && lastViewContext?.keyHash === cfg.keyHash && lastView.document) {
         return display(cfg, lastView, lastFailure.phase);
       }
-      return display(cfg, previous, mayRetain && await local() ? 'accepted-offline' : lastFailure.phase);
+      return display(cfg, previous, pending ? 'sync-pending' : mayRetain && await local() ? 'accepted-offline' : lastFailure.phase);
     }
     let sourceReady = false;
     try {
@@ -641,9 +744,9 @@ export function createAgreementController({
       sourceReady = true;
       const credential = await credentials(cfg);
       await ensureCurrent(cfg);
-      const status = await api(cfg, 'status', { headers: credential.headers });
-      if (!versionOK(status?.version) || !hashOK(status.content_hash) || status.deviceId !== credential.deviceId
-        || typeof status.needsAcceptance !== 'boolean') throw new Error('contract');
+      let status = await readStatus(cfg, credential);
+      let committed;
+      if (pending) ({ status, pending, committed } = await syncPendingConsent(cfg, credential, status, pending, online));
       if (previous.document?.version === status.version && previous.document.hash !== status.content_hash) {
         throw new Error('contract'); // Published version identifiers are immutable.
       }
@@ -654,6 +757,7 @@ export function createAgreementController({
       }
       const fence = (await read([DIAGNOSTICS_WITHDRAWAL_FENCE]))[DIAGNOSTICS_WITHDRAWAL_FENCE];
       const panelProof = status.needsAcceptance ? null : await offlineProof(cfg, credential.deviceCredential, fence);
+      const acceptedAt = !status.needsAcceptance && receiptTimeOK(status.acceptedAt) ? status.acceptedAt : null;
       let current = previous;
       if (current.deviceId !== credential.deviceId || current.document?.version !== status.version || current.document?.hash !== status.content_hash) {
         const value = await api(cfg, 'current?version=' + encodeURIComponent(status.version), { headers: credential.headers, max: MAX_DOCUMENT_JSON });
@@ -671,7 +775,7 @@ export function createAgreementController({
           current = {
             document: staged, deviceId: credential.deviceId,
             acceptedVersion: status.needsAcceptance ? previous.acceptedVersion ?? null : status.version,
-            offlineProof: panelProof
+            offlineProof: panelProof, acceptedAt
           };
           await replaceCache(cfg, current);
         } finally {
@@ -679,30 +783,38 @@ export function createAgreementController({
         }
       }
       const acceptedVersion = status.needsAcceptance ? (current.acceptedVersion === status.version ? null : current.acceptedVersion) : status.version;
-      if (current.acceptedVersion !== acceptedVersion || current.offlineProof !== panelProof) {
-        current = { ...current, acceptedVersion, offlineProof: panelProof };
+      if (current.acceptedVersion !== acceptedVersion || current.offlineProof !== panelProof || current.acceptedAt !== acceptedAt) {
+        current = { ...current, acceptedVersion, offlineProof: panelProof, acceptedAt };
         await replaceCache(cfg, current);
       }
       previous = current;
       await ensureCurrent(cfg);
-      if (!status.needsAcceptance && (await read([AGREEMENT_INSTALL_KEY]))[AGREEMENT_INSTALL_KEY] !== 'complete') {
+      if (!pending && !status.needsAcceptance && (await read([AGREEMENT_INSTALL_KEY]))[AGREEMENT_INSTALL_KEY] !== 'complete') {
         await write({ [AGREEMENT_INSTALL_KEY]: 'complete' });
       }
       if (storedFailure) await remove([retryKey]).catch(() => {});
       resetObsoleteReaders(cfg, current.document);
+      if (committed) await noteD04Reaccept(cfg, current.document, committed).catch(() => {});
+      if (pending) return display(cfg, current, 'sync-pending');
       return display(cfg, current, status.needsAcceptance ? 'pending' : 'accepted', status.needsAcceptance ? status.version : null);
     } catch (error) {
       await ensureCurrent(cfg);
       const phase = ['not-published', 'version-changed', 'configuration', 'contract', 'source-unconfirmed'].includes(error?.message)
         ? error.message : 'unavailable';
       const temporary = phase === 'unavailable' && error?.temporary === true;
+      if (pending && ['not-published', 'version-changed', 'configuration', 'source-unconfirmed'].includes(phase)) {
+        await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+        pending = null;
+      }
       if (!temporary) previous = await invalidateOffline(cfg, previous);
       if (phase === 'source-unconfirmed') return display(cfg, previous, phase);
       const retained = temporary && await local();
+      const installState = (await read([AGREEMENT_INSTALL_KEY]))[AGREEMENT_INSTALL_KEY];
+      const quiet = Boolean(pending) || retained || needsAgreementRecheck({ phase, installState });
       const failures = (lastFailure?.failures ?? 0) + 1;
       await write({ [retryKey]: { failures, phase, temporary, keyHash: cfg.keyHash,
         limited: error?.status === 429 || Boolean(error?.wait),
-        until: now() + Math.max(retained ? OFFLINE_RECHECK_MS : 0, error?.wait ?? 0,
+        until: now() + Math.max(quiet ? OFFLINE_RECHECK_MS : 0, error?.wait ?? 0,
           Math.min(300000, 5000 * 2 ** Math.min(failures - 1, 6))) } }).catch(() => {});
       // Published text is public. A rejected device proof or token must not hide it,
       // but this view never updates the device-scoped cache or permits signing.
@@ -711,7 +823,7 @@ export function createAgreementController({
         const document = await readPublicDocument(cfg, previous.document).catch(() => null);
         if (document) return display(cfg, { document, publicReadOnly: true }, phase);
       }
-      return display(cfg, previous, retained ? 'accepted-offline' : phase);
+      return display(cfg, previous, pending ? 'sync-pending' : retained ? 'accepted-offline' : phase);
     }
   }
   function matches(current, view) {
@@ -744,9 +856,9 @@ export function createAgreementController({
   function readerMatches(prior, cfg, doc, action) {
     return prior?.action === action && prior.scope === cfg.scope && prior.version === doc.version && prior.hash === doc.hash;
   }
-  async function sendDecision(cfg, doc, prior) {
+  async function sendDecision(cfg, doc, prior, boundCredential) {
     await ensureCurrent(cfg);
-    const credential = await credentials(cfg);
+    const credential = boundCredential ?? await credentials(cfg);
     await ensureCurrent(cfg);
     if (credential.deviceId !== prior.deviceId) throw new Error('decision-changed');
     const headers = { ...credential.headers, 'Content-Type': 'application/json' };
@@ -810,6 +922,7 @@ export function createAgreementController({
     if (operation === 'install') {
       readers.clear();
       await write({ [AGREEMENT_INSTALL_KEY]: 'incomplete', [AGREEMENT_VIEW_KEY]: null });
+      await remove([AGREEMENT_PENDING_CONSENT_KEY]);
       lastView = undefined;
       lastViewContext = undefined;
       return null;
@@ -819,6 +932,14 @@ export function createAgreementController({
       return { serviceBase: cfg.base || cfg.rawBase.trim(), editable: cfg.mode === 'extension' };
     }
     const cfg = await context();
+    if (operation === 'panel-view') {
+      // A passive re-render can only reuse a view prepared for these exact
+      // settings. Never combine a former provider/identity's receipt with them.
+      if (!cfg.scope || lastView?.scope !== cfg.scope || lastViewContext?.keyHash !== cfg.keyHash
+        || lastViewContext?.revision !== cfg.revision) return null;
+      await ensureCurrent(cfg);
+      return lastView;
+    }
     if (operation === 'diagnose') return diagnose(cfg);
     if (operation === 'clear-source-key' && cfg.mode !== 'host') {
       const latest = await configuration();
@@ -864,7 +985,7 @@ export function createAgreementController({
       && lastView.scope === cfg.scope ? lastView : await refresh(cfg);
     if (operation === 'prepare-withdraw' || operation === 'withdraw') return withdraw(cfg, view, operation, data, reader);
     const doc = matches(cfg, view);
-    if (!doc || doc.version !== data.version || doc.hash !== data.hash || offline()) {
+    if (!doc || doc.version !== data.version || doc.hash !== data.hash || (operation !== 'accept' && offline())) {
       return operation === 'accept' ? { ...view, resetReading: true } : view;
     }
     const prior = readers.get(reader);
@@ -880,11 +1001,18 @@ export function createAgreementController({
         return { ...await refresh(cfg, true), canSign: false };
       }
     }
-    if (operation !== 'accept' || !readerMatches(prior, cfg, doc, 'accept') || now() - prior.reached < 5000) {
+    if (operation !== 'accept' || !readerMatches(prior, cfg, doc, 'accept') || now() - prior.reached < 5000
+      || now() - prior.reached > 300000 || (prior.legacy && offline())) {
       return operation === 'accept' ? { ...view, resetReading: true } : view;
     }
     readers.delete(reader);
     try {
+      if (!prior.legacy) {
+        await recordPendingConsent(cfg, doc, prior);
+        const confirmed = await refresh(cfg, true);
+        if (confirmed.phase === 'accepted' || confirmed.phase === 'sync-pending') readers.clear();
+        return confirmed.phase === 'pending' ? { ...confirmed, resetReading: true } : confirmed;
+      }
       await sendDecision(cfg, doc, prior);
       // Receipt alone is never authority; re-read status after the commit.
       const confirmed = await refresh(cfg, true);

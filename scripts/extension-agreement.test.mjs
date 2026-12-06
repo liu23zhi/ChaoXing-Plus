@@ -13,7 +13,7 @@ function hash(value) { return createHash('sha256').update(value).digest('hex'); 
 function fixture({ decisions = false } = {}) {
   let published = 'v1', acknowledged = '', bodyMode = '', disconnected = false, time = 1000;
   let publishDuringRead, stageFailure = false, statusMode = '', browserOffline = false, statusRejection;
-  let epoch = 0, decisionError = 0, badReceipt = false;
+  let epoch = 0, decisionError = 0, badReceipt = false, acceptedAt, postFailure, lastReceipt;
   const reads = [], writes = [];
   const memory = {
     'common.settings.tiku-adapter.baseurl': base,
@@ -39,6 +39,7 @@ function fixture({ decisions = false } = {}) {
     const out = {
       status: () => ({
         version: published, deviceId, needsAcceptance: acknowledged !== published,
+        ...(acceptedAt && init.headers.Accept === 'application/vnd.tikuhelper.agreement-status+json' ? { acceptedAt } : {}),
         ...(statusMode === 'no-hash' ? {} : { content_hash: hash(body(published)) })
       }),
       current: () => ({
@@ -63,13 +64,19 @@ function fixture({ decisions = false } = {}) {
       const intent = JSON.parse(init.body);
       assert.deepEqual(Object.keys(intent).sort(), ['action', 'content_hash', 'epoch', 'request_id', 'version']);
       assert.match(intent.request_id, /^[a-f0-9-]{36}$/);
+      if (lastReceipt && lastReceipt.request_id === intent.request_id && lastReceipt.epoch === epoch
+        && intent.epoch + 1 === epoch && lastReceipt.version === intent.version
+        && lastReceipt.accepted === (intent.action === 'accept')) return Response.json(lastReceipt);
       if (intent.version !== published || intent.content_hash !== state().content_hash || intent.epoch !== epoch) {
         return Response.json({ code: 'decision_conflict' }, { status: 409 });
       }
       assert.ok(['accept', 'withdraw'].includes(intent.action));
+      if (postFailure === 'before') throw new TypeError('provider closed before commit');
       acknowledged = intent.action === 'accept' ? published : '';
       epoch++;
-      return Response.json({ ...state(), request_id: badReceipt ? 'wrong' : intent.request_id, decidedAt: '2026-01-01T00:00:00Z' });
+      lastReceipt = { ...state(), request_id: intent.request_id, decidedAt: '2026-01-01T00:00:00Z' };
+      if (postFailure === 'after') throw new TypeError('committed but acknowledgement lost');
+      return Response.json(badReceipt ? { ...lastReceipt, request_id: 'wrong' } : lastReceipt);
     }
     if (endpoint === 'current') {
       if (publishDuringRead) await publishDuringRead();
@@ -96,6 +103,8 @@ function fixture({ decisions = false } = {}) {
   const run = (op, data = {}, reader = 'tab1') => controller.run(op, data, reader);
   const advance = by => { time += by; };
   return { run, reads, writes, memory, advance, restart: () => { controller = makeController(); }, publish: version => { published = version; },
+    stamp: value => { acceptedAt = value; },
+    failPost: value => { postFailure = value; },
     offline: () => { disconnected = true; }, online: () => { disconnected = false; browserOffline = false; },
     setBrowserOffline: () => { browserOffline = true; },
     failStage: enabled => { stageFailure = enabled; }, omitHash: () => { statusMode = 'no-hash'; },
@@ -228,6 +237,49 @@ async function acceptCurrent(f) {
   return accepted;
 }
 
+test('agreement panel time is the matched server receipt, never a local or pending timestamp', async () => {
+  const f = fixture();
+  const time = '2026-12-03T10:09:15Z';
+  f.stamp(time);
+  const signed = await acceptCurrent(f);
+  assert.equal(signed.acceptedAt, time);
+  assert.equal((await f.run('panel-view')).acceptedAt, time);
+  f.setBrowserOffline();
+  f.restart();
+  assert.equal((await f.run('refresh')).acceptedAt, time, 'same-scope offline cache keeps the last confirmed timestamp');
+  f.online();
+  f.stamp(undefined);
+  assert.equal((await f.run('refresh')).acceptedAt, undefined, 'old providers need not expose a time');
+  f.stamp(time);
+  f.publish('v2');
+  const pending = await f.run('refresh');
+  assert.equal(pending.phase, 'pending');
+  assert.equal(pending.acceptedAt, undefined, 'an inconsistent pending time is ignored');
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+});
+
+test('first install shares a five-minute passive retry until the current agreement is ready', async () => {
+  const f = fixture();
+  await f.run('install');
+  f.offline();
+  const outage = await f.run('refresh');
+  assert.equal(outage.document, null);
+  assert.equal(outage.canSign, false);
+  assert.equal(outage.phase, 'unavailable');
+  const attempts = f.reads.length;
+  f.advance(299999);
+  f.online();
+  f.restart();
+  assert.equal((await f.run('authorize',{base,keyHash:proof})).allowed, false);
+  await f.run('refresh');
+  assert.equal(f.reads.length, attempts, 'extra tabs and protected actions cannot hammer the provider');
+  f.advance(1);
+  const pending = await f.run('refresh');
+  assert.equal(pending.phase, 'pending');
+  assert.equal(pending.canSign, true);
+  assert.equal((await f.run('authorize',{base,keyHash:proof})).allowed, false);
+});
+
 test('signed offline presentation survives worker restart, throttles retries, and is never authority', async () => {
   const f = fixture({ decisions: true });
   const signed = await acceptCurrent(f);
@@ -312,15 +364,16 @@ test('upgraded caches need a matching previous admission, and a withdrawal block
   assert.equal((await f.run('refresh')).phase, 'offline');
 });
 
-test('the worker restores one five-minute alarm for a retained panel and clears it after recovery', async () => {
+test('the worker restores one five-minute alarm for unavailable onboarding or a retained panel, and clears it when ready', async () => {
   const { registerAgreement } = await import('../src/extension-agreement-worker.js');
   const viewKey = 'agreement.view.v1';
   let alarm, listener, storageChanged;
+  const alarmState = { [viewKey]: { phase: 'unavailable', installState: 'incomplete' } };
   let scheduled = 0;
   const ignoreListener = { addListener() {} };
   registerAgreement({
     storage: {
-      local: { get: async () => ({ [viewKey]: { phase: 'accepted-offline' } }) },
+      local: { get: async () => alarmState },
       onChanged: { addListener: fn => { storageChanged = fn; } }
     },
     alarms: {
@@ -335,12 +388,18 @@ test('the worker restores one five-minute alarm for a retained panel and clears 
   await nextTurn();
   assert.equal(typeof listener, 'function');
   assert.deepEqual(alarm, { name: 'agreement.offline-recheck', periodInMinutes: 5 });
-  storageChanged({ [viewKey]: { newValue: { phase: 'accepted-offline' } } }, 'local');
+  alarmState[viewKey] = { phase: 'accepted-offline' };
+  storageChanged({ [viewKey]: { newValue: alarmState[viewKey] } }, 'local');
   await nextTurn();
   assert.equal(scheduled, 1);
-  storageChanged({ [viewKey]: { newValue: { phase: 'accepted' } } }, 'local');
+  alarmState[viewKey] = { phase: 'pending', installState: 'incomplete' };
+  storageChanged({ [viewKey]: { newValue: alarmState[viewKey] } }, 'local');
   await nextTurn();
   assert.equal(alarm, undefined);
+  alarmState['agreement.pending-consent.v1'] = { requestId: 'durably written before publish' };
+  storageChanged({ 'agreement.pending-consent.v1': { newValue: alarmState['agreement.pending-consent.v1'] } }, 'local');
+  await nextTurn();
+  assert.equal(alarm.periodInMinutes, 5, 'worker restart between writing the intent and publishing must still retry');
 });
 
 test('network or cache failure preserves old display but cannot grant permission or adopt a new pending version', async () => {
@@ -524,6 +583,51 @@ test('changing the source cannot forward the device proof or a key already tied 
 
 const decisionPosts = f => f.reads.filter(call => call.endpoint === 'decisions' && call.method === 'POST').map(x => JSON.parse(x.body));
 const legacyPosts = f => f.reads.filter(call => call.endpoint === 'consents' && call.method === 'POST');
+const intentKey = 'agreement.pending-consent.v1';
+
+test('clicked consent survives restart and retries exactly the original POST after a lost acknowledgement', async () => {
+  const f = fixture({ decisions: true });
+  const view = await f.run('refresh');
+  await f.run('prepare', grip(view));
+  f.advance(5000);
+  f.failPost('after');
+  const queued = await f.run('accept', grip(view));
+  assert.equal(queued.phase, 'sync-pending');
+  assert.equal(queued.canSign, false);
+  const original = decisionPosts(f)[0];
+  assert.equal(f.memory[intentKey].requestId, original.request_id);
+  assert.equal(JSON.stringify(f.memory[intentKey]).includes(secret), false);
+  f.setBrowserOffline();
+  f.restart();
+  assert.equal((await f.run('refresh')).phase, 'sync-pending');
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+  f.online();
+  f.failPost();
+  f.advance(300000);
+  assert.equal((await f.run('refresh')).phase, 'accepted');
+  assert.deepEqual(decisionPosts(f), [original, original], 'retry never creates a fresh decision ID or epoch');
+  assert.equal(f.memory[intentKey], undefined);
+});
+
+test('an unconfirmed local choice is discarded on new version, later withdrawal or identity change', async () => {
+  for (const cause of ['publish', 'withdraw', 'key']) {
+    const f = fixture({ decisions: true });
+    const view = await f.run('refresh');
+    await f.run('prepare', grip(view));
+    f.advance(5000);
+    f.failPost('before');
+    assert.equal((await f.run('accept', grip(view))).phase, 'sync-pending', cause);
+    if (cause === 'publish') f.publish('v2');
+    if (cause === 'withdraw') { f.reviseDecision(true); f.reviseDecision(false); }
+    if (cause === 'key') f.memory['common.settings.tiku-adapter.key'] = 'changed-key';
+    f.failPost();
+    f.advance(300000);
+    f.restart();
+    assert.notEqual((await f.run('refresh')).phase, 'accepted', cause);
+    assert.equal(f.memory[intentKey], undefined, cause);
+    assert.equal(decisionPosts(f).length, 1, 'no stale consent is sent again: ' + cause);
+  }
+});
 
 test('consent and deliberate same-device withdrawal use the pre-click epoch and fresh authority', async () => {
   const f = fixture({ decisions:true });
@@ -561,14 +665,14 @@ test('stale read and a replayed click cannot accept after a device withdrawal', 
   const stale = await f.run('accept', grip(pending), 'older');
   assert.equal(stale.phase,'pending');
   assert.equal(stale.resetReading,true);
-  assert.equal(decisionPosts(f)[0].epoch,0,'do not upgrade old intent to the new epoch after human click');
+  assert.equal(decisionPosts(f).length,0,'do not replay a stale intent or upgrade it to a new epoch');
   assert.equal((await f.run('authorize', {base,keyHash:proof})).allowed,false);
   await f.run('accept', grip(pending),'older');
-  assert.equal(decisionPosts(f).length,1,'stale reader was discarded instead of retrying');
+  assert.equal(decisionPosts(f).length,0,'stale reader was discarded instead of retrying');
   await f.run('prepare', grip(pending), 'older');
   f.advance(5000);
   assert.equal((await f.run('accept', grip(pending),'older')).phase,'accepted');
-  assert.equal(decisionPosts(f)[1].epoch,2);
+  assert.equal(decisionPosts(f)[0].epoch,2);
   assert.equal(legacyPosts(f).length,0);
 });
 
@@ -611,6 +715,33 @@ test('worker does not accept withdrawal messages from content, framed or wrong-o
     assert.equal(listener(key,sender,()=>assert.fail('untrusted caller got a result')),false);
   }
   assert.equal(listener({...key,epoch:2},trustedShape,()=>assert.fail('caller-supplied epoch accepted')),false);
+});
+
+test('embedded agreement panel has a scoped read-only worker route', async () => {
+  const { registerAgreement } = await import('../src/extension-agreement-worker.js');
+  const id = 'owned-panel', origin = 'chrome-extension://' + id;
+  const route = origin + '/extension-agreement-panel.html';
+  let listener;
+  registerAgreement({
+    storage: { local: { get: async () => ({ 'common.settings.device-id': 'existing-test-subject' }) },
+      onChanged: { addListener() {} } },
+    tabs: { onRemoved: { addListener() {} } },
+    runtime: { id, getURL: path => origin + '/' + path, onMessage: { addListener(fn) { listener = fn; } },
+      onInstalled: { addListener() {} } }
+  }, base);
+  const sender = { id, url: route, origin, frameId: 3, tab: { id: 2, url: 'https://owned.chaoxing.com/' }, documentId: 'frame' };
+  const kind = 'chaoxing-plus:agreement';
+  for (const denied of [
+    { ...sender, frameId: 0 },
+    { ...sender, url: route + '#forged' },
+    { ...sender, origin: 'null' },
+    { ...sender, tab: { id: 2, url: 'https://outside.invalid/' } }
+  ]) assert.equal(listener({ kind, operation: 'panel-view' }, denied, () => assert.fail('untrusted pane')), false);
+  const reply = await new Promise(resolve => assert.equal(listener({ kind, operation: 'panel-view' }, sender, resolve), true));
+  assert.equal(reply, null, 'no trusted current view has been read yet');
+  for (const operation of ['prepare', 'accept', 'prepare-withdraw', 'withdraw', 'configure-source']) {
+    assert.equal(listener({ kind, operation }, sender, () => assert.fail('read-only pane cannot write')), false);
+  }
 });
 
 test('worker only exposes non-secret source settings to the dedicated extension document', async () => {
