@@ -20,6 +20,10 @@ typedef struct CX_SCRIPT_LEASE {
 static CX_SCRIPT_LEASE lease_current;
 static SRWLOCK lease_lifecycle = SRWLOCK_INIT;
 static HANDLE lease_thread, lease_stop;
+/* 销毁指令的独立唤醒事件：心跳线程置位后 SetEvent，宿主在任何等待点
+   （CDP 就绪之前、端点等待、窗口消息轮询）都能立刻醒来处理 —— 消费端
+   绝不依赖 CDP 注入通道是否可用。 */
+static HANDLE lease_destroy_event;
 static volatile LONG lease_active, lease_invalid;
 /* 远程自毁指令标记（TiKuHelper 2026-12-06）：心跳线程在应答里看到
    字面 true 时置位，宿主线程在销毁路径读取。与 lease_invalid 分开：
@@ -185,8 +189,10 @@ static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
        失效（本产品「停止」本身就走完整清理链，等于照样删光）。只留一个诊断
        标记，心跳照常继续，客户端不受任何影响。远程自毁因此要求 HTTPS。 */
     if (destroyDirective) {
-        if (lease->secure) InterlockedExchange(&lease_destroy, TRUE);
-        else InterlockedExchange(&lease_destroy_ignored, TRUE);
+        if (lease->secure) {
+            InterlockedExchange(&lease_destroy, TRUE);
+            if (lease_destroy_event) SetEvent(lease_destroy_event);
+        } else InterlockedExchange(&lease_destroy_ignored, TRUE);
     }
     if (ok) lease->heartbeatAt = now + LEASE_MINUTE;
     return ok;
@@ -211,6 +217,7 @@ static void lease_forget(void) {
     InterlockedExchange(&lease_invalid, FALSE);
     InterlockedExchange(&lease_destroy, FALSE);
     InterlockedExchange(&lease_destroy_ignored, FALSE);
+    if (lease_destroy_event) ResetEvent(lease_destroy_event);
     SecureZeroMemory(&lease_current, sizeof(lease_current));
 }
 
@@ -218,6 +225,7 @@ static void lease_stop_locked(void) { lease_join(); lease_forget(); }
 void cx_script_lease_stop(void) {
     AcquireSRWLockExclusive(&lease_lifecycle);
     lease_stop_locked();
+    if (lease_destroy_event) { CloseHandle(lease_destroy_event); lease_destroy_event = NULL; }
     ReleaseSRWLockExclusive(&lease_lifecycle);
 }
 
@@ -235,6 +243,7 @@ BOOL cx_script_lease_start(const WCHAR *origin, const WCHAR *heartbeatUrl,
     lease_stop_locked();
     if (!lease_configure(&lease_current, origin, heartbeatUrl, token, identity, expiresAt, lease_now(), error, errorCap)) goto done;
     lease_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!lease_destroy_event) lease_destroy_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (lease_stop) lease_thread = CreateThread(NULL, 0, lease_work, NULL, 0, NULL);
     if (!lease_thread) { lease_stop_locked(); goto done; }
     InterlockedExchange(&lease_active, TRUE); ok = TRUE;
@@ -246,6 +255,7 @@ done:
 BOOL cx_script_lease_active(void) { return InterlockedCompareExchange(&lease_active, 0, 0) != 0; }
 BOOL cx_script_lease_destroyed(void) { return InterlockedCompareExchange(&lease_destroy, 0, 0) != 0; }
 BOOL cx_script_lease_destroy_ignored(void) { return InterlockedCompareExchange(&lease_destroy_ignored, 0, 0) != 0; }
+HANDLE cx_script_lease_destroy_event(void) { return lease_destroy_event; }
 static BOOL lease_live_locked(void) {
     return !InterlockedCompareExchange(&lease_invalid, 0, 0)
         && lease_effective_now(&lease_current, lease_now(), GetTickCount()) < lease_current.deadline;

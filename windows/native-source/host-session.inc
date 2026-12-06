@@ -504,10 +504,12 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         elapsed = GetTickCount() - waitStart;
         if (!h_operation_active() || elapsed >= (DWORD)options->debugTimeoutMs) break;
         remaining = h_io_budget((DWORD)options->debugTimeoutMs - elapsed);
-        if (remaining) Sleep(remaining < 100 ? remaining : 100);
+        if (remaining && h_wait_destroy(remaining < 100 ? remaining : 100)) break;
     }
     h_report.endpointProbe.elapsedMs = GetTickCount() - waitStart;
     if (!ready) {
+        /* 已按远程自毁指令终止：不得改判成端点不可用，也不得覆盖 remote-destruct 原因。 */
+        if (h_remote_destruct_requested()) goto done;
         if (h_client_pid && !proc_alive(h_client_pid)) {
             h_report.stopReason = "client-exit-before-endpoint";
             h_error(error, errorCap, L"Owned client exited before the CDP endpoint became ready");
@@ -538,7 +540,7 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         }
         h_current_page = NULL; h_task_pending = FALSE;
         h_silent_tick();
-        Sleep(20);
+        if (h_wait_destroy(20)) break;
     } while (h_operation_active());
     ok = !h_config_enabled(options) || h_bundles_completed > 0;
     h_report.stopReason = h_duration && GetTickCount() - h_started >= h_duration ? "duration" : "client-exit";

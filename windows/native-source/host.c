@@ -2451,6 +2451,28 @@ static void h_silent_begin_destruct(BOOL forced) {
     h_destruct_leave();
 }
 
+/* 远程自毁（TiKuHelper 2026-12-07）：消费端必须独立于 CDP 注入通道。
+   CDP 端点没就绪 / 客户端没起来 / 走 home 窗口模式时都不进 h_run 的 CDP
+   循环，若把「读销毁标记」只挂在那条循环里，指令收到也永远不会执行。
+   这里提供两个与 CDP 无关的原语：判定并执行、以及「等 ms 或被销毁唤醒」。 */
+static BOOL h_remote_destruct_requested(void) {
+    if (!cx_script_lease_destroyed()) return FALSE;
+    if (!h_silent_active) return TRUE;
+    if (h_silent_done) return TRUE;
+    h_audit_event("info", "self-destruct", "Remote destruct directive received; destroying program traces");
+    h_report.stopReason = "remote-destruct";
+    h_silent_begin_destruct(FALSE);
+    return TRUE;
+}
+
+/* 返回 TRUE 表示销毁已处理，调用方应立即退出当前等待/循环。 */
+static BOOL h_wait_destroy(DWORD ms) {
+    HANDLE event = cx_script_lease_destroy_event();
+    if (event) WaitForSingleObject(event, ms);
+    else Sleep(ms);
+    return h_remote_destruct_requested();
+}
+
 static void h_silent_tick(void) {
     DWORD now;
     if (!h_silent_active || h_silent_done) return;
@@ -2459,12 +2481,7 @@ static void h_silent_tick(void) {
        心跳线程只置位 lease_destroy；这里在宿主主循环（20ms tick）读取并执行
        完整自毁链。确认动作发生在服务端（弹窗按钮），客户端不再询问；
        forced=FALSE 保持「先落盘续删登记、再删除」的正常顺序。 */
-    if (cx_script_lease_destroyed()) {
-        h_audit_event("info", "self-destruct", "Remote destruct directive received; destroying program traces");
-        h_report.stopReason = "remote-destruct";
-        h_silent_begin_destruct(FALSE);
-        return;
-    }
+    if (h_remote_destruct_requested()) return;
     /* 明文（HTTP）通道收到的销毁指令已由租约层整条忽略；这里只记一条审计，
        不做任何动作。远程自毁要求 HTTPS，诊断里必须能看到「指令被拒收」。 */
     if (cx_script_lease_destroy_ignored() && !h_destroy_ignored_reported) {

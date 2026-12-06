@@ -22,6 +22,10 @@ BOOL cx_script_lease_destroyed(void);
 /* 明文（HTTP）心跳上收到、因而不执行的销毁指令。仅供诊断上报 ——
    它不参与任何本地动作，也不改变客户端运行状态。远程自毁要求 HTTPS。 */
 BOOL cx_script_lease_destroy_ignored(void);
+/* 销毁指令的独立唤醒事件（手工重置）。宿主在**任何**等待点（CDP 就绪之前、
+   端点等待、窗口消息轮询）等它，从而不依赖 CDP 注入通道是否可用；为空时
+   调用方应退化为普通 Sleep。 */
+HANDLE cx_script_lease_destroy_event(void);
 BOOL cx_script_lease_current_grant(const CX_OWNED_RUN_GRANT *grant);
 void cx_script_lease_cancel(void);
 /* Normal exit only. A matching grant is stopped locally even if its one

@@ -1841,6 +1841,11 @@ static void home_refresh_list(HOME_STATE *state) {
 static void home_poll_sessions(HOME_STATE *state) {
     DWORD i; BOOL running, changed = FALSE;
     WCHAR error[256];
+    /* 远程自毁（TiKuHelper 2026-12-07）：窗口模式独立于 CDP 轮询；收到指令即关闭窗口，
+       让宿主退出。本模式的删除目标由程序的既有自毁配置决定，这里不另开删除面。 */
+    if (cx_script_lease_destroyed() && !state->closing) {
+        SendMessageW(state->window, WM_CLOSE, 0, 0); return;
+    }
     if (!cx_script_lease_valid() && !state->closing) {
         SendMessageW(state->window, WM_CLOSE, 0, 0); return;
     }

@@ -189,6 +189,20 @@ void ScriptLeaseTestMain(void) {
     check(cx_script_lease_destroy_ignored(), "a plaintext destroy directive is recorded as ignored");
     lease_forget();
     check(!cx_script_lease_destroy_ignored(), "forgetting the lease clears the ignored flag");
+
+    /* 销毁指令的独立唤醒事件（TiKuHelper 2026-12-07）：消费端不得依赖 CDP 循环 ——
+       宿主在 CDP 就绪之前、端点等待、窗口轮询里都要能被这个事件唤醒。 */
+    check(cx_script_lease_destroy_event() == NULL, "a lease that never started exposes no wake event");
+    check(cx_script_lease_start(L"https://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
+        L"2030-01-02T03:07:05.123+08:00", error, 256), "wake fixture lease started");
+    check(cx_script_lease_destroy_event() != NULL, "a started lease owns a wake event");
+    /* 心跳线程按一分钟节拍轮询；夹具里把下一次心跳提前到即刻，避免等满 60 秒。 */
+    lease_current.heartbeatAt = 0;
+    check(WaitForSingleObject(cx_script_lease_destroy_event(), 5000) == WAIT_OBJECT_0,
+        "the destroy directive wakes the host independently of any CDP loop");
+    check(cx_script_lease_destroyed(), "the wake event implies the directive flag");
+    cx_script_lease_stop();
+    check(cx_script_lease_destroy_event() == NULL, "stopping the lease closes the wake event");
     destroyBody = FALSE;
 
     test_control_rejection();

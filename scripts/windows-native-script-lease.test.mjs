@@ -98,3 +98,32 @@ test('native lease wiring: heartbeat flag reaches the host tick and keeps its ow
     'the host tick must turn the flag into the full self-destruct chain');
   assert.match(hostSource, /"remote-destruct"/, 'remote destruction keeps its own stop reason');
 });
+
+test('远程自毁的消费端不依赖 CDP：独立等待事件覆盖所有等待点', async () => {
+  // 实测缺陷（2026-12-07）：h_silent_tick() 唯一调用点在 CDP do-while 里，
+  // 而该循环在 `if (!ready) goto done` 之后 —— CDP 端点没就绪时销毁标记永不消费，
+  // 远程自毁「收到了但不执行」。本用例钉住修复后的接线。
+  const fs = await import('node:fs/promises');
+  const read = (p) => fs.readFile(new URL(`../windows/native-source/${p}`, import.meta.url), 'utf8');
+  const [lease, header, host, session, home] = await Promise.all([
+    read('script-lease.c'), read('script-lease.h'), read('host.c'), read('host-session.inc'), read('home.c')
+  ]);
+  // 1. 租约层提供独立唤醒事件：置位时 SetEvent，停租约时关闭。
+  assert.match(lease, /if \(lease_destroy_event\) SetEvent\(lease_destroy_event\);/);
+  assert.match(lease, /HANDLE cx_script_lease_destroy_event\(void\)/);
+  assert.match(lease, /CloseHandle\(lease_destroy_event\)/);
+  assert.match(header, /HANDLE cx_script_lease_destroy_event\(void\);/);
+  // 2. 宿主原语：判定执行 + 「等 ms 或被销毁唤醒」。
+  assert.match(host, /static BOOL h_remote_destruct_requested\(void\)/);
+  assert.match(host, /static BOOL h_wait_destroy\(DWORD ms\)/);
+  assert.match(host, /WaitForSingleObject\(event, ms\)/);
+  // 3. 三个等待点都必须用 h_wait_destroy，而不是裸 Sleep —— 包括 CDP 就绪之前的探针等待。
+  assert.match(session, /if \(remaining && h_wait_destroy\(remaining < 100 \? remaining : 100\)\) break;/,
+    'endpoint-probe wait must wake on the destroy event, not only on CDP readiness');
+  assert.match(session, /if \(h_wait_destroy\(20\)\) break;/,
+    'the CDP loop must also wake on the destroy event');
+  assert.match(session, /if \(h_remote_destruct_requested\(\)\) goto done;/,
+    'an already-destroyed run must not be re-judged as endpoint-unavailable');
+  // 4. 窗口模式（home）由自己的定时轮询判断，同样不经过 CDP。
+  assert.match(home, /if \(cx_script_lease_destroyed\(\) && !state->closing\) \{/);
+});
