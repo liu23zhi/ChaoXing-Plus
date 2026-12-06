@@ -22,7 +22,7 @@ function httpUrl(address, base) {
   return value;
 }
 
-async function requestJSON(address, init, env, controller = new AbortController()) {
+async function requestJSON(address, init, env, controller = new AbortController(), decode = JSON.parse) {
   const timeout = env.setTimeoutImpl(() => controller.abort(), requestTimeoutMs);
   timeout?.unref?.();
   try {
@@ -31,7 +31,7 @@ async function requestJSON(address, init, env, controller = new AbortController(
       await response.body?.cancel().catch(() => {});
       throw new Error('lease request rejected');
     }
-    return JSON.parse(await response.text());
+    return decode(await response.text());
   } finally {
     env.clearTimeoutImpl(timeout);
   }
@@ -73,17 +73,37 @@ export async function activateScriptSessionFromSettings(settings, options = {}) 
   }
 }
 
-// 心跳应答里的远程自毁指令（TiKuHelper 2026-12-06 远程自毁）。
-//
-// 服务端把「销毁客户端」表达为「撤销会话 + 撤销后的一次心跳应答带回
-// destroy=true」。指令经鉴别后的心跳通道送达 —— 客户端只认这个字段，
-// 不推断、不猜：任何其它形态的失效（心跳失败/到寿/普通撤销）走原有
-// onInvalid 收敛，绝不触发自删。
+const heartbeatFields = new Set(['expiresAt', 'destroy', 'destroyReason', 'message']);
+
+function validHeartbeatBody(body) {
+  return body !== null && typeof body === 'object' && !Array.isArray(body)
+    && Object.hasOwn(body, 'expiresAt') && Number.isFinite(parseActivationDeadline(body.expiresAt))
+    && Object.keys(body).every((key) => heartbeatFields.has(key))
+    && (!Object.hasOwn(body, 'destroy') || typeof body.destroy === 'boolean')
+    && (!Object.hasOwn(body, 'destroyReason') || typeof body.destroyReason === 'string')
+    && (!Object.hasOwn(body, 'message') || typeof body.message === 'string');
+}
+
+function decodeHeartbeat(raw) {
+  const body = JSON.parse(raw);
+  if (!validHeartbeatBody(body)) throw new Error('invalid heartbeat');
+  // JSON.parse keeps the last duplicate member. This wire format is a flat
+  // object: scan complete JSON string tokens for member names, decoding their
+  // escapes, to reject ambiguity without reading punctuation inside strings.
+  const names = new Set();
+  for (const [, member, colon] of raw.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?/gu)) {
+    if (!colon) continue;
+    const name = JSON.parse(member);
+    if (names.has(name) || !Object.hasOwn(body, name)) throw new Error('invalid heartbeat fields');
+    names.add(name);
+  }
+  return body;
+}
+
 export function scriptDestroyRequested(body) {
-  if (!body || typeof body !== 'object') return false;
-  // destroy 的真值只有字面 true：字符串 "true" / 1 等一律不认，
-  // 防止不相关的响应字段被借道触发删除。
-  return body.destroy === true;
+  return validHeartbeatBody(body) && Object.hasOwn(body, 'destroy') && body.destroy === true
+    && typeof body.expiresAt === 'string'
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(body.expiresAt);
 }
 export const REMOTE_DESTRUCT_REASON = 'remote-destruct';
 
@@ -119,7 +139,8 @@ export function startScriptSessionLease(activation, options = {}) {
   const heartbeat = async () => {
     if (closed) return;
     if (env.now() >= deadline) { invalidate('expired'); return; }
-    inFlight = new AbortController();
+    const request = new AbortController();
+    inFlight = request;
     try {
       const body = await requestJSON(activation.heartbeatUrl, {
         method: 'POST',
@@ -128,14 +149,17 @@ export function startScriptSessionLease(activation, options = {}) {
           'X-Script-Identity': activation.identity,
           'Cache-Control': 'no-store'
         }
-      }, env, inFlight);
-      // 远程自毁指令必须在任何到寿判断之前处理：指令到达时租约已被
-      // 服务端撤销，expiresAt 可能仍在未来（撤销不等待到寿）。
-      if (scriptDestroyRequested(body)) {
+      }, env, request, decodeHeartbeat);
+      if (closed) return;
+      if (request.signal.aborted) throw new Error('heartbeat aborted');
+      const observedAt = env.now();
+      if (observedAt >= deadline) { invalidate('expired'); return; }
+      if (!(parseActivationDeadline(body.expiresAt) > observedAt)) throw new Error('invalid heartbeat deadline');
+      if (body.destroy === true) {
+        if (!scriptDestroyRequested(body)) throw new Error('invalid heartbeat control');
         destroy();
         return;
       }
-      if (!body || !(parseActivationDeadline(body.expiresAt) > env.now())) throw new Error('invalid heartbeat');
       // The activation deadline is immutable. A heartbeat can keep the lease
       // online, but cannot grant additional runtime.
       if (!closed) {

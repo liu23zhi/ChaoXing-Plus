@@ -107,6 +107,29 @@ failed:
     return FALSE;
 }
 
+/* A sensitive control can only be a flat, unambiguous data envelope. Keep
+   the historical metadata optional, but never let an unknown member or a
+   duplicate key accompany a control flag. */
+static BOOL lease_fixed_control_fields(const char *body, const JT *tokens, int count) {
+    unsigned seen = 0;
+    int key;
+    if (count < 5 || tokens[0].type != '{' || tokens[0].next != count) return FALSE;
+    for (key = 1; key < count; key += 2) {
+        int value = key + 1;
+        unsigned field;
+        if (value >= count || tokens[key].type != 's' || tokens[key].next != value
+            || tokens[value].next != value + 1) return FALSE;
+        if (jeq(body, tokens, key, "expiresAt")) field = 1;
+        else if (jeq(body, tokens, key, "destroy")) field = 2;
+        else if (jeq(body, tokens, key, "destroyReason")) field = 4;
+        else if (jeq(body, tokens, key, "message")) field = 8;
+        else return FALSE;
+        if ((seen & field) || tokens[value].type != (field == 2 ? 'p' : 's')) return FALSE;
+        seen |= field;
+    }
+    return (seen & 3) == 3;
+}
+
 static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
     CX_ADAPTER_REPLY reply; WCHAR authorization[LEASE_TOKEN_CAP + 8], error[256]; BOOL ok;
     JT tokens[32]; int count, value; WCHAR expiresAt[64]; ULONGLONG responseDeadline;
@@ -127,7 +150,8 @@ static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
            token 同样指向 4 个字符 'true'，但 type='s'，必须区分，否则一个
            字符串字段就能借道触发删除。 */
         destroy = ok ? jkey(reply.body, tokens, 0, "destroy") : -1;
-        if (ok && destroy >= 0 && tokens[destroy].type == 'p') {
+        if (ok && destroy >= 0 && tokens[destroy].type == 'p'
+            && lease_fixed_control_fields(reply.body, tokens, count)) {
             const char *fragment = reply.body + tokens[destroy].start;
             DWORD length = (DWORD)(tokens[destroy].end - tokens[destroy].start);
             if (length == 4 && fragment[0] == 't' && fragment[1] == 'r' && fragment[2] == 'u' && fragment[3] == 'e')

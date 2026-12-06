@@ -7,6 +7,7 @@ static BOOL transportOK = TRUE;
 static DWORD responseStatus = 200;
 static BOOL requestMatches;
 static BOOL malformed;
+static const char *controlRejectionBody;
 /* 远程自毁（TiKuHelper 2026-12-06）：可切换的应答负载 —— destroyBody 为
    TRUE 时返回带 destroy 字段的应答（destroyLiteralTrue 决定真假值形态），
    用于断言指令标记与真值鉴别。 */
@@ -24,7 +25,8 @@ static BOOL test_request(const WCHAR *base, const WCHAR *method, const WCHAR *pa
     requestMatches = !lstrcmpW(base, L"https://example.test") && !lstrcmpW(method, L"POST")
         && !lstrcmpW(path, L"/api/script-command/a/heartbeat")
         && !lstrcmpW(auth, L"Bearer sr_fixture") && lstrlenW(identity) == 64;
-    selected = destroyBody ? (destroyLiteralTrue ? destroyTrueBody : destroyBadBody) : body;
+    selected = controlRejectionBody ? controlRejectionBody
+        : destroyBody ? (destroyLiteralTrue ? destroyTrueBody : destroyBadBody) : body;
     reply->status = responseStatus;
     reply->length = malformed ? 1 : (DWORD)lstrlenA(selected);
     reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
@@ -38,6 +40,63 @@ static BOOL test_request(const WCHAR *base, const WCHAR *method, const WCHAR *pa
 static void output(const char *text) { DWORD written; WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, (DWORD)lstrlenA(text), &written, NULL); }
 static void check(BOOL ok, const char *name) { output(ok ? "PASS " : "FAIL "); output(name); output("\n"); if (!ok) ++failures; }
 
+static void test_control_rejection(void) {
+    static const struct { const char *body; const char *label; } cases[] = {
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":true,\"command\":\"fixture-only\"}", "unexpected command field is not a control"},
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":true,\"url\":\"fixture-only\"}", "unexpected URL field is not a control"},
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":true,\"destroy\":false}", "duplicate control field is rejected"},
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"expiresAt\":\"2000-01-01T00:00:00Z\",\"destroy\":true}", "duplicate expiry is rejected"},
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":true,\"message\":{}}", "nested control metadata is rejected"},
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":true,\"destroyReason\":1}", "non-text metadata is rejected"},
+        {"{\"expiresAt\":\"2000-01-01T00:00:00Z\",\"destroy\":true}", "stale expiry is rejected"},
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":\"true\"}", "string truth is rejected"},
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":false}", "false is rejected"},
+        {"{\"expiresAt\":\"2099-01-01T00:00:00Z\",\"destroy\":true}{}", "trailing content is rejected"}
+    };
+    CX_SCRIPT_LEASE lease;
+    ULONGLONG now;
+    DWORD i;
+    now = 0;
+    check(lease_parse_deadline(L"2030-01-01T00:00:00Z", &now), "fixture clock is configured");
+    for (i = 0; i < ARRAYSIZE(cases); ++i) {
+        lease_forget();
+        ZeroMemory(&lease, sizeof(lease));
+        lstrcpyW(lease.origin, L"https://example.test");
+        lstrcpyW(lease.path, L"/api/script-command/a/heartbeat");
+        lstrcpyW(lease.token, L"sr_fixture");
+        lease.heartbeatAt = now;
+        lease.deadline = now + LEASE_MINUTE;
+        malformed = FALSE;
+        transportOK = TRUE;
+        responseStatus = 200;
+        requests = 0;
+        controlRejectionBody = cases[i].body;
+        (void)lease_poll(&lease, now);
+        check(requests == 1 && !cx_script_lease_destroyed(), cases[i].label);
+    }
+    lease_forget();
+    controlRejectionBody = NULL;
+}
+
+#ifdef CX_CONTROL_REJECTION_ONLY
+/* Standalone Wine fixture: no WinHTTP or host cleanup implementation linked. */
+BOOL cx_adapter_same_origin_path(const WCHAR *base, const WCHAR *url, WCHAR *path, DWORD cap) {
+    (void)base; (void)url; (void)path; (void)cap;
+    return FALSE;
+}
+BOOL cx_adapter_agreement_base(const WCHAR *base, WCHAR *origin, DWORD cap) {
+    (void)base; (void)origin; (void)cap;
+    return FALSE;
+}
+void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) {
+    if (reply->body) HeapFree(GetProcessHeap(), 0, reply->body);
+}
+void ScriptLeaseTestMain(void) {
+    test_control_rejection();
+    output(failures ? "SCRIPT CONTROL REJECTION FAIL\n" : "SCRIPT CONTROL REJECTION PASS\n");
+    ExitProcess(failures ? 1 : 0);
+}
+#else
 void ScriptLeaseTestMain(void) {
     CX_SCRIPT_LEASE lease;
     WCHAR identity[65], other[65], error[256]; DWORD i;
@@ -114,6 +173,8 @@ void ScriptLeaseTestMain(void) {
     lease_stop_locked();
     destroyBody = FALSE;
 
+    test_control_rejection();
     output(failures ? "NATIVE SCRIPT LEASE TESTS FAIL\n" : "NATIVE SCRIPT LEASE TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
+#endif

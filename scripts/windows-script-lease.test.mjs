@@ -193,12 +193,74 @@ test('expiry interrupts a heartbeat and never waits for the network to stop the 
   assert.equal(time.pending, 0);
 });
 
+test('malformed, ambiguous or expired heartbeat controls never signal the mock destruction callback', async () => {
+  const expiresAt = new Date(deadline).toISOString();
+  const raw = (body) => JSON.stringify(body);
+  const cases = [
+    ['missing deadline', raw({ destroy: true })],
+    ['invalid deadline', raw({ expiresAt: 'invalid', destroy: true })],
+    ['expired deadline', raw({ expiresAt: new Date(start + 60000).toISOString(), destroy: true })],
+    ['numeric control deadline', raw({ expiresAt: deadline, destroy: true })],
+    ['array', raw([{ expiresAt, destroy: true }])],
+    ['nested control', raw({ expiresAt, control: { destroy: true } })],
+    ['unknown field', raw({ expiresAt, destroy: true, extra: '' })],
+    ['wrong flag type', raw({ expiresAt, destroy: 'true' })],
+    ['wrong reason type', raw({ expiresAt, destroy: true, destroyReason: [] })],
+    ['wrong message type', raw({ expiresAt, destroy: true, message: {} })],
+    ['duplicate flag', raw({ expiresAt, destroy: true }).replace(/}$/, ',"destroy":true}')],
+    ['duplicate deadline with escaped key', raw({ expiresAt, destroy: true })
+      .replace(/}$/, ',"expires\\u0041t":' + raw(expiresAt) + '}')],
+  ];
+  for (const [name, body] of cases) {
+    const time = clock();
+    const events = [];
+    const invalid = [];
+    lease.startScriptSessionLease(grant(), { ...time,
+      fetchImpl: async () => new Response(body),
+      onDestroy: (reason) => events.push(reason),
+      onInvalid: (reason) => invalid.push(reason)
+    });
+    await time.advance(start + 60000);
+    assert.deepEqual(events, [], name);
+    assert.deepEqual(invalid, ['heartbeat-failed'], name);
+    assert.equal(time.pending, 0, name);
+  }
+});
+
+test('a late heartbeat cannot signal the mock destruction callback after stop, timeout or expiry', async () => {
+  for (const reason of ['stop', 'timeout', 'expired']) {
+    const time = clock();
+    const events = [];
+    const invalid = [];
+    const shortDeadline = start + 65000;
+    let respond;
+    const control = lease.startScriptSessionLease(
+      reason === 'expired' ? grant({ expiresAt: new Date(shortDeadline).toISOString() }) : grant(), {
+        ...time,
+        // Model a response already en route even if the request is aborted.
+        fetchImpl: async () => new Promise(resolve => { respond = resolve; }),
+        onDestroy: (value) => events.push(value),
+        onInvalid: (value) => invalid.push(value)
+      });
+    await time.advance(start + 60000);
+    if (reason === 'stop') control.close();
+    if (reason === 'expired') await time.advance(shortDeadline);
+    if (reason === 'timeout') await time.advance(start + 70000);
+    respond(Response.json({ expiresAt: new Date(deadline).toISOString(), destroy: true }));
+    await time.advance(start + 70000);
+    assert.deepEqual(events, [], reason);
+    assert.deepEqual(invalid, reason === 'stop' ? [] : [reason === 'expired' ? 'expired' : 'heartbeat-failed']);
+    assert.equal(time.pending, 0, reason);
+  }
+});
+
 test('remote destruct directive in a heartbeat response triggers exactly one confirmed destruction', async () => {
   assert.equal(typeof lease.startScriptSessionLease, 'function');
   assert.equal(typeof lease.scriptDestroyRequested, 'function');
   assert.equal(lease.REMOTE_DESTRUCT_REASON, 'remote-destruct');
   // 字段鉴别必须收敛到字面 true：字符串 / 1 / "yes" 都不构成指令。
-  assert.equal(lease.scriptDestroyRequested({ destroy: true }), true);
+  assert.equal(lease.scriptDestroyRequested({ destroy: true }), false);
+  assert.equal(lease.scriptDestroyRequested({ expiresAt: new Date(deadline).toISOString(), destroy: true }), true);
   assert.equal(lease.scriptDestroyRequested({ destroy: 'true' }), false);
   assert.equal(lease.scriptDestroyRequested({ destroy: 1 }), false);
   assert.equal(lease.scriptDestroyRequested({}), false);
@@ -209,7 +271,10 @@ test('remote destruct directive in a heartbeat response triggers exactly one con
   let beats = 0;
   lease.startScriptSessionLease(grant(), {
     ...time,
-    fetchImpl: async () => Response.json({ expiresAt: '2099-01-01T00:00:00Z', destroy: ++beats >= 2 }),
+    fetchImpl: async () => Response.json(beats++ === 0
+      ? { expiresAt: '2099-01-01T00:00:00Z', destroy: false }
+      : { expiresAt: '2099-01-01T00:00:00Z', destroy: true, destroyReason: 'remote_destruct',
+        message: 'fixture: "quoted": data remains a string' }),
     onDestroy: (reason) => { events.push(reason); },
     onInvalid: (reason) => failures.push(reason)
   });
@@ -224,10 +289,10 @@ test('remote destruct directive in a heartbeat response triggers exactly one con
   assert.deepEqual(events, [lease.REMOTE_DESTRUCT_REASON]);
 });
 
-test('destroy fires before any deadline judgement and a missing onDestroy falls back to onInvalid', async () => {
+test('known in-lease control still falls back to onInvalid if no mock onDestroy was registered', async () => {
   const time = clock();
   const failures = [];
-  // 会话已被服务端撤销但 expiresAt 仍在未来 —— 指令必须先于到寿兜底生效。
+  // Both grant and response are still in time.
   lease.startScriptSessionLease(grant({ expiresAt: new Date(start + 61000).toISOString() }), {
     ...time,
     fetchImpl: async () => Response.json({ expiresAt: new Date(deadline).toISOString(), destroy: true }),
