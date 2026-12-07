@@ -166,7 +166,8 @@
   const keyKey = 'common.settings.tiku-adapter.key';
   const deviceKey = 'common.settings.device-id';
   const bindingKey = 'agreement.approved-provider.v1';
-  const privateKeys = new Set([baseKey, keyKey, deviceKey, bindingKey, 'common.settings.device-instance',
+  const debugLogPanelKey = 'cx.new.study.enableDebugLogPanel';
+  const privateKeys = new Set([baseKey, keyKey, deviceKey, bindingKey, debugLogPanelKey, 'common.settings.device-instance',
     'common.settings.tiku-adapter.script-identity', 'common.settings.tiku-adapter.script-session-token']);
   const privateValues = {};
   let providerRevision = 0;
@@ -175,13 +176,20 @@
       has: key => privateKeys.has(key),
       revision: () => providerRevision,
       get(key) {
+        // The isolated extension must never inherit opt-in from a page's storage or DOM.
+        if (key === debugLogPanelKey) return privateValues[key] === true;
         if (key !== keyKey) return privateValues[key];
         const binding = privateValues[bindingKey];
         return binding && binding.rawBase === (privateValues[baseKey] ?? '') && binding.key === privateValues[keyKey] ? binding.key : undefined;
       },
       set(key, value) {
-        if (key !== deviceKey) return;
-        privateValues[key] = value;
+        if (key === debugLogPanelKey && typeof value === 'boolean') {
+          applySharedStoreValues({ [key]: value });
+        } else if (key === deviceKey) {
+          privateValues[key] = value;
+        } else {
+          return;
+        }
         chrome.storage.local.set({ [key]: value }, () => { void chrome.runtime.lastError; });
       }
     };
@@ -197,6 +205,8 @@
       if (isolated && privateKeys.has(key)) {
         if (key === baseKey || key === keyKey || key === bindingKey) providerRevision++;
         privateValues[key] = value;
+        // Notify mounted controls/window to re-read the isolated preference.
+        if (key === debugLogPanelKey) shared[key] = value === true;
         return;
       }
       if (!shouldShareStoreKey(key)) {
@@ -287,7 +297,8 @@
       const view = changes?.['agreement.view.v1']?.newValue;
       const optOut = changes?.['extension.diagnostics.enabled.v2'];
       const fence = changes?.['agreement.diagnostics-withdrawal-fence.v1'];
-      const scopeChanged = optOut || fence || [...privateKeys].some(key => Object.hasOwn(changes ?? {}, key));
+      const scopeChanged = optOut || fence
+        || [...privateKeys].some(key => key !== debugLogPanelKey && Object.hasOwn(changes ?? {}, key));
       if (scopeChanged) { readyScope++; recorded = false; needsReadyCheck = false; }
       if (!fence && optOut?.newValue !== false && (scopeChanged || view?.phase === 'accepted')) reportReadiness();
     });

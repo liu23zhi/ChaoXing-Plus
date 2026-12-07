@@ -31,6 +31,7 @@ jobs:
             scripts/tab-answer-pause.test.mjs `
             scripts/deep-thinking-guide-layout.browser.test.mjs `
             scripts/extension-diagnostics.browser.test.mjs `
+            scripts/extension-debug-log-panel.browser.test.mjs `
             scripts/extension-exam-diagnostics.browser.test.mjs `
             scripts/ci/owned-profiles.browser.test.mjs `
             scripts/extension-popup-ui.browser.test.mjs `
