@@ -16,8 +16,15 @@ const puppeteer = createRequire(resolve(process.env.CX_BROWSER_DEPENDENCIES || '
 const outboxKey = 'extension.diagnostics.outbox.v2';
 const device = 'owned-ordinary-profile', agreementDevice = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 const token = 'owned-fixture-access', proof = 'agd_' + 'a'.repeat(43);
-const body = '由本机测试夹具提供的正文，不是正式政策。\n'.repeat(250);
+// Exercise an existing pre-upgrade v1.0 site with its original reviewed text.
+// Reuse the native fixture's JSON string literals without running any C code.
+const header = await readFile(new URL('../windows/native-source/tests/owned-exam-consent-notice-fixture.h', import.meta.url), 'utf8');
+const legacy = JSON.parse(header.split(/\r?\n/).filter(line => line.trimStart().startsWith('"'))
+  .map(line => JSON.parse(line)).join(''));
+const {body, summary} = legacy;
 const hash = createHash('sha256').update(body).digest('hex');
+assert.equal(legacy.version, 'v1.0');
+assert.equal(hash, 'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed');
 async function status(page, text) {
   try {
     // The install/reader tab may be foreground; don't wait on that tab's rAF.
@@ -90,7 +97,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
       if (at.pathname === '/api/agreements/status') return reply(view);
       if (at.pathname === '/api/agreements/current') {
         assert.equal(at.searchParams.get('version'), 'v1.0');
-        return reply({...view, summary: '本地协议', type:'user_agreement', body, publishedAt:'2026-11-28T05:00:00.000Z'});
+        return reply({...view, summary, type:'user_agreement', body, publishedAt:'2026-11-28T05:00:00.000Z'});
       }
       if (at.pathname === '/api/agreements/consents') {
         assert.ok(authorized, 'consent reached using authorized fixture identity');

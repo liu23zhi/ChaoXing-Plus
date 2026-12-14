@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { createAgreementController, readAgreementJSON } from '../src/extension-agreement-core.js';
 
 const base = 'https://tiku.fixture.test/sub';
@@ -20,7 +20,8 @@ function fixture({ decisions = false } = {}) {
     'common.settings.tiku-adapter.key': key,
     'common.settings.device-id': 'fixture-browser'
   };
-  const body = version => 'Fixture only <script>not markup</script> ' + version;
+  const body = version => 'Fixture only <script>not markup</script> ' + version
+    + (bodyMode === 'same-version-change' ? ' replaced' : '');
   const service = async (url, init) => {
     const u = new URL(url);
     const endpoint = u.pathname.split('/').at(-1);
@@ -464,6 +465,23 @@ test('forced live refresh honors HTTP 429 with or without Retry-After', async ()
   }
 });
 
+test('a provider cannot replace an accepted v1.0 body under the same version after restart', async () => {
+  const f = fixture({ decisions: true });
+  f.publish('v1.0');
+  f.reviseDecision(true);
+  const original = await f.run('refresh');
+  assert.equal(original.phase, 'accepted');
+  f.corruptBody('same-version-change');
+  f.restart();
+  const changed = await f.run('refresh');
+  assert.equal(changed.phase, 'contract');
+  assert.deepEqual(changed.document, original.document);
+  assert.equal(changed.canSign, false);
+  assert.equal(f.reads.filter(x => x.endpoint === 'current').length, 1);
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+  assert.equal((await f.authority()).state, 'waiting-agreement');
+});
+
 test('old contract, wrong configuration, stale read and oversized decoded bodies all fail closed', async () => {
   const f = fixture();
   f.omitHash();
@@ -543,9 +561,11 @@ test('browser installation opens only verified pending onboarding; an update lea
     } });
     return { values, slots, tabs };
   }
-  const settle = () => new Promise(resolve => setImmediate(resolve));
   async function settled(condition) {
-    for (let i = 0; i < 100 && !condition(); i++) await settle();
+    // WebCrypto runs outside the event loop. Counting turns can time out
+    // before a digest completes when other test workers are busy.
+    const deadline = performance.now() + 2000;
+    while (!condition() && performance.now() < deadline) await delay(2);
     assert.ok(condition());
   }
   const outage = installFixture(false);
@@ -555,7 +575,7 @@ test('browser installation opens only verified pending onboarding; an update lea
   assert.deepEqual(outage.tabs, [], 'the offline reader must not open automatically');
 
   const { slots, values, tabs } = installFixture(true);
-  slots.installed({ reason: 'chrome_update' }); await settle();
+  slots.installed({ reason: 'chrome_update' }); await nextTurn();
   assert.deepEqual(tabs, []);
   slots.installed({ reason: 'install' });
   await settled(() => tabs.length === 1);
@@ -566,13 +586,13 @@ test('browser installation opens only verified pending onboarding; an update lea
       ? { phase: 'accepted', acceptedVersion: 'v1', installState }
       : { phase: 'pending', pendingVersion: 'v1', installState };
     Object.assign(values, { 'agreement.install.v1': installState, 'agreement.view.v1': view });
-    slots.installed({ reason: 'update' }); await settle();
+    slots.installed({ reason: 'update' }); await nextTurn();
     assert.deepEqual(tabs, ['chrome-extension://test-extension/extension-agreement.html']);
     assert.equal(values['agreement.install.v1'], installState);
     assert.deepEqual(values['agreement.view.v1'], view);
   }
   values['common.settings.device-instance'] = 'native-owned';
-  slots.installed({ reason: 'install' }); await settle();
+  slots.installed({ reason: 'install' }); await nextTurn();
   assert.equal(tabs.length, 1);
 });
 

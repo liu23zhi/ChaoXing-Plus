@@ -7,7 +7,8 @@ import {registerExtensionSwitchState} from '../src/extension-switch-state.js';
 
 const base = 'https://switch.invalid', key = 'fixture-key', device = 'fixture-device';
 const deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762', deviceCredential = 'agd_' + 'a'.repeat(43);
-const automatic = {version:'v1.3-extension',hash:'2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'};
+const previous = {version:'v1.3-extension',hash:'2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'};
+const automatic = {version:'v1.0',hash:'93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2'};
 const accepted = {phase:'accepted'};
 function area(initial = {}) {
   const data = {...initial};
@@ -16,7 +17,8 @@ function area(initial = {}) {
 }
 async function fixture() {
   const scope = await digest(JSON.stringify([base,device])), keyHash = await digest(key);
-  const proof = await digest(JSON.stringify([keyHash,deviceCredential,null]));
+  const oldProof = await digest(JSON.stringify([keyHash,deviceCredential,null]));
+  const proof = await digest(JSON.stringify([keyHash,deviceCredential,null,automatic.hash]));
   const cache = 'agreement.cache.'+scope;
   const session = area(), local = area({
     'common.settings.tiku-adapter.baseurl':base, 'common.settings.tiku-adapter.key':key,
@@ -45,7 +47,7 @@ async function fixture() {
   const admit=()=>set(CONFIRMED_ADMISSION,{deviceId:device,base,keyHash});
   const posts=()=>events.filter(x=>x.method==='POST').map(x=>JSON.parse(x.body));
   start();
-  return {settings,local,session,cache,events,set,admit,posts,start,controller,startup:()=>startup()};
+  return {settings,local,session,cache,events,set,admit,posts,start,controller,proof,oldProof,startup:()=>startup()};
 }
 async function waitFor(predicate) {
   const until=Date.now()+4000;
@@ -86,6 +88,28 @@ test('only an admitted, signed ordinary extension reports the initial device sna
   assert.equal(f.posts().at(-1).enabled,false,'a duplicate snapshot does not count as an opening');
 });
 
+test('exact v1.3 sites retain switch reports, but their policy check and acknowledgement cannot cross a notice change', async()=>{
+  const f=await fixture();
+  const saved=f.local.data[f.cache];
+  saved.document=previous;
+  saved.acceptedVersion=previous.version;
+  saved.offlineProof=f.oldProof;
+  f.admit();
+  await waitFor(()=>Object.values(f.session.data).some(x=>x?.enabled===true));
+  const grant=await f.controller.diagnosticAuthority({forSwitch:true});
+  const signal=new AbortController().signal;
+  assert.equal((await grant.send(null,signal)).status,200);
+  saved.document=automatic;
+  assert.equal(await f.controller.diagnosticAuthority({forSwitch:true}),null);
+  saved.acceptedVersion=automatic.version;
+  assert.equal(await f.controller.diagnosticAuthority({forSwitch:true}),null);
+  saved.offlineProof=f.proof;
+  assert.equal(await grant.sendSwitch(false,true,signal),false);
+  f.set(AGREEMENT_VIEW_KEY,accepted);
+  await waitFor(()=>f.posts().length===2);
+  assert.deepEqual(f.posts(),[0,1].map(()=>({device_id:device,enabled:true,changed:false})));
+});
+
 test('server denial, withdrawn identity and old notices do not send switch observations',async()=>{
   const f=await fixture();
   f.settings.enabled=false;
@@ -96,10 +120,15 @@ test('server denial, withdrawn identity and old notices do not send switch obser
   f.settings.enabled=true;
   f.local.data[f.cache].document={version:'v1.2-retention'};
   f.local.data[f.cache].acceptedVersion='v1.2-retention';
+  f.local.data[f.cache].offlineProof=f.oldProof;
   f.local.data['extension.diagnostics.enabled.v2']=true;
   assert.equal(await f.controller.diagnosticAuthority({forSwitch:true}),null);
+  f.local.data[f.cache].document={version:'v1.0',hash:'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed'};
+  f.local.data[f.cache].acceptedVersion='v1.0';
+  assert.equal(await f.controller.diagnosticAuthority({forSwitch:true}),null);
   f.local.data[f.cache].document=automatic;
-  f.local.data[f.cache].acceptedVersion=automatic.version;
+  assert.equal(await f.controller.diagnosticAuthority({forSwitch:true}),null,'an old v1.0 receipt cannot sign a replacement text');
+  f.local.data[f.cache].offlineProof=f.proof;
   let finish;
   f.settings.pause=new Promise(resolve=>{finish=resolve;});
   f.set(LEARNING_ENABLED_KEY,false);

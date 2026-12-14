@@ -401,22 +401,59 @@ test('a new explicit automatic-diagnostics agreement supersedes only the legacy 
       const {entries,batch_id,...scope} = JSON.parse(opts.body);
       return Response.json({scope,batch_id,accepted_event_ids:entries.map(e=>e.event_id)});
     }});
-  const {createReceiptDiagnostics} = await get();
+  const {createReceiptDiagnostics, OUTBOX_KEY} = await get();
   const sender = createReceiptDiagnostics({storage, session: memory(), version:'6.3.0', authority:controller.diagnosticAuthority,
     schedule:()=>Symbol(),cancel:()=>{}});
   const offlineProof = await digest(JSON.stringify([keyHash,secret,null]));
-  const doc = {version:'v1.3-extension',hash:'2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'};
+  const previous = {version:'v1.3-extension',hash:'2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'};
+  const doc = {version:'v1.0',hash:'93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2'};
+  const original = {version:'v1.0',hash:'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed'};
+  const signed = {deviceId,offlineProof:await digest(JSON.stringify([keyHash,secret,null,doc.hash])),
+    document:doc,acceptedVersion:doc.version};
   for (const receipt of [
     {document:doc,acceptedVersion:null},
-    {document:{...doc,hash:'0'.repeat(64)},acceptedVersion:doc.version},
-    {document:{version:'v1.2-retention'},acceptedVersion:'v1.2-retention'}
+    {document:doc,acceptedVersion:original.version}, // Legacy same-number proof without the current digest.
+    {document:doc,acceptedVersion:previous.version},
+    {document:{...doc,hash:previous.hash},acceptedVersion:doc.version},
+    {document:{...previous,hash:doc.hash},acceptedVersion:previous.version},
+    {document:{...doc,hash:'0'.repeat(64)},acceptedVersion:doc.version}
   ]) {
-    await storage.set({[cache]:{deviceId,offlineProof,...receipt}});
+    await storage.set({[oldSetting]:true,[cache]:{deviceId,offlineProof,...receipt}});
     await sender.record('extension.ready');
-    assert.deepEqual(requests,[]);
+    assert.deepEqual(requests,[],'a legacy opt-in cannot substitute for the exact new signature');
   }
-  await storage.set({[cache]:{deviceId,offlineProof,document:doc,acceptedVersion:doc.version}});
+  await storage.set({[oldSetting]:false,[cache]:{deviceId,offlineProof,
+    document:{version:'v1.2-retention'},acceptedVersion:'v1.2-retention'}});
   await sender.record('extension.ready');
+  assert.deepEqual(requests,[],'legacy notices keep the historical choice');
+  await storage.set({[cache]:{deviceId,offlineProof,document:original,acceptedVersion:original.version}});
+  assert.deepEqual(await controller.diagnosticAuthority(),{state:'waiting-agreement'});
+  await storage.set({[oldSetting]:true});
+  const originalGrant = await controller.diagnosticAuthority();
+  assert.equal(typeof originalGrant.send,'function','an original v1.0 site still honors a positive choice');
+  await sender.record('extension.ready');
+  await storage.set({[oldSetting]:false,[cache]:signed});
+  assert.deepEqual(await originalGrant.send(null,new AbortController().signal),{status:403});
+  await sender.wake();
+  assert.deepEqual(requests.splice(0),['GET','GET'],'a shared version number cannot transfer the old outbox');
+  assert.deepEqual(await storage.get(OUTBOX_KEY),{});
+  await storage.set({[cache]:{deviceId,offlineProof,document:previous,acceptedVersion:previous.version}});
+  const oldGrant = await controller.diagnosticAuthority();
+  assert.equal(oldGrant.binding, await digest(JSON.stringify([base,keyHash,scope,device,deviceId,secret,previous.hash])),
+    'an unchanged v1.3 site keeps its own existing outbox');
+  await sender.record('extension.ready');
+  assert.equal((await sender.wake()).state,'received');
+  await sender.record('sync.failed');
+  const oldLaunch = (await storage.get(OUTBOX_KEY))[OUTBOX_KEY].streams[0].snapshot.scope.launch_id;
+  assert.deepEqual(requests.splice(0),['GET','GET','POST','GET']);
+  await storage.set({[cache]:signed});
+  assert.notEqual((await controller.diagnosticAuthority()).binding, oldGrant.binding);
+  assert.deepEqual(await oldGrant.send(null,new AbortController().signal),{status:403});
+  await sender.wake();
+  assert.deepEqual(requests.splice(0),['GET'],'the previous queue is not posted under the new notice');
+  assert.deepEqual(await storage.get(OUTBOX_KEY),{});
+  await sender.record('extension.ready');
+  assert.notEqual((await storage.get(OUTBOX_KEY))[OUTBOX_KEY].streams[0].snapshot.scope.launch_id, oldLaunch);
   assert.equal((await sender.wake()).state,'received');
   assert.deepEqual(requests,['GET','GET','POST']);
   enabled=false;

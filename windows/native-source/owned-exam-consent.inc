@@ -242,8 +242,11 @@ static BOOL xco_send(CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g,const 
 /* Pin the exact event notices. A matching version alone is insufficient. */
 static BOOL xco_approved_v1(void *ctx,const char *version,const char *digest) {
     (void)ctx;
+    /* Older sites can still publish the original v1.0 body. Neither text
+       changes the requirement for a separate explicit exam decision. */
     return (!lstrcmpA(version,"v1.0") &&
-        !lstrcmpA(digest,"bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed")) ||
+        (!lstrcmpA(digest,"93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2") ||
+         !lstrcmpA(digest,"bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed"))) ||
         (!lstrcmpA(version,"v1.2-retention") &&
         !lstrcmpA(digest,"5375c27baf3a133e59e9f00e2b636dfb4474d8e258106fb1e67f3db7c2e26567")) ||
         (!lstrcmpA(version,"v1.3-extension") &&
