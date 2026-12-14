@@ -2,15 +2,9 @@
 #include "native-d04.h"
 #include "json.h"
 #include <winhttp.h>
-#include <wincrypt.h>
 #include <bcrypt.h>
-#include <wincodec.h>
 
-/* WIC's converter accepts a double threshold; this linker marker needs no CRT. */
-int _fltused = 0;
-
-/* System networking, hashing and image components are loaded dynamically;
-   the native executable needs no CRT or additional distributed DLL. */
+/* Load WinHTTP and SHA-256 support from the system without linking a CRT. */
 typedef HINTERNET (WINAPI *PFN_WinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef HINTERNET (WINAPI *PFN_WinHttpConnect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
 typedef HINTERNET (WINAPI *PFN_WinHttpOpenRequest)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
@@ -24,10 +18,6 @@ typedef BOOL (WINAPI *PFN_WinHttpCloseHandle)(HINTERNET);
 typedef BOOL (WINAPI *PFN_WinHttpCrackUrl)(LPCWSTR, DWORD, DWORD, LPURL_COMPONENTS);
 typedef BOOL (WINAPI *PFN_WinHttpSetOption)(HINTERNET, DWORD, LPVOID, DWORD);
 typedef WINHTTP_STATUS_CALLBACK (WINAPI *PFN_WinHttpSetStatusCallback)(HINTERNET, WINHTTP_STATUS_CALLBACK, DWORD, DWORD_PTR);
-typedef BOOL (WINAPI *PFN_CryptStringToBinaryW)(LPCWSTR, DWORD, DWORD, BYTE *, DWORD *, DWORD *, DWORD *);
-typedef HRESULT (WINAPI *PFN_CoInitializeEx)(LPVOID, DWORD);
-typedef void (WINAPI *PFN_CoUninitialize)(void);
-typedef HRESULT (WINAPI *PFN_CoCreateInstance)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *);
 typedef NTSTATUS (WINAPI *PFN_BCryptOpenAlgorithmProvider)(BCRYPT_ALG_HANDLE *, LPCWSTR, LPCWSTR, ULONG);
 typedef NTSTATUS (WINAPI *PFN_BCryptGetProperty)(BCRYPT_HANDLE, LPCWSTR, PUCHAR, ULONG, ULONG *, ULONG);
 typedef NTSTATUS (WINAPI *PFN_BCryptCreateHash)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
@@ -55,13 +45,7 @@ typedef struct CX_WINHTTP_API {
 
 static CX_WINHTTP_API g_http;
 static INIT_ONCE g_httpOnce = INIT_ONCE_STATIC_INIT;
-static INIT_ONCE g_imageOnce = INIT_ONCE_STATIC_INIT;
 static INIT_ONCE g_hashOnce = INIT_ONCE_STATIC_INIT;
-static HMODULE g_crypt32, g_ole32;
-static PFN_CryptStringToBinaryW g_base64;
-static PFN_CoInitializeEx g_coInitialize;
-static PFN_CoUninitialize g_coUninitialize;
-static PFN_CoCreateInstance g_coCreate;
 static HMODULE g_bcrypt;
 static PFN_BCryptOpenAlgorithmProvider g_bcryptOpen;
 static PFN_BCryptGetProperty g_bcryptProperty;
@@ -120,17 +104,6 @@ static BOOL CALLBACK cx_init_http(PINIT_ONCE once, PVOID parameter, PVOID *conte
         && g_http.read && g_http.close && g_http.crack && g_http.setOption;
 }
 static BOOL cx_load_http(void) { return InitOnceExecuteOnce(&g_httpOnce, cx_init_http, NULL, NULL); }
-static BOOL CALLBACK cx_init_image(PINIT_ONCE once, PVOID parameter, PVOID *context) {
-    (void)once; (void)parameter; (void)context;
-    if (!g_crypt32) g_crypt32 = LoadLibraryW(L"crypt32.dll");
-    if (!g_ole32) g_ole32 = LoadLibraryW(L"ole32.dll");
-    if (!g_base64 && g_crypt32) g_base64 = (PFN_CryptStringToBinaryW)GetProcAddress(g_crypt32, "CryptStringToBinaryW");
-    if (!g_coInitialize && g_ole32) g_coInitialize = (PFN_CoInitializeEx)GetProcAddress(g_ole32, "CoInitializeEx");
-    if (!g_coUninitialize && g_ole32) g_coUninitialize = (PFN_CoUninitialize)GetProcAddress(g_ole32, "CoUninitialize");
-    if (!g_coCreate && g_ole32) g_coCreate = (PFN_CoCreateInstance)GetProcAddress(g_ole32, "CoCreateInstance");
-    return g_base64 && g_coInitialize && g_coUninitialize && g_coCreate;
-}
-static BOOL cx_load_image(void) { return InitOnceExecuteOnce(&g_imageOnce, cx_init_image, NULL, NULL); }
 static BOOL CALLBACK cx_init_hash(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once; (void)parameter; (void)context;
     if (!g_bcrypt) g_bcrypt = LoadLibraryW(L"bcrypt.dll");
@@ -174,51 +147,6 @@ static BOOL cx_wide_utf8(const WCHAR *text, char **out, DWORD *length) {
         if (value) HeapFree(GetProcessHeap(), 0, value); return FALSE;
     }
     *out = value; *length = (DWORD)n - 1; return TRUE;
-}
-static BOOL cx_json_string(char *out, DWORD cap, DWORD *used, const WCHAR *text) {
-    char *utf8 = NULL; DWORD n = 0, i;
-    if (!cx_wide_utf8(text, &utf8, &n)) return FALSE;
-    if (*used + 2 >= cap) { HeapFree(GetProcessHeap(), 0, utf8); return FALSE; }
-    out[(*used)++] = '"';
-    for (i = 0; i < n; i++) {
-        char c = utf8[i];
-        if (c == '"' || c == '\\') { if (*used + 2 >= cap) goto failed; out[(*used)++] = '\\'; out[(*used)++] = c; }
-        else if (c == '\r' || c == '\n' || c == '\t') { if (*used + 2 >= cap) goto failed; out[(*used)++] = '\\'; out[(*used)++] = c == '\r' ? 'r' : c == '\n' ? 'n' : 't'; }
-        else if ((BYTE)c < 0x20) goto failed;
-        else { if (*used + 1 >= cap) goto failed; out[(*used)++] = c; }
-    }
-    out[(*used)++] = '"'; out[*used] = 0; HeapFree(GetProcessHeap(), 0, utf8); return TRUE;
-failed: HeapFree(GetProcessHeap(), 0, utf8); return FALSE;
-}
-static BOOL cx_json_pair(char *out, DWORD cap, DWORD *used, const char *key, const WCHAR *value, BOOL *first) {
-    DWORD n = cx_alen(key), i;
-    if (!*first) { if (*used + 1 >= cap) return FALSE; out[(*used)++] = ','; }
-    if (*used + 1 >= cap) return FALSE; out[(*used)++] = '"';
-    for (i = 0; i < n; i++) { if (*used + 1 >= cap) return FALSE; out[(*used)++] = key[i]; }
-    if (*used + 2 >= cap) return FALSE; out[(*used)++] = '"'; out[(*used)++] = ':';
-    if (!cx_json_string(out, cap, used, value)) return FALSE; *first = FALSE; return TRUE;
-}
-static BOOL cx_json_begin3(const char *a, const WCHAR *av, const char *b, const WCHAR *bv, const char *c, const WCHAR *cv, char **out, DWORD *length) {
-    char *json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 65536); DWORD used = 0; BOOL first = TRUE;
-    if (!json || used + 1 >= 65536) { if (json) HeapFree(GetProcessHeap(), 0, json); return FALSE; }
-    json[used++] = '{';
-    if (!cx_json_pair(json, 65536, &used, a, av, &first) || !cx_json_pair(json, 65536, &used, b, bv, &first) || !cx_json_pair(json, 65536, &used, c, cv, &first) || used + 2 >= 65536) { if (json) HeapFree(GetProcessHeap(), 0, json); return FALSE; }
-    json[used++] = '}'; json[used] = 0; *out = json; *length = used; return TRUE;
-}
-static BOOL cx_json_value(const char *key, const WCHAR *value, char **out, DWORD *length) {
-    char *json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 65536); DWORD used = 1; BOOL first = TRUE;
-    if (!json) return FALSE; json[0] = '{';
-    if (!cx_json_pair(json, 65536, &used, key, value, &first) || used + 2 >= 65536) { HeapFree(GetProcessHeap(), 0, json); return FALSE; }
-    json[used++] = '}'; json[used] = 0; *out = json; *length = used; return TRUE;
-}
-static BOOL cx_json_token_create(char **out, DWORD *length) {
-    char *json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 65536); DWORD used = 1; BOOL first = TRUE;
-    if (!json) return FALSE; json[0] = '{';
-    if (!cx_json_pair(json, 65536, &used, "name", L"chaoxing_plus_native", &first)
-        || !cx_json_pair(json, 65536, &used, "remark", L"原生客户端", &first)
-        || used + 24 >= 65536) { HeapFree(GetProcessHeap(), 0, json); return FALSE; }
-    { static const char tail[] = ",\"totalQuotaLimit\":0}"; DWORD tailLength = (DWORD)sizeof(tail) - 1; CopyMemory(json + used, tail, tailLength); used += tailLength; json[used] = 0; }
-    *out = json; *length = used; return TRUE;
 }
 BOOL cx_adapter_same_origin_path(const WCHAR *base, const WCHAR *url, WCHAR *path, DWORD cap) {
     URL_COMPONENTS source, target; DWORD n, i;
@@ -664,84 +592,6 @@ BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorizat
     return cx_adapter_diagnostic_device_probe(base, authorization, device, quota, reply, NULL);
 }
 void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) { if (reply && reply->body) HeapFree(GetProcessHeap(), 0, reply->body); if (reply) { reply->body = NULL; reply->length = 0; reply->status = 0; } }
-void cx_adapter_account_clear(CX_ADAPTER_ACCOUNT *account) { if (account) { SecureZeroMemory(account, sizeof(*account)); account->accessTokenId = 0; } }
-
-static BOOL cx_response_string(const CX_ADAPTER_REPLY *reply, const char *key, WCHAR *out, DWORD cap) { JT *tokens; int count, value; BOOL ok = FALSE; if (!reply || !reply->body || !out || cap < 1) return FALSE; out[0] = 0; tokens = (JT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096 * sizeof(JT)); if (!tokens) return FALSE; count = jparse(reply->body, (int)reply->length, tokens, 4096); value = count > 0 ? jkey(reply->body, tokens, 0, key) : -1; if (value >= 0) ok = jwstr(reply->body, tokens, value, out, (int)cap); HeapFree(GetProcessHeap(), 0, tokens); return ok; }
-static void cx_reply_error(const CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap, const WCHAR *fallback) {
-    WCHAR message[512];
-    message[0] = 0;
-    if (reply && reply->status >= 400 && cx_response_string(reply, "message", message, 512) && message[0]) cx_error(error, errorCap, message);
-    else cx_error(error, errorCap, fallback);
-}
-BOOL cx_adapter_auth_settings(const WCHAR *baseUrl, CX_ADAPTER_AUTH_SETTINGS *settings, WCHAR *error, DWORD errorCap) {
-    CX_ADAPTER_REPLY reply; WCHAR provider[32]; BOOL ok;
-    if (!settings) { cx_error(error, errorCap, L"验证码配置状态无效。"); return FALSE; }
-    ZeroMemory(settings, sizeof(*settings));
-    /* The web client defaults to remote. Fail closed if the provider is omitted. */
-    lstrcpyW(settings->captchaProvider, L"remote");
-    ok = cx_adapter_request(baseUrl, L"GET", L"/api/public/register-status", NULL, NULL, 10000, 65536, &reply, error, errorCap);
-    if (!ok || reply.status < 200 || reply.status >= 300) { if (ok) cx_reply_error(&reply, error, errorCap, L"读取服务端验证码配置失败。"); cx_adapter_reply_free(&reply); return FALSE; }
-    if (!cx_response_string(&reply, "captchaProvider", provider, 32)) {
-        cx_adapter_reply_free(&reply); cx_error(error, errorCap, L"服务端验证码配置格式无效；为避免使用错误验证码，未显示本地图验证码。"); return FALSE;
-    }
-    lstrcpynW(settings->captchaProvider, provider, 32);
-    (void)cx_response_string(&reply, "captchaApiBaseUrl", settings->captchaApiBaseUrl, CX_ADAPTER_TOKEN_CAP);
-    (void)cx_response_string(&reply, "captchaType", settings->captchaType, 64);
-    cx_adapter_reply_free(&reply);
-    return TRUE;
-}
-BOOL cx_adapter_captcha_begin(const WCHAR *baseUrl, CX_ADAPTER_CAPTCHA *captcha, WCHAR *error, DWORD errorCap) { CX_ADAPTER_REPLY reply; char *json; DWORD length; BOOL ok; if (!captcha) return FALSE; ZeroMemory(captcha, sizeof(*captcha)); if (!cx_json_value("scene", L"login_password", &json, &length)) { cx_error(error, errorCap, L"验证码请求编码失败。"); return FALSE; } ok = cx_adapter_request(baseUrl, L"POST", L"/api/public/captcha/challenge", NULL, json, 10000, 65536, &reply, error, errorCap); HeapFree(GetProcessHeap(), 0, json); if (!ok || reply.status < 200 || reply.status >= 300) { if (ok) cx_reply_error(&reply, error, errorCap, L"获取站内图形验证码失败。"); cx_adapter_reply_free(&reply); return FALSE; } ok = cx_response_string(&reply, "challengeId", captcha->challengeId, 128); { JT *t = (JT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096 * sizeof(JT)); int n = t ? jparse(reply.body, (int)reply.length, t, 4096) : -1; int v = n > 0 ? jkey(reply.body, t, 0, "imageData") : -1; if (v < 0 || !t || !jstr(reply.body, t, v, captcha->imageData, CX_ADAPTER_CAPTCHA_IMAGE_CAP)) ok = FALSE; if (t) HeapFree(GetProcessHeap(), 0, t); } if (ok) (void)cx_response_string(&reply, "expiresAt", captcha->expiresAt, 64); cx_adapter_reply_free(&reply); if (!ok) cx_error(error, errorCap, L"验证码响应格式无效。"); return ok; }
-BOOL cx_adapter_captcha_verify(const WCHAR *baseUrl, const WCHAR *challengeId, const WCHAR *answer, WCHAR *captchaToken, DWORD tokenCap, WCHAR *error, DWORD errorCap) { CX_ADAPTER_REPLY reply; char *json; DWORD length; BOOL ok; if (!captchaToken || !cx_json_begin3("challengeId", challengeId, "scene", L"login_password", "captchaCode", answer, &json, &length)) { cx_error(error, errorCap, L"验证码校验编码失败。"); return FALSE; } ok = cx_adapter_request(baseUrl, L"POST", L"/api/public/captcha/verify", NULL, json, 10000, 65536, &reply, error, errorCap); HeapFree(GetProcessHeap(), 0, json); if (!ok || reply.status < 200 || reply.status >= 300 || !cx_response_string(&reply, "captchaToken", captchaToken, tokenCap)) { if (ok) cx_reply_error(&reply, error, errorCap, L"验证码校验失败。"); else if (error && !error[0]) cx_error(error, errorCap, L"验证码校验失败。"); cx_adapter_reply_free(&reply); return FALSE; } cx_adapter_reply_free(&reply); return TRUE; }
-BOOL cx_adapter_account_login(const WCHAR *baseUrl, const WCHAR *username, const WCHAR *password, const WCHAR *captchaToken, CX_ADAPTER_ACCOUNT *account, WCHAR *error, DWORD errorCap) { CX_ADAPTER_REPLY reply; char *json; DWORD length; BOOL ok; if (!account) { cx_error(error, errorCap, L"账号状态无效。"); return FALSE; } cx_adapter_account_clear(account); if (!cx_json_begin3("username", username, "password", password, "captchaToken", captchaToken, &json, &length)) { cx_error(error, errorCap, L"登录请求编码失败。"); return FALSE; } ok = cx_adapter_request(baseUrl, L"POST", L"/api/user/login", NULL, json, 15000, 65536, &reply, error, errorCap); SecureZeroMemory(json, length); HeapFree(GetProcessHeap(), 0, json); if (!ok || reply.status < 200 || reply.status >= 300 || !cx_response_string(&reply, "jwt", account->jwt, CX_ADAPTER_TOKEN_CAP)) { if (ok) cx_reply_error(&reply, error, errorCap, L"账号登录失败。"); else if (error && !error[0]) cx_error(error, errorCap, L"账号登录失败。"); cx_adapter_reply_free(&reply); cx_adapter_account_clear(account); return FALSE; } lstrcpynW(account->username, username ? username : L"", 256); cx_adapter_reply_free(&reply); return TRUE; }
-static BOOL cx_find_token(const CX_ADAPTER_REPLY *reply, CX_ADAPTER_ACCOUNT *account) {
-    JT *t; char *token; int count, i, status, value, id; BOOL ok = FALSE;
-    if (!reply || !reply->body || !account) return FALSE;
-    t = (JT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 8192 * sizeof(JT));
-    token = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_ADAPTER_TOKEN_CAP);
-    if (!t || !token) goto done;
-    count = jparse(reply->body, (int)reply->length, t, 8192);
-    if (count > 0 && t[0].type == '[') {
-        for (i = 1; i < t[0].next; i = t[i].next) {
-            if (t[i].type != '{') continue;
-            status = jkey(reply->body, t, i, "status"); value = jkey(reply->body, t, i, "tokenValue"); id = jkey(reply->body, t, i, "id");
-            if (status >= 0 && value >= 0 && jeq(reply->body, t, status, "enabled") && jstr(reply->body, t, value, token, CX_ADAPTER_TOKEN_CAP)
-                && token[0] && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, token, -1, account->apiKey, CX_ADAPTER_TOKEN_CAP)) {
-                account->accessTokenId = id >= 0 ? jint(reply->body, t, id, 0) : 0; ok = TRUE; break;
-            }
-        }
-    }
-done: if (token) { SecureZeroMemory(token, CX_ADAPTER_TOKEN_CAP); HeapFree(GetProcessHeap(), 0, token); } if (t) HeapFree(GetProcessHeap(), 0, t); return ok;
-}
-BOOL cx_adapter_account_token(const WCHAR *baseUrl, BOOL createIfMissing, CX_ADAPTER_ACCOUNT *account, WCHAR *error, DWORD errorCap) {
-    CX_ADAPTER_REPLY reply; char *json; DWORD length; BOOL ok;
-    if (!account || !account->jwt[0]) { cx_error(error, errorCap, L"尚未登录适配器账号。"); return FALSE; }
-    account->apiKey[0] = 0; account->accessTokenId = 0;
-    ok = cx_adapter_request(baseUrl, L"GET", L"/api/access-tokens", account->jwt, NULL, 15000, 262144, &reply, error, errorCap);
-    if (!ok || reply.status < 200 || reply.status >= 300) { if (ok) cx_reply_error(&reply, error, errorCap, L"获取账号访问令牌失败。"); cx_adapter_reply_free(&reply); return FALSE; }
-    ok = cx_find_token(&reply, account); cx_adapter_reply_free(&reply);
-    if (ok) return TRUE;
-    if (!createIfMissing) { cx_error(error, errorCap, L"账号密码登录已成功，但账号没有可用访问令牌。请勾选“没有访问令牌时创建原生客户端专用令牌”后重试，或先在服务端创建令牌。"); return FALSE; }
-    if (!cx_json_token_create(&json, &length)) { cx_error(error, errorCap, L"令牌请求编码失败。"); return FALSE; }
-    ok = cx_adapter_request(baseUrl, L"POST", L"/api/access-tokens", account->jwt, json, 15000, 65536, &reply, error, errorCap);
-    SecureZeroMemory(json, length); HeapFree(GetProcessHeap(), 0, json);
-    if (!ok || reply.status < 200 || reply.status >= 300 || !cx_response_string(&reply, "token", account->apiKey, CX_ADAPTER_TOKEN_CAP) || !account->apiKey[0]) {
-        if (ok) cx_reply_error(&reply, error, errorCap, L"创建访问令牌失败。"); else if (error && !error[0]) cx_error(error, errorCap, L"创建访问令牌失败。");
-        cx_adapter_reply_free(&reply); return FALSE;
-    }
-    cx_adapter_reply_free(&reply); return TRUE;
-}
-BOOL cx_adapter_key_check(const WCHAR *baseUrl, const WCHAR *apiKey, WCHAR *error, DWORD errorCap) {
-    CX_ADAPTER_REPLY reply; WCHAR *auth; BOOL ok;
-    if (!apiKey || !*apiKey || cx_wlen(apiKey) >= CX_ADAPTER_TOKEN_CAP) { cx_error(error, errorCap, L"API key 为空或过长。"); return FALSE; }
-    auth = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (CX_ADAPTER_TOKEN_CAP + 8) * sizeof(WCHAR));
-    if (!auth) { cx_error(error, errorCap, L"内存不足。"); return FALSE; }
-    lstrcpyW(auth, L"Bearer "); lstrcpyW(auth + 7, apiKey);
-    ok = cx_adapter_request(baseUrl, L"GET", L"/api/search/health", auth, NULL, 10000, 65536, &reply, error, errorCap);
-    SecureZeroMemory(auth, (CX_ADAPTER_TOKEN_CAP + 8) * sizeof(WCHAR)); HeapFree(GetProcessHeap(), 0, auth);
-    if (ok && (reply.status < 200 || reply.status >= 300)) cx_reply_error(&reply, error, errorCap, L"API key 无效或服务不可用。");
-    ok = ok && reply.status >= 200 && reply.status < 300; cx_adapter_reply_free(&reply);
-    if (!ok && error && !error[0]) cx_error(error, errorCap, L"API key 无效或服务不可用。"); return ok;
-}
 
 static BOOL cx_ascii_equal(const WCHAR *left, const WCHAR *right) {
     DWORD i, n = cx_wlen(left); if (!left || !right || n != cx_wlen(right)) return FALSE;
@@ -1038,54 +888,6 @@ BOOL cx_adapter_extension_fetch_cached(const WCHAR *baseUrl, const WCHAR *source
         && cx_hex_digest(digest, actualHash)) cx_extension_cache_write(cacheDir, source, *data, *size,
             version, extensionId, actualHash, serviceIdentity);
     return TRUE;
-}
-
-HBITMAP cx_adapter_captcha_bitmap(const CX_ADAPTER_CAPTCHA *captcha, WCHAR *error, DWORD errorCap) {
-    static const GUID factoryClass = {0xcacaf262,0x9370,0x4615,{0xa1,0x3b,0x9f,0x55,0x39,0xda,0x4c,0x0a}};
-    static const GUID factoryInterface = {0xec5ec8a9,0xc395,0x4314,{0x9c,0x77,0x54,0xd7,0xa9,0x35,0xff,0x70}};
-    static const GUID bgra = {0x6fddc324,0x4e03,0x4bfe,{0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x0f}};
-    const char *prefix = "data:image/png;base64,";
-    BYTE *bytes = NULL; WCHAR *encoded = NULL; DWORD count = 0, flags = 0, chars, p = 22, n;
-    IWICImagingFactory *factory = NULL; IWICStream *stream = NULL; IWICBitmapDecoder *decoder = NULL;
-    IWICBitmapFrameDecode *frame = NULL; IWICFormatConverter *converter = NULL;
-    HBITMAP bitmap = NULL; BITMAPINFO info; void *pixels = NULL; UINT width = 0, height = 0;
-    BOOL com = FALSE, ok = FALSE; HRESULT hr; int converted;
-    if (!captcha || !captcha->imageData[0] || !cx_load_image()) { cx_error(error, errorCap, L"验证码图片解析组件不可用。"); return NULL; }
-    n = cx_alen(captcha->imageData);
-    if (n <= p || !cx_mem_equal(captcha->imageData, prefix, p)) { cx_error(error, errorCap, L"验证码图片格式无效。"); return NULL; }
-    chars = n - p; encoded = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(chars + 1) * sizeof(WCHAR));
-    if (!encoded) goto done;
-    converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, captcha->imageData + p, (int)chars, encoded, (int)chars);
-    if (converted <= 0) goto done;
-    encoded[converted] = 0; count = chars * 3 / 4 + 8; bytes = (BYTE *)HeapAlloc(GetProcessHeap(), 0, count);
-    if (!bytes || !g_base64(encoded, (DWORD)converted, CRYPT_STRING_BASE64, bytes, &count, NULL, &flags)) goto done;
-    hr = g_coInitialize(NULL, COINIT_APARTMENTTHREADED);
-    com = hr == S_OK || hr == S_FALSE;
-    if (!com && hr != RPC_E_CHANGED_MODE) goto done;
-    if (FAILED(g_coCreate(&factoryClass, NULL, CLSCTX_INPROC_SERVER, &factoryInterface, (LPVOID *)&factory))
-        || FAILED(factory->lpVtbl->CreateStream(factory, &stream))
-        || FAILED(stream->lpVtbl->InitializeFromMemory(stream, bytes, count))
-        || FAILED(factory->lpVtbl->CreateDecoderFromStream(factory, (IStream *)stream, NULL, WICDecodeMetadataCacheOnLoad, &decoder))
-        || FAILED(decoder->lpVtbl->GetFrame(decoder, 0, &frame))
-        || FAILED(frame->lpVtbl->GetSize(frame, &width, &height))
-        || !width || !height || width > 2048 || height > 2048
-        || FAILED(factory->lpVtbl->CreateFormatConverter(factory, &converter))
-        || FAILED(converter->lpVtbl->Initialize(converter, (IWICBitmapSource *)frame, &bgra, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom))) goto done;
-    ZeroMemory(&info, sizeof(info)); info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); info.bmiHeader.biWidth = (LONG)width; info.bmiHeader.biHeight = -(LONG)height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
-    bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, &pixels, NULL, 0);
-    if (!bitmap || FAILED(converter->lpVtbl->CopyPixels(converter, NULL, width * 4, width * height * 4, (BYTE *)pixels))) goto done;
-    ok = TRUE;
-done:
-    if (converter) converter->lpVtbl->Release(converter);
-    if (frame) frame->lpVtbl->Release(frame);
-    if (decoder) decoder->lpVtbl->Release(decoder);
-    if (stream) stream->lpVtbl->Release(stream);
-    if (factory) factory->lpVtbl->Release(factory);
-    if (com) g_coUninitialize();
-    if (bytes) HeapFree(GetProcessHeap(), 0, bytes);
-    if (encoded) HeapFree(GetProcessHeap(), 0, encoded);
-    if (!ok) { if (bitmap) DeleteObject(bitmap); bitmap = NULL; cx_error(error, errorCap, L"验证码 PNG 图片解码失败。"); }
-    return bitmap;
 }
 
 /* Narrow first-party reporter. The two fixed routes are independent of exam execution and never

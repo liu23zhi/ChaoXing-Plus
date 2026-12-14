@@ -1,13 +1,30 @@
-body{margin:0;padding:12px;box-sizing:border-box;background:#fff;color:#1f2937;font:13px/1.5 system-ui,sans-serif}
-h2{font-size:16px;margin:0 0 4px}
-p{margin:0 0 8px;overflow-wrap:anywhere}
-form,label{display:grid;gap:5px}
-form{gap:8px}
-input,button{box-sizing:border-box;min-height:34px;border:1px solid #64748b;border-radius:8px;padding:5px 8px;background:#fff;color:inherit;font:inherit}
-input{width:100%;min-width:0}
-button{cursor:pointer}
-button:disabled,input:disabled{cursor:default;background:#e2e8f0}
-button:focus-visible,input:focus-visible{outline:2px solid #1d4ed8;outline-offset:2px}
-.actions{display:flex;gap:6px;flex-wrap:wrap}
-.source-save:not(:disabled){color:#fff;background:#1e40af;border-color:#1e40af}
-.source-status{margin:0}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 540px; padding: 12px; background: #fff; color: #43243a; font: 13px/1.5 system-ui,sans-serif; }
+header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 8px; }
+h2 { margin: 0; font-size: 16px; }
+p { margin: 0; color: #765769; overflow-wrap: anywhere; }
+label { display: grid; gap: 4px; font-weight: 600; }
+form { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
+input, button { font: inherit; min-height: 34px; min-width: 0; padding: 5px 8px; color: inherit; background: #fff; border: 1px solid #cba9bb; border-radius: 8px; }
+input { width: 100%; font-weight: 400; }
+button { cursor: pointer; overflow-wrap: anywhere; }
+button:enabled:hover { background: #fff3f9; }
+button:disabled, input:disabled { cursor: default; background: #f5f3f4; color: #82767d; }
+button:focus-visible, input:focus-visible { outline: 2px solid #b5165e; outline-offset: 2px; }
+.actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; margin-top: 5px; }
+.source-save:enabled { color: #fff; background: #bc155b; border-color: #bc155b; font-weight: 600; }
+.source-save:enabled:hover { background: #9f104c; }
+.source-clear:enabled { color: #9c2943; }
+.source-probe { color: #a71755; background: transparent; border: none; padding: 2px 4px; min-height: 26px; }
+.source-status { color: #72224c; }
+@media (max-width: 274px) {
+  body { padding: 8px; }
+  .source-clear, .source-website { grid-column: 1 / -1; }
+}
+
+@media (min-width: 580px) and (min-height: 450px) {
+  html { background: #fff7fb; }
+  body { margin-top: min(8vh, 72px); padding: 24px; border: 1px solid #f2d0df; border-radius: 16px; font-size: 14px; }
+  form { gap: 8px; }
+  input, button { min-height: 40px; }
+}

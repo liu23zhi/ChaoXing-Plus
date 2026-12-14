@@ -251,13 +251,13 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
     if (home->examPage || cfg->examTestPage || cfg->scriptIdentity[0] || cx_script_lease_active()
         || home->options->noDiskWrite || !cfg->apiKey[0] || !cx_adapter_agreement_base(cfg->adapterBaseUrl, base, ARRAYSIZE(base))
         || !home_device_config_path(home, path, ARRAYSIZE(path))) {
-        home_copy(home->error, ARRAYSIZE(home->error), L"普通会话需要可写配置、HTTPS 题库地址、普通账号凭据及当前协议。");
+        home_copy(home->error, ARRAYSIZE(home->error), L"普通会话需要可写配置、HTTPS 服务地址、个人访问令牌和当前协议签收。");
         return FALSE;
     }
     if (lstrcmpW(cfg->adapterBaseUrl, home->config->adapterBaseUrl)
         || lstrcmpW(cfg->apiKey, home->config->apiKey)
         || (home->admittedOwner.key[0] && !home_ordinary_config_matches(&home->admittedOwner, cfg))) {
-        home_copy(home->error, ARRAYSIZE(home->error), L"请先关闭会话并在 Windows 宿主账号或设置中切换账号或题库地址。");
+        home_copy(home->error, ARRAYSIZE(home->error), L"请先关闭会话，再在「服务与令牌」中修改服务地址或访问令牌。");
         return FALSE;
     }
     error[0] = id[0] = 0;

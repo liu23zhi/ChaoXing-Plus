@@ -30,7 +30,7 @@ async function measurePopup(page, scenario) {
   const layout = await page.evaluate(() => ({
     width: innerWidth, scroll: document.documentElement.scrollWidth,
     scale: getComputedStyle(document.documentElement).zoom,
-    rects: [...document.querySelectorAll('.card, .switch-row, #extension-enabled, #diagnostics-state, #open-chaoxing, #open-agreement')]
+    rects: [...document.querySelectorAll('.card, .switch-row, #extension-enabled, #diagnostics-state, #open-chaoxing, #open-settings, #open-agreement')]
       .filter(el => el.getClientRects().length > 0)
       .map(el => {
         const r = el.getBoundingClientRect();
@@ -214,6 +214,8 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   await page.focus('#extension-enabled'); await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'open-chaoxing');
   await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'open-settings');
+  await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'open-agreement');
   assert.equal(await page.evaluate(() => ownedT15.tabs.length), 0, 'no external homepage was opened');
   t.diagnostic(JSON.stringify({ narrow, zoom, controls: 'keyboard+layout', preferenceParser: 'actual popup' }));
@@ -250,6 +252,14 @@ test('real ordinary extension reload keeps older stored preferences and never re
   await cp(dist,ext,{recursive:true});
   await blockOutbound();
   const next = await open();
+  if (baseline !== dist) {
+    // Replacing an unpacked directory while the browser is closed does not
+    // reinstall its service worker. Exercise the explicit developer reload.
+    const id = await browser.installExtension(ext);
+    assert.equal(id, new URL(previous.address).hostname);
+    next.page = await browser.newPage();
+    await next.page.goto(next.address);
+  }
   assert.equal(next.address,previous.address,'same profile and unpacked ID across builds');
   await waitPhase(next.page,'extension-enabled-state','ready');
   const result = await next.page.evaluate(keys => chrome.storage.local.get(keys),Object.keys(preferences));
@@ -258,6 +268,16 @@ test('real ordinary extension reload keeps older stored preferences and never re
   assert.deepEqual(await detail(next.page,'extension-enabled'),{checked:false,disabled:false});
   assert.equal(await next.page.$('#diagnostics-enabled'), null);
   assert.equal(await next.page.$$eval('[role="switch"]', switches => switches.length), 1);
+  const settingsURL = new URL('extension-tiku-settings.html', next.address).href;
+  const opening = browser.waitForTarget(t => t.type() === 'page' && t.url() === settingsURL, {timeout: 8500});
+  await next.page.click('#open-settings');
+  const settings = await (await opening).page();
+  await settings.waitForSelector('.source-save:enabled', {timeout: 8000});
+  assert.deepEqual(await settings.$$eval('.actions button', buttons => buttons.map(b=>b.textContent)),
+    ['保存', '取消', '删除已保存的令牌', '跳转到网站']);
+  assert.equal(await settings.$eval('.source-key', el=>el.value), '');
+  assert.equal(await settings.$eval('.source-clear', el=>el.disabled), true);
+  assert.equal(await settings.evaluate(() => window.opener), null);
   t.diagnostic('actual MV3 local archive reopen and upgrade; baseline=' + (baseline === dist ? 'same build with old-format keys' : 'previous code'));
 });
 

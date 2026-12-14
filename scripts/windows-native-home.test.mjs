@@ -89,7 +89,9 @@ function runHome(dpi, visible = false) {
     'the complete home page exits after asynchronous cleanup',
     'script activation uses a fresh 32 byte cryptographic hexadecimal identity',
     'a live lease alone does not trigger an exam diagnostic',
-    'ordinary account login does not authorize exam inspection',
+    'non-token credentials cannot authorize script inspection',
+    'ordinary home initially omits the exam button',
+    'five title clicks reveal only the button',
     'activated sessions replace consumed tickets in memory and force no disk writes',
     'a failed script lease closes every owned browser through normal cleanup',
     'shutdown joins and clears the script heartbeat worker'

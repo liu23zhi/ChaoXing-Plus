@@ -120,6 +120,46 @@ static void test_shared_settings(void) {
     check(!apply("{\"log\":\"true\"}"), "JSON string boolean is rejected");
 }
 
+static void test_startup_provider_layers(void) {
+    static const char base[] = "{\"panelWidth\":520,\"settings\":{"
+        "\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid/School\","
+        "\"common.settings.tiku-adapter.key\":\"tk_lower\","
+        "\"common.settings.keep\":17}}";
+    static const char selected[] = "{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://two.invalid\"}}";
+    WCHAR *arguments[] = { L"--options-json", L"{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid/school\"}}" };
+    DWORD length = 0;
+    reset(); cx_options_init(&layerOptions);
+    check(apply(base) && cx_options_apply_json_utf8(&layerOptions, selected, sizeof(selected) - 1, errorText, 512)
+        && cx_options_merge(&baseOptions, &layerOptions, errorText, 512)
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.tiku-adapter.baseurl\":\"https://two.invalid\"")
+        && !text_contains(settingsJson, "tiku-adapter.key") && !text_contains(settingsJson, "tk_lower")
+        && text_contains(settingsJson, "\"common.settings.keep\":17") && baseOptions.panelWidth == 520,
+        "a selected configuration changing only the provider never inherits the default token");
+    check(apply("{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid/School\"}}")
+        && !text_contains(baseOptions.sharedSettingsJson, "tk_lower"),
+        "changing back in another layer does not revive a discarded token");
+    reset();
+    check(apply(base) && cx_options_parse_cli(&cliOptions, 2, arguments, errorText, 512)
+        && cx_options_apply_pending_json(&baseOptions, &cliOptions, errorText, 512)
+        && !text_contains(baseOptions.sharedSettingsJson, "tk_lower"),
+        "inline startup JSON cannot carry a token across case-sensitive service paths");
+    reset();
+    check(apply(base) && apply("{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://ONE.invalid:443/Sch\\u006fol/\"}}")
+        && apply("{\"settings\":{\"common.settings.keep\":21}}")
+        && text_contains(baseOptions.sharedSettingsJson, "tk_lower"),
+        "equivalent provider spelling and unrelated startup settings keep the configured token");
+    reset();
+    check(apply(base) && apply("{\"settings\":{\"common.settings.tiku-adapter.\\u006bey\":\"tk_new\","
+        "\"common.settings.tiku-adapter.baseurl\":\"https://two.invalid\"}}")
+        && text_contains(baseOptions.sharedSettingsJson, "tk_new") && !text_contains(baseOptions.sharedSettingsJson, "tk_lower"),
+        "an explicit new provider token from the same startup layer wins");
+    reset();
+    check(apply("{\"settings\":{\"common.settings.tiku-adapter.key\":\"tk_unbound\"}}") && apply(selected)
+        && !text_contains(baseOptions.sharedSettingsJson, "tk_unbound"),
+        "a token without a lower provider cannot follow a new startup address");
+}
+
 static void test_diagnostic_switches(void) {
     WCHAR *disable[] = { L"--diagnose", L"--no-diagnose" };
     WCHAR *enable[] = { L"--no-diagnose", L"--diagnose" };
@@ -555,6 +595,7 @@ static void test_silent_script_settings_override_defaults(void) {
 
 void WINAPI WinMainCRTStartup(void) {
     test_layer_priority(); test_strings_and_no_disk_write(); test_shared_settings(); test_diagnostic_switches(); test_bounded_shared_merges(); test_shortcuts();
+    test_startup_provider_layers();
     test_invalid_inputs(); test_nested_unsupported_options(); test_selection_conflicts(); test_scan_aliases(); test_selection_layer_priority();
     test_elevation_options();
     test_dpi_options();

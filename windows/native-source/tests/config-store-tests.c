@@ -88,6 +88,30 @@ static void test_merge(void) {
     path(L"canonical.json"); write_file(filePath, out, length);
     HeapFree(GetProcessHeap(), 0, out); HeapFree(GetProcessHeap(), 0, again);
 }
+static void test_startup_merge(void) {
+    static const char base[] = "{\"common.settings.tiku-adapter.key\":\"tk_lower\","
+        "\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid\",\"common.settings.keep\":true}";
+    static const char patch[] = "{\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid\","
+        "\"common.settings.tiku-adapter.\\u0062aseurl\":\"https://one.invalid:8443\"}";
+    static const char explicitEmpty[] = "{\"common.settings.tiku-adapter.baseurl\":\"https://two.invalid\","
+        "\"common.settings.tiku-adapter.key\":\"\"}";
+    char out[512];
+    DWORD length = 0;
+    check("only the last decoded startup URL determines whether a lower key survives",
+        cx_config_merge_startup_settings(base, sizeof(base) - 1, patch, sizeof(patch) - 1,
+            out, sizeof(out), &length, errorText, 256)
+        && !lstrcmpA(out, "{\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid:8443\",\"common.settings.keep\":true}"));
+    check("an explicitly cleared startup key is preserved",
+        cx_config_merge_startup_settings(base, sizeof(base) - 1, explicitEmpty, sizeof(explicitEmpty) - 1,
+            out, sizeof(out), &length, errorText, 256)
+        && !lstrcmpA(out, "{\"common.settings.tiku-adapter.key\":\"\","
+            "\"common.settings.tiku-adapter.baseurl\":\"https://two.invalid\",\"common.settings.keep\":true}"));
+    check("non-startup settings patches keep their usual per-key merge semantics",
+        cx_config_merge_settings(base, sizeof(base) - 1, patch, sizeof(patch) - 1,
+            out, sizeof(out), &length, errorText, 256)
+        && !lstrcmpA(out, "{\"common.settings.tiku-adapter.key\":\"tk_lower\","
+            "\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid:8443\",\"common.settings.keep\":true}"));
+}
 static void test_selection(void) {
     const char *values = "{\"common.settings.a\":1,\"common.settings.a\":9,\"common.settings.b\":false,\"cx.new.work.x\":{\"z\":[null]}}";
     const char *mask = "{\"\\u0063ommon.settings.a\":99,\"common.settings.missing\":true,\"cx.new.work.x\":0,\"question.123\":true}";
@@ -193,7 +217,7 @@ static void test_files(void) {
 void ConfigStoreTestMain(void) {
     DWORD n = GetEnvironmentVariableW(L"CX_CONFIG_TEST_DIR", testRoot, 32768);
     if (!n || n >= 32768) ExitProcess(3);
-    test_merge(); test_selection(); test_invalid(); test_files();
+    test_merge(); test_startup_merge(); test_selection(); test_invalid(); test_files();
     output(failures ? "CONFIG SELF-TEST FAIL\n" : "CONFIG SELF-TEST PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

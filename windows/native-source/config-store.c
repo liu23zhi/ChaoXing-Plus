@@ -12,6 +12,7 @@ typedef struct {
 } CONFIG_ENTRY;
 typedef struct { CONFIG_ENTRY *entries; DWORD count, capacity; } CONFIG_MAP;
 typedef struct { char *text; DWORD length, capacity; BOOL valid; } CONFIG_TEXT;
+typedef enum { MERGE_SETTINGS, MERGE_STARTUP_SETTINGS, SELECT_SETTINGS } CONFIG_TRANSFORM;
 
 static volatile LONG temporarySequence;
 
@@ -41,10 +42,11 @@ static BOOL parse_document(CONFIG_DOCUMENT *document, const char *text, DWORD le
     }
     return TRUE;
 }
-static WCHAR *decode_key(const CONFIG_DOCUMENT *document, int index) {
+static WCHAR *decode_string(const CONFIG_DOCUMENT *document, int index) {
     const JT *token = document->tokens + index;
     const char *text = document->text;
     WCHAR *name; int i;
+    if (token->type != 's') return NULL;
     /* jwstr preserves embedded NULs; reject them before C string comparison. */
     for (i = token->start; i < token->end; ++i) {
         if (text[i] == '\\') {
@@ -105,7 +107,7 @@ static BOOL add_object(CONFIG_MAP *map, const CONFIG_DOCUMENT *document, int obj
         map->entries = entries; map->capacity = required;
     }
     for (key = object + 1; key < document->tokens[object].next; key = document->tokens[key + 1].next) {
-        name = decode_key(document, key);
+        name = decode_string(document, key);
         if (!name) return fail(error, errorCap, L"Configuration key contains NUL or cannot be decoded.");
         if (sharedOnly && !shared_key(name)) { HeapFree(GetProcessHeap(), 0, name); continue; }
         index = find_entry(map, name);
@@ -164,21 +166,63 @@ static void serialize_map(CONFIG_TEXT *out, const CONFIG_MAP *map, const CONFIG_
     }
     append(out, "}", 1);
 }
+/* Compare decoded settings without loading an HTTP library. Only fold ASCII
+   scheme/host case, the HTTPS default port and trailing slashes. Service
+   paths are case-sensitive. The caller still gets the original spelling. */
+static WCHAR *startup_address(const CONFIG_DOCUMENT *document, int value) {
+    WCHAR *url = decode_string(document, value);
+    int end, i;
+    if (!url) return NULL;
+    end = lstrlenW(url);
+    while (end && url[end - 1] == L'/') url[--end] = 0;
+    if (end > 8 && CompareStringOrdinal(url, 8, L"https://", 8, TRUE) == CSTR_EQUAL) {
+        for (i = 0; i < end && (i < 8 || url[i] != L'/'); ++i)
+            if (url[i] >= L'A' && url[i] <= L'Z') url[i] += L'a' - L'A';
+        if (i > 12 && CompareStringOrdinal(url + i - 4, 4, L":443", 4, FALSE) == CSTR_EQUAL)
+            for (; i <= end; ++i) url[i - 4] = url[i];
+    }
+    return url;
+}
+static void drop_foreign_token(CONFIG_MAP *values, const CONFIG_DOCUMENT *first, int oldAddress) {
+    int key = find_entry(values, L"common.settings.tiku-adapter.key");
+    int address = find_entry(values, L"common.settings.tiku-adapter.baseurl");
+    WCHAR *before, *after;
+    BOOL same;
+    DWORD i;
+    /* Check the winning entries after key decoding and duplicate resolution. */
+    if (key < 0 || address < 0 || values->entries[key].document != first ||
+        values->entries[address].document == first) return;
+    before = oldAddress < 0 ? NULL : startup_address(first, oldAddress);
+    after = startup_address(values->entries[address].document, values->entries[address].value);
+    same = before && after && before[0] && equal_key(before, after);
+    if (before) HeapFree(GetProcessHeap(), 0, before);
+    if (after) HeapFree(GetProcessHeap(), 0, after);
+    if (same) return;
+    HeapFree(GetProcessHeap(), 0, values->entries[key].name);
+    --values->count;
+    for (i = (DWORD)key; i < values->count; ++i) values->entries[i] = values->entries[i + 1];
+}
 static BOOL transform(const char *base, DWORD baseLen, const char *patch, DWORD patchLen,
-    char *out, DWORD outCap, DWORD *outLen, BOOL select, WCHAR *error, DWORD errorCap) {
+    char *out, DWORD outCap, DWORD *outLen, CONFIG_TRANSFORM mode, WCHAR *error, DWORD errorCap) {
     CONFIG_DOCUMENT first = {0}, second = {0};
     CONFIG_MAP values = {0}, mask = {0}; CONFIG_TEXT result = {0}; BOOL ok = FALSE;
+    int oldAddress = -1;
     clear_error(error, errorCap);
     if (!out || !outLen || outCap < 3) return fail(error, errorCap, L"Configuration output buffer is too small.");
     if (!parse_document(&first, base, baseLen, error, errorCap)
         || !parse_document(&second, patch, patchLen, error, errorCap)) goto done;
     if (!add_object(&values, &first, 0, TRUE, error, errorCap)) goto done;
-    if (!add_object(select ? &mask : &values, &second, 0, TRUE, error, errorCap)) goto done;
+    if (mode == MERGE_STARTUP_SETTINGS) {
+        int address = find_entry(&values, L"common.settings.tiku-adapter.baseurl");
+        if (address >= 0) oldAddress = values.entries[address].value;
+    }
+    if (!add_object(mode == SELECT_SETTINGS ? &mask : &values, &second, 0, TRUE, error, errorCap)) goto done;
+    if (mode == MERGE_STARTUP_SETTINGS) drop_foreign_token(&values, &first, oldAddress);
     result.capacity = outCap < CX_CONFIG_JSON_CAP ? outCap : CX_CONFIG_JSON_CAP;
     result.text = (char *)HeapAlloc(GetProcessHeap(), 0, result.capacity);
     if (!result.text) { fail(error, errorCap, L"Unable to allocate configuration output."); goto done; }
     result.valid = TRUE; result.text[0] = 0;
-    serialize_map(&result, &values, select ? &mask : NULL);
+    serialize_map(&result, &values, mode == SELECT_SETTINGS ? &mask : NULL);
     if (!result.valid) { fail(error, errorCap, L"Merged configuration exceeds the output size limit."); goto done; }
     CopyMemory(out, result.text, result.length + 1); *outLen = result.length; ok = TRUE;
 done:
@@ -189,12 +233,17 @@ done:
 BOOL cx_config_merge_settings(const char *base, DWORD baseLen,
     const char *patch, DWORD patchLen, char *out, DWORD outCap,
     DWORD *outLen, WCHAR *error, DWORD errorCap) {
-    return transform(base, baseLen, patch, patchLen, out, outCap, outLen, FALSE, error, errorCap);
+    return transform(base, baseLen, patch, patchLen, out, outCap, outLen, MERGE_SETTINGS, error, errorCap);
+}
+BOOL cx_config_merge_startup_settings(const char *base, DWORD baseLen,
+    const char *patch, DWORD patchLen, char *out, DWORD outCap,
+    DWORD *outLen, WCHAR *error, DWORD errorCap) {
+    return transform(base, baseLen, patch, patchLen, out, outCap, outLen, MERGE_STARTUP_SETTINGS, error, errorCap);
 }
 BOOL cx_config_select_settings(const char *values, DWORD valuesLen,
     const char *mask, DWORD maskLen, char *out, DWORD outCap,
     DWORD *outLen, WCHAR *error, DWORD errorCap) {
-    return transform(values, valuesLen, mask, maskLen, out, outCap, outLen, TRUE, error, errorCap);
+    return transform(values, valuesLen, mask, maskLen, out, outCap, outLen, SELECT_SETTINGS, error, errorCap);
 }
 static BOOL separator(WCHAR ch) { return ch == L'\\' || ch == L'/'; }
 static BOOL ensure_parent(const WCHAR *fullPath) {

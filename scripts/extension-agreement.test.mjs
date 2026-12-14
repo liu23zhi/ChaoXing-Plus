@@ -899,7 +899,15 @@ test('worker only exposes non-secret source settings to the dedicated extension 
   }
   for (const settings of [sender, { ...sender, frameId: 0, tab: { id: 2, url: sender.url } }]) {
     const safe = await new Promise(resolve => assert.equal(listener(message, settings, resolve), true));
-    assert.deepEqual(safe, { serviceBase: base, editable: true });
+    assert.deepEqual(safe, { serviceBase: base, editable: true, hasToken: true, website: new URL(base).origin + '/' });
   }
+  const local = 'http://127.0.0.1:8060/subpath';
+  const peek = () => new Promise(resolve => assert.equal(listener(message, sender, resolve), true));
+  memory['common.settings.tiku-adapter.baseurl'] = local;
+  assert.equal((await peek()).website, '', 'a raw storage change cannot approve a website');
+  memory['agreement.approved-provider.v1'] = { base: local, rawBase: local, key };
+  assert.deepEqual(await peek(), { serviceBase: local, editable: true, hasToken: true, website: 'http://127.0.0.1:8060/' });
+  memory['common.settings.tiku-adapter.baseurl'] = 'javascript:alert(1)';
+  assert.equal((await peek()).website, '', 'only an approved web origin may be opened');
   assert.equal(memory['common.settings.tiku-adapter.key'], key);
 });

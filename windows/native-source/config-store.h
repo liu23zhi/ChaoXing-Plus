@@ -13,6 +13,11 @@
 BOOL cx_config_merge_settings(const char *base, DWORD baseLen,
     const char *patch, DWORD patchLen, char *out, DWORD outCap,
     DWORD *outLen, WCHAR *error, DWORD errorCap);
+/* A higher startup layer may override the service without supplying a key.
+   Such a change must not forward another service's token. */
+BOOL cx_config_merge_startup_settings(const char *base, DWORD baseLen,
+    const char *patch, DWORD patchLen, char *out, DWORD outCap,
+    DWORD *outLen, WCHAR *error, DWORD errorCap);
 BOOL cx_config_select_settings(const char *values, DWORD valuesLen,
     const char *mask, DWORD maskLen, char *out, DWORD outCap,
     DWORD *outLen, WCHAR *error, DWORD errorCap);

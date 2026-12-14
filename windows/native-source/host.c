@@ -3969,7 +3969,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
         else
             h_print_utf8("\",\"executionModes\":[\"normal\",\"memory\"],\"embeddedResources\":false,\"externalResources\":true,\"embeddedResourceCount\":0,\"embeddedProxy\":false,\"resourceCount\":5,");
         h_print_utf8(
-            "\"nativeSelection\":true,\"nativeHome\":true,\"temporaryBrowserSessions\":true,\"maxBrowserSessions\":8,\"onlineExtensionDownload\":true,\"accountLogin\":true,\"highDpiUi\":true,\"scanCache\":true,\"contextLifecycle\":true,\"navigation\":true,\"targetReconnect\":true,"
+            "\"nativeSelection\":true,\"nativeHome\":true,\"temporaryBrowserSessions\":true,\"maxBrowserSessions\":8,\"onlineExtensionDownload\":true,\"accountLogin\":false,\"accessTokenLogin\":true,\"highDpiUi\":true,\"scanCache\":true,\"contextLifecycle\":true,\"navigation\":true,\"targetReconnect\":true,"
             "\"maxPageSessions\":16,\"configReload\":true,\"configPersistence\":true,\"fileLogging\":true,\"runReport\":true,\"renderDiagnostics\":false,\"pageRenderDiagnostics\":true,\"pageScreenshots\":true,\"windowDiagnostics\":true,\"diagnosticsSummary\":true,\"selfCheck\":true,\"standardUac\":true,\"elevateOnStart\":true,\"temporaryDpiOverride\":true,\"existingClientCheck\":true,"
             "\"retainData\":true,\"deleteConfig\":true,"
             "\"memory\":");

@@ -1042,7 +1042,13 @@ export function createAgreementController({
     }
     if (operation === 'source-settings') {
       const cfg = await configuration();
-      return { serviceBase: cfg.base || cfg.rawBase.trim(), editable: cfg.mode === 'extension' };
+      const editable = cfg.mode === 'extension';
+      const provider = cfg.approved;
+      const trusted = (cfg.base.startsWith('https://') && cfg.base === normalizeAgreementBase(defaultBase))
+        || (provider?.base === cfg.base && provider.rawBase === cfg.rawBase && provider.key === cfg.key);
+      // Expose neither the credential nor any API path in the navigation target.
+      return { serviceBase: cfg.base || cfg.rawBase.trim(), editable, hasToken: editable && !!cfg.key,
+        website: editable && cfg.base && trusted ? new URL(cfg.base).origin + '/' : '' };
     }
     const cfg = await context();
     if (hold && !['configure-source', 'confirm-source', 'clear-source-key'].includes(operation)) {

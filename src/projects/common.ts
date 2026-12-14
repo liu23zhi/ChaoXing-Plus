@@ -2513,7 +2513,7 @@ function createTikuAdapterConfigSection() {
     frame.dataset.cxTikuSettingsFrame = 'true';
     frame.style.display = 'block';
     frame.style.width = '100%';
-    frame.style.height = '280px';
+    frame.style.height = '370px';
     frame.style.border = '0';
     frame.style.borderRadius = '12px';
     container.append(frame);

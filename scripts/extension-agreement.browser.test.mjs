@@ -132,9 +132,11 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       function saveQuestion() { window.examWriteCalls++; }
       function submitExam() { window.examWriteCalls++; }
     </script>`;
+  const websiteRequests = [];
   const service = createServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, async (req, res) => {
     const url = new URL(req.url, 'https://localhost');
     const path = url.pathname;
+    if (path === '/') websiteRequests.push({ target: req.url, auth: req.headers.authorization, proof: req.headers['x-agreement-device'] });
     if (!path.startsWith('/api/')) {
       if (path === '/fixture/preview-attempt' && req.method === 'POST') {
         previewCalls++;
@@ -793,7 +795,15 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   await byText(first, '结果');
   await byText(first, '题库配置');
   assert.equal(await settings.$eval('.source-key', input => input.value), 'unsubmitted-draft', 'unrelated panel re-render retains the iframe');
-  await settings.$eval('.source-key', input => { input.value = ''; });
+  assert.deepEqual(await settings.$$eval('.actions button', buttons => buttons.map(b => b.textContent)),
+    ['保存', '取消', '删除已保存的令牌', '跳转到网站']);
+  const activeSource = await settings.$eval('.source-base', el => el.value);
+  await settings.$eval('.source-base', el => { el.value = 'https://draft.invalid/ignored'; });
+  await clickSetting('source-website', true);
+  assert.match(await settings.$eval('.source-status', el => el.textContent), /先保存或取消/);
+  await clickSetting('source-cancel', true);
+  assert.deepEqual(await settings.evaluate(() => [document.querySelector('.source-base').value, document.querySelector('.source-key').value]),
+    [activeSource, ''], 'cancel resets the form without writing the draft');
   const beforeDiagnosis = healthHits;
   await clickSetting('source-probe');
   const sourceMessage = (tab, text) => tab.waitForFunction(value =>
@@ -839,6 +849,21 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   for (let n = 0; n < 60 && statusHits.length < beforeSwitch + 2; n++) await new Promise(resolve => setTimeout(resolve, 75));
   assert.deepEqual(statusHits.slice(beforeSwitch), Array(2).fill({ second: true, authorized: true, hasAuthorization: true }));
   await byText(first, '题库配置');
+  const website = 'https://127.0.0.1:' + port + '/';
+  const beforeHome = websiteRequests.length;
+  await settings.$eval('.source-website', button => button.click());
+  assert.equal(websiteRequests.length, beforeHome);
+  const openHome = browser.waitForTarget(target => target.type() === 'page' && target.url() === website, { timeout: 8000 });
+  await clickSetting('source-website', true);
+  const homeTab = await (await openHome).page();
+  await sourceMessage(settings, '已打开网站首页');
+  assert.deepEqual(websiteRequests.slice(beforeHome), [{target: '/', auth: undefined, proof: undefined}]);
+  await homeTab.close();
+  await first.bringToFront();
+  await clickSetting('source-clear', true);
+  await sourceMessage(settings, '再次确认');
+  await clickSetting('source-cancel', true);
+  assert.equal(await settings.$eval('.source-clear', button => button.textContent), '删除已保存的令牌');
   await clickSetting('source-clear', true);
   await sourceMessage(settings, '再次确认');
   await settings.$eval('.source-clear', button => button.click());
@@ -846,6 +871,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     'synthetic confirmation does not clear a local token');
   await clickSetting('source-clear', true);
   await sourceMessage(settings, '已移除本地令牌');
+  assert.equal(await settings.$eval('.source-clear', button => button.disabled), true);
   await clickSetting('source-probe', true);
   await sourceMessage(settings, '请先配置访问令牌');
   assert.equal(healthHits, beforeDiagnosis + 1, 'revoked key does not create a new health request');

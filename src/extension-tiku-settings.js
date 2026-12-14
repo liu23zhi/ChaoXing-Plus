@@ -3,13 +3,15 @@
   const sourceBase = form.querySelector('.source-base');
   const sourceKey = form.querySelector('.source-key');
   const sourceSave = form.querySelector('.source-save');
-  const sourceProbe = form.querySelector('.source-probe');
+  const sourceCancel = form.querySelector('.source-cancel');
+  const sourceWebsite = form.querySelector('.source-website');
+  const sourceProbe = document.querySelector('.source-probe');
   const sourceClear = form.querySelector('.source-clear');
   const message = form.querySelector('.source-status');
   const sourceKeys = ['common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key',
     'common.settings.extension-enabled', 'common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
   let configuredBase = '', loaded = false, editable = false, busy = false, version = 0;
-  let confirmClear = false;
+  let confirmClear = false, hasToken = false, website = '';
 
   function send(operation, params) {
     try {
@@ -17,8 +19,11 @@
     } catch { return Promise.resolve(null); }
   }
   function paint() {
-    for (const control of [sourceBase, sourceKey, sourceSave, sourceProbe, sourceClear]) control.disabled = busy || !editable;
-    sourceClear.textContent = confirmClear ? '确认移除本地令牌' : '移除本地令牌';
+    for (const control of [sourceBase, sourceKey, sourceSave, sourceCancel, sourceProbe]) control.disabled = busy || !editable;
+    sourceClear.disabled = busy || !editable || !hasToken;
+    sourceClear.textContent = confirmClear ? '确认删除令牌' : '删除已保存的令牌';
+    sourceWebsite.disabled = busy || !editable || !website;
+    sourceKey.placeholder = hasToken ? '已保存，输入新令牌可替换' : '可留空';
   }
   async function refresh() {
     const request = ++version;
@@ -27,9 +32,14 @@
     if (!result || typeof result.editable !== 'boolean' || typeof result.serviceBase !== 'string') {
       editable = false;
       message.textContent = '暂时无法读取题库配置，请重新打开或刷新页面。';
+    } else if (typeof result.hasToken !== 'boolean' || typeof result.website !== 'string') {
+      editable = false;
+      message.textContent = '扩展后台仍是旧版。请在浏览器的扩展管理页重新加载本扩展，再打开题库设置。';
     } else {
       if (!loaded || sourceBase.value.trim() === configuredBase) sourceBase.value = result.serviceBase;
       configuredBase = result.serviceBase;
+      hasToken = result.hasToken === true;
+      website = result.website || '';
       editable = result.editable;
       if (!loaded) message.textContent = editable ? '' : '当前模式不能在此修改题库配置。';
       loaded = true;
@@ -51,20 +61,54 @@
         configuredBase = result.serviceBase;
         sourceBase.value = configuredBase;
         message.textContent = '题库地址已确认。';
+        await refresh();
       } else message.textContent = typeof result?.sourceError === 'string' ? result.sourceError : '无法保存配置，请重试。';
     } finally { busy = false; paint(); }
+  }
+  function unsaved() {
+    return sourceBase.value.trim() !== configuredBase || !!sourceKey.value.trim();
+  }
+  function cancel(event) {
+    if (!event.isTrusted || sourceCancel.disabled) return;
+    confirmClear = false;
+    sourceKey.value = '';
+    sourceBase.value = configuredBase;
+    message.textContent = '已取消修改。';
+    paint();
+  }
+  async function openWebsite(event) {
+    if (!event.isTrusted || sourceWebsite.disabled) return;
+    confirmClear = false;
+    paint();
+    if (unsaved()) {
+      message.textContent = '请先保存或取消修改，再跳转到网站。';
+      return;
+    }
+    busy = true;
+    paint();
+    try {
+      const current = await send('source-settings');
+      if (!current?.editable || !website || current.website !== website || current.serviceBase !== sourceBase.value.trim()) {
+        message.textContent = '服务地址已变更，请核对后再打开。';
+        await refresh();
+        return;
+      }
+      await chrome.tabs.create({ url: website });
+      message.textContent = '已打开网站首页。';
+    } catch { message.textContent = '无法打开网站，请检查已保存的服务地址。'; }
+    finally { busy = false; paint(); }
   }
   async function act(event) {
     if (!event.isTrusted || sourceSave.disabled) return;
     const clear = event.currentTarget === sourceClear;
     if (clear && !confirmClear) {
       confirmClear = true;
-      message.textContent = '再次确认后将删除扩展保存的令牌，不影响服务器上的令牌。';
+      message.textContent = '再次确认后将删除扩展保存的令牌并丢弃未保存的修改，网站上的令牌仍有效。';
       paint();
       return;
     }
     confirmClear = false;
-    if (!clear && (sourceBase.value.trim() !== configuredBase || sourceKey.value.trim())) {
+    if (!clear && unsaved()) {
       message.textContent = '请先确认并保存当前输入，再测试连接。';
       paint();
       return;
@@ -75,7 +119,12 @@
     try {
       const result = await send(clear ? 'clear-source-key' : 'diagnose');
       if (clear) {
-        if (result?.cleared) sourceKey.value = '';
+        if (result?.cleared) {
+          sourceKey.value = '';
+          sourceBase.value = configuredBase;
+          hasToken = false;
+          await refresh();
+        }
         message.textContent = result?.cleared ? '已移除本地令牌，未替你在服务器撤销该令牌。' : '无法移除当前令牌。';
         return;
       }
@@ -94,6 +143,13 @@
     } finally { busy = false; paint(); }
   }
   form.addEventListener('submit', save);
+  sourceCancel.addEventListener('click', cancel);
+  form.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.isComposing || sourceCancel.disabled) return;
+    event.preventDefault();
+    cancel(event);
+  });
+  sourceWebsite.addEventListener('click', openWebsite);
   sourceProbe.addEventListener('click', act);
   sourceClear.addEventListener('click', act);
   form.addEventListener('input', () => {
@@ -102,7 +158,11 @@
     paint();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && sourceKeys.some(key => Object.hasOwn(changes, key))) void refresh();
+    if (area === 'local' && sourceKeys.some(key => Object.hasOwn(changes, key))) {
+      confirmClear = false;
+      paint();
+      void refresh();
+    }
   });
   void refresh();
 })();

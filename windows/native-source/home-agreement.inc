@@ -249,32 +249,45 @@ static BOOL ha_status(HOME_STATE *home, DWORD *budget, const WCHAR *base, const 
     if (unauthorized) *unauthorized = status == 401;
     return ok;
 }
-static BOOL ha_current_until(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
-    HA_RECORD *r, const HA_STATUS *status, BOOL *reviewed, HANDLE stop) {
-    CX_ADAPTER_REPLY reply = {0}; JT t[80]; WCHAR path[120]; char type[32], date[48], *summary;
-    char version[49], hash[65], actual[65]; BOOL ok, pending;
-    if (reviewed) *reviewed = FALSE;
-    lstrcpyW(path, L"api/agreements/current?version=");
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, status->version, -1, path + lstrlenW(path), 50)) return FALSE;
+/* A public response has no device consent field value. Only an authenticated
+   response pinned to the preceding status can be used for a decision. */
+static BOOL ha_document(const CX_ADAPTER_REPLY *reply, HA_RECORD *r, const HA_STATUS *status, BOOL *reviewed) {
+    JT t[80]; char type[32], date[48], *summary;
+    char version[49], hash[65], actual[65]; BOOL ok, pending; int need;
     summary = (char *)HeapAlloc(GetProcessHeap(), 0, 8193);
     if (!summary) return FALSE;
-    ok = ha_get(home, budget, base, path, auth, r->proof, HA_WIRE_LIMIT, &reply, stop)
-        && reply.status == 200 && ha_object(&reply, t, ARRAYSIZE(t))
-        && ha_copy_s(&reply, t, "type", type, ARRAYSIZE(type)) && !lstrcmpA(type, "user_agreement")
-        && ha_copy_s(&reply, t, "version", version, ARRAYSIZE(version)) && !lstrcmpA(version, status->version)
-        && ha_copy_s(&reply, t, "content_hash", hash, ARRAYSIZE(hash)) && !lstrcmpA(hash, status->hash)
-        && ha_copy_s(&reply, t, "publishedAt", date, ARRAYSIZE(date)) && ha_date(date)
-        && ha_copy_s(&reply, t, "summary", summary, 8193) && summary[0]
-        && ha_bool(&reply, t, "needsAcceptance", &pending) && pending == status->pending
-        && ha_copy_w(&reply, t, "body", r->body, ARRAYSIZE(r->body))
+    ok = reply->status == 200 && ha_object(reply, t, ARRAYSIZE(t))
+        && ha_copy_s(reply, t, "type", type, ARRAYSIZE(type)) && !lstrcmpA(type, "user_agreement")
+        && ha_copy_s(reply, t, "version", version, ARRAYSIZE(version)) && (!status || !lstrcmpA(version, status->version))
+        && ha_copy_s(reply, t, "content_hash", hash, ARRAYSIZE(hash)) && (!status || !lstrcmpA(hash, status->hash))
+        && ha_copy_s(reply, t, "publishedAt", date, ARRAYSIZE(date)) && ha_date(date)
+        && ha_copy_s(reply, t, "summary", summary, 8193) && summary[0]
+        && (status ? (ha_bool(reply, t, "needsAcceptance", &pending) && pending == status->pending)
+            : ((need = ha_field(reply->body, t, "needsAcceptance")) >= 0 && t[need].type == 'p'
+                && jeq(reply->body, t, need, "null")))
+        && ha_copy_w(reply, t, "body", r->body, ARRAYSIZE(r->body))
         && ha_hash_text(r->body, actual) && !lstrcmpA(actual, hash);
     if (ok) { lstrcpyA(r->version, version); lstrcpyA(r->hash, hash); ok = ha_cached_body(r); }
     if (ok && reviewed && lstrlenA(summary) == sizeof(CX_D04_SUMMARY) - 1) {
         DWORD n = 0; while (summary[n] && summary[n] == CX_D04_SUMMARY[n]) ++n;
         *reviewed = n == sizeof(CX_D04_SUMMARY) - 1;
     }
-    ha_release(&reply); HeapFree(GetProcessHeap(), 0, summary); return ok;
+    HeapFree(GetProcessHeap(), 0, summary);
+    return ok;
 }
+
+static BOOL ha_current_until(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
+    HA_RECORD *r, const HA_STATUS *status, BOOL *reviewed, HANDLE stop) {
+    CX_ADAPTER_REPLY reply = {0}; WCHAR path[120]; BOOL ok;
+    if (reviewed) *reviewed = FALSE;
+    lstrcpyW(path, L"api/agreements/current?version=");
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, status->version, -1, path + lstrlenW(path), 50)) return FALSE;
+    ok = ha_get(home, budget, base, path, auth, r->proof, HA_WIRE_LIMIT, &reply, stop)
+        && ha_document(&reply, r, status, reviewed);
+    ha_release(&reply);
+    return ok;
+}
+
 static BOOL ha_current(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
     HA_RECORD *r, const HA_STATUS *status, BOOL *reviewed) {
     return ha_current_until(home, budget, base, auth, r, status, reviewed, NULL);
@@ -506,6 +519,26 @@ static BOOL ha_withdraw_confirm(HOME_STATE *home) {
 #ifndef CX_HOME_AGREEMENT_READER
 #define CX_HOME_AGREEMENT_READER ha_reader
 #endif
+/* A deliberate address test reads only the provider's public document.
+   No enrollment, authorization headers, proof, disk cache or status requests. */
+static BOOL home_public_notice(HOME_STATE *home) {
+    WCHAR base[CX_HOME_ADAPTER_URL_CAP];
+    CX_ADAPTER_REPLY reply = {0}; HA_RECORD *record;
+    BOOL ok;
+    if (!home->ordinaryLayout || home->examPage || home->pendingConfig.apiKey[0]
+        || home->pendingConfig.scriptIdentity[0] || ha_cancelled(home)
+        || !cx_ordinary_source_base(home->pendingConfig.adapterBaseUrl, base, ARRAYSIZE(base))) return FALSE;
+    record = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*record));
+    if (!record) return FALSE;
+    ok = cx_adapter_request(base, L"GET", L"/api/agreements/current", NULL, NULL, 5000, HA_WIRE_LIMIT,
+        &reply, NULL, 0) && ha_document(&reply, record, NULL, NULL) && !ha_cancelled(home);
+    ha_release(&reply);
+    if (ok) (void)CX_HOME_AGREEMENT_READER(home,
+        L"已连接服务。这里只预览公开协议，使用个人访问令牌后才能签署。", record->body, FALSE, FALSE);
+    ha_free_record(record);
+    return ok;
+}
+
 static BOOL ha_same(const HA_STATUS *s, const HA_RECORD *r) {
     return !lstrcmpA(s->hash, r->hash) && !lstrcmpA(s->version, r->version);
 }
@@ -533,7 +566,7 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
     work = (HA_WORK *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*work));
     if (!work) goto done;
     if (!candidate || !ha_device(candidate) || !config->apiKey[0] || !cx_adapter_agreement_base(config->adapterBaseUrl, work->base, ARRAYSIZE(work->base))) {
-        error = L"普通浏览器需要 HTTPS 题库地址、有效账号配置和宿主设备标识才能确认用户协议。"; goto done;
+        error = L"普通浏览器需要 HTTPS 服务地址、有效的访问令牌和宿主设备标识才能确认用户协议。"; goto done;
     }
     /* With the configured ordinary bearer only; no host/grant identity, cookies or fallback authorization. */
     for (i = 0; config->apiKey[i]; ++i) if (config->apiKey[i] <= 32 || config->apiKey[i] > 126) goto done;

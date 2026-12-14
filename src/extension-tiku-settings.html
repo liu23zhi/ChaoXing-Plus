@@ -9,21 +9,26 @@
   <script defer src="extension-tiku-settings.js"></script>
 </head>
 <body>
-  <h2>题库设置</h2>
-  <p>访问令牌用于题库连接，不用于获取用户协议正文。</p>
+  <header>
+    <h2>题库设置</h2>
+    <button type="button" class="source-probe" disabled>测试连接</button>
+  </header>
   <form autocomplete="off">
-    <label>题库地址（远程 HTTPS，本机 127.0.0.1 可用 HTTP）
-      <input type="url" class="source-base" maxlength="2048" required disabled>
+    <label>服务地址
+      <input type="url" class="source-base" maxlength="2048" required disabled spellcheck="false" aria-describedby="base-hint">
     </label>
-    <label>访问令牌（留空保留同地址令牌）
-      <input type="password" class="source-key" autocomplete="new-password" maxlength="1024" disabled>
+    <p id="base-hint">远程使用 HTTPS，本机 127.0.0.1 可用 HTTP。</p>
+    <label>访问令牌
+      <input type="password" class="source-key" autocomplete="new-password" maxlength="1024" disabled aria-describedby="token-hint">
     </label>
+    <p id="token-hint">留空只改地址，换服务时清除旧令牌。</p>
     <div class="actions">
-      <button class="source-save" disabled>确认并保存题库地址</button>
-      <button type="button" class="source-probe" disabled>测试连接</button>
-      <button type="button" class="source-clear" disabled>移除本地令牌</button>
+      <button type="submit" class="source-save" disabled>保存</button>
+      <button type="button" class="source-cancel" disabled>取消</button>
+      <button type="button" class="source-clear" disabled>删除已保存的令牌</button>
+      <button type="button" class="source-website" disabled>跳转到网站</button>
     </div>
-    <p role="status" class="source-status">正在读取题库配置…</p>
+    <p role="status" aria-live="polite" class="source-status">正在读取题库配置…</p>
   </form>
 </body>
 </html>

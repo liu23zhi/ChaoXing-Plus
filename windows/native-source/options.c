@@ -658,14 +658,16 @@ static BOOL cx_merge_shared_settings(CX_OPTIONS *o, const char *patch, DWORD pat
     }
     base[0] = '{'; CopyMemory(base + 1, o->sharedSettingsJson, previous);
     base[previous + 1] = '}'; base[previous + 2] = 0;
-    ok = cx_config_merge_settings(base, previous + 2, patch, patchLength,
+    ok = cx_config_merge_startup_settings(base, previous + 2, patch, patchLength,
         merged, CX_OPTIONS_JSON_CAP, &length, error, errorCap);
     if (ok) {
         length -= 2;
+        if (length < previous) SecureZeroMemory(o->sharedSettingsJson + length, previous - length);
         CopyMemory(o->sharedSettingsJson, merged + 1, length);
         o->sharedSettingsJson[length] = 0; o->sharedSettingsLength = length;
         if (length) o->sharedSettingsSet = TRUE;
     }
+    SecureZeroMemory(base, previous + 2);
     HeapFree(GetProcessHeap(), 0, base); HeapFree(GetProcessHeap(), 0, merged);
     return ok;
 }

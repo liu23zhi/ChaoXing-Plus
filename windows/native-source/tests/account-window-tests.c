@@ -1,142 +1,297 @@
 #include "../account-window.h"
 
 static CX_HOME_CONFIG config;
-static WCHAR scenario[64];
+static WCHAR scenario[64], original[CX_HOME_ADAPTER_URL_CAP], local[CX_HOME_ADAPTER_URL_CAP], other[CX_HOME_ADAPTER_URL_CAP];
+static const WCHAR previous[] = L"tk_existing-process-only";
+static const WCHAR replacement[] = L"tk_new-for-test";
 static DWORD mainThread, dpi = 96;
-static HWND found;
-static void out(const char *value) { DWORD n; WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), value, (DWORD)lstrlenA(value), &n, NULL); }
-static void check(BOOL condition, const char *message);
-static UINT observed_window_dpi(HWND window) {
-    typedef UINT (WINAPI *DPI_FOR_WINDOW)(HWND);
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    DPI_FOR_WINDOW getForWindow = user32 ? (DPI_FOR_WINDOW)GetProcAddress(user32, "GetDpiForWindow") : NULL;
-    return getForWindow ? getForWindow(window) : 0;
-}
-static UINT observed_system_dpi(void) {
-    typedef UINT (WINAPI *DPI_FOR_SYSTEM)(void);
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    DPI_FOR_SYSTEM getForSystem = user32 ? (DPI_FOR_SYSTEM)GetProcAddress(user32, "GetDpiForSystem") : NULL;
-    return getForSystem ? getForSystem() : 0;
-}
-static void check_client_dimensions(HWND window) {
-    RECT bounds; char message[192]; int expectedWidth, expectedHeight;
-    GetClientRect(window, &bounds);
-    expectedWidth = MulDiv(650, (int)dpi, 96); expectedHeight = MulDiv(400, (int)dpi, 96);
-    wsprintfA(message, "INFO account client dimensions: requestedDpi=%lu expected=%dx%d actual=%ldx%ld systemDpi=%u windowDpi=%u",
-        dpi, expectedWidth, expectedHeight, bounds.right, bounds.bottom, observed_system_dpi(), observed_window_dpi(window));
-    out(message); out("\r\n");
-    check(bounds.right == expectedWidth && bounds.bottom == expectedHeight, "account client dimensions scale with DPI");
+static HWND owner, found;
+static WCHAR expectedSite[CX_HOME_ADAPTER_URL_CAP];
+static LONG opened;
+
+static void out(const char *value) {
+    DWORD n;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), value, (DWORD)lstrlenA(value), &n, NULL);
 }
 static void check(BOOL condition, const char *message) {
-    out(condition ? "PASS " : "FAIL "); out(message); out("\r\n"); if (!condition) ExitProcess(1);
+    out(condition ? "PASS " : "FAIL "); out(message); out("\r\n");
+    if (!condition) ExitProcess(1);
 }
+static BOOL is_case(const WCHAR *value) { return !lstrcmpW(scenario, value); }
 static BOOL CALLBACK find_window(HWND window, LPARAM unused) {
     WCHAR name[64]; DWORD pid; (void)unused;
     GetWindowThreadProcessId(window, &pid);
-    if (pid == GetCurrentProcessId() && GetClassNameW(window, name, 64) && !lstrcmpW(name, L"CXPlusNativeAccount")) { found = window; return FALSE; }
+    if (pid == GetCurrentProcessId() && GetClassNameW(window, name, ARRAYSIZE(name)) &&
+        !lstrcmpW(name, L"CXPlusNativeAccount") && IsWindowVisible(window)) {
+        found = window; return FALSE;
+    }
     return TRUE;
 }
+static BOOL wait_focus(HWND target) {
+    GUITHREADINFO info; DWORD started = GetTickCount();
+    info.cbSize = sizeof(info);
+    do {
+        if (GetGUIThreadInfo(mainThread, &info) && info.hwndFocus == target) return TRUE;
+        Sleep(10);
+    } while (GetTickCount() - started < 3000);
+    return FALSE;
+}
+/* Intercept the exact argument to the system browser. No real URL handler
+   or network service participates in these window tests. */
+static BOOL record_site(HWND window, const WCHAR *url) {
+    check(window == found && expectedSite[0] && !lstrcmpW(expectedSite, url), "only saved origin and slash passed to browser");
+    InterlockedIncrement(&opened);
+    return TRUE;
+}
+static void confirm_delete(HWND button, int choice) {
+    HWND prompt = NULL;
+    DWORD started = GetTickCount();
+    check(PostMessageW(button, BM_CLICK, 0, 0), "request deletion");
+    do {
+        prompt = FindWindowW(L"#32770", L"删除已保存的令牌");
+        if (prompt && GetWindow(prompt, GW_OWNER) == found && IsWindowVisible(prompt)) break;
+        Sleep(10);
+    } while (GetTickCount() - started < 5000);
+    check(prompt && GetWindow(prompt, GW_OWNER) == found && GetDlgItem(prompt, IDOK) && GetDlgItem(prompt, IDCANCEL) &&
+        wait_focus(GetDlgItem(prompt, IDCANCEL)), "confirmation defaults to Cancel");
+    check(PostMessageW(GetDlgItem(prompt, choice), BM_CLICK, 0, 0), "answer confirmation");
+    started = GetTickCount();
+    while (IsWindow(prompt) && GetTickCount() - started < 5000) Sleep(10);
+    check(!IsWindow(prompt), "confirmation dismissed");
+}
+static void check_layout(HWND window) {
+    HWND child;
+    MONITORINFO monitor;
+    RECT frame, client, previousRect[10], overlap;
+    WCHAR text[256], name[32]; char info[128]; LOGFONTW font;
+    int availableWidth, availableHeight, expectedWidth, expectedHeight, edits = 0, buttons = 0, count = 0, i;
+    monitor.cbSize = sizeof(monitor);
+    check(GetWindowRect(window, &frame) && GetClientRect(window, &client) &&
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
+        frame.left >= monitor.rcWork.left && frame.top >= monitor.rcWork.top &&
+        frame.right <= monitor.rcWork.right && frame.bottom <= monitor.rcWork.bottom, "window fits the work area");
+    availableWidth = monitor.rcWork.right - monitor.rcWork.left - (frame.right - frame.left - client.right);
+    availableHeight = monitor.rcWork.bottom - monitor.rcWork.top - (frame.bottom - frame.top - client.bottom);
+    wsprintfA(info, "INFO requested DPI=%lu client=%ldx%ld\r\n", dpi, client.right, client.bottom);
+    out(info);
+    dpi = min(dpi, (DWORD)min(availableWidth * 96 / 536, availableHeight * 96 / 280));
+    expectedWidth = MulDiv(536, (int)dpi, 96); expectedHeight = MulDiv(280, (int)dpi, 96);
+    check(client.right == expectedWidth && client.bottom == expectedHeight, "client dimensions scale with DPI");
+    for (child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        RECT bounds;
+        HFONT face = (HFONT)SendMessageW(child, WM_GETFONT, 0, 0);
+        check(count < (int)ARRAYSIZE(previousRect) && GetWindowRect(child, &bounds), "child bounds available");
+        MapWindowPoints(NULL, window, (POINT *)&bounds, 2);
+        check(IsWindowVisible(child) && bounds.left >= 0 && bounds.top >= 0 &&
+            bounds.right <= client.right && bounds.bottom <= client.bottom, "control is visible inside the window");
+        for (i = 0; i < count; ++i) if (IntersectRect(&overlap, &previousRect[i], &bounds))
+            check(FALSE, "controls must not overlap");
+        previousRect[count++] = bounds;
+        GetClassNameW(child, name, ARRAYSIZE(name));
+        if (!lstrcmpiW(name, L"EDIT") || !lstrcmpiW(name, L"BUTTON"))
+            check((GetWindowLongPtrW(child, GWL_STYLE) & WS_TABSTOP) != 0, "interactive control supports Tab");
+        check(GetObjectW(face, sizeof(font), &font) == sizeof(font) &&
+            font.lfHeight == -MulDiv(16, (int)dpi, 96), "font scales with DPI");
+        if (!lstrcmpiW(name, L"EDIT")) ++edits;
+        else {
+            HDC dc = GetDC(child);
+            HGDIOBJ old = SelectObject(dc, face);
+            SIZE size;
+            int length = GetWindowTextW(child, text, ARRAYSIZE(text));
+            if (!lstrcmpiW(name, L"BUTTON")) ++buttons;
+            check(length > 0 && GetTextExtentPoint32W(dc, text, length, &size) &&
+                size.cx <= bounds.right - bounds.left && size.cy <= bounds.bottom - bounds.top,
+                "label or button text fits");
+            SelectObject(dc, old); ReleaseDC(child, dc);
+        }
+    }
+    check(edits == 2 && buttons == 4 && count == 10, "only two editors and four actions");
+    check(FindWindowExW(window, NULL, L"STATIC", L"服务地址") &&
+        FindWindowExW(window, NULL, L"STATIC", L"访问令牌") &&
+        FindWindowExW(window, NULL, L"STATIC", L"令牌留空可只改地址。换服务不沿用旧令牌。") &&
+        FindWindowExW(window, NULL, L"STATIC", L"令牌只保存在当前进程的内存中。"),
+        "field names and process-only token scope are explicit");
+}
+static void reject(HWND button) {
+    HWND status = GetDlgItem(found, 1609);
+    WCHAR message[256]; RECT area, text; char info[128];
+    HDC dc; HGDIOBJ old;
+    SetWindowTextW(status, L"");
+    SendMessageW(button, BM_CLICK, 0, 0);
+    check(IsWindow(found) && GetWindowTextW(status, message, ARRAYSIZE(message)) > 0 &&
+        !lstrcmpW(config.apiKey, previous) && !lstrcmpW(config.adapterBaseUrl, original),
+        "invalid input is explained without changing configuration");
+    dc = GetDC(status);
+    old = SelectObject(dc, (HFONT)SendMessageW(status, WM_GETFONT, 0, 0));
+    GetClientRect(status, &area); text = area;
+    DrawTextW(dc, message, -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    wsprintfA(info, "INFO feedback text=%ldx%ld available=%ldx%ld\r\n", text.right, text.bottom, area.right, area.bottom);
+    out(info);
+    check(text.right > 0 && text.bottom > 0 && text.right <= area.right && text.bottom <= area.bottom,
+        "validation feedback fits in the window");
+    SelectObject(dc, old); ReleaseDC(status, dc);
+}
+
 static DWORD WINAPI inspect_window(LPVOID unused) {
-    HWND child, edits[5]; DWORD i, count = 0, started = GetTickCount(); WCHAR name[64]; LOGFONTW font;
-    static const WPARAM limits[] = {CX_HOME_ADAPTER_URL_CAP - 1, 255, 255, 127, CX_HOME_API_KEY_CAP - 1};
-    (void)unused;
+    HWND base, key, save, cancel, remove, site;
+    static WCHAR text[CX_HOME_API_KEY_CAP + 2];
+    DWORD i, started = GetTickCount(); (void)unused;
     while (!found && GetTickCount() - started < 10000) { EnumWindows(find_window, 0); if (!found) Sleep(10); }
-    check(found != NULL, "account HWND created");
-    while (!IsWindowVisible(found) && GetTickCount() - started < 10000) Sleep(10);
-    check(IsWindowVisible(found), "account window visible after hidden startup");
-    check(SendMessageW(found, WM_GETICON, ICON_BIG, 0) != 0 && SendMessageW(found, WM_GETICON, ICON_SMALL, 0) != 0, "account window big and small icons bound");
-    check(GetClassLongPtrW(found, GCLP_HICON) != 0 && GetClassLongPtrW(found, GCLP_HICONSM) != 0, "account class big and small icons bound");
-    check_client_dimensions(found);
-    for (child = GetWindow(found, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
-        GetClassNameW(child, name, 64);
-        if (!lstrcmpiW(name, L"EDIT") || !lstrcmpiW(name, L"BUTTON")) check((GetWindowLongPtrW(child, GWL_STYLE) & WS_TABSTOP) != 0, "interactive control participates in tab navigation");
-        if (!lstrcmpiW(name, L"EDIT") && count < 5) edits[count++] = child;
-    }
-    check(count == 5, "all account editors created");
-    for (i = 0; i < count; i++) check((WPARAM)SendMessageW(edits[i], EM_GETLIMITTEXT, 0, 0) == limits[i], "editor limit matches storage capacity");
-    check((GetWindowLongPtrW(edits[2], GWL_STYLE) & ES_PASSWORD) && (GetWindowLongPtrW(edits[4], GWL_STYLE) & ES_PASSWORD), "password and API key are masked");
-    check(SendMessageW(GetDlgItem(found, 1606), BM_GETCHECK, 0, 0) == BST_CHECKED, "native-only token creation is enabled by default");
-    check(GetObjectW((HFONT)SendMessageW(edits[0], WM_GETFONT, 0, 0), sizeof(font), &font) == sizeof(font) && font.lfHeight == -MulDiv(16, (int)dpi, 96), "account font scales with DPI");
-    if (!lstrcmpW(scenario, L"cancel")) SendMessageW(found, WM_CLOSE, 0, 0);
-    else if (!lstrcmpW(scenario, L"invalid-login-url")) {
-        WCHAR statusText[512];
-        SendMessageW(found, WM_COMMAND, 1605, 0);
-        child = FindWindowExW(found, NULL, L"STATIC", NULL);
-        for (; child; child = FindWindowExW(found, child, L"STATIC", NULL)) {
-            GetWindowTextW(child, statusText, 512);
-            if (!lstrcmpW(statusText, L"无法打开服务登录页，请检查上方 tikuAdapter 地址。")) break;
-        }
-        check(child != NULL, "non-http scheme is rejected before ShellExecute");
-        SendMessageW(found, WM_CLOSE, 0, 0);
-    }
-    else if (!lstrcmpW(scenario, L"local-captcha") || !lstrcmpW(scenario, L"remote-captcha")) {
-        DWORD refreshStarted = GetTickCount();
-        SendMessageW(found, WM_COMMAND, 1601, 0);
-        while (!IsWindowEnabled(GetDlgItem(found, 1601)) && GetTickCount() - refreshStarted < 15000) Sleep(10);
-        check(IsWindowEnabled(GetDlgItem(found, 1601)), "captcha provider lookup completed");
-        if (!lstrcmpW(scenario, L"local-captcha")) {
-            WCHAR statusText[512];
-            child = FindWindowExW(found, NULL, L"STATIC", NULL);
-            for (; child; child = FindWindowExW(found, child, L"STATIC", NULL)) {
-                GetWindowTextW(child, statusText, 512);
-                if (!lstrcmpW(statusText, L"服务器已配置站内图形验证码。登录后使用已有访问令牌；如无令牌，请先勾选创建选项。")) break;
-            }
-            check(child != NULL, "local provider status confirms the native image flow");
-            check(IsWindowEnabled(GetDlgItem(found, 1602)), "local provider enables account login");
-            child = FindWindowExW(found, NULL, L"STATIC", NULL);
-            for (; child; child = FindWindowExW(found, child, L"STATIC", NULL))
-                if (SendMessageW(child, STM_GETIMAGE, IMAGE_BITMAP, 0)) break;
-            check(child != NULL, "local provider displays the image challenge");
+    check(found && !IsWindowEnabled(owner), "service window visible with owner disabled");
+    check(SendMessageW(found, WM_GETICON, ICON_BIG, 0) && SendMessageW(found, WM_GETICON, ICON_SMALL, 0) &&
+        GetClassLongPtrW(found, GCLP_HICON) && GetClassLongPtrW(found, GCLP_HICONSM), "window and class icons bound");
+    check_layout(found);
+    base = FindWindowExW(found, NULL, L"EDIT", NULL);
+    key = FindWindowExW(found, base, L"EDIT", NULL);
+    save = FindWindowExW(found, NULL, L"BUTTON", L"保存");
+    cancel = FindWindowExW(found, NULL, L"BUTTON", L"取消");
+    remove = FindWindowExW(found, NULL, L"BUTTON", L"删除已保存的令牌");
+    site = FindWindowExW(found, NULL, L"BUTTON", L"跳转到网站");
+    check(base && key && save && cancel && remove && site && GetDlgItem(found, IDOK) == save && GetDlgItem(found, IDCANCEL) == cancel,
+        "Save and Cancel use the standard dialog commands");
+    check(GetWindowTextW(base, text, ARRAYSIZE(text)) && !lstrcmpW(text, original) &&
+        !(GetWindowLongPtrW(base, GWL_STYLE) & ES_PASSWORD), "current address is editable in plain text");
+    check(!GetWindowTextLengthW(key) && (GetWindowLongPtrW(key, GWL_STYLE) & ES_PASSWORD),
+        "token field is masked and never prefilled");
+    check(SendMessageW(base, EM_GETLIMITTEXT, 0, 0) == CX_HOME_ADAPTER_URL_CAP &&
+        SendMessageW(key, EM_GETLIMITTEXT, 0, 0) == CX_HOME_API_KEY_CAP, "input limits include overflow sentinels");
+    check(IsWindowEnabled(remove) == !is_case(L"no-token"), "deletion requires a saved token");
+    check(GetNextDlgTabItem(found, base, FALSE) == key &&
+        GetNextDlgTabItem(found, key, FALSE) == (is_case(L"no-token") ? site : remove) &&
+        GetNextDlgTabItem(found, remove, FALSE) == site && GetNextDlgTabItem(found, site, FALSE) == save &&
+        GetNextDlgTabItem(found, save, FALSE) == cancel &&
+        GetNextDlgTabItem(found, cancel, FALSE) == base, "tab order follows the visual layout");
+    if (is_case(L"forget")) {
+        SetWindowTextW(base, other); SetWindowTextW(key, replacement);
+        confirm_delete(remove, IDCANCEL);
+        check(IsWindowEnabled(found) && !lstrcmpW(config.apiKey, previous) && !lstrcmpW(config.adapterBaseUrl, original) &&
+            GetWindowTextW(base, text, ARRAYSIZE(text)) && !lstrcmpW(text, other) &&
+            GetWindowTextW(key, text, ARRAYSIZE(text)) && !lstrcmpW(text, replacement),
+            "canceling token deletion keeps the saved and unsaved values");
+        confirm_delete(remove, IDOK);
+    } else if (is_case(L"no-token")) {
+        SetWindowTextW(key, replacement);
+        check(!IsWindowEnabled(remove), "a pending token does not enable deletion");
+        SendMessageW(cancel, BM_CLICK, 0, 0);
+    } else if (is_case(L"website") || is_case(L"website-local") || is_case(L"website-invalid")) {
+        check(!opened, "no automatic browser launch");
+        SendMessageW(found, WM_COMMAND, GetDlgCtrlID(site), 0);
+        check(!opened, "a bare window command cannot launch the browser");
+        SetWindowTextW(base, other); reject(site);
+        SetWindowTextW(base, original); SetWindowTextW(key, replacement); reject(site);
+        check(!opened, "unsaved changes block website navigation");
+        SetWindowTextW(key, L"");
+        if (is_case(L"website-invalid")) {
+            reject(site);
+            check(!opened, "malformed saved address is not sent to the browser");
         } else {
-            WCHAR statusText[512];
-            child = FindWindowExW(found, NULL, L"STATIC", NULL);
-            for (; child; child = FindWindowExW(found, child, L"STATIC", NULL)) {
-                GetWindowTextW(child, statusText, 512);
-                if (!lstrcmpW(statusText, L"服务端使用远程验证码，原生窗口不支持该交互，因此未显示本地图验证码。请在浏览器登录服务并打开“/access-tokens”创建访问令牌，再粘贴下方 API key 验证。")) break;
-            }
-            check(child != NULL, "remote provider shows actionable native limitation");
-            check(!IsWindowEnabled(GetDlgItem(found, 1602)), "remote provider disables unsupported account login");
-            child = FindWindowExW(found, NULL, L"STATIC", NULL);
-            for (; child; child = FindWindowExW(found, child, L"STATIC", NULL))
-                if (SendMessageW(child, STM_GETIMAGE, IMAGE_BITMAP, 0)) break;
-            check(child == NULL, "remote provider never displays a local image fallback");
+            SendMessageW(site, BM_CLICK, 0, 0);
+            check(opened == 1 && IsWindow(found), "one explicit website action keeps the editor open");
         }
-        SendMessageW(found, WM_CLOSE, 0, 0);
-    }
-    else {
-        if (!lstrcmpW(scenario, L"accept")) {
-            SetWindowTextW(edits[4], L"tk_mock-existing");
-            SendMessageW(found, WM_COMMAND, 1603, 0);
-            return 0;
-        }
-        SendMessageW(found, WM_COMMAND, 1601, 0);
-        check(!IsWindowEnabled(GetDlgItem(found, 1603)), "pending login-provider request disables actions");
-        if (!lstrcmpW(scenario, L"quit")) check(PostThreadMessageW(mainThread, WM_QUIT, 17, 0), "WM_QUIT posted to modal thread");
-        else if (lstrcmpW(scenario, L"accept")) { SendMessageW(found, WM_CLOSE, 0, 0); check(IsWindow(found), "closing waits for in-flight network worker"); }
+        SendMessageW(cancel, BM_CLICK, 0, 0);
+    } else if (is_case(L"invalid")) {
+        SetWindowTextW(key, L" "); reject(save);
+        SetWindowTextW(key, L"invalid"); reject(save);
+        SetWindowTextW(key, L"tk_"); reject(save);
+        SetWindowTextW(key, L"tk_invalid whitespace"); reject(save);
+        SetWindowTextW(key, replacement);
+        SetWindowTextW(base, L""); reject(save);
+        SetWindowTextW(base, L"https://name@invalid.test"); reject(save);
+        SetWindowTextW(base, local); reject(save);
+        SetWindowTextW(base, other); SetWindowTextW(key, previous); reject(save);
+        lstrcpyW(text, other);
+        for (i = (DWORD)lstrlenW(text); i < CX_HOME_ADAPTER_URL_CAP; ++i) text[i] = L'a';
+        text[i] = 0; SetWindowTextW(base, text); reject(save);
+        SetWindowTextW(base, original);
+        lstrcpyW(text, L"tk_");
+        for (i = 3; i < CX_HOME_API_KEY_CAP; ++i) text[i] = L'a';
+        text[i] = 0; SetWindowTextW(key, text); reject(save);
+        SendMessageW(cancel, BM_CLICK, 0, 0);
+    } else if (is_case(L"accept") || is_case(L"replace")) {
+        if (is_case(L"replace")) SetWindowTextW(base, other);
+        SetWindowTextW(key, replacement);
+        SendMessageW(save, BM_CLICK, 0, 0);
+    } else if (is_case(L"save-same")) {
+        lstrcpyW(text, original); lstrcatW(text, L"/api/");
+        SetWindowTextW(base, text);
+        SendMessageW(save, BM_CLICK, 0, 0);
+    } else if (is_case(L"save-address")) {
+        SetWindowTextW(base, local);
+        SendMessageW(save, BM_CLICK, 0, 0);
+    } else if (is_case(L"keyboard-token") || is_case(L"keyboard-empty")) {
+        check(wait_focus(base) && PostMessageW(base, WM_KEYDOWN, VK_TAB, 0) && wait_focus(key), "Tab reaches token field");
+        if (is_case(L"keyboard-empty")) SetWindowTextW(base, local);
+        else SetWindowTextW(key, replacement);
+        PostMessageW(key, WM_KEYDOWN, VK_RETURN, 0);
+    } else if (is_case(L"keyboard-address") || is_case(L"keyboard-both")) {
+        check(wait_focus(base), "focus begins on service address");
+        if (is_case(L"keyboard-both")) {
+            SetWindowTextW(base, other);
+            SetWindowTextW(key, replacement);
+        } else SetWindowTextW(base, local);
+        PostMessageW(base, WM_KEYDOWN, VK_RETURN, 0);
+    } else {
+        SetWindowTextW(base, local); SetWindowTextW(key, replacement);
+        if (is_case(L"cancel")) SendMessageW(cancel, BM_CLICK, 0, 0);
+        else if (is_case(L"escape")) PostMessageW(base, WM_KEYDOWN, VK_ESCAPE, 0);
+        else if (is_case(L"close")) SendMessageW(found, WM_CLOSE, 0, 0);
+        else if (is_case(L"quit")) check(PostThreadMessageW(mainThread, WM_QUIT, 17, 0), "WM_QUIT posted");
+        else check(FALSE, "unknown fixture scenario");
     }
     return 0;
 }
+
 void WinMainCRTStartup(void) {
-    static WCHAR dpiText[16]; DWORD i, started, elapsed; char info[128]; HANDLE inspector; MSG message; BOOL accepted, sawQuit = FALSE;
-    GetEnvironmentVariableW(L"CX_ADAPTER_TEST_BASE", config.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP);
-    GetEnvironmentVariableW(L"CX_ACCOUNT_TEST_SCENARIO", scenario, 64);
-    if (!lstrcmpW(scenario, L"invalid-login-url")) lstrcpyW(config.adapterBaseUrl, L"javascript:alert(1)");
-    if (GetEnvironmentVariableW(L"CXPLUS_NATIVE_UI_DPI", dpiText, 16)) { dpi = 0; for (i = 0; dpiText[i]; i++) dpi = dpi * 10 + (DWORD)(dpiText[i] - L'0'); }
-    mainThread = GetCurrentThreadId(); started = GetTickCount();
-    inspector = CreateThread(NULL, 0, inspect_window, NULL, 0, NULL); check(inspector != NULL, "UI inspector created");
-    accepted = cx_account_window(NULL, &config);
+    WCHAR dpiText[16]; DWORD i; HANDLE inspector; MSG message; BOOL accepted, sawQuit = FALSE;
+    i = GetEnvironmentVariableW(L"CX_ADAPTER_TEST_BASE", original, ARRAYSIZE(original));
+    check(i > 0 && i < 128, "fixture address set");
+    lstrcpyW(other, original); lstrcatW(other, L"/secondary");
+    i = GetEnvironmentVariableW(L"CX_ACCOUNT_TEST_LOCAL", local, ARRAYSIZE(local));
+    check(i > 0 && i < 128, "fixture loopback address set");
+    GetEnvironmentVariableW(L"CX_ACCOUNT_TEST_SCENARIO", scenario, ARRAYSIZE(scenario));
+    i = GetEnvironmentVariableW(L"CXPLUS_NATIVE_UI_DPI", dpiText, ARRAYSIZE(dpiText));
+    if (i && i < ARRAYSIZE(dpiText)) {
+        dpi = 0;
+        for (i = 0; dpiText[i]; ++i) dpi = dpi * 10 + (DWORD)(dpiText[i] - L'0');
+    }
+    config.examTestPage = TRUE;
+    check(!cx_account_window(NULL, &config), "ordinary editor unavailable in exam mode");
+    config.examTestPage = FALSE;
+    if (is_case(L"website") || is_case(L"website-local")) {
+        if (is_case(L"website-local")) lstrcpyW(original, local);
+        lstrcpyW(expectedSite, original); lstrcatW(expectedSite, L"/");
+        lstrcatW(original, L"/tenant/service/api/");
+    } else if (is_case(L"website-invalid")) {
+        lstrcpyW(original, L"https://name@invalid.test/app?token=sentinel");
+    }
+    lstrcpyW(config.adapterBaseUrl, original);
+    if (!is_case(L"no-token")) lstrcpyW(config.apiKey, previous);
+    mainThread = GetCurrentThreadId();
+    owner = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    check(owner != NULL, "owner HWND created");
+    inspector = CreateThread(NULL, 0, inspect_window, NULL, 0, NULL);
+    check(inspector != NULL, "UI inspector created");
+    accepted = cx_account_window_with_opener(owner, &config, record_site);
     WaitForSingleObject(inspector, INFINITE); CloseHandle(inspector);
-    if (!lstrcmpW(scenario, L"accept")) check(accepted && !lstrcmpW(config.apiKey, L"tk_mock-existing"), "explicit key is staged locally for agreement verification");
-    else check(!accepted && !config.apiKey[0], "cancel or quit does not apply credentials");
-    elapsed = GetTickCount() - started;
-    wsprintfA(info, "INFO scenario elapsed=%lu ms", (unsigned long)elapsed); out(info); out("\r\n");
-    /* Only close/quit wait on the deliberately delayed login-provider response. */
-    if (!lstrcmpW(scenario, L"close") || !lstrcmpW(scenario, L"quit"))
-        check(elapsed >= 200, "modal cleanup joins pending network worker");
-    if (!lstrcmpW(scenario, L"quit")) {
+    check(IsWindowEnabled(owner), "modal owner restored");
+    DestroyWindow(owner);
+    if (is_case(L"forget") || is_case(L"no-token"))
+        check(accepted == is_case(L"forget") && !config.apiKey[0] && !lstrcmpW(config.adapterBaseUrl, original),
+            "only confirmed deletion clears the existing token and never applies pending edits");
+    else if (is_case(L"accept") || is_case(L"keyboard-token"))
+        check(accepted && !lstrcmpW(config.apiKey, replacement) && !lstrcmpW(config.adapterBaseUrl, original), "token applied");
+    else if (is_case(L"replace") || is_case(L"keyboard-both"))
+        check(accepted && !lstrcmpW(config.apiKey, replacement) && !lstrcmpW(config.adapterBaseUrl, other),
+            "new service and its token applied together");
+    else if (is_case(L"save-address") || is_case(L"keyboard-address") || is_case(L"keyboard-empty"))
+        check(accepted && !config.apiKey[0] && !lstrcmpW(config.adapterBaseUrl, local), "address changed without a token");
+    else if (is_case(L"save-same"))
+        check(accepted && !lstrcmpW(config.apiKey, previous) && !lstrcmpW(config.adapterBaseUrl, original), "same service keeps existing token");
+    else check(!accepted && !lstrcmpW(config.apiKey, previous) && !lstrcmpW(config.adapterBaseUrl, original),
+        "dismissal leaves settings unchanged");
+    if (is_case(L"quit")) {
         while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) if (message.message == WM_QUIT) { sawQuit = TRUE; break; }
-        check(sawQuit, "modal loop reposts WM_QUIT");
-        check(message.wParam == 17, "modal loop preserves WM_QUIT exit code");
+        check(sawQuit && message.wParam == 17, "modal loop preserves WM_QUIT and exit code");
     }
     out("NATIVE ACCOUNT WINDOW TESTS PASS\r\n"); ExitProcess(0);
 }

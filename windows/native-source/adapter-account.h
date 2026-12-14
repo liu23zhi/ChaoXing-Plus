@@ -7,7 +7,6 @@
 #include <windows.h>
 
 #define CX_ADAPTER_TOKEN_CAP 4096
-#define CX_ADAPTER_CAPTCHA_IMAGE_CAP 32768
 
 // API 路径前缀（2026-11-14 后端改名 /adapter-service → /api）。
 //
@@ -26,28 +25,9 @@ typedef struct CX_ADAPTER_REPLY {
     DWORD length;
 } CX_ADAPTER_REPLY;
 
-typedef struct CX_ADAPTER_CAPTCHA {
-    WCHAR challengeId[128];
-    char imageData[CX_ADAPTER_CAPTCHA_IMAGE_CAP];
-    WCHAR expiresAt[64];
-} CX_ADAPTER_CAPTCHA;
-
-typedef struct CX_ADAPTER_AUTH_SETTINGS {
-    WCHAR captchaProvider[32];
-    WCHAR captchaApiBaseUrl[CX_ADAPTER_TOKEN_CAP];
-    WCHAR captchaType[64];
-} CX_ADAPTER_AUTH_SETTINGS;
-
-typedef struct CX_ADAPTER_ACCOUNT {
-    WCHAR jwt[CX_ADAPTER_TOKEN_CAP];
-    WCHAR apiKey[CX_ADAPTER_TOKEN_CAP];
-    WCHAR username[256];
-    int accessTokenId;
-} CX_ADAPTER_ACCOUNT;
-
-/* Paths are relative API paths such as L"/public/captcha/challenge".
+/* Paths are relative API paths such as L"/api/user/device-quota".
    baseUrl is the site root (an optional /adapter-service suffix is accepted).
-   Authorization is the complete header value: raw JWT or L"Bearer <key>".
+   Pass a complete authorization header value or NULL for public requests.
    No cookies, implicit Windows authentication, redirects, logging or disk I/O.
    TRUE means HTTP transport completed, including non-2xx status responses.
    The caller owns reply and must call cx_adapter_reply_free, including errors. */
@@ -111,36 +91,10 @@ BOOL cx_adapter_script_address_check(const WCHAR *address, WCHAR *error, DWORD e
 /* Parse a compact command without executing it; HTTP is local-loopback only. */
 BOOL cx_adapter_script_address_parts(const WCHAR *address, WCHAR *url, DWORD urlCap,
     WCHAR *origin, DWORD originCap, WCHAR *error, DWORD errorCap);
-void cx_adapter_account_clear(CX_ADAPTER_ACCOUNT *account);
-
-/* Public auth settings select the only captcha flow the native UI may use.
-   Missing or unrecognized providers must not be treated as local. */
-BOOL cx_adapter_auth_settings(const WCHAR *baseUrl, CX_ADAPTER_AUTH_SETTINGS *settings,
-    WCHAR *error, DWORD errorCap);
-/* Local image challenge; callers must first confirm captchaProvider == local. */
-BOOL cx_adapter_captcha_begin(const WCHAR *baseUrl, CX_ADAPTER_CAPTCHA *captcha,
-    WCHAR *error, DWORD errorCap);
-/* The returned bitmap belongs to the caller (DeleteObject). No disk files. */
-HBITMAP cx_adapter_captcha_bitmap(const CX_ADAPTER_CAPTCHA *captcha,
-    WCHAR *error, DWORD errorCap);
-BOOL cx_adapter_captcha_verify(const WCHAR *baseUrl, const WCHAR *challengeId,
-    const WCHAR *answer, WCHAR *captchaToken, DWORD tokenCap,
-    WCHAR *error, DWORD errorCap);
-BOOL cx_adapter_account_login(const WCHAR *baseUrl, const WCHAR *username,
-    const WCHAR *password, const WCHAR *captchaToken,
-    CX_ADAPTER_ACCOUNT *account, WCHAR *error, DWORD errorCap);
-
-/* Reuses the newest enabled, readable token from the existing account API.
-   When there is no token, createIfMissing explicitly permits creating one.
-   POST is never retried; a network failure may leave a token server-side. */
-BOOL cx_adapter_account_token(const WCHAR *baseUrl, BOOL createIfMissing,
-    CX_ADAPTER_ACCOUNT *account, WCHAR *error, DWORD errorCap);
-BOOL cx_adapter_key_check(const WCHAR *baseUrl, const WCHAR *apiKey,
-    WCHAR *error, DWORD errorCap);
 
 /* Downloads the same-origin package advertised by /extensions/{source}/latest.
    Validates advertised size and SHA-256 before handing data to the CRX loader.
-   This public request never includes the account JWT or API key. */
+   This public request never includes credentials. */
 BOOL cx_adapter_extension_fetch(const WCHAR *baseUrl, const WCHAR *source,
     BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap,
     WCHAR *error, DWORD errorCap);

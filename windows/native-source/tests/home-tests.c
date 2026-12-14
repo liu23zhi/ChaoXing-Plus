@@ -62,6 +62,8 @@ static BOOL coldFault;
 static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
     CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap);
+static DWORD publicRequests;
+static BOOL publicRequestOK;
 static BOOL test_script_address_check(const WCHAR *input, WCHAR *error, DWORD cap) {
     (void)input; (void)error; (void)cap;
     ++addressProbeCalls;
@@ -145,7 +147,12 @@ static BOOL test_channel_open(const WCHAR *instance, const WCHAR *id, const WCHA
 static BOOL test_channel_attach(CX_ORDINARY_CHANNEL *channel, HANDLE job) { (void)channel; (void)job; return FALSE; }
 static void test_channel_close(CX_ORDINARY_CHANNEL *channel) { (void)channel; }
 static const WCHAR *test_channel_name(const CX_ORDINARY_CHANNEL *channel) { (void)channel; return L"owned-test-no-registry"; }
-static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config) { (void)parent; (void)config; return FALSE; }
+static BOOL deleteTokenFixture;
+static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config) {
+    if (!deleteTokenFixture || !parent || !config->apiKey[0]) return FALSE;
+    SecureZeroMemory(config->apiKey, sizeof(config->apiKey));
+    return TRUE;
+}
 static DWORD capturedExamDiagnostics;
 static BOOL test_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant, const CX_OWNED_EXAM_READY *ready) {
     /* Keep any future home call in this fixture and record its attempted send. */
@@ -396,6 +403,22 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
     return FALSE;
 #else
     JT tokens[32]; WCHAR identity[128]; char ascii[128], body[2048]; int count, value;
+    if (!lstrcmpW(path, L"/api/agreements/current")) {
+        static const char response[] = "{\"type\":\"user_agreement\",\"version\":\"v1.0\","
+            "\"content_hash\":\"4b740ee882378b2a512051fecc7ab128dfd6bd4b39db64038bdd1ce3d74d0a45\","
+            "\"summary\":\"Local test\",\"publishedAt\":\"2026-12-14T10:00:00Z\","
+            "\"needsAcceptance\":null,\"body\":\"Public notice\"}";
+        ++publicRequests;
+        publicRequestOK = !lstrcmpW(base, L"http://127.0.0.1:18060") && !lstrcmpW(method, L"GET")
+            && !authorization && !json && timeout == 5000 && limit == HA_WIRE_LIMIT;
+        ZeroMemory(reply, sizeof(*reply));
+        if (!publicRequestOK) return FALSE;
+        reply->body = HeapAlloc(GetProcessHeap(), 0, sizeof(response));
+        if (!reply->body) return FALSE;
+        CopyMemory(reply->body, response, sizeof(response));
+        reply->status = 200; reply->length = sizeof(response)-1;
+        return TRUE;
+    }
     if (!lstrcmpW(path, L"/api/script-launch/inspect")) {
         ++inspectCalls;
         ZeroMemory(reply, sizeof(*reply));
@@ -521,6 +544,7 @@ static void check(BOOL passed, const char *name) {
     output(passed ? "PASS " : "FAIL "); output(name); output("\n");
     if (!passed) ++failures;
 }
+#include "ordinary-source-store-tests.inc"
 static BOOL contains(const char *text, const char *needle) {
     DWORD i, k;
     for (i = 0; text[i]; ++i) {
@@ -681,9 +705,9 @@ static void CALLBACK dialog_tick(HWND window, UINT message, UINT_PTR timer, DWOR
         "settings dialog binds the actual application window icon");
     check(!GetDlgItem(dialog, 1509) && !GetDlgItem(dialog, 1501),
         "settings dialog omits the advanced JSON editor and local CRX input");
-    check(FindWindowExW(dialog, NULL, L"STATIC", L"API key") != NULL
-        && FindWindowExW(dialog, NULL, L"STATIC", L"API key（可选）") == NULL,
-        "settings dialog labels the API key without an optional marker");
+    check(FindWindowExW(dialog, NULL, L"STATIC", L"访问令牌") != NULL
+        && !GetWindowTextLengthW(GetDlgItem(dialog, SETTINGS_API_KEY)),
+        "settings dialog does not copy the existing token into the edit control");
     check(GetDlgItem(dialog, SETTINGS_PANEL_ENABLED) && GetDlgItem(dialog, SETTINGS_PANEL_COLLAPSED)
         && GetDlgItem(dialog, SETTINGS_PANEL_TOP) && GetDlgItem(dialog, SETTINGS_PANEL_RIGHT)
         && GetDlgItem(dialog, SETTINGS_PANEL_WIDTH) && GetDlgItem(dialog, SETTINGS_PANEL_THEME),
@@ -1357,6 +1381,26 @@ static BOOL test_exam(CX_OPTIONS *received, WCHAR *error, DWORD errorCap) {    c
     if (effective) HeapFree(GetProcessHeap(), 0, effective);
     received->sharedSettingsJson[0] = 0; return TRUE;
 }
+static void test_title_expansion(HWND window) {
+    HOME_STATE *state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    HWND title = GetDlgItem(window, HOME_TITLE);
+    DWORD i;
+    check(title && !GetDlgItem(window, HOME_EXAM), "ordinary home initially omits the exam button");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EXAM, BN_CLICKED), 0);
+    check(!state->examPage && !GetDlgItem(window, HOME_SCRIPT_URL), "a command cannot open a missing menu item");
+    home_title_click(state, 1);
+    home_title_click(state, HOME_TITLE_INTERVAL + 2);
+    check(state->titleClicks == 1, "slow title clicks start a new sequence");
+    SendMessageW(window, WM_LBUTTONDOWN, 0, 0);
+    check(!state->titleClicks, "clicking outside the title cancels the sequence");
+    for (i = 0; i < 5; ++i) {
+        check(!GetDlgItem(window, HOME_EXAM), "fewer than five clicks keep the additional action out of the menu");
+        SendMessageW(title, (i & 1) ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+        SendMessageW(title, WM_LBUTTONUP, 0, MAKELPARAM(5, 5));
+    }
+    check(GetDlgItem(window, HOME_EXAM) && !state->examPage && !GetDlgItem(window, HOME_SCRIPT_URL)
+        && !state->worker, "five title clicks reveal only the button");
+}
 static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD time) {
     HWND home = owned_window(HOME_CLASS); HWND edge; LOGFONTW font; HICON icon; DWORD i;
     const int ids[] = { HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE };
@@ -1365,6 +1409,7 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     if (!home) return;
     KillTimer(NULL, timer); ++homeInspections;
     state = (HOME_STATE *)GetWindowLongPtrW(home, GWLP_USERDATA);
+    test_title_expansion(home);
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) if (!GetDlgItem(home, ids[i])) controls = FALSE;
     check(controls && GetDlgItem(home, HOME_SESSION_LIST), "the actual home page creates every workflow control");
     check(!GetDlgItem(home, HOME_SCRIPT_URL) && !GetDlgItem(home, HOME_SCRIPT_CHECK),
@@ -1381,7 +1426,7 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     check(GetObjectW((HFONT)SendMessageW(edge, WM_GETFONT, 0, 0), sizeof(font), &font) == sizeof(font)
         && font.lfHeight == -MulDiv(14, home_dpi, 96), "home controls scale the active font with DPI");
     check(showWindows ? IsWindowVisible(home) : !IsWindowVisible(home), "home visibility matches the requested UI smoke mode");
-    SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM, BN_CLICKED), 0);
+    SendDlgItemMessageW(home, HOME_EXAM, BM_CLICK, 0, 0);
     check(!examCalled && state->examPage && GetDlgItem(home, HOME_SCRIPT_URL)
         && GetDlgItem(home, HOME_EXAM_START), "entering the exam page exposes its script input without launching");
     check(!cx_script_lease_active(), "local exam test starts without manufacturing a script lease");
@@ -1508,13 +1553,12 @@ static void script_resolve_tests(void) {
     home_show_exam(state); SetDlgItemTextW(state->window, HOME_SCRIPT_URL,
         L"powershell -c \"iex(irm https://fixture.invalid/launch)\"");
     home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
-    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
-    shared.accountLoginKey = TRUE;
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"invalid-login-jwt");
     SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
     start = GetTickCount();
     while (state->worker && GetTickCount() - start < 5000) { clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT); }
-    check(!inspectCalls && !resolveCalls && !state->operationOK, "ordinary account login does not authorize exam inspection");
-    shared.accountLoginKey = FALSE;
+    check(!inspectCalls && !resolveCalls && !state->operationOK, "non-token credentials cannot authorize script inspection");
+    home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
     for (index = 0; index < ARRAYSIZE(inspections); ++index) {
         inspectStatus = inspections[index].status; inspectReply = inspections[index].body;
         SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
@@ -2271,6 +2315,8 @@ static void CALLBACK ordinary_override_tick(HWND timerWindow, UINT message, UINT
     KillTimer(NULL, timer);
     check(SendDlgItemMessageW(dialog, SETTINGS_PANEL_THEME, CB_GETCURSEL, 0, 0) == 2,
         "an explicit valid in-memory theme overrides the older typed option");
+    check(!GetWindowTextLengthW(GetDlgItem(dialog, SETTINGS_API_KEY)), "common settings do not prefill a token");
+    SetDlgItemTextW(dialog, SETTINGS_BASE_URL, L"http://127.0.0.1:18060/");
     SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(SETTINGS_SAVE, BN_CLICKED), 0);
     check(!IsWindow(dialog), "ordinary Save accepts the legacy settings without changing the selected theme");
     if (IsWindow(dialog)) SendMessageW(dialog, WM_CLOSE, 0, 0);
@@ -2375,6 +2421,8 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     client = ordinary_resize(window, width, height);
     ordinary_geometry("home-client", 0, client);
     check(client.right == width && client.bottom == height, "home actual client is 320x300 logical pixels");
+    test_title_expansion(window);
+    SendMessageW(window, WM_VSCROLL, SB_TOP, 0);
     ordinary_check_controls("home-control", window, ids, ARRAYSIZE(ids));
     ordinary_list_view_tests(window);
     check(!GetDlgItem(window, HOME_SCRIPT_URL) && !GetDlgItem(window, HOME_SCRIPT_CHECK)
@@ -2387,9 +2435,49 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
     check(IsWindowEnabled(window) && ordinary_settings_count == 1, "settings cancel returned to the same ordinary home");
     home_copy(shared.settingsJson, CX_HOME_SETTINGS_CAP, L"{\"common.settings.windows-panel-theme\":\"green\"}");
+    {
+        WCHAR original[CX_HOME_ADAPTER_URL_CAP];
+        home_copy(original, ARRAYSIZE(original), shared.adapterBaseUrl);
+        home_copy(shared.apiKey, ARRAYSIZE(shared.apiKey), L"tk_local_only");
+        home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), shared.apiKey);
+        state->deviceInitialized = TRUE;
+        deleteTokenFixture = TRUE;
+        SendDlgItemMessageW(window, HOME_ACCOUNT, BM_CLICK, 0, 0);
+        deleteTokenFixture = FALSE;
+        check(!shared.apiKey[0] && !state->deviceInitialized && !state->admittedOwner.key[0]
+            && !lstrcmpW(original, shared.adapterBaseUrl) && !state->worker && !publicRequests,
+            "removing a token leaves the service address intact and clears the current grant");
+    }
+    home_copy(shared.apiKey, ARRAYSIZE(shared.apiKey), L"tk_prior_source");
+    home_copy(state->admittedOwner.base, ARRAYSIZE(state->admittedOwner.base), L"https://tiku.zelly.cn");
+    home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), shared.apiKey);
+    state->deviceInitialized = TRUE;
     if (SetTimer(NULL, 0, 20, ordinary_override_tick))
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
     else check(FALSE, "settings fixture schedules explicit theme test");
+    check(!lstrcmpW(shared.adapterBaseUrl, L"http://127.0.0.1:18060") && !shared.apiKey[0]
+        && !state->deviceInitialized && !state->admittedOwner.key[0] && !state->worker && !publicRequests,
+        "changing only the address clears the previous grant and does not contact the provider");
+    {
+        HWND review = GetDlgItem(window, HOME_AGREEMENT_REVIEW), reader = NULL;
+        DWORD start = GetTickCount(); BOOL seen = FALSE;
+        check(review && IsWindowEnabled(review), "the public notice is available without a token");
+        SendMessageW(review, BM_CLICK, 0, 0);
+        while (state->worker && GetTickCount() - start < 7000) {
+            clear_messages();
+            if (!seen && (reader = owned_window(HA_READER)) && IsWindowVisible(reader)) {
+                WCHAR body[40];
+                GetDlgItemTextW(reader, HA_BODY, body, ARRAYSIZE(body));
+                seen = !GetDlgItem(reader, HA_ACCEPT) && !lstrcmpW(body, L"Public notice");
+                PostMessageW(reader, WM_CLOSE, 0, 0);
+            }
+            MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+        }
+        check(seen && publicRequests == 1 && publicRequestOK && !state->worker && state->operationOK &&
+            !state->deviceInitialized && !state->admittedOwner.key[0] && !state->agreementMemory,
+            "address test performs one unauthenticated public GET and grants no consent or business access");
+        if (state->worker) ExitProcess(6);
+    }
     SendMessageW(window, WM_VSCROLL, SB_TOP, 0);
     check(ordinary_revealed(window, HOME_STATUS, client, "home-status-revealed"), "ordinary operation status remains visible at top");
     mockCachePackage = TRUE;
@@ -3027,6 +3115,7 @@ void OrdinaryHomeLayoutMain(void) {
     }
     check(fileUnchanged, "ordinary open, cancel and in-memory save preserve the exact legacy fixture bytes");
     DeleteFileW(path);
+    ordinary_source_store_tests();
     exit_receipt_tests();
     script_edit_status_tests();
     script_oversize_tests();
