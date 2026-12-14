@@ -18,7 +18,7 @@
   },
   "devDependencies": {
     "@types/md5": "^2.3.5",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@typescript/typescript6": "^6.0.2",
     "puppeteer": "^25.19.0",
     "typescript": "^7.0.2",
