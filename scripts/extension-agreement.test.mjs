@@ -102,7 +102,13 @@ function fixture({ decisions = false } = {}) {
   let controller = makeController();
   const run = (op, data = {}, reader = 'tab1') => controller.run(op, data, reader);
   const advance = by => { time += by; };
-  return { run, reads, writes, memory, advance, restart: () => { controller = makeController(); }, publish: version => { published = version; },
+  const switchLearning = value => {
+    const name = 'common.settings.extension-enabled';
+    const oldValue = memory[name];
+    memory[name] = value;
+    controller.changed({ [name]: {oldValue, newValue:value} });
+  };
+  return { run, reads, writes, memory, advance, switchLearning, authority: () => controller.diagnosticAuthority(), restart: () => { controller = makeController(); }, publish: version => { published = version; },
     stamp: value => { acceptedAt = value; },
     failPost: value => { postFailure = value; },
     offline: () => { disconnected = true; }, online: () => { disconnected = false; browserOffline = false; },
@@ -361,7 +367,7 @@ test('upgraded caches need a matching previous admission, and a withdrawal block
   assert.notEqual((await f.run('withdraw', grip(signed))).phase, 'accepted-offline');
   f.setBrowserOffline();
   f.restart();
-  assert.equal((await f.run('refresh')).phase, 'offline');
+  assert.equal((await f.run('refresh')).phase, 'withdrawal-unconfirmed');
 });
 
 test('the worker restores one five-minute alarm for unavailable onboarding or a retained panel, and clears it when ready', async () => {
@@ -609,6 +615,35 @@ test('clicked consent survives restart and retries exactly the original POST aft
   assert.equal(f.memory[intentKey], undefined);
 });
 
+test('frequent toolbar changes preserve a queued explicit decision and allow signing while learning is off', async () => {
+  const f = fixture({decisions:true});
+  const doc = grip(await f.run('refresh'));
+  await f.run('prepare', doc);
+  f.advance(5000);
+  f.failPost('before');
+  assert.equal((await f.run('accept', doc)).phase, 'sync-pending');
+  const pending = structuredClone(f.memory[intentKey]);
+  const calls = f.reads.length;
+  for (const on of [false,true,false,true,false]) f.switchLearning(on);
+  assert.equal(f.reads.length, calls);
+  assert.deepEqual(f.memory[intentKey], pending);
+  f.failPost();
+  f.advance(300000);
+  assert.equal((await f.run('refresh')).phase, 'accepted');
+  assert.deepEqual(decisionPosts(f)[1], decisionPosts(f)[0]);
+  assert.equal((await f.run('authorize', {base, keyHash:proof})).allowed, false);
+  assert.equal((await f.run('prepare-withdraw', doc)).withdrawReady, true);
+  assert.equal((await f.run('withdraw', doc)).phase, 'withdrawn');
+  const after = f.reads.length;
+  for (const on of [true,false,true]) {
+    f.switchLearning(on);
+    assert.equal((await f.authority()).state, 'withdrawn');
+    assert.equal((await f.run('refresh')).phase, 'withdrawn');
+    assert.equal((await f.run('authorize', {base, keyHash:proof})).allowed, false);
+  }
+  assert.equal(f.reads.length, after);
+});
+
 test('an unconfirmed local choice is discarded on new version, later withdrawal or identity change', async () => {
   for (const cause of ['publish', 'withdraw', 'key']) {
     const f = fixture({ decisions: true });
@@ -646,13 +681,79 @@ test('consent and deliberate same-device withdrawal use the pre-click epoch and 
   out = await f.run('prepare-withdraw', grip(signed));
   assert.equal(out.withdrawReady,true);
   out = await f.run('withdraw', grip(signed));
-  assert.equal(out.phase,'pending');
+  assert.equal(out.phase,'withdrawn');
   assert.equal(out.withdrawResult,'withdrawn');
   assert.equal(decisionPosts(f)[1].epoch,1);
   assert.equal(decisionPosts(f)[1].action,'withdraw');
   assert.match(f.memory['agreement.diagnostics-withdrawal-fence.v1'], /^[a-f0-9-]{36}$/);
   assert.notEqual(decisionPosts(f)[1].request_id,decisionPosts(f)[0].request_id);
   assert.equal((await f.run('authorize', {base,keyHash:proof})).allowed,false);
+});
+
+test('withdrawal stops all passive HTTP even after a restart or an ambiguous POST, until a private explicit re-sign', async () => {
+  for (const failure of [undefined, 'before', 'after']) {
+    const f = fixture({ decisions: true });
+    const doc = grip(await f.run('refresh'));
+    await f.run('prepare', doc);
+    f.advance(5000);
+    assert.equal((await f.run('accept', doc)).phase, 'accepted');
+    assert.equal((await f.run('prepare-withdraw', doc)).withdrawReady, true);
+    f.failPost(failure);
+    const pre = f.reads.length;
+    const expected = failure ? 'withdrawal-unconfirmed' : 'withdrawn';
+    const result = await f.run('withdraw', doc);
+    assert.equal(result.phase, expected);
+    assert.equal(result.canSign, false);
+    assert.deepEqual(f.reads.slice(pre).map(x => [x.method,x.endpoint]), [['POST', 'decisions']]);
+    const after = f.reads.length;
+    f.failPost(undefined);
+    for (let i = 0; i < 2; ++i) {
+      f.advance(24 * 60 * 60 * 1000);
+      if (i) f.restart();
+      assert.equal((await f.run('refresh', {online: true})).phase, expected);
+      assert.equal((await f.run('refresh')).document.hash, doc.hash);
+      assert.equal((await f.run('panel-view')).phase, expected);
+      assert.equal((await f.run('authorize', {base, keyHash: proof})).allowed, false);
+      assert.equal(await f.run('admit-device', {base, keyHash: proof}), null);
+      assert.equal((await f.run('diagnose')).state, 'agreement-required');
+      assert.equal((await f.authority()).state, expected);
+      assert.equal((await f.run('prepare', doc)).canSign, false);
+      assert.notEqual((await f.run('accept', doc)).phase, 'accepted');
+      assert.equal(f.reads.length, after, 'no passive HTTP before a trusted reader action');
+    }
+    const preview = await f.run('review-withdrawn');
+    assert.equal(preview.canSign, true);
+    const readCount = f.reads.length;
+    assert.equal((await f.run('refresh', {online:true}, 'other')).phase, expected);
+    assert.equal((await f.run('prepare', doc, 'other')).canSign, false);
+    assert.equal((await f.run('authorize', {base, keyHash:proof})).allowed, false);
+    assert.equal(f.reads.length, readCount, 'private review cannot reactivate other tabs');
+    await f.run('prepare', doc);
+    f.advance(5000);
+    assert.equal((await f.run('accept', doc)).phase, 'accepted');
+    f.restart();
+    assert.equal((await f.run('authorize', {base, keyHash:proof})).allowed, true);
+    assert.equal(decisionPosts(f).length, failure === 'before' ? 2 : 3);
+  }
+});
+
+test('private re-sign cannot authorize an early click, a stale decision, or a previous reader after restart', async () => {
+  const f = fixture({ decisions:true });
+  const doc = grip(await acceptCurrent(f));
+  await f.run('prepare-withdraw', doc);
+  assert.equal((await f.run('withdraw', doc)).phase, 'withdrawn');
+  for (const cause of ['early', 'stale', 'restart']) {
+    assert.equal((await f.run('review-withdrawn')).canSign, true);
+    assert.equal((await f.run('prepare', doc)).canSign, true);
+    const before = f.reads.length;
+    f.advance(cause === 'early' ? 4999 : 5000);
+    if (cause === 'restart') f.restart();
+    if (cause === 'stale') { f.reviseDecision(true); f.reviseDecision(false); }
+    assert.equal((await f.run('accept', doc)).phase, 'withdrawn');
+    assert.equal((await f.authority()).state, 'withdrawn');
+    assert.equal(decisionPosts(f).length, 2);
+    if (cause !== 'stale') assert.equal(f.reads.length, before);
+  }
 });
 
 test('stale read and a replayed click cannot accept after a device withdrawal', async () => {
@@ -713,6 +814,7 @@ test('worker does not accept withdrawal messages from content, framed or wrong-o
     {...trustedShape,id:'different-extension'}
   ]) {
     assert.equal(listener(key,sender,()=>assert.fail('untrusted caller got a result')),false);
+    assert.equal(listener({kind:key.kind, operation:'review-withdrawn'},sender,()=>assert.fail('untrusted caller could resume')),false);
   }
   assert.equal(listener({...key,epoch:2},trustedShape,()=>assert.fail('caller-supplied epoch accepted')),false);
 });

@@ -30,7 +30,7 @@ after(async () => {
 
 const expectedDescription = '给超星网站使用的自动学习与自动搜题扩展。';
 const expectedHomepage = 'https://www.chaoxing.com/';
-const expectedPopupDescription = '在支持的页面使用学习工具；在这里管理扩展和诊断设置。';
+const expectedPopupDescription = '在支持的超星页面使用学习工具。';
 const expectedExtensionEnabledKey = 'common.settings.extension-enabled';
 
 test('build script declares extension icons, popup, and updated description', async () => {
@@ -75,7 +75,7 @@ test('popup page ships an enable and disable switch for the whole extension', as
   assert.doesNotMatch(control, /\bchecked\b/u);
   assert.match(source, /id="extension-title">启用扩展</u);
   assert.match(source, /id="extension-enabled-state" role="status"[^>]+>正在加载扩展设置…/u);
-  assert.match(source, /关闭后，扩展不再在受支持页面运行。更改后已打开的相关页面会刷新。/u);
+  assert.match(source, /仅控制学习工具。切换会刷新超星页面，不影响协议和诊断。/u);
 });
 
 test('popup uses a responsive safe-area-aware layout on narrow screens', async () => {
@@ -84,8 +84,7 @@ test('popup uses a responsive safe-area-aware layout on narrow screens', async (
   assert.equal(source.includes('box-sizing: border-box;'), true);
   assert.match(source, /@media\s*\(max-width:\s*480px\)/);
   assert.equal(source.includes('width: 440px;'), true);
-  assert.equal(source.includes('max-height: 85dvh;'), true);
-  assert.equal(source.includes('overflow-y: auto;'), true);
+  assert.doesNotMatch(source, /max-height:\s*\d+dvh/u, 'avoid viewport-dependent height during toolbar sizing');
   assert.equal(source.includes('min-height: 100svh;'), false);
   assert.equal(source.includes('env(safe-area-inset-top)'), true);
   assert.equal(source.includes('env(safe-area-inset-bottom)'), true);
@@ -120,18 +119,17 @@ test('popup renders desktop width and mobile natural-height constraints in Chrom
     });
     const shortMobileLayout = await page.evaluate(() => ({
       bodyWidth: document.body.getBoundingClientRect().width,
-      maxHeight: getComputedStyle(document.body).maxHeight,
-      clientHeight: document.body.clientHeight,
-      scrollHeight: document.body.scrollHeight,
-      overflowY: getComputedStyle(document.body).overflowY,
-      display: getComputedStyle(document.body).display
+      clientHeight: document.documentElement.clientHeight,
+      scrollHeight: document.documentElement.scrollHeight,
+      overflowY: getComputedStyle(document.body).overflowY
     }));
     assert.equal(shortMobileLayout.bodyWidth, 390);
-    assert.equal(shortMobileLayout.maxHeight, '340px');
-    assert.ok(shortMobileLayout.clientHeight <= 340);
     assert.ok(shortMobileLayout.scrollHeight > shortMobileLayout.clientHeight);
-    assert.equal(shortMobileLayout.overflowY, 'auto');
-    assert.equal(shortMobileLayout.display, 'block');
+    assert.equal(shortMobileLayout.overflowY, 'visible');
+    assert.ok(await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      return document.querySelector('#open-chaoxing').getBoundingClientRect().bottom <= innerHeight;
+    }), 'the document can scroll to the last control on short screens');
 
     await page.setViewport({ width: 390, height: 1200 });
     await page.setContent(html);
@@ -142,7 +140,7 @@ test('popup renders desktop width and mobile natural-height constraints in Chrom
     }));
     assert.ok(tallMobileLayout.clientHeight < 600);
     assert.equal(tallMobileLayout.scrollHeight, tallMobileLayout.clientHeight);
-    assert.equal(tallMobileLayout.maxHeight, '1020px');
+    assert.equal(tallMobileLayout.maxHeight, 'none');
   } finally {
     await page.close();
   }
@@ -172,7 +170,8 @@ test('popup keeps usable controls inside the extra-narrow popup viewport', { tim
 
     assert.equal(layout.bodyWidth, layout.clientWidth);
     assert.ok(layout.scrollWidth <= layout.clientWidth, 'no horizontal clipping even at 150 CSS px');
-    assert.ok(layout.copyWidth > 0 && layout.labelHeight > 0 && layout.stateHeight > 0);
+    assert.ok(layout.copyWidth >= 56 && layout.labelHeight > 0 && layout.labelHeight <= 21 && layout.stateHeight > 0,
+      'a narrow layout must wrap the switch below its label instead of stacking individual characters');
     assert.ok(layout.switchWidth >= 44 && layout.switchRight <= layout.clientWidth);
   } finally {
     await page.close();

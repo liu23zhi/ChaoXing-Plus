@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
-import {createReceiptDiagnostics, registerReceiptDiagnostics, OUTBOX_KEY, DIAGNOSTICS_OPT_OUT} from '../src/extension-diagnostic-receipt.js';
+import {createReceiptDiagnostics, registerReceiptDiagnostics, OUTBOX_KEY} from '../src/extension-diagnostic-receipt.js';
 
 const sessionKey = 'extension.diagnostics.launch.receipt-v1', kind = 'chaoxing-plus:extension-diagnostics';
 function area() {
@@ -72,14 +72,17 @@ test('offline status and failed POST have no replay or durable queue, reconnect 
   await d.record('runtime.error'); env.now+=ttl; await d.wake();
   assert.deepEqual(reports,[{queued_batches:1},{queued_batches:1}]);
 });
-test('missing status capability, no policy, opt-out and a changed generation before dispatch cannot post',async()=>{
+test('missing capability, denied policy and withdrawal before dispatch cannot post',async()=>{
   const {env,store,reports,start}=setup(),d=start();
   env.capable=false; await d.record('extension.ready'); await d.wake();
   env.capable=true; env.policy=false; await d.record('extension.ready');
   env.policy=true; env.allowed=false; await d.record('extension.ready');
-  env.allowed=true; await store.set({[DIAGNOSTICS_OPT_OUT]:false}); await d.record('extension.ready');
-  await store.set({[DIAGNOSTICS_OPT_OUT]:true});
-  env.beforeSend=async()=>{await store.set({[DIAGNOSTICS_OPT_OUT]:false});d.changed({[DIAGNOSTICS_OPT_OUT]:{}},'local');};
+  env.allowed=true;
+  env.beforeSend=async()=>{
+    env.allowed=false;
+    const key='agreement.diagnostics-withdrawal-fence.v1';
+    await store.set({[key]:crypto.randomUUID()}); d.changed({[key]:{}},'local');
+  };
   await d.record('runtime.error'); await d.wake(); assert.deepEqual(reports,[]);
 });
 test('malformed or foreign stored stream is not evidence for a count',async()=>{

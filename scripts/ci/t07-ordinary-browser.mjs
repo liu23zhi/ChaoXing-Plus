@@ -23,6 +23,7 @@ const deviceSetting = 'common.settings.device-id';
 const hostInstanceSetting = 'common.settings.device-instance';
 const confirmedSetting = 'agreement.device-admission.v1';
 const pendingSetting = 'agreement.pending-device-admission.v1';
+const learningKey = 'common.settings.extension-enabled';
 const diagnosticsEnabledSetting = 'extension.diagnostics.enabled.v2';
 const outboxSetting = 'extension.diagnostics.outbox.v2';
 const launchSetting = 'extension.diagnostics.launch.receipt-v1';
@@ -180,11 +181,11 @@ async function withdrawAgreement(page, scope) {
   requireFixture(prepared?.phase === 'accepted' && prepared.scope === scope && prepared.withdrawReady === true,
     'withdraw-prepared');
   const withdrawn = await agreement(page, 'withdraw', {version, hash: digest});
-  requireFixture(withdrawn?.phase === 'pending' && withdrawn.scope === scope && withdrawn.withdrawResult === 'withdrawn',
+  requireFixture(withdrawn?.phase === 'withdrawn' && !withdrawn.canSign && withdrawn.scope === scope && withdrawn.withdrawResult === 'withdrawn',
     'withdraw-confirmed');
 }
 
-async function verifyWithdrawnTarget(browser, internal) {
+async function verifyWithdrawnTarget(browser, internal, oldPreference) {
   const page = await openDiagnosticPage(browser);
   const popup = await browser.newPage();
   try {
@@ -194,16 +195,18 @@ async function verifyWithdrawnTarget(browser, internal) {
     await page.waitForFunction(url => document.documentElement.dataset.cxPlusInjected === btoa(url).replace(/=+$/, ''),
       {timeout: 12000}, diagnosticPageURL);
     await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
-    await eventually(() => popup.evaluate(async ({outboxKey, launchKey, optOutKey}) => {
+    await eventually(() => popup.evaluate(async ({outboxKey, launchKey, optOutKey, oldPreference}) => {
       const result = await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
       const [local, session] = await Promise.all([
         chrome.storage.local.get([outboxKey, optOutKey]), chrome.storage.session.get(launchKey)
       ]);
-      // The persisted withdrawal blocks even a remote policy check. Keep
-      // the ordinary preference on to prove this is the consent boundary.
-      return result?.state === 'waiting-agreement' && local[optOutKey] !== false &&
+      // Preserve the pre-upgrade preference even if this notice made
+      // diagnostics automatic. Withdrawal itself must stop all networking.
+      return result?.state === 'withdrawn' && (local[optOutKey] === false) === oldPreference &&
         !Object.hasOwn(local, outboxKey) && !Object.hasOwn(session, launchKey);
-    }, {outboxKey: outboxSetting, launchKey: launchSetting, optOutKey: diagnosticsEnabledSetting}), 'withdrawn-cold-policy');
+    }, {outboxKey: outboxSetting, launchKey: launchSetting, optOutKey: diagnosticsEnabledSetting, oldPreference}), 'withdrawn-cold-policy');
+    await popup.goto(internal('extension-tiku-settings.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
+    requireFixture((await agreement(popup, 'diagnose'))?.state === 'agreement-required', 'withdrawn-health-check-denied');
   } finally {
     await popup.close();
     await page.close();
@@ -365,8 +368,8 @@ async function main() {
 
     stage = 'legacy-admission';
     const first = await launch();
-    // Keep diagnostics explicitly off in the admission-only fixture. An
-    // agreement decision is not an instruction to exercise receipt transport.
+    // Keep the old disabled preference in admission-only scenarios. New
+    // notices may still allow a switch snapshot after verified admission.
     await first.reader.evaluate(fields => chrome.storage.local.set(fields), {
       [deviceSetting]: cfg.legacyDevice, ...((doubleConflict || crossTabAdmission) ? {[diagnosticsEnabledSetting]: false} : {})
     });
@@ -412,6 +415,11 @@ async function main() {
         tabs.push({page, watch});
       }
       stage = 'replacement-admission';
+    }
+    const oldPreference = withdrawal && pending.document?.version === 'v1.3-extension' &&
+      pending.document.hash === '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94';
+    if (oldPreference) {
+      await second.reader.evaluate(key => chrome.storage.local.set({[key]: false}), diagnosticsEnabledSetting);
     }
     const newScope = await confirmAgreement(second.reader, 'replacement-consent');
     requireFixture(newScope === pending.scope, 'replacement-consent-scope');
@@ -492,6 +500,23 @@ async function main() {
     if (withdrawal) {
       stage = 'withdraw-agreement';
       await marker('T07_CHROME_BEFORE_WITHDRAW');
+      if (oldPreference) {
+        for (const enabled of [false, true]) {
+          const next = await readLine(iter, 20000, 'learning-switch-permission');
+          requireFixture(next === (enabled ? 'ENABLE_LEARNING' : 'DISABLE_LEARNING'), 'learning-switch-order');
+          await second.reader.evaluate((key, value) => chrome.storage.local.set({[key]: value}), learningKey, enabled);
+          if (!enabled) {
+            const review = await agreement(second.reader, 'refresh', {online: true});
+            requireFixture(review?.phase === 'accepted' && review.scope === newScope && review.canWithdraw === true
+              && review.document?.hash === pending.document.hash, 'disabled-learning-reader-available');
+            requireFixture(await admit(second.reader) === null, 'disabled-learning-admission-denied');
+          }
+          requireFixture(matchCommitted(await currentDevice(second.reader), candidate), 'learning-switch-preserved-admission');
+          const receipt = await inspectReceipt(second.reader, candidate, true);
+          requireFixture(receipt?.launchId === firstReceipt.launchId && receipt.nextSeq === firstReceipt.nextSeq,
+            'learning-switch-preserved-receipt');
+        }
+      }
       requireFixture(await readLine(iter, 20000, 'withdraw-agreement-line') === 'WITHDRAW_AGREEMENT',
         'withdraw-permission');
       await withdrawAgreement(second.reader, newScope);
@@ -502,17 +527,21 @@ async function main() {
       requireFixture(Number.isSafeInteger(third.pid) && third.pid !== first.pid && third.pid !== second.pid,
         'withdrawal-cold-browser');
       const cold = await agreement(third.reader, 'refresh', {online: true});
-      requireFixture(cold?.phase === 'pending' && cold.scope === newScope && cold.canSign === true,
+      requireFixture(cold?.phase === 'withdrawn' && cold.scope === newScope && cold.canSign === false,
         'withdrawal-persists-after-restart');
       const retained = await admit(third.reader);
-      requireFixture(retained?.deviceId === candidate && uuid.test(retained.clientInstance) &&
-        retained.clientInstance !== assigned.clientInstance && matchCommitted(await currentDevice(third.reader), candidate),
+      requireFixture(retained === null && matchCommitted(await currentDevice(third.reader), candidate),
         'withdrawal-is-not-business-unbind');
       await marker('T07_CHROME_COLD_WITHDRAWAL');
       requireFixture(await readLine(iter, 20000, 'withdrawn-target-line') === 'OPEN_WITHDRAWN_TARGET',
         'withdrawn-target-permission');
       stage = 'withdrawn-cold-target';
-      await verifyWithdrawnTarget(browser, internal);
+      if (oldPreference) {
+        for (const enabled of [false, true]) {
+          await third.reader.evaluate((key, value) => chrome.storage.local.set({[key]: value}), learningKey, enabled);
+        }
+      }
+      await verifyWithdrawnTarget(browser, internal, oldPreference);
       await close();
       stage = 'cleanup';
       await rm(root, {recursive: true, force: true, maxRetries: 3});

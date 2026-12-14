@@ -1,6 +1,6 @@
 import {
-  AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, AGREEMENT_PENDING_CONSENT_KEY, AGREEMENT_VIEW_KEY,
-  createAgreementController, needsAgreementRecheck
+  AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, AGREEMENT_PENDING_CONSENT_KEY, AGREEMENT_VIEW_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY,
+  LEARNING_ENABLED_KEY, createAgreementController, needsAgreementRecheck
 } from './extension-agreement-core.js';
 import { isNativeContent, readNativeAuthorization } from './ordinary-native-authority.js';
 
@@ -36,6 +36,18 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     if (forcedRefreshInProgress) return forcedRefreshInProgress;
     refreshInProgress ??= controller.run('refresh').finally(() => { refreshInProgress = undefined; });
     return refreshInProgress;
+  }
+  // Switching the learning tools reloads existing top-level tabs. Reuse
+  // their current presentation once, never as a business authorization.
+  const targets = new Map();
+  const disabledTarget = { phase: 'disabled', canSign: false, document: null, pendingVersion: null };
+  const learningEnabled = async () => (await writes.get([LEARNING_ENABLED_KEY]))[LEARNING_ENABLED_KEY] !== false;
+  async function targetRefresh(tab, online) {
+    const switching = targets.get(tab);
+    targets.set(tab, false);
+    if (!await learningEnabled()) return disabledTarget;
+    const local = switching && !online ? await controller.run('panel-view') : null;
+    return local ?? refresh(online);
   }
   const authorizations = new Map();
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -101,15 +113,20 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
         value?.sourceSaved ? { serviceBase: value.serviceBase, sourceSaved: true } : { sourceError: value?.sourceError });
     } else if (internal || topContent) {
       const reader = id(sender);
-      if (op === 'refresh') {
-        result = refresh(message.online === true);
+      const privateReader = internal && sender.frameId === 0 && sender.origin === internalOrigin
+        && Number.isInteger(sender.tab?.id) && typeof sender.documentId === 'string' && sender.documentId;
+      if (op === 'review-withdrawn') {
+        if (!privateReader || Object.keys(message).length !== 2) return false;
+        result = controller.run(op, {}, reader);
+      } else if (op === 'refresh') {
+        result = internal ? refresh(message.online === true) : targetRefresh(sender.tab.id, message.online === true);
       } else if (op === 'prepare' || op === 'accept' || op === 'prepare-withdraw' || op === 'withdraw') {
         const isWithdrawal = op === 'prepare-withdraw' || op === 'withdraw';
-        if (isWithdrawal && (!internal || sender.frameId !== 0 || sender.origin !== internalOrigin
-          || typeof sender.documentId !== 'string' || !sender.documentId || Object.keys(message).length !== 4)) return false;
+        if (isWithdrawal && (!privateReader || Object.keys(message).length !== 4)) return false;
         if (typeof message.version !== 'string' || message.version.length > 48
           || typeof message.hash !== 'string' || !/^[a-f0-9]{64}$/.test(message.hash)) return false;
-        result = controller.run(op, message, reader);
+        result = internal ? controller.run(op, message, reader)
+          : learningEnabled().then(enabled => enabled ? controller.run(op, message, reader) : disabledTarget);
       } else if (op === 'abandon') {
         result = controller.run(op, {}, reader);
       }
@@ -125,10 +142,11 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
   function updateRecoveryAlarm() {
     if (!alarms?.onAlarm) return;
     alarmQueue = alarmQueue.then(async () => {
-      const values = await writes.get([AGREEMENT_VIEW_KEY, AGREEMENT_PENDING_CONSENT_KEY]);
+      const values = await writes.get([AGREEMENT_VIEW_KEY, AGREEMENT_PENDING_CONSENT_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY]);
       // Schedule from the private write too: the worker may have stopped
       // between persisting the explicit click and publishing the sync view.
-      if (needsAgreementRecheck(values[AGREEMENT_VIEW_KEY]) || values[AGREEMENT_PENDING_CONSENT_KEY]) {
+      if (values[AGREEMENT_WITHDRAWAL_HOLD_KEY] === undefined
+        && (needsAgreementRecheck(values[AGREEMENT_VIEW_KEY]) || values[AGREEMENT_PENDING_CONSENT_KEY])) {
         if (!await alarms.get(RECOVERY_ALARM)) await alarms.create(RECOVERY_ALARM, { periodInMinutes: 5 });
       } else {
         await alarms.clear(RECOVERY_ALARM);
@@ -143,10 +161,16 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     updateRecoveryAlarm();
     chrome.runtime.onStartup?.addListener(updateRecoveryAlarm);
   }
-  chrome.tabs.onRemoved.addListener(tab => controller.abandonTab(tab));
+  chrome.tabs.onRemoved.addListener(tab => {
+    targets.delete(tab);
+    controller.abandonTab(tab);
+  });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    if (changes[AGREEMENT_VIEW_KEY] || changes[AGREEMENT_PENDING_CONSENT_KEY]) updateRecoveryAlarm();
+    if (changes[AGREEMENT_VIEW_KEY] || changes[AGREEMENT_PENDING_CONSENT_KEY] || changes[AGREEMENT_WITHDRAWAL_HOLD_KEY]) updateRecoveryAlarm();
+    if (changes[LEARNING_ENABLED_KEY]) {
+      for (const tab of targets.keys()) targets.set(tab, true);
+    }
     if (!AGREEMENT_CONFIG_KEYS.some(key => key in changes)) return;
     controller.changed(changes);
     // Queue behind (not share) any in-flight refresh that used the previous configuration.
@@ -157,18 +181,18 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     // current view and device state; normal use still checks live consent.
     if (reason !== 'install') return;
     void (async () => {
-      const settings = await writes.get(AGREEMENT_CONFIG_KEYS);
+      const settings = await writes.get([...AGREEMENT_CONFIG_KEYS, LEARNING_ENABLED_KEY]);
       if (settings['common.settings.device-instance'] || settings['common.settings.tiku-adapter.script-identity']) return;
       await controller.run('install');
-      if (settings['common.settings.extension-enabled'] === false) return;
+      if (settings[LEARNING_ENABLED_KEY] === false) return;
       // An outage or unverified response is not a signing prompt. Reuse the
       // normal retry/validation path; the toolbar can always open the reader.
       const view = await refresh(false);
       if (view?.phase !== 'pending' || !view.canSign || !view.document
         || view.pendingVersion !== view.document.version || globalThis.navigator?.onLine === false) return;
-      const latest = await writes.get([...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY]);
+      const latest = await writes.get([...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY]);
       const current = latest[AGREEMENT_VIEW_KEY];
-      if (AGREEMENT_CONFIG_KEYS.some(key => latest[key] !== settings[key])
+      if (latest[LEARNING_ENABLED_KEY] === false || AGREEMENT_CONFIG_KEYS.some(key => latest[key] !== settings[key])
         || current?.phase !== 'pending' || !current.canSign || current.scope !== view.scope
         || current.pendingVersion !== view.pendingVersion || current.document?.hash !== view.document.hash) return;
       await chrome.tabs.create({ url: internalPage }).catch(() => {});

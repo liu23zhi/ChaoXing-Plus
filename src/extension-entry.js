@@ -58,9 +58,12 @@
     'cx.new.auto-read.',
     'cx.new.study-dispatcher.'
   ];
+  // Only extension settings may write the main switch, never a page's
+  // shared-store event. The local storage listener still reloads open pages.
+  const extensionEnabledKey = 'common.settings.extension-enabled';
   const legacyDeepThinkingKey = 'cx.new.study.deepThinking';
   const sharedStoreExcludedKeys = new Set([
-    'common.work-results.results',
+    'common.work-results.results', extensionEnabledKey,
     ...(isolated ? [legacyDeepThinkingKey] : [])
   ]);
   const sharedStoreExactKeys = new Set([
@@ -295,12 +298,11 @@
       // for consent or a device. Emit a fresh event after a trusted transition;
       // the worker still verifies current policy and credentials before keeping it.
       const view = changes?.['agreement.view.v1']?.newValue;
-      const optOut = changes?.['extension.diagnostics.enabled.v2'];
       const fence = changes?.['agreement.diagnostics-withdrawal-fence.v1'];
-      const scopeChanged = optOut || fence
+      const scopeChanged = fence
         || [...privateKeys].some(key => key !== debugLogPanelKey && Object.hasOwn(changes ?? {}, key));
       if (scopeChanged) { readyScope++; recorded = false; needsReadyCheck = false; }
-      if (!fence && optOut?.newValue !== false && (scopeChanged || view?.phase === 'accepted')) reportReadiness();
+      if (!fence && (scopeChanged || view?.phase === 'accepted')) reportReadiness();
     });
   }
 
@@ -314,8 +316,6 @@
   const injectedWindowKey = '__chaoxing_plus_injected__';
   const swalHostId = 'chaoxing-plus-swal-host';
   const swalTargetId = 'chaoxing-plus-swal-target';
-  // 弹窗里的「启用 / 禁用」总开关，写在 chrome.storage.local，注入主脚本前先读它。
-  const extensionEnabledKey = 'common.settings.extension-enabled';
 
   const isEnabledValue = (value) => value !== false;
 

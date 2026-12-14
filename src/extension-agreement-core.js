@@ -3,14 +3,20 @@ export const AGREEMENT_VIEW_KEY = 'agreement.view.v1';
 export const AGREEMENT_INSTALL_KEY = 'agreement.install.v1';
 export const AGREEMENT_STATUS_ACCEPT = 'application/vnd.tikuhelper.agreement-status+json';
 export const AGREEMENT_PENDING_CONSENT_KEY = 'agreement.pending-consent.v1';
+// Keep the old preference for earlier notices. Only a confirmed decision
+// for the new notice supersedes it, without rewriting the previous setting.
 export const DIAGNOSTICS_OPT_OUT = 'extension.diagnostics.enabled.v2';
+const AUTOMATIC_DIAGNOSTICS_NOTICE = {
+  version: 'v1.3-extension', hash: '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'
+};
+export const AGREEMENT_WITHDRAWAL_HOLD_KEY = 'agreement.withdrawal-hold.v1';
 export const DIAGNOSTICS_WITHDRAWAL_FENCE = 'agreement.diagnostics-withdrawal-fence.v1';
 const BASE = 'common.settings.tiku-adapter.baseurl';
 const KEY = 'common.settings.tiku-adapter.key';
 const APPROVED_SOURCE = 'agreement.approved-provider.v1';
 const LOCAL_DEVICE = 'common.settings.device-id';
 const BOOTSTRAP_DEVICE = 'agreement.local-device.v1'; // Agreement-owned; never exported through the shared settings bridge.
-const CONFIRMED_ADMISSION = 'agreement.device-admission.v1';
+export const CONFIRMED_ADMISSION = 'agreement.device-admission.v1';
 const PENDING_ADMISSION = 'agreement.pending-device-admission.v1';
 const REPLACED_DEVICE = 'agreement.last-device-replacement.v1'; // Atomic with the ordinary device recovery write.
 const D04_DOCUMENT = { version: 'v1.1', hash: 'e9c967cd8432aa719b6f3055548dbd7ec16055b54180ce7198813ba98dfd35d9' };
@@ -26,9 +32,12 @@ export function needsAgreementRecheck(view) {
     || (view?.installState === 'incomplete' && onboardingRecoveryPhases.has(view.phase));
 }
 const HOST_MODE_KEYS = ['common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
-export const AGREEMENT_CONFIG_KEYS = [BASE, KEY, LOCAL_DEVICE, ...HOST_MODE_KEYS, 'common.settings.extension-enabled'];
+// The toolbar switch controls learning actions, not the agreement subject
+// or the validity of queued diagnostics.
+export const LEARNING_ENABLED_KEY = 'common.settings.extension-enabled';
+export const AGREEMENT_CONFIG_KEYS = [BASE, KEY, LOCAL_DEVICE, ...HOST_MODE_KEYS];
 
-const CONFIG_SNAPSHOT = [...AGREEMENT_CONFIG_KEYS, BOOTSTRAP_DEVICE, REPLACED_DEVICE,
+const CONFIG_SNAPSHOT = [...AGREEMENT_CONFIG_KEYS, LEARNING_ENABLED_KEY, BOOTSTRAP_DEVICE, REPLACED_DEVICE,
   PENDING_ADMISSION, CONFIRMED_ADMISSION, APPROVED_SOURCE];
 
 const text = value => typeof value === 'string' ? value.trim() : '';
@@ -108,14 +117,21 @@ export function createAgreementController({
   const admissionInstance = crypto.randomUUID(); // A copied persistent profile must not copy its running instance.
   let enrollmentWait = 0; // The server also rate-limits registration across all configured deployments.
   let pendingConsentInvalidated = false;
+  // Profile-wide: changing provider, identity or device cannot restart traffic.
+  // The in-memory latch also blocks concurrent diagnostics before storage commits.
+  let localWithdrawal;
+  async function withdrawalState() {
+    const saved = localWithdrawal ?? (await read([AGREEMENT_WITHDRAWAL_HOLD_KEY]))[AGREEMENT_WITHDRAWAL_HOLD_KEY];
+    return saved === undefined ? null : saved === 'withdrawn' ? saved : 'withdrawal-unconfirmed';
+  }
 
   function changed(changes) {
+    if (changes && !AGREEMENT_CONFIG_KEYS.some(key => key in changes)) return;
     if (AGREEMENT_CONFIG_KEYS.some(key => changes && key in changes && (key !== LOCAL_DEVICE || text(changes[key]?.oldValue))
       && changes[key]?.oldValue !== changes[key]?.newValue)) pendingConsentInvalidated = true;
     // The first business ID can be replaced before a queued read sees it.
     // Use the trusted storage event's old value so a T07 replacement cannot inherit the fresh alias.
-    if (HOST_MODE_KEYS.some(key => text(changes?.[key]?.oldValue) || text(changes?.[key]?.newValue))
-      || changes?.['common.settings.extension-enabled']?.newValue === false) {
+    if (HOST_MODE_KEYS.some(key => text(changes?.[key]?.oldValue) || text(changes?.[key]?.newValue))) {
       firstObservedDevice = '';
     } else if (!firstObservedDevice && changes?.[LOCAL_DEVICE]) {
       firstObservedDevice = text(changes[LOCAL_DEVICE].oldValue) || text(changes[LOCAL_DEVICE].newValue);
@@ -141,8 +157,8 @@ export function createAgreementController({
     const rawBase = typeof config[BASE] === 'string' ? config[BASE] : '';
     const key = text(config[KEY]);
     const base = normalizeAgreementBase(text(rawBase) || defaultBase);
-    const mode = HOST_MODE_KEYS.some(k => text(config[k])) ? 'host'
-      : config['common.settings.extension-enabled'] === false ? 'disabled' : 'extension';
+    const mode = HOST_MODE_KEYS.some(k => text(config[k])) ? 'host' : 'extension';
+    const learningEnabled = config[LEARNING_ENABLED_KEY] !== false;
     const sharedDevice = text(config[LOCAL_DEVICE]);
     const stored = config[BOOTSTRAP_DEVICE];
     const profile = uuidOK(stored?.id) && (stored.firstDevice === null || stored.firstDevice === false
@@ -164,7 +180,7 @@ export function createAgreementController({
     const replacementSubject = pending?.rotated && pending.previous && !pending.stopped && pending.device !== pending.previous;
     const scopeDevice = replacementSubject ? pending.device : unresolvedReplacement ? '' :
       profile ? (sharedDevice === firstDevice ? profile.id : sharedDevice) : stored === undefined ? sharedDevice : '';
-    return { base, rawBase, key, mode, sharedDevice, profile, firstDevice, scopeDevice,
+    return { base, rawBase, key, mode, learningEnabled, sharedDevice, profile, firstDevice, scopeDevice,
       pending, confirmed: config[CONFIRMED_ADMISSION], approved: config[APPROVED_SOURCE],
       device: sharedDevice || scopeDevice, missingProfile: stored === undefined };
   }
@@ -195,6 +211,7 @@ export function createAgreementController({
     if (cfg.revision !== configRevision || actual.mode !== 'extension'
       || actual.base !== cfg.base || actual.key !== cfg.key || actual.sharedDevice !== cfg.sharedDevice
       || actual.scopeDevice !== cfg.scopeDevice) throw new Error('configuration');
+    return actual;
   }
   async function api(cfg, endpoint, { method = 'GET', headers = {}, body, max = 16384, signal: cancel } = {}) {
     const timeout = AbortSignal.timeout(8500);
@@ -224,7 +241,7 @@ export function createAgreementController({
     catch (cause) { throw new Error('contract', { cause }); }
   }
   async function admissionSourceMatches(cfg, data) {
-    return cfg.mode === 'extension' && Boolean(cfg.base) && /^[!-~]{1,1024}$/.test(cfg.key)
+    return cfg.mode === 'extension' && cfg.learningEnabled && Boolean(cfg.base) && /^[!-~]{1,1024}$/.test(cfg.key)
       && !cfg.key.startsWith('sr_') && normalizeAgreementBase(data.base) === cfg.base
       && data.keyHash === (cfg.keyHash ?? await digest(cfg.key));
   }
@@ -235,8 +252,9 @@ export function createAgreementController({
       && businessDeviceOK(value.deviceId) && value.deviceId === cfg.sharedDevice
       ? { deviceId: value.deviceId, clientInstance: admissionInstance } : null;
   }
-  function postAdmission(cfg, device, proof) {
-    return request(cfg.base + (proof ? D04_ADMISSION : '/api/user/device-admission'), {
+  async function postAdmission(cfg, device, proof) {
+    if (!(await ensureCurrent(cfg)).learningEnabled) throw new Error('learning-disabled');
+    return request(cfg.base + (proof && !proof.automatic ? D04_ADMISSION : '/api/user/device-admission'), {
       method: 'POST', headers: { Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json',
         ...(proof ? { 'X-Agreement-Device': proof.deviceCredential } : {}) },
       body: JSON.stringify({deviceId: device, clientInstance: admissionInstance}),
@@ -278,7 +296,12 @@ export function createAgreementController({
       if (stage?.d04 && !useD04) return null;
       const proposed = stage ?? { base: cfg.base, keyHash: data.keyHash, previous: cfg.sharedDevice,
         device: cfg.sharedDevice || crypto.randomUUID(), rotated: false, stopped: false, ...(useD04 ? { d04: true } : {}) };
-      const saved = useD04 ? await readDiagnosticScope(cfg) : null;
+      // Only bind the extension's own confirmed installation at an existing
+      // business admission. Checking the switch never creates a device slot.
+      const bindSwitch = cfg.base.startsWith('https://') && view.document?.version === AUTOMATIC_DIAGNOSTICS_NOTICE.version
+        && view.document.hash === AUTOMATIC_DIAGNOSTICS_NOTICE.hash;
+      const saved = useD04 || bindSwitch ? await readDiagnosticScope(cfg) : null;
+      if (bindSwitch && !saved?.automatic) return null;
       const grant = useD04 ? await liveD04Grant(cfg, saved, proposed.device) : null;
       if (useD04 && !grant) return null;
       if (!stage) {
@@ -288,7 +311,7 @@ export function createAgreementController({
       const current = async () => {
         await ensureCurrent(cfg);
         if (!samePending((await configuration()).pending, stage)
-          || (useD04 && (offline() || !sameDiagnosticProof(saved, await readDiagnosticScope(cfg))))) throw new Error('configuration');
+          || (saved && (offline() || !sameDiagnosticProof(saved, await readDiagnosticScope(cfg))))) throw new Error('configuration');
       };
       await current();
       const reply = await postAdmission(cfg, stage.device, saved);
@@ -424,15 +447,19 @@ export function createAgreementController({
       ...(cfg.key ? { Authorization: 'Bearer ' + cfg.key } : {})
     } };
   }
-  async function readDiagnosticScope(cfg) {
+  async function readDiagnosticScope(cfg, requireAdmission = false) {
     const { credentialsKey, cacheKey } = names(cfg);
     const bound = 'agreement.key-base.' + cfg.keyHash;
     // Read mode, source, identity, private grant, opt-out and fence together:
     // a second storage read must not combine an old scope with a new proof.
-    const values = await read([...CONFIG_SNAPSHOT, credentialsKey, cacheKey, bound, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]);
-    try { await ensureCurrent(cfg, values); } catch { return null; }
+    const values = await read([...CONFIG_SNAPSHOT, AGREEMENT_WITHDRAWAL_HOLD_KEY, credentialsKey, cacheKey, bound, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]);
+    try {
+      const current = await ensureCurrent(cfg, values);
+      if (requireAdmission && !recordedDevice(current, cfg.keyHash)) return null;
+    } catch { return null; }
+    if (localWithdrawal || values[AGREEMENT_WITHDRAWAL_HOLD_KEY] !== undefined) return null;
     const saved = values[credentialsKey], choice = values[APPROVED_SOURCE], fence = values[DIAGNOSTICS_WITHDRAWAL_FENCE];
-    if (values[DIAGNOSTICS_OPT_OUT] === false || values[bound] !== cfg.base
+    if (values[bound] !== cfg.base
       || choice?.base !== cfg.base || choice?.rawBase !== cfg.rawBase || choice?.key !== cfg.key
       || !uuidOK(saved?.deviceId) || !/^agd_[A-Za-z0-9_-]{43}$/.test(text(saved?.deviceCredential))
       || (fence !== undefined && !uuidOK(fence))) return null;
@@ -443,21 +470,24 @@ export function createAgreementController({
     if (confirmation?.deviceId !== saved.deviceId || !versionOK(confirmation.acceptedVersion)
       || confirmation.document?.version !== confirmation.acceptedVersion
       || confirmation.offlineProof !== await offlineProof(cfg, saved.deviceCredential, fence)) return null;
+    const automatic = confirmation.acceptedVersion === AUTOMATIC_DIAGNOSTICS_NOTICE.version;
+    if (automatic ? confirmation.document.hash !== AUTOMATIC_DIAGNOSTICS_NOTICE.hash
+      : values[DIAGNOSTICS_OPT_OUT] === false) return null;
     const admission = values[CONFIRMED_ADMISSION];
     const d04Grant = !values[PENDING_ADMISSION] && admission?.base === cfg.base
       && admission.keyHash === cfg.keyHash && admission.deviceId === cfg.sharedDevice
       && hashOK(admission.d04Grant?.subject) && Number.isSafeInteger(admission.d04Grant.epoch) && admission.d04Grant.epoch > 0
       && (admission.d04Grant.fence === null || uuidOK(admission.d04Grant.fence)) ? admission.d04Grant : null;
-    return { deviceId: saved.deviceId, deviceCredential: saved.deviceCredential, fence, d04Grant };
+    return { deviceId: saved.deviceId, deviceCredential: saved.deviceCredential, fence, d04Grant, automatic };
   }
   function sameDiagnosticProof(a, b) {
-    return Boolean(a && b && a.deviceId === b.deviceId && a.deviceCredential === b.deviceCredential && a.fence === b.fence);
+    return Boolean(a && b && a.deviceId === b.deviceId && a.deviceCredential === b.deviceCredential && a.fence === b.fence && a.automatic === b.automatic);
   }
   const d04Subject = (cfg, proof, device) => digest(JSON.stringify([cfg.base, cfg.scope, cfg.keyHash, device,
     proof.deviceId, proof.deviceCredential]));
   const sameGrant = (a, b) => Boolean(a && b && a.subject === b.subject && a.epoch === b.epoch && a.fence === b.fence);
   async function liveD04Grant(cfg, proof, device, signal) {
-    if (!statusOrigin || cfg.base !== statusOrigin || !proof || offline() || signal?.aborted) return null;
+    if (localWithdrawal || !statusOrigin || cfg.base !== statusOrigin || !proof || offline() || signal?.aborted) return null;
     const decision = await api(cfg, 'decisions', { headers: {
       Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': proof.deviceCredential
     }, signal });
@@ -494,21 +524,28 @@ export function createAgreementController({
   }
   // Internal service-worker capability only. Unlike the agreement UI flow, a
   // diagnostic check never enrolls a device or trusts a persisted display phase.
-  async function diagnosticAuthority() {
+  async function diagnosticAuthority({ forSwitch = false } = {}) {
+    if (forSwitch && offline()) return null;
+    const hold = await withdrawalState();
+    if (hold) return { state: hold };
     const cfg = await configuration();
-    if (cfg.mode !== 'extension') return { state: cfg.mode === 'host' ? 'host-unavailable' : 'unconfigured' };
+    if (cfg.mode !== 'extension') return { state: 'host-unavailable' };
     if (!cfg.base.startsWith('https://') || !cfg.key || !/^[!-~]{1,1024}$/.test(cfg.key) || cfg.key.startsWith('sr_')) return { state: 'unconfigured' };
-    if (!cfg.sharedDevice || !cfg.scopeDevice) return { state: 'waiting-agreement' };
+    if (!cfg.scopeDevice) return { state: 'waiting-agreement' };
     cfg.revision = configRevision;
     cfg.keyHash = await digest(cfg.key);
     cfg.scope = await digest(JSON.stringify([cfg.base, cfg.scopeDevice]));
-    const readScope = () => readDiagnosticScope(cfg);
+    const readScope = () => readDiagnosticScope(cfg, forSwitch);
     const saved = await readScope();
+    if (forSwitch && !saved?.automatic) return null;
     if (!saved) return { state: 'waiting-agreement' };
+    if (!cfg.sharedDevice) return { state: 'waiting-device' };
     const bindingParts = [cfg.base, cfg.keyHash, cfg.scope, cfg.sharedDevice, saved.deviceId, saved.deviceCredential];
     // Preserve existing queued data for devices that have not withdrawn. A
     // fence only affects local binding, never the diagnostic wire format.
     if (saved.fence !== undefined) bindingParts.push(saved.fence);
+    // A new notice cannot authorize replay of an earlier opt-out's outbox.
+    if (saved.automatic) bindingParts.push(AUTOMATIC_DIAGNOSTICS_NOTICE.hash);
     const binding = await digest(JSON.stringify(bindingParts));
     const activeStatusGrant = async signal => {
       if (!saved.d04Grant || saved.d04Grant.fence !== (saved.fence ?? null) || offline() || cfg.base !== statusOrigin) return false;
@@ -522,7 +559,7 @@ export function createAgreementController({
     };
     let policyGeneration = 0, policyAt;
     const policyReady = () => policyAt !== undefined && now() >= policyAt && now() - policyAt < 30000;
-    const statusCapability = await activeStatusGrant() ? { async sendStatus(report, signal, canDispatch = () => true) {
+    const statusCapability = !forSwitch && await activeStatusGrant() ? { async sendStatus(report, signal, canDispatch = () => true) {
       const keys = report && typeof report === 'object' ? Object.keys(report) : [];
       const count = report?.queued_batches, error = keys.includes('last_error') ? report.last_error : undefined;
       if (!keys.includes('queued_batches') || !Number.isSafeInteger(count) || count < 0 || count > 64 ||
@@ -530,7 +567,7 @@ export function createAgreementController({
         (keys.includes('last_error') && (!D04_ERRORS.has(error) || count === 0))) return { status: 400 };
       if (signal?.aborted || !canDispatch()) return { status: 410 };
       if (!policyReady() || !await activeStatusGrant(signal) || !policyReady()) return { status: 403 };
-      if (signal?.aborted || !canDispatch()) return { status: 410 };
+      if (localWithdrawal || signal?.aborted || !canDispatch()) return { status: 410 };
       policyAt = undefined; // one observation per successful policy check; never persisted or retried
       const timeout = AbortSignal.timeout(5000);
       const response = await request(statusOrigin + '/api/extension-logs/status?mode=extension&device_id=' + encodeURIComponent(cfg.sharedDevice), {
@@ -546,12 +583,26 @@ export function createAgreementController({
       void response.body?.cancel().catch(() => {});
       return {status: response.status};
     }} : {};
-    return {binding, deviceId: cfg.sharedDevice, ...statusCapability, async send(packet, signal, canDispatch = () => true) {
+    const switchCapability = forSwitch ? { async sendSwitch(enabled, changed, signal) {
+      if (typeof enabled !== 'boolean' || typeof changed !== 'boolean' || !policyReady()) return false;
+      const current = await readScope();
+      if (!sameDiagnosticProof(current, saved) || localWithdrawal || signal.aborted || offline() || !policyReady()) return false;
+      policyAt = undefined;
+      const response = await request(cfg.base + '/api/extension-logs/switch-state', {
+        method: 'POST', headers: {Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': saved.deviceCredential,
+          'Content-Type': 'application/json'},
+        body: JSON.stringify({device_id: cfg.sharedDevice, enabled, changed}),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer'
+      });
+      void response.body?.cancel().catch(() => {});
+      return response.status === 204;
+    }} : {};
+    return {binding, deviceId: cfg.sharedDevice, ...switchCapability, ...statusCapability, async send(packet, signal, canDispatch = () => true) {
       const generation = packet === null ? ++policyGeneration : undefined;
       if (packet === null) policyAt = undefined;
       const current = await readScope();
-      if (signal.aborted || !current || current.deviceId !== saved.deviceId
-        || current.deviceCredential !== saved.deviceCredential || current.fence !== saved.fence) return {status: 403};
+      if (localWithdrawal || signal.aborted || !sameDiagnosticProof(current, saved)) return {status: 403};
       if (!canDispatch()) return {status: 410};
       const response = await request(cfg.base + '/api/extension-logs/' + (packet === null ? 'receipt-policy?mode=extension' : 'batches'), {
         method: packet === null ? 'GET' : 'POST',
@@ -725,7 +776,40 @@ export function createAgreementController({
       return { status, pending };
     }
   }
+  async function currentDocument(cfg, credential, status) {
+    const value = await api(cfg, 'current?version=' + encodeURIComponent(status.version), { headers: credential.headers, max: MAX_DOCUMENT_JSON });
+    const document = { version: value?.version, hash: value?.content_hash, summary: value?.summary,
+      body: value?.body, publishedAt: value?.publishedAt };
+    if (value?.type !== 'user_agreement' || document.version !== status.version || document.hash !== status.content_hash
+      || value.needsAcceptance !== status.needsAcceptance || !validDocument(document)) throw new Error('contract');
+    return document;
+  }
+  async function withdrawnView(cfg, phase) {
+    const cached = cfg?.scope && await cache(cfg);
+    return display(cfg, { document: cached?.document ?? null }, phase);
+  }
+  // Only the dedicated reader's explicit action enters this path. Never
+  // publish a signable view to other tabs while the profile is paused.
+  async function reviewWithdrawn(cfg, reader, local) {
+    readers.delete(reader);
+    if (!cfg.scope || offline()) return { ...local, reviewFailed: true };
+    try {
+      await bindKey(cfg);
+      const credential = await credentials(cfg);
+      await ensureCurrent(cfg);
+      const status = await readStatus(cfg, credential);
+      let doc = local.document;
+      if (doc?.version !== status.version) doc = await currentDocument(cfg, credential, status);
+      if (doc.hash !== status.content_hash || await digest(doc.body) !== doc.hash) throw new Error('contract');
+      await ensureCurrent(cfg);
+      const preview = { ...local, phase: 'pending', canSign: true, pendingVersion: doc.version, document: doc, reconsent: true };
+      saveReader(reader, cfg, doc, 'review', { preview, stillAccepted: !status.needsAcceptance });
+      return preview;
+    } catch { return { ...local, reviewFailed: true }; }
+  }
   async function refresh(cfg, online = false) {
+    const hold = await withdrawalState();
+    if (hold) return withdrawnView(cfg, hold);
     let pending = await readPendingConsent(cfg);
     if (cfg.mode !== 'extension') return display(null, null, cfg.mode);
     if (!cfg.scope) return display(cfg, null, cfg.base ? 'device-unavailable' : 'configuration');
@@ -770,11 +854,7 @@ export function createAgreementController({
       const acceptedAt = !status.needsAcceptance && receiptTimeOK(status.acceptedAt) ? status.acceptedAt : null;
       let current = previous;
       if (current.deviceId !== credential.deviceId || current.document?.version !== status.version || current.document?.hash !== status.content_hash) {
-        const value = await api(cfg, 'current?version=' + encodeURIComponent(status.version), { headers: credential.headers, max: MAX_DOCUMENT_JSON });
-        const document = { version: value?.version, hash: value?.content_hash, summary: value?.summary,
-          body: value?.body, publishedAt: value?.publishedAt };
-        if (value?.type !== 'user_agreement' || document.version !== status.version || document.hash !== status.content_hash
-          || value.needsAcceptance !== status.needsAcceptance || !validDocument(document)) throw new Error('contract');
+        const document = await currentDocument(cfg, credential, status);
         const { stageKey } = names(cfg);
         try {
           await ensureCurrent(cfg);
@@ -861,10 +941,11 @@ export function createAgreementController({
   }
   function saveReader(reader, cfg, doc, action, snapshot) {
     if (readers.size >= 256 && !readers.has(reader)) readers.delete(readers.keys().next().value);
-    readers.set(reader, { ...snapshot, action, scope: cfg.scope, version: doc.version, hash: doc.hash, reached: now() });
+    readers.set(reader, { ...snapshot, action, scope: cfg.scope, keyHash: cfg.keyHash, revision: cfg.revision, version: doc.version, hash: doc.hash, reached: now() });
   }
   function readerMatches(prior, cfg, doc, action) {
-    return prior?.action === action && prior.scope === cfg.scope && prior.version === doc.version && prior.hash === doc.hash;
+    return prior?.action === action && prior.scope === cfg.scope && prior.keyHash === cfg.keyHash && prior.revision === cfg.revision
+      && prior.version === doc.version && prior.hash === doc.hash;
   }
   async function sendDecision(cfg, doc, prior, boundCredential) {
     await ensureCurrent(cfg);
@@ -890,7 +971,7 @@ export function createAgreementController({
   async function withdraw(cfg, view, operation, data, reader) {
     const doc = view?.document;
     if (view?.phase !== 'accepted' || !view.canWithdraw || !doc || doc.version !== data.version || doc.hash !== data.hash
-      || offline()) {
+      || (operation === 'prepare-withdraw' && offline())) {
       readers.delete(reader);
       return { ...view, withdrawResult: 'changed' };
     }
@@ -910,25 +991,30 @@ export function createAgreementController({
     if (!readerMatches(prior, cfg, doc, 'withdraw') || now() - prior.reached > 300000) {
       return { ...view, withdrawResult: 'changed' };
     }
+    readers.clear();
+    localWithdrawal = 'withdrawal-unconfirmed';
     try {
-      // After the user's final withdrawal click, fence queued diagnostics
-      // locally before sending. A crash or lost response after server commit
-      // cannot cause the old queue to be sent under a later consent.
-      await ensureCurrent(cfg);
-      await write({ [DIAGNOSTICS_WITHDRAWAL_FENCE]: crypto.randomUUID() });
+      // Persist the stop before the only permitted request. A lost response
+      // never schedules a retry or a follow-up status read.
+      await write({ [AGREEMENT_WITHDRAWAL_HOLD_KEY]: localWithdrawal, [DIAGNOSTICS_WITHDRAWAL_FENCE]: crypto.randomUUID() });
+      await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+      if (offline()) throw new Error('offline');
       await sendDecision(cfg, doc, prior);
-      readers.clear();
-      const confirmed = await refresh(cfg, true);
-      return { ...confirmed, withdrawResult: confirmed.phase === 'pending' ? 'withdrawn' : 'changed' };
-    } catch (error) {
-      readers.clear();
-      const confirmed = await refresh(cfg, true);
-      return { ...confirmed, withdrawResult: error?.status === 409 || error?.message === 'decision-changed' ? 'changed' : 'unconfirmed' };
-    }
+      await write({ [AGREEMENT_WITHDRAWAL_HOLD_KEY]: 'withdrawn' });
+      localWithdrawal = 'withdrawn';
+    } catch { /* The local stop remains in effect even if the provider is unreachable. */ }
+    return { ...await withdrawnView(cfg, localWithdrawal), withdrawResult: localWithdrawal === 'withdrawn' ? 'withdrawn' : 'unconfirmed' };
   }
   async function dispatch(operation, data, reader) {
     if (operation === 'abandon') { readers.delete(reader); return null; }
-    if (operation === 'admit-device') return admitDevice(data);
+    const hold = await withdrawalState();
+    if (operation === 'admit-device' || operation === 'authorize') {
+      if (hold || (await read([LEARNING_ENABLED_KEY]))[LEARNING_ENABLED_KEY] === false) {
+        return operation === 'authorize' ? { allowed: false } : null;
+      }
+      if (operation === 'admit-device') return admitDevice(data);
+    }
+    if (hold && operation === 'diagnose') return { state: 'agreement-required' };
     if (operation === 'install') {
       readers.clear();
       await write({ [AGREEMENT_INSTALL_KEY]: 'incomplete', [AGREEMENT_VIEW_KEY]: null });
@@ -942,6 +1028,34 @@ export function createAgreementController({
       return { serviceBase: cfg.base || cfg.rawBase.trim(), editable: cfg.mode === 'extension' };
     }
     const cfg = await context();
+    if (hold && !['configure-source', 'confirm-source', 'clear-source-key'].includes(operation)) {
+      const local = await withdrawnView(cfg, hold);
+      if (operation === 'review-withdrawn') return reviewWithdrawn(cfg, reader, local);
+      const prior = readers.get(reader);
+      if (!prior?.preview || !['prepare', 'accept'].includes(operation)) return local;
+      readers.delete(reader);
+      const { preview, stillAccepted } = prior;
+      const doc = preview.document;
+      if (!readerMatches(prior, cfg, doc, operation === 'prepare' ? 'review' : 'accept')
+        || data.version !== doc.version || data.hash !== doc.hash || offline() || now() - prior.reached > 300000
+        || (operation === 'accept' && now() - prior.reached < 5000)) return local;
+      try {
+        // A lost withdrawal response may mean the original acceptance is
+        // still current. Only a fresh, deliberate click can resume it.
+        const snapshot = await observeDecision(cfg, doc, stillAccepted ? 'withdraw' : 'accept', false);
+        if (operation === 'prepare') {
+          saveReader(reader, cfg, doc, 'accept', { ...snapshot, preview, stillAccepted });
+          return preview;
+        }
+        if (prior.epoch !== snapshot.epoch || prior.deviceId !== snapshot.deviceId) return local;
+        if (!stillAccepted) await recordPendingConsent(cfg, doc, prior);
+        await ensureCurrent(cfg);
+        await remove([AGREEMENT_WITHDRAWAL_HOLD_KEY]);
+        localWithdrawal = undefined;
+        readers.clear();
+        return await refresh(cfg, true);
+      } catch { return { ...local, reviewFailed: true }; }
+    }
     if (operation === 'panel-view') {
       // A passive re-render can only reuse a view prepared for these exact
       // settings. Never combine a former provider/identity's receipt with them.
@@ -987,8 +1101,8 @@ export function createAgreementController({
     if (operation === 'authorize') {
       if (!cfg.scope || !cfg.key || normalizeAgreementBase(data.base) !== cfg.base || data.keyHash !== cfg.keyHash) return { allowed: false };
       const view = await refresh(cfg);
-      await ensureCurrent(cfg);
-      return { allowed: view.phase === 'accepted' && !offline() };
+      const current = await ensureCurrent(cfg);
+      return { allowed: current.learningEnabled && view.phase === 'accepted' && !offline() };
     }
     if (operation === 'refresh') return refresh(cfg, data.online === true);
     const view = lastView && lastViewContext?.keyHash === cfg.keyHash && lastViewContext?.revision === cfg.revision

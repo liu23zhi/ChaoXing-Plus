@@ -32,6 +32,8 @@ if (window.parent !== window && window.parent === window.top
   const messages = {
     accepted: '服务端已确认同意当前版本。',
     'accepted-offline': '暂时无法复核协议。以下正文与同意时间为上次服务端确认记录；联网功能仍需复核。',
+    withdrawn: '已撤回同意，扩展已停止连接题库服务。请打开协议页重新签署。',
+    'withdrawal-unconfirmed': '未能确认服务端撤回结果，扩展已停止连接题库服务。请打开协议页核对。',
     pending: '可阅读当前协议。请打开协议页完成签署，签署前受限功能不可用。',
     'sync-pending': '已在本机记录，等待同步；服务端确认前联网功能仍不可用。',
     unavailable: '暂时无法获取当前协议，请检查网络或题库连接后重试。',
@@ -62,6 +64,7 @@ if (window.parent !== window && window.parent === window.top
     status.textContent = Object.hasOwn(messages, phase) ? messages[phase]
       : loading ? '正在获取当前协议…' : '暂时无法核实当前协议，请重新获取。';
 
+    retry.hidden = view?.phase === 'withdrawn' || view?.phase === 'withdrawal-unconfirmed';
     summary.textContent = doc ? '版本 ' + doc.version + ' · ' + doc.summary : '';
     summary.hidden = !doc;
     const text = doc?.body ?? '';

@@ -3,10 +3,11 @@
   const VIEW = 'agreement.view.v1';
   const DEVICE = 'common.settings.device-id';
   const configKeys = ['common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', DEVICE,
-    'common.settings.device-instance', 'common.settings.tiku-adapter.script-identity', 'common.settings.extension-enabled'];
+    'common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
+  const learningKey = 'common.settings.extension-enabled';
   const internal = location.href === chrome.runtime.getURL('extension-agreement.html');
   const top = window === window.top;
-  let active = false;
+  let active = false, learningEnabled;
   let view, current, poll, refreshSerial = 0;
   // Isolated, presentation-only signal. The guide waits behind this page's reader;
   // this is not authorization and never exposes a credential or agreement document.
@@ -30,12 +31,25 @@
     presentation.dispatchEvent(new Event('change'));
   }
   async function refresh(online = false) {
+    // A private review is local to this reader until the next explicit
+    // click. A passive refresh must not replace it or restart the clock.
+    if ((!internal && learningEnabled === false) || (internal && view?.reviewingWithdrawal?.() && navigator.onLine)) return;
     const serial = ++refreshSerial;
     const result = await send('refresh', { online });
-    if (active && serial === refreshSerial) render(result);
+    if (active && serial === refreshSerial) {
+      if (!internal) learningEnabled = result?.phase !== 'disabled';
+      render(result);
+    }
   }
   function changed(changes, area) {
     if (!active || area !== 'local') return;
+    if (!internal && changes[learningKey]) {
+      learningEnabled = changes[learningKey].newValue !== false;
+      refreshSerial++;
+      if (!learningEnabled) render({ phase: 'disabled', canSign: false, document: null });
+      // extension-entry reloads this target. The dedicated reader stays intact.
+    }
+    if (!internal && !learningEnabled) return;
     if (configKeys.some(key => key in changes)) {
       refreshSerial++;
       render(null);
@@ -49,7 +63,12 @@
   }
   function onOnline(event) { if (event.isTrusted) void refresh(true); }
   function onOffline(event) {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || (!internal && learningEnabled === false)) return;
+    if (['withdrawn', 'withdrawal-unconfirmed'].includes(current?.phase)) {
+      render(current);
+      void send('abandon');
+      return;
+    }
     refreshSerial++;
     const retained = current?.phase === 'accepted-offline' || (current?.phase === 'accepted' && current.document);
     const phase = current?.phase === 'sync-pending' ? 'sync-pending' : retained ? 'accepted-offline' : 'offline';
@@ -63,6 +82,7 @@
     if (active) return;
     active = true;
     current = undefined;
+    learningEnabled = undefined;
     if (!top && !internal) return;
     view = mountCxAgreement({ internal, send });
     chrome.storage.onChanged.addListener(changed);

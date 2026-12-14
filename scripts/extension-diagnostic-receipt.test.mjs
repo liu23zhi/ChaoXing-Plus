@@ -159,7 +159,7 @@ test('unknown receipt retains the same original launch, ids and time across work
   assert.notEqual(e.packets().at(-1).launch_id, initial.launch_id);
 });
 
-test('disabled policy and user opt-out purge unconfirmed data; changed account never ships old events', async () => {
+test('disabled policy and agreement withdrawal purge unconfirmed data; changed account never ships old events', async () => {
   const mod = await get(), e = environment(mod), d = e.start();
   e.setPolicy(true);
   await d.record('sync.failed');
@@ -168,13 +168,13 @@ test('disabled policy and user opt-out purge unconfirmed data; changed account n
   assert.equal(e.packets().length,0);
   e.setPolicy(true);
   await d.record('extension.ready');
-  await e.store.set({[mod.DIAGNOSTICS_OPT_OUT]:false});
-  assert.equal((await d.wake()).state,'opted-out');
+  e.setAllowed(false);
+  assert.equal((await d.wake()).state,'waiting-agreement');
   const parked = JSON.stringify(await e.store.get(mod.OUTBOX_KEY));
   assert.ok(!parked.includes('extension.ready'));
   const profileStillOff = e.start();
-  assert.equal((await profileStillOff.wake()).state,'opted-out');
-  await e.store.set({[mod.DIAGNOSTICS_OPT_OUT]:true});
+  assert.equal((await profileStillOff.wake()).state,'waiting-agreement');
+  e.setAllowed(true);
   await d.record('sync.failed');
   e.setBinding('another-authorized-source');
   assert.equal((await d.wake()).state,'enabled');
@@ -235,7 +235,7 @@ test('private authority requires the approved source and existing device credent
   assert.equal(hits.length,1);
 });
 
-test('a late receipt after local opt-out cannot clear data in a newer collection epoch', async () => {
+test('a late receipt after agreement withdrawal cannot clear data in a newer collection epoch', async () => {
   const mod = await get(), e = environment(mod), d = e.start();
   e.setPolicy(true);
   await d.record('network.offline');
@@ -249,16 +249,16 @@ test('a late receipt after local opt-out cannot clear data in a newer collection
   e.setReply((packet, a) => {signal=a; sent(packet); return replies;});
   const pending = d.wake();
   const old = await observed;
-  await e.store.set({[mod.DIAGNOSTICS_OPT_OUT]:false});
-  d.changed({[mod.DIAGNOSTICS_OPT_OUT]:{oldValue:true,newValue:false}},'local');
+  e.setAllowed(false);
+  d.changed({'agreement.diagnostics-withdrawal-fence.v1':{newValue:crypto.randomUUID()}},'local');
   assert.equal(signal.aborted,true);
   finish(e.correct(old));
   await pending;
-  assert.equal((await d.wake()).state,'opted-out');
+  assert.equal((await d.wake()).state,'waiting-agreement');
   assert.equal((await e.store.get(mod.OUTBOX_KEY))[mod.OUTBOX_KEY],undefined);
   assert.equal(e.packets().length,1);
-  await e.store.set({[mod.DIAGNOSTICS_OPT_OUT]:true});
-  d.changed({[mod.DIAGNOSTICS_OPT_OUT]:{oldValue:false,newValue:true}},'local');
+  e.setAllowed(true);
+  d.changed({'agreement.view.v1':{newValue:{phase:'accepted'}}},'local');
   e.setReply(e.correct);
   await d.record('sync.success');
   assert.equal((await d.wake()).state,'received');
@@ -377,4 +377,52 @@ test('withdrawal fence changes only local binding and invalidates old transport 
   assert.deepEqual(Object.keys(after).sort(),['binding','deviceId','send']);
   assert.equal((await after.send(null,new AbortController().signal)).status,200);
   assert.ok(!JSON.stringify(hits).includes(nonce),'private nonce does not widen HTTP shape');
+});
+
+test('a new explicit automatic-diagnostics agreement supersedes only the legacy preference, never consent or server policy', async () => {
+  const {createAgreementController, digest} = await import('../src/extension-agreement-core.js');
+  const base = 'https://fixture.invalid', key = 'synthetic-key', device = 'owned-test-device';
+  const scope = await digest(JSON.stringify([base,device])), keyHash = await digest(key);
+  const secret = 'agd_' + 'a'.repeat(43), deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
+  const cache = 'agreement.cache.' + scope;
+  const oldSetting = 'extension.diagnostics.enabled.v2';
+  const storage = memory({
+    'common.settings.tiku-adapter.baseurl':base, 'common.settings.tiku-adapter.key':key,
+    'common.settings.device-id':device, [oldSetting]:false,
+    ['agreement.device.'+scope]:{deviceId,deviceCredential:secret}, ['agreement.key-base.'+keyHash]:base,
+    'agreement.approved-provider.v1':{base,rawBase:base,key}
+  });
+  const requests = [];
+  let enabled = true;
+  const controller = createAgreementController({read:storage.get,write:storage.set,remove:storage.remove,defaultBase:base,
+    request:async (url, opts) => {
+      requests.push(opts.method);
+      if (opts.method === 'GET') return Response.json({enabled,transport:'receipt-v1'});
+      const {entries,batch_id,...scope} = JSON.parse(opts.body);
+      return Response.json({scope,batch_id,accepted_event_ids:entries.map(e=>e.event_id)});
+    }});
+  const {createReceiptDiagnostics} = await get();
+  const sender = createReceiptDiagnostics({storage, session: memory(), version:'6.3.0', authority:controller.diagnosticAuthority,
+    schedule:()=>Symbol(),cancel:()=>{}});
+  const offlineProof = await digest(JSON.stringify([keyHash,secret,null]));
+  const doc = {version:'v1.3-extension',hash:'2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'};
+  for (const receipt of [
+    {document:doc,acceptedVersion:null},
+    {document:{...doc,hash:'0'.repeat(64)},acceptedVersion:doc.version},
+    {document:{version:'v1.2-retention'},acceptedVersion:'v1.2-retention'}
+  ]) {
+    await storage.set({[cache]:{deviceId,offlineProof,...receipt}});
+    await sender.record('extension.ready');
+    assert.deepEqual(requests,[]);
+  }
+  await storage.set({[cache]:{deviceId,offlineProof,document:doc,acceptedVersion:doc.version}});
+  await sender.record('extension.ready');
+  assert.equal((await sender.wake()).state,'received');
+  assert.deepEqual(requests,['GET','GET','POST']);
+  enabled=false;
+  assert.equal((await sender.wake()).state,'policy-disabled');
+  await storage.set({'agreement.diagnostics-withdrawal-fence.v1':crypto.randomUUID()});
+  await sender.wake();
+  assert.deepEqual(requests,['GET','GET','POST','GET']);
+  assert.equal((await storage.get(oldSetting))[oldSetting],false);
 });

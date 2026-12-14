@@ -59,12 +59,13 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   const cert=await readFile(certFile), key=await readFile(keyFile);
   const pin=createHash('sha256').update(new X509Certificate(cert).publicKey.export({type:'spki',format:'der'})).digest('base64');
   let accepted=false, epoch=0, decisionReads=0, legacyWrites=0, cutNextAccept=false;
-  const observed=[], fixtureErrors=[], statusReads=[];
+  const observed=[], fixtureErrors=[], statusReads=[], apiRequests=[];
   listener=createServer({cert,key}, async (req,res) => {
     const reply=(obj, code=200)=>res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(obj));
     res.setHeader('Access-Control-Allow-Origin','*');
     res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance');
+    if(req.url.startsWith('/api/')) apiRequests.push(req.method + ' ' + req.url);
     if(req.method==='OPTIONS') return res.writeHead(204).end();
     try {
       const endpoint=new URL(req.url,'https://127.0.0.1');
@@ -165,11 +166,29 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   await click(reader,'withdraw-confirm');
   await reader.waitForFunction(()=>document.querySelector('#cx-plus-agreement')?.shadowRoot?.querySelector('.withdraw-status')
     .textContent.includes('已撤回本设备'),{timeout:12000,polling:100});
-  await Promise.all([ui(tabA,'完整阅读并同意'),ui(tabB,'完整阅读并同意')]);
+  const afterWithdrawal = apiRequests.lastIndexOf('POST /api/agreements/decisions') + 1;
+  assert.ok(afterWithdrawal > 0);
+  await Promise.all([ui(tabA,'已撤回本设备'),ui(tabB,'已撤回本设备')]);
   assert.deepEqual(observed.map(x=>[x.action,x.epoch]),[['accept',0],['withdraw',1]]);
   assert.equal(accepted,false);
   await inspectStatus('agreement-required');
   assert.deepEqual(statusReads, [], 'withdrawn profiles do not fetch summary or series');
+  const tabC = await openDiagnosticPage(browser);
+  await ui(tabC, '已撤回本设备');
+  await reader.bringToFront();
+  await reader.reload();
+  await ui(reader, '已撤回本设备');
+  assert.equal(await reader.$eval('pierce/.body', el => el.textContent), body);
+  await reader.$eval('pierce/.retry', button => button.click());
+  await reader.evaluate(() => chrome.alarms.create('agreement.offline-recheck', {when: Date.now() + 100}));
+  await sleep(600);
+  assert.deepEqual(apiRequests.slice(afterWithdrawal), [], 'no provider traffic on passive reload, status, alarm or untrusted click');
+  await click(reader, 'retry');
+  await ui(reader, '完整阅读并同意');
+  const previewReads = apiRequests.length;
+  assert.ok(previewReads > afterWithdrawal, 'only the explicit internal review may check the provider again');
+  await inspectStatus('agreement-required');
+  assert.deepEqual(apiRequests.slice(previewReads), [], 'preview alone never restarts the status consumer');
   cutNextAccept = true;
   await clickAccept(reader);
   await ui(reader, '已在本机记录同意').catch(async error => {
@@ -200,6 +219,45 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   assert.equal(accepted,true);
   await inspectStatus('empty');
   assert.deepEqual(statusReads, expectedReads, 'same mounted status consumer recovers after a confirmed re-consent');
+  // Close the other targets before toggling. Follow the remaining target
+  // through the real toolbar-triggered reloads and keep the private reader open.
+  await Promise.all([tabA.close(), tabB.close(), tabC.close()]);
+  await reader.bringToFront();
+  await ui(reader, '服务端已确认同意当前版本');
+  const setLearning = async enabled => {
+    const navigation = statusPage.waitForNavigation({ waitUntil:'domcontentloaded', timeout:12000 });
+    await reader.evaluate(value => chrome.storage.local.set({'common.settings.extension-enabled': value}), enabled);
+    await navigation;
+    if (!enabled) {
+      await ui(statusPage, '扩展已停用');
+      assert.equal(await statusPage.$('#panel-common-work-results'), null);
+      assert.equal(await statusPage.$eval('#cx-plus-agreement', host => host.hidden), true);
+    }
+  };
+  await setLearning(false);
+  await ui(reader, '服务端已确认同意当前版本');
+  assert.equal(await reader.$eval('pierce/.body', el => el.textContent), body);
+  await click(reader, 'withdraw-start'); await visible(reader, 'withdraw-confirm');
+  await click(reader, 'withdraw-confirm');
+  await ui(reader, '已撤回本设备');
+  const afterOffWithdrawal = apiRequests.length;
+  await setLearning(true); await setLearning(false);
+  assert.deepEqual(apiRequests.slice(afterOffWithdrawal), [], 'switching never reconnects after withdrawal');
+  await click(reader, 'retry');
+  await ui(reader, '完整阅读并同意');
+  await reader.$eval('pierce/.body', el => { el.scrollTop = el.scrollHeight; });
+  await reader.waitForFunction(() => document.querySelector('#cx-plus-agreement')?.shadowRoot.querySelector('.accept').disabled === false);
+  const beforeToggle = apiRequests.length;
+  await setLearning(true); await setLearning(false);
+  assert.deepEqual(apiRequests.slice(beforeToggle), [], 'toggling does not request the agreement again');
+  assert.equal(await reader.$eval('pierce/.accept', button => button.disabled), false, 'a private reader keeps its five-second approval');
+  await click(reader, 'accept');
+  await ui(reader, '服务端已确认同意当前版本');
+  await ui(statusPage, '扩展已停用');
+  assert.equal(accepted, true);
+  await setLearning(true);
+  await inspectStatus('empty');
+  assert.deepEqual(statusReads.slice(-2), expectedReads, 'learning tools can reconnect after a signed re-enable');
   assert.equal(legacyWrites,0);
   assert.deepEqual(fixtureErrors,[]);
 });

@@ -1,4 +1,5 @@
 import './extension-tab-pause.js';
+import { registerExtensionSwitchState } from './extension-switch-state.js';
 import { registerReceiptDiagnostics } from './extension-diagnostic-receipt.js';
 
 import { registerAgreement } from './extension-agreement-worker.js';
@@ -11,6 +12,7 @@ const { defaultBase, ordinaryNative = false, d04ProviderOrigin = '' } = config;
 const authority = registerAgreement(chrome, defaultBase, { ordinaryNative, d04ProviderOrigin });
 if (!ordinaryNative) {
   registerReceiptDiagnostics(chrome, authority);
+  registerExtensionSwitchState(chrome, authority);
   registerExamPreviewConfirmation(chrome);
 }
 registerDeepThinking(chrome);

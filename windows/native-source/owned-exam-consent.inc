@@ -245,7 +245,9 @@ static BOOL xco_approved_v1(void *ctx,const char *version,const char *digest) {
     return (!lstrcmpA(version,"v1.0") &&
         !lstrcmpA(digest,"bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed")) ||
         (!lstrcmpA(version,"v1.2-retention") &&
-        !lstrcmpA(digest,"5375c27baf3a133e59e9f00e2b636dfb4474d8e258106fb1e67f3db7c2e26567"));
+        !lstrcmpA(digest,"5375c27baf3a133e59e9f00e2b636dfb4474d8e258106fb1e67f3db7c2e26567")) ||
+        (!lstrcmpA(version,"v1.3-extension") &&
+        !lstrcmpA(digest,"2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94"));
 }
 
 static BOOL xco_owned_transport(void *ctx,XCO_ROUTE route,const WCHAR *platform,const CX_OWNED_RUN_GRANT *g,

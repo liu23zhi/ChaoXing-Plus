@@ -50,7 +50,7 @@ async function tlsFixture(root) {
   return {cert, key, sha: createHash('sha256').update(spki).digest('base64')};
 }
 
-test('packaged ordinary browser: authenticated consent, exact durable receipt, same worker launch, cold retry and opt-out', {timeout: 115_000}, async t => {
+test('packaged ordinary browser: authenticated consent, exact durable receipt, same worker launch, cold retry and read-only status', {timeout: 115_000}, async t => {
   let stage = 'initialize';
   t.after(() => t.diagnostic('last owned diagnostic flow stage: ' + stage));
   const root = createTestDirectory('extension-diagnostic-receipt');
@@ -215,7 +215,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
   assert.notEqual([...durable.values()][4].launch_id, initial.launch_id);
   assert.equal([...durable.values()][4].device_id, initial.device_id);
 
-  stage = 'admin default-off and personal withdrawal';
+  stage = 'admin policy and read-only status';
   await eventually(async () => await pendingCount(popup) === 0, 'prior authorized batch is not yet confirmed');
   // Observe the fresh event before asking the (previously authorized) popup
   // to refresh. Sending it later or storing it briefly both violate policy.
@@ -240,10 +240,11 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
   await popup.reload(); await status(popup, '已启用');
   assert.equal(packets.length, attemptsBeforeDisable, 'enabling diagnostics must not replay the denied event');
   await popup.bringToFront();
-  await popup.click('#diagnostics-enabled');
-  await status(popup, '已关闭诊断回传');
+  assert.equal(await popup.$('#diagnostics-enabled'), null);
+  assert.equal(await popup.$$eval('[role="switch"]', elements => elements.length), 1);
   await openDiagnosticPage(browser);
-  assert.deepEqual([durable.size, forbiddenCalls], [5,0]);
+  await eventually(() => durable.size === 6, 'a fresh event did not resume automatically when policy allowed it');
+  assert.equal(forbiddenCalls, 0);
   assert.ok(policies > 0);
   if (errors.length) throw errors[0];
   stage = 'all owned ordinary diagnostic checks passed';

@@ -1,4 +1,6 @@
-import { AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY } from './extension-agreement-core.js';
+import {
+  AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY, LEARNING_ENABLED_KEY
+} from './extension-agreement-core.js';
 import {
   DEEP_THINKING_KEYS, DEEP_THINKING_KIND, DEEP_THINKING_SETTINGS_PAGE, isDeepThinkingTarget
 } from './extension-deep-thinking.js';
@@ -7,7 +9,9 @@ if (window.parent !== window && window.parent === window.top
   && location.href === chrome.runtime.getURL(DEEP_THINKING_SETTINGS_PAGE)) {
   const Swal = window.Swal;
   const description = document.getElementById('deep-thinking-description');
-  const watched = [...DEEP_THINKING_KEYS, AGREEMENT_VIEW_KEY, ...AGREEMENT_CONFIG_KEYS];
+  const watched = [
+    ...DEEP_THINKING_KEYS, ...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY
+  ];
   let token, parentOrigin, state, observer, observedPopup, visibleSince;
   let active = false, opened = false, pending = false;
   let trustedChoice, readyTimer, generation = 0;

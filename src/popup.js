@@ -1,5 +1,3 @@
-import { DIAGNOSTICS_OPT_OUT } from './extension-agreement-core.js';
-
 const homepage = 'https://www.chaoxing.com/';
 // Content scripts already consume this key. Only a stored false is off.
 const extensionEnabledKey = 'common.settings.extension-enabled';
@@ -9,20 +7,21 @@ const diagnosticsStatus = {
   received: '已接收日志',
   pending: '日志待回传',
   unconfirmed: '尚未确认接收，将重试',
-  'opted-out': '已关闭诊断回传',
+  withdrawn: '已撤回协议同意，已停止联网。',
+  'withdrawal-unconfirmed': '已暂停联网，请在协议页核对撤回结果。',
   'policy-disabled': '管理员已关闭或当前协议尚未授权回传',
-  'waiting-agreement': '请先确认当前用户协议，再启用诊断回传。',
+  'waiting-device': '协议已签收，等待扩展设备就绪。',
+  'waiting-agreement': '请先确认当前用户协议。',
   'host-unavailable': '当前宿主未提供可信诊断授权',
-  unconfigured: '尚未配置题库服务或扩展已关闭',
+  unconfigured: '需要配置 HTTPS 题库地址和有效的访问令牌。',
   unavailable: '暂时无法确认服务状态。可重新打开扩展面板检查。'
 };
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
-function bindPreference(id, key, description, inspect) {
+function bindPreference(id, key, description) {
   const input = document.getElementById(id);
-  const statePrefix = inspect ? 'diagnostics' : id;
-  const status = document.getElementById(statePrefix + '-state');
-  const retry = document.getElementById(statePrefix + '-retry');
+  const status = document.getElementById(id + '-state');
+  const retry = document.getElementById(id + '-retry');
   let saved;
   let writing = false;
   let refreshQueued = false;
@@ -34,35 +33,11 @@ function bindPreference(id, key, description, inspect) {
   }
   function renderExtensionEnabled(enabled) {
     input.checked = enabled;
+    input.disabled = false;
     document.body.dataset.extensionEnabled = enabled ? 'true' : 'false';
     show('ready', enabled ? '已启用' : '已关闭');
   }
-  async function renderSaved(current, allowInspect = true) {
-    input.checked = saved;
-    input.disabled = false;
-    if (!inspect) {
-      renderExtensionEnabled(saved);
-      return;
-    }
-    if (!saved) {
-      show('opted-out', diagnosticsStatus['opted-out']);
-      return;
-    }
-    if (!allowInspect) {
-      show('local-ready', '已读取诊断设置。重新打开面板可检查服务状态。');
-      return;
-    }
-    show('checking', diagnosticsStatus.checking);
-    let phase = 'unavailable';
-    try {
-      const result = await inspect();
-      if (typeof result?.state === 'string' && has(diagnosticsStatus, result.state)) phase = result.state;
-    } catch {
-      // A service failure is not evidence that the saved preference is off.
-    }
-    if (current === revision) show(phase, diagnosticsStatus[phase]);
-  }
-  async function refresh(allowInspect = true) {
+  async function refresh() {
     if (writing) {
       refreshQueued = true;
       return;
@@ -75,7 +50,7 @@ function bindPreference(id, key, description, inspect) {
       if (current !== revision) return;
       if (!stored || typeof stored !== 'object') throw new Error('missing stored preferences');
       saved = stored?.[key] !== false;
-      await renderSaved(current, allowInspect);
+      renderExtensionEnabled(saved);
     } catch {
       if (current !== revision) return;
       // Retain the last display value, but require a fresh read before editing.
@@ -86,7 +61,7 @@ function bindPreference(id, key, description, inspect) {
   input.addEventListener('change', async () => {
     if (input.disabled || writing || typeof saved !== 'boolean') return;
     const desired = input.checked;
-    const current = ++revision;
+    revision++;
     input.checked = saved;
     input.disabled = true;
     writing = true;
@@ -107,11 +82,9 @@ function bindPreference(id, key, description, inspect) {
     const changed = refreshQueued;
     writing = refreshQueued = false;
     if (changed) void refresh();
-    else await renderSaved(current);
+    else renderExtensionEnabled(saved);
   });
-  // A diagnostics inspect can wake its existing transport. A new retry
-  // only rereads local settings; it must not dispatch a worker message.
-  retry.addEventListener('click', () => void refresh(false));
+  retry.addEventListener('click', () => void refresh());
   void refresh();
   return refresh;
 }
@@ -124,21 +97,30 @@ const refreshExtension = bindPreference('extension-enabled', extensionEnabledKey
 const ordinaryNative = chrome.runtime.getManifest?.()?.version_name === '普通 Windows 原生通道 v1';
 const agreementLink = document.getElementById('open-agreement');
 if (agreementLink) agreementLink.hidden = ordinaryNative;
-let refreshDiagnostics;
+const status = document.getElementById('diagnostics-state');
+let inspection = 0;
+async function refreshDiagnostics() {
+  const current = ++inspection;
+  let phase = 'unavailable';
+  try {
+    const result = await chrome.runtime.sendMessage({ kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect' });
+    if (typeof result?.state === 'string' && has(diagnosticsStatus, result.state)) phase = result.state;
+  } catch { /* A worker failure cannot confirm a diagnostic state. */ }
+  if (current !== inspection) return;
+  status.dataset.phase = phase;
+  status.textContent = diagnosticsStatus[phase];
+}
 if (ordinaryNative) {
-  document.getElementById('diagnostics-control').hidden = true;
   document.getElementById('diagnostics-hint').hidden = true;
-  const status = document.getElementById('diagnostics-state');
   status.dataset.phase = 'host-managed';
   status.textContent = '普通 Windows 诊断回传请在宿主窗口管理；浏览器不发送诊断。';
 } else {
-  refreshDiagnostics = bindPreference('diagnostics-enabled', DIAGNOSTICS_OPT_OUT, '诊断',
-    () => chrome.runtime.sendMessage({ kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect' }));
+  void refreshDiagnostics();
 }
 chrome.storage.onChanged?.addListener((changes, area) => {
   if (area !== 'local') return;
   if (has(changes, extensionEnabledKey)) void refreshExtension();
-  if (refreshDiagnostics && [DIAGNOSTICS_OPT_OUT, 'agreement.view.v1',
+  if (!ordinaryNative && ['agreement.view.v1', 'agreement.diagnostics-withdrawal-fence.v1', 'agreement.withdrawal-hold.v1',
     'common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', 'common.settings.device-id']
     .some(key => has(changes, key))) void refreshDiagnostics();
 });

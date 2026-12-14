@@ -1,10 +1,12 @@
-import { AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, digest } from './extension-agreement-core.js';
+import {
+  AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY, LEARNING_ENABLED_KEY, digest
+} from './extension-agreement-core.js';
 import {
   DEEP_THINKING_KIND, DEEP_THINKING_KEYS, DEEP_THINKING_SETTINGS_PAGE,
   deepThinkingChoice, isDeepThinkingTarget, readDeepThinkingState
 } from './extension-deep-thinking.js';
 
-const [baseKey, keyKey, deviceKey, instanceKey, scriptKey, enabledKey] = AGREEMENT_CONFIG_KEYS;
+const [baseKey, keyKey, deviceKey, instanceKey, scriptKey] = AGREEMENT_CONFIG_KEYS;
 const sessionKey = 'deep-thinking.inline-dialogs';
 const tokenPattern = /^[a-f0-9-]{36}$/;
 const mountLeaseMs = 10000;
@@ -18,9 +20,12 @@ export function registerDeepThinking(chrome) {
   let inMemory = {};
   let pending = Promise.resolve();
   async function inspect() {
-    const values = await chrome.storage.local.get([...DEEP_THINKING_KEYS, AGREEMENT_VIEW_KEY, ...AGREEMENT_CONFIG_KEYS]);
+    const values = await chrome.storage.local.get([
+      ...DEEP_THINKING_KEYS, ...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY
+    ]);
     const view = values[AGREEMENT_VIEW_KEY];
-    const allowed = values[enabledKey] !== false && !values[instanceKey] && !values[scriptKey] && view?.phase === 'accepted';
+    const allowed = values[LEARNING_ENABLED_KEY] !== false && values[AGREEMENT_WITHDRAWAL_HOLD_KEY] === undefined
+      && !values[instanceKey] && !values[scriptKey] && view?.phase === 'accepted';
     const scope = allowed ? await digest(JSON.stringify([
       values[baseKey], values[keyKey], values[deviceKey], view.scope, view.document?.hash
     ])) : null;

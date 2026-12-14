@@ -30,7 +30,7 @@ async function measurePopup(page, scenario) {
   const layout = await page.evaluate(() => ({
     width: innerWidth, scroll: document.documentElement.scrollWidth,
     scale: getComputedStyle(document.documentElement).zoom,
-    rects: [...document.querySelectorAll('.card, .switch-row, #extension-enabled, #diagnostics-enabled, #open-chaoxing')]
+    rects: [...document.querySelectorAll('.card, .switch-row, #extension-enabled, #diagnostics-state, #open-chaoxing, #open-agreement')]
       .filter(el => el.getClientRects().length > 0)
       .map(el => {
         const r = el.getBoundingClientRect();
@@ -127,7 +127,9 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   }
   assert.equal((await status(page,'extension-enabled-state')).text,'已关闭');
   assert.match((await status(page,'diagnostics-state')).text,/请先确认当前用户协议/u);
-  assert.deepEqual(await detail(page, 'diagnostics-enabled'), { checked:true, disabled:false });
+  assert.equal(await page.$('#diagnostics-enabled'), null);
+  assert.equal((await status(page,'diagnostics-state')).role, 'status');
+  assert.match(await page.$eval('#diagnostics-hint', e => e.textContent), /自动开启.*撤回/u);
   assert.deepEqual(await page.evaluate(() => ownedT15.writes), []);
 
   await page.evaluate(() => { ownedT15.holdSave = true; ownedT15.failSave = true; });
@@ -149,7 +151,7 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
     for (const listener of ownedT15.observers) listener({ 'agreement.view.v1': {} }, 'local');
   });
   await waitPhase(page,'diagnostics-state','unavailable');
-  assert.equal(await page.$eval('#diagnostics-retry', el => el.hidden), true,
+  assert.equal(await page.$('#diagnostics-retry'), null,
     'diagnostics inspection can wake transport; disallow a new retry button on a remote-result error');
   assert.match((await status(page,'diagnostics-state')).text,/暂时无法确认.*重新打开/u);
   await page.evaluate(() => {
@@ -161,9 +163,8 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
 
   // Only the local preference reads get an explicit retry. The control never
   // sends a new worker message, which could resume an authorized outbox.
-  const beforeLocalRetry = await page.evaluate(() => ({ writes:ownedT15.writes.length, inspectorCalls:ownedT15.inspectorCalls }));
   await page.evaluate(() => {
-    ownedT15.failRead = true;
+    ownedT15.failRead = true; ownedT15.blocked = true;
     for (const listener of ownedT15.observers) listener({ 'common.settings.extension-enabled': {}, 'agreement.view.v1': {} }, 'local');
   });
   await waitPhase(page,'extension-enabled-state','unavailable');
@@ -173,17 +174,21 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
     ownedT15.failRead = false;
     delete ownedT15.values['common.settings.extension-enabled'];
   });
+  const beforeLocalRetry = await page.evaluate(() => ({ writes:ownedT15.writes.length, inspectorCalls:ownedT15.inspectorCalls }));
   await page.click('#extension-enabled-retry');
   await waitPhase(page,'extension-enabled-state','ready');
   assert.equal((await status(page,'extension-enabled-state')).text,'已启用', 'missing legacy key defaults to on only after verified read');
-  await page.click('#diagnostics-retry');
-  await waitPhase(page,'diagnostics-state','local-ready');
   assert.deepEqual(await page.evaluate(() => ({ writes:ownedT15.writes.length, inspectorCalls:ownedT15.inspectorCalls })),
     beforeLocalRetry, 'retries neither inspect a worker nor mutate preferences');
-  await page.click('#diagnostics-enabled');
-  await waitPhase(page,'diagnostics-state','opted-out');
-  assert.equal(await page.evaluate(() => ownedT15.inspectorCalls), beforeLocalRetry.inspectorCalls,
-    'known persisted opt-out is a purely local display state');
+  for (const phase of ['enabled', 'withdrawal-unconfirmed', 'withdrawn', 'enabled']) {
+    await page.evaluate(next => {
+      ownedT15.blocked = false;
+      ownedT15.diagnosticsState = next;
+      for (const listener of ownedT15.observers) listener({ 'agreement.view.v1': {} }, 'local');
+    }, phase);
+    await waitPhase(page, 'diagnostics-state', phase);
+  }
+  assert.ok(await page.evaluate(key => ownedT15.writes.every(write => !Object.hasOwn(write,key)), diagnosticsKey));
 
   await page.evaluate(() => { ownedT15.holdSave = true; ownedT15.failSave = true; });
   await page.click('#extension-enabled');
@@ -207,7 +212,9 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   const zoom = await measurePopup(page, 'actual Chromium CSS zoom 200% in 320px');
   assert.equal(Number(zoom.scale),2);
   await page.focus('#extension-enabled'); await page.keyboard.press('Tab');
-  assert.equal(await page.evaluate(() => document.activeElement.id), 'diagnostics-enabled');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'open-chaoxing');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'open-agreement');
   assert.equal(await page.evaluate(() => ownedT15.tabs.length), 0, 'no external homepage was opened');
   t.diagnostic(JSON.stringify({ narrow, zoom, controls: 'keyboard+layout', preferenceParser: 'actual popup' }));
 });
@@ -249,6 +256,55 @@ test('real ordinary extension reload keeps older stored preferences and never re
   assert.deepEqual(result,preferences,'existing settings and unrelated value unchanged');
   assert.equal((await status(next.page,'extension-enabled-state')).text,'已关闭');
   assert.deepEqual(await detail(next.page,'extension-enabled'),{checked:false,disabled:false});
-  assert.ok((await detail(next.page,'diagnostics-enabled')).checked === false,'legacy opt-out preserved');
+  assert.equal(await next.page.$('#diagnostics-enabled'), null);
+  assert.equal(await next.page.$$eval('[role="switch"]', switches => switches.length), 1);
   t.diagnostic('actual MV3 local archive reopen and upgrade; baseline=' + (baseline === dist ? 'same build with old-format keys' : 'previous code'));
+});
+
+test('the toolbar sizes the packaged action popup from its content, not its initial narrow viewport', {
+  skip: process.platform === 'linux' && !process.env.DISPLAY, timeout: 50_000
+}, async t => {
+  const root = createTestDirectory('popup-action');
+  const ext = join(root, 'extension');
+  await cp(dist, ext, { recursive: true });
+  await writeFile(join(ext, 'extension-agreement-config.js'), "export const defaultBase = '';\n");
+  const browser = await puppeteer.launch({ headless: false, pipe: true, enableExtensions: true, defaultViewport: null,
+    userDataDir: join(root, 'profile'), executablePath: process.env.CX_BROWSER_EXECUTABLE,
+    args: [...chromeArgs, '--load-extension=' + ext, '--window-size=1280,800'] });
+  t.after(() => browser.close());
+  const target = await browser.waitForTarget(t => t.type() === 'service_worker' && t.url().endsWith('/extension-worker.js'));
+  const worker = await target.worker();
+  await worker.evaluate(key => chrome.storage.local.set({ [key]: false }), enabledKey);
+  const [tab] = await browser.pages();
+  await tab.bringToFront();
+  await worker.evaluate(() => chrome.action.openPopup());
+  const url = new URL('popup.html', target.url()).href;
+  const popup = await browser.waitForTarget(t => t.url() === url, { timeout: 8000 });
+  const contexts = await worker.evaluate(() => chrome.runtime.getContexts({ contextTypes: ['POPUP'] }));
+  assert.ok(contexts.some(c => c.documentUrl === url && c.tabId === -1));
+  const cdp = await popup.createCDPSession();
+  const result = await cdp.send('Runtime.evaluate', {
+    expression: `(async () => {
+      const get = s => document.querySelector(s);
+      for (let i = 0; i < 80 && get('#extension-enabled-state')?.dataset.phase !== 'ready'; i++)
+        await new Promise(resolve => setTimeout(resolve, 50));
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const lines = id => Math.round(get(id).getBoundingClientRect().height / parseFloat(getComputedStyle(get(id)).lineHeight));
+      get('#open-agreement').scrollIntoView({ block: 'nearest' });
+      return { width: innerWidth, height: innerHeight, scrollWidth: document.documentElement.scrollWidth,
+        title: lines('.title'), label: lines('#extension-title'), state: get('#extension-enabled-state')?.textContent,
+        switchCount: document.querySelectorAll('[role="switch"]').length,
+        bottom: get('#open-agreement').getBoundingClientRect().bottom };
+    })()`, awaitPromise: true, returnByValue: true
+  });
+  assert.equal(result.exceptionDetails, undefined);
+  const metrics = result.result.value;
+  t.diagnostic(JSON.stringify(metrics));
+  assert.ok(metrics.width >= 320 && metrics.scrollWidth <= metrics.width);
+  assert.equal(metrics.title, 1);
+  assert.equal(metrics.label, 1);
+  assert.equal(metrics.switchCount, 1);
+  assert.equal(metrics.state, '已关闭');
+  assert.ok(metrics.bottom > 0 && metrics.bottom <= metrics.height + 1);
 });

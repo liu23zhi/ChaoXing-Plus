@@ -62,5 +62,11 @@ test('a saved source causes a fresh render without requiring a changed view valu
   receive({'common.settings.tiku-adapter.key':{oldValue:'',newValue:'fixture-only'}},'local');
   await next();
   assert.equal(refreshes,2);
+  const before = rendered.length;
+  receive({'common.settings.extension-enabled':{oldValue:true,newValue:false}},'local');
+  receive({'common.settings.extension-enabled':{oldValue:false,newValue:true}},'local');
+  await next();
+  assert.equal(refreshes, 2, 'the toolbar switch must not fetch the agreement again');
+  assert.equal(rendered.length, before, 'a private reader keeps its original reading state');
   assert.equal(rendered.at(-1),status);
 });

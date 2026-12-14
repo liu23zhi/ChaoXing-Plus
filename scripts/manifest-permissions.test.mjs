@@ -20,7 +20,7 @@ test('ordinary manifest adds only a background scheduling permission, with uncha
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   assert.deepEqual(manifest.background, { service_worker: 'extension-worker.js', type: 'module' });
   assert.equal(await readFile(resolve('dist/extension-worker.js'),'utf8'), await readFile(resolve('src/extension-worker.js'),'utf8'));
-  for (const name of ['extension-diagnostic-receipt.js', 'runtime/diagnostic-outbox.js']) {
+  for (const name of ['extension-diagnostic-receipt.js', 'extension-switch-state.js', 'runtime/diagnostic-outbox.js']) {
     assert.equal(await readFile(resolve('dist', name), 'utf8'), await readFile(resolve('src', name), 'utf8'));
   }
   await assert.rejects(readFile(resolve('dist/extension-diagnostics.js')), { code: 'ENOENT' });

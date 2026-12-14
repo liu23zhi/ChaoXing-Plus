@@ -1,7 +1,6 @@
-import {AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE} from './extension-agreement-core.js';
+import {AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, DIAGNOSTICS_WITHDRAWAL_FENCE} from './extension-agreement-core.js';
 import { createDiagnosticOutbox, diagnosticPendingBatches, DIAGNOSTIC_OUTBOX_PENDING_LIMIT } from './runtime/diagnostic-outbox.js';
 
-export { DIAGNOSTICS_OPT_OUT };
 export const OUTBOX_KEY = 'extension.diagnostics.outbox.v2';
 const LAUNCH_KEY = 'extension.diagnostics.launch.receipt-v1';
 const PENDING_ALARM = 'extension.diagnostics.pending.receipt-v1';
@@ -99,7 +98,6 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
     return result;
   };
   const setting = async (area, key) => (await area.get(key))[key];
-  const optedOut = async () => (await setting(storage, DIAGNOSTICS_OPT_OUT)) === false;
   const fresh = at => {
     const age = now() - at;
     return age >= 0 && age < DAY;
@@ -145,21 +143,17 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
   }
   async function deny(reason) { state = reason; await discard(); }
   async function authorityOrDeny(live) {
-    if (await optedOut()) {
-      if (live()) await deny('opted-out');
-      return null;
-    }
     const result = await authority();
     if (!live()) return null;
     if (!result?.binding) {
-      await deny(result?.state === 'host-unavailable' || result?.state === 'unconfigured'
+      await deny(['host-unavailable', 'unconfigured', 'waiting-device', 'withdrawn', 'withdrawal-unconfirmed'].includes(result?.state)
         ? result.state : 'waiting-agreement');
       return null;
     }
     return result;
   }
   async function request(a, packet, live, canDispatch = () => true) {
-    if (!live() || await optedOut() || !live()) return {status: 403};
+    if (!live()) return {status: 403};
     if (!canDispatch()) return {status: 410};
     const ctrl = new AbortController();
     inFlight = ctrl;
@@ -260,7 +254,6 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
     if (typeof a.sendStatus !== 'function' || !ready()) return;
     const ctrl = new AbortController();
     try {
-      if (await optedOut() || !ready()) return;
       statusController = inFlight = ctrl;
       await a.sendStatus(report, ctrl.signal, ready);
     } catch { /* Drop. A later operation measures a new observation. */ }
@@ -421,7 +414,7 @@ export function createReceiptDiagnostics({storage, session, version, authority, 
   }
   function changed(changes, area) {
     if (area !== 'local') return;
-    if ([...AGREEMENT_CONFIG_KEYS, 'agreement.approved-provider.v1', 'agreement.last-device-replacement.v1', DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]
+    if ([...AGREEMENT_CONFIG_KEYS, 'agreement.approved-provider.v1', 'agreement.last-device-replacement.v1', DIAGNOSTICS_WITHDRAWAL_FENCE]
       .some(key => Object.hasOwn(changes, key))) {
       epoch++; inFlight?.abort(); stopTimer();
       void ordered(async live => { if (live()) await discard(); });

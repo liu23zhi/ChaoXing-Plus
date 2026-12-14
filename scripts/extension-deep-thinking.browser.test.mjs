@@ -366,7 +366,12 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   await reloadHost(second);
   offered = await guide(second);
   await checked(second, false);
-  await modalInput(() => offered.click('.swal2-close'));
+  // Model the interval between the durable stop and the next rendered view.
+  // The already-open extension frame must close without waiting for a reload.
+  const beforeStop = await read();
+  await set({ 'agreement.withdrawal-hold.v1': 'withdrawal-unconfirmed' });
+  await noGuide();
+  assert.deepEqual(await read(), beforeStop, 'a local withdrawal never chooses a preference');
   const outside = await browser.newPage();
   await outside.goto('https://outside.test:' + port + '/');
   assert.equal(await outside.$(dialog), null);

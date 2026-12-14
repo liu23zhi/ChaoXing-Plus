@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { createAgreementController } from '../src/extension-agreement-core.js';
+import { AGREEMENT_CONFIG_KEYS, createAgreementController } from '../src/extension-agreement-core.js';
 
 const shared = 'common.settings.device-id';
 const browser = 'common.settings.device-instance';
@@ -92,7 +92,8 @@ function fixture(initial = {}) {
   const count = name => calls.filter(row => row.endpoint === name).length;
   const admit = (options = {}) => run('admit-device', { base, keyHash: hash(key), ...options });
   const onAdmission = reply => { admissionReply = reply; };
-  return { memory, agreements, calls, writes, enroll, restart, set, run, sign, authorize, count, admit, onAdmission };
+  return { memory, agreements, calls, writes, enroll, restart, set, run, sign, authorize, count, admit, onAdmission,
+    authority: () => controller.diagnosticAuthority(), advance: ms => { time += ms; } };
 }
 
 test('fresh agreement never writes shared ID; first business ID keeps the signed subject, subsequent conflict does not', async () => {
@@ -172,7 +173,46 @@ test('legacy signed credential is found in its existing scope; account/source ch
   assert.equal(f.calls.length, before, 'unconfirmed source gets no proof or key');
 });
 
-test('host and disabled profiles never authorize or initialize a normal agreement subject', async () => {
+test('the learning switch neither owns the agreement nor revokes signed diagnostic capability', async () => {
+  assert.equal(AGREEMENT_CONFIG_KEYS.includes(enabled), false);
+  const f = fixture({ [enabled]: false });
+  assert.equal(await f.admit(), null);
+  assert.equal(f.calls.length, 0);
+  const view = await f.run('refresh');
+  assert.ok(view.canSign);
+  const doc = { version: view.document.version, hash: view.document.hash };
+  await f.run('prepare', doc);
+  f.set({ [enabled]: true }); f.set({ [enabled]: false });
+  f.advance(5000);
+  assert.equal((await f.run('accept', doc)).phase, 'accepted', 'the reading timer survives toggling');
+  const before = f.calls.length;
+  assert.equal(await f.admit(), null);
+  assert.equal((await f.authorize()).allowed, false);
+  assert.equal(f.calls.length, before);
+  assert.equal(f.memory[shared], undefined);
+  f.set({ [enabled]: true });
+  f.onAdmission(packet => Response.json({admitted:true, deviceId:packet.deviceId}));
+  const device = await f.admit();
+  assert.ok(device?.deviceId);
+  const current = await f.authority();
+  assert.equal(typeof current.send, 'function');
+  const activeCalls = f.calls.length;
+  f.set({ [enabled]: false });
+  assert.equal((await f.authority()).binding, current.binding, 'switch off does not replace the diagnostic outbox owner');
+  assert.equal((await f.authorize()).allowed, false);
+  assert.equal(await f.admit({rejectedId:device.deviceId}), null);
+  assert.equal(f.calls.length, activeCalls);
+  assert.equal(f.memory[admitted].deviceId, device.deviceId);
+  f.restart();
+  assert.equal((await f.authority()).binding, current.binding);
+  assert.equal((await f.run('refresh')).phase, 'accepted');
+  f.set({ [enabled]: true });
+  assert.equal((await f.admit()).deviceId, device.deviceId);
+  assert.equal((await f.authorize()).allowed, true);
+  assert.equal(f.count('user/device-admission'), 1);
+});
+
+test('host and disabled learning calls never authorize or initialize a normal agreement subject', async () => {
   for (const state of [{ [shared]: 'owned-managed-host', [browser]: randomUUID() }, { [enabled]: false }]) {
     const f = fixture(state);
     assert.equal((await f.authorize()).allowed, false);

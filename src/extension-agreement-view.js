@@ -54,7 +54,7 @@ const mountCxAgreement = ({ internal, send }) => {
   const withdrawPanel = internal ? create('section', 'withdraw-controls', '', card) : undefined;
   const withdrawStart = withdrawPanel ? create('button', 'withdraw-start', '撤回本设备协议同意', withdrawPanel) : undefined;
   const withdrawPrompt = withdrawPanel ? create('p', 'withdraw-prompt',
-    '撤回后，本设备将停止诊断回传，受限功能需重新同意后才能使用。其他设备和历史同意记录不受影响。', withdrawPanel) : undefined;
+    '撤回后，扩展将停止连接题库服务，包括搜题、查询服务器状态和诊断回传。只有您主动重新签署才能恢复。其他设备和历史记录不受影响。', withdrawPanel) : undefined;
   const withdrawConfirm = withdrawPanel ? create('button', 'withdraw-confirm', '确认撤回本设备', withdrawPanel) : undefined;
   const withdrawCancel = withdrawPanel ? create('button', 'withdraw-cancel', '取消', withdrawPanel) : undefined;
   for (const button of [withdrawStart, withdrawConfirm, withdrawCancel]) if (button) button.type = 'button';
@@ -87,8 +87,8 @@ const mountCxAgreement = ({ internal, send }) => {
       withdrawn: '已撤回本设备对当前协议的同意。受限功能已停用，可重新阅读并主动同意。',
       unsupported: '当前题库尚不支持撤回协议同意。',
       changed: '当前协议或设备状态已更改。请重新获取后再次确认。',
-      unconfirmed: '未能确认撤回结果。请联网重新获取当前协议状态。'
-    })[result?.withdrawResult] ?? '未能确认撤回结果。请联网重新获取当前协议状态。';
+      unconfirmed: '未能确认服务端撤回结果，本机已停止联网。'
+    })[result?.withdrawResult] ?? '未能确认服务端撤回结果，本机已停止联网。';
   }
   async function startWithdrawal(event) {
     if (!event.isTrusted || destroyed || withdrawStep !== 'idle' || !withdrawalContext(state)) return;
@@ -158,6 +158,7 @@ const mountCxAgreement = ({ internal, send }) => {
     if (destroyed || reading !== serial) return;
     preparing = false;
     if (!ready?.canSign || ready.scope !== state.scope || ready.document?.hash !== doc.hash) {
+      if (state.reconsent && ready && !ready.canSign) { render(ready); return; }
       readAt = undefined;
       tick();
       return;
@@ -199,11 +200,17 @@ const mountCxAgreement = ({ internal, send }) => {
     card.hidden = collapsed;
     body.hidden = !nextDoc;
     accept.hidden = signed || !next?.canSign;
+    const stopped = phase === 'withdrawn' || phase === 'withdrawal-unconfirmed';
     retry.hidden = signed;
+    retry.textContent = stopped ? '重新获取并签署协议' : '重新获取';
     dismiss.hidden = internal || signed;
     const onlineRequired = '首次必须联网获取并签署当前协议，确认前无法使用受限功能。';
     const offlineStatus = nextDoc ? '当前离线，已缓存的协议仅供阅读；无法签署或使用受限功能。' : onlineRequired;
-    status.textContent = phase === 'sync-pending' ? '已在本机记录同意，等待同步。服务端确认前，搜题等联网功能仍不可用。'
+    status.textContent = stopped
+      ? (phase === 'withdrawn' ? '已撤回本设备同意。' : '未能确认服务端撤回结果。')
+        + '扩展已停止连接题库服务。' + (nextDoc ? '以下为本机缓存的协议正文。' : '')
+        + (state.reviewFailed ? '重新获取失败，请稍后重试。' : '点击“重新获取并签署协议”将联网核对当前协议。')
+      : phase === 'sync-pending' ? '已在本机记录同意，等待同步。服务端确认前，搜题等联网功能仍不可用。'
       : signedOffline ? '暂时无法复核协议，已保留此前签署状态。本地面板可用；联网功能仍需服务端确认。'
       : !navigator.onLine ? offlineStatus : ({
       accepted: '服务端已确认同意当前版本。',
@@ -266,7 +273,9 @@ const mountCxAgreement = ({ internal, send }) => {
       body.scrollTop = 0;
       const active = serial;
       // Recheck live state without waiting for automatic backoff; the worker still enforces rate limits.
-      const updated = await send('refresh', { online: true });
+      const resume = internal && (state?.reconsent || ['withdrawn', 'withdrawal-unconfirmed'].includes(state?.phase));
+      if (resume && withdrawalStatus) withdrawalStatus.textContent = '';
+      const updated = resume ? await send('review-withdrawn') : await send('refresh', { online: true });
       if (!destroyed && active === serial) render(updated);
     } finally {
       if (!destroyed) retry.disabled = false;
@@ -284,6 +293,7 @@ const mountCxAgreement = ({ internal, send }) => {
   render(null);
   return {
     render,
+    reviewingWithdrawal: () => state?.reconsent === true,
     destroy() {
       destroyed = true;
       clearReading(true);
