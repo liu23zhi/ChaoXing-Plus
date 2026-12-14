@@ -11,8 +11,8 @@
       「该提醒吗」的判据，是否继续由界面层决定（R8）。
    2. 全部网络调用都是 fail-open：失败只写 error 字段，返回 FALSE，
       调用方必须继续本地流程（137 的 fail-open 约定）。
-   3. 写盘一律走 cx_config_patch_file（config-store.c 的既有唯一配置写入路径），
-      noDiskWrite 为 TRUE 时根本不调用它。
+   3. 共享配置由 config-store.c 写入。协议候选 ID 使用独立私有文件，
+      noDiskWrite 为 TRUE 时不调用任何持久化入口。
 */
 
 /* ---- 随机源 -------------------------------------------------------------- */
@@ -509,19 +509,29 @@ done:
     return ok;
 }
 
+static WCHAR *cx_admission_sidecar(const WCHAR *configPath, const WCHAR *suffix) {
+    WCHAR *path = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, CX_ADMISSION_PATH_CAP * sizeof(WCHAR));
+    DWORD length;
+    if (!path) return NULL;
+    length = GetFullPathNameW(configPath, CX_ADMISSION_PATH_CAP, path, NULL);
+    if (!length || length >= CX_ADMISSION_PATH_CAP || (DWORD)lstrlenW(suffix) >= CX_ADMISSION_PATH_CAP - length) {
+        HeapFree(GetProcessHeap(), 0, path);
+        return NULL;
+    }
+    lstrcatW(path, suffix);
+    return path;
+}
+
 /* An exclusive, delete-on-close sidecar serializes participants in this
    explicit flow for one config path. Never overwrite an existing sidecar. */
-static HANDLE cx_admission_lock(const WCHAR *configPath) {
-    static const WCHAR suffix[] = L".device-admission.lock";
-    WCHAR *lockPath;
-    DWORD length, used;
-    HANDLE lock = INVALID_HANDLE_VALUE;
-    lockPath = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, CX_ADMISSION_PATH_CAP * sizeof(WCHAR));
-    if (!lockPath) return lock;
-    length = GetFullPathNameW(configPath, CX_ADMISSION_PATH_CAP, lockPath, NULL);
-    used = (DWORD)ARRAYSIZE(suffix);
-    if (length && length < CX_ADMISSION_PATH_CAP && used <= CX_ADMISSION_PATH_CAP - length) {
-        lstrcatW(lockPath, suffix);
+static HANDLE cx_admission_lock(const WCHAR *configPath, BOOL createParent) {
+    WCHAR *lockPath = cx_admission_sidecar(configPath, L".device-admission.lock");
+    HANDLE lock;
+    if (!lockPath) return INVALID_HANDLE_VALUE;
+    lock = CreateFileW(lockPath, GENERIC_READ | DELETE, 0, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (createParent && lock == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND &&
+        cx_config_ensure_parent(lockPath)) {
         lock = CreateFileW(lockPath, GENERIC_READ | DELETE, 0, NULL, CREATE_NEW,
             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     }
@@ -540,6 +550,67 @@ static BOOL cx_d04_uuid4(const WCHAR *id) {
     }
     return TRUE;
 }
+
+/* This file contains exactly the candidate UUID, never a credential, proof,
+   client instance, or receipt. Publish a complete file without replacing one. */
+static BOOL cx_create_agreement_seed(const WCHAR *configPath, const WCHAR *path) {
+    WCHAR suffix[80] = L".device-agreement-id.tmp-";
+    WCHAR id[37];
+    WCHAR *temporary;
+    BYTE bytes[36];
+    DWORD i, written = 0;
+    HANDLE file;
+    BOOL ok = FALSE;
+    if (!cx_device_uuid_v4(id, ARRAYSIZE(id)) ||
+        !cx_device_uuid_v4(suffix + lstrlenW(suffix), 37)) return FALSE;
+    temporary = cx_admission_sidecar(configPath, suffix);
+    if (!temporary) return FALSE;
+    file = CreateFileW(temporary, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        for (i = 0; i < sizeof(bytes); ++i) bytes[i] = (BYTE)id[i];
+        ok = WriteFile(file, bytes, sizeof(bytes), &written, NULL) && written == sizeof(bytes) && FlushFileBuffers(file);
+        if (!CloseHandle(file) || !ok || !MoveFileExW(temporary, path, MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(temporary);
+            ok = FALSE;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, temporary);
+    return ok;
+}
+
+/* Both callers hold the admission lock. Opening the agreement with or without
+   a token must pick the same ID even if the first review is dismissed. Retain
+   the file during admission until a durable pending record exists. */
+static BOOL cx_agreement_seed_locked(const WCHAR *configPath, WCHAR *id, HANDLE *forAdmission) {
+    WCHAR *path = cx_admission_sidecar(configPath, L".device-agreement-id");
+    HANDLE file;
+    BY_HANDLE_FILE_INFORMATION info;
+    BYTE bytes[36];
+    DWORD i, attempt, got = 0;
+    BOOL ok = FALSE;
+    if (!path) return FALSE;
+    for (attempt = 0; attempt < 2; ++attempt) {
+        file = CreateFileW(path, GENERIC_READ | (forAdmission ? DELETE : 0), FILE_SHARE_READ, NULL,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (file != INVALID_HANDLE_VALUE || attempt || GetLastError() != ERROR_FILE_NOT_FOUND ||
+            !cx_create_agreement_seed(configPath, path)) break;
+    }
+    if (file != INVALID_HANDLE_VALUE) {
+        if (GetFileInformationByHandle(file, &info) && !(info.dwFileAttributes &
+            (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) && info.nNumberOfLinks == 1 &&
+            !info.nFileSizeHigh && info.nFileSizeLow == sizeof(bytes) &&
+            ReadFile(file, bytes, sizeof(bytes), &got, NULL) && got == sizeof(bytes)) {
+            for (i = 0; i < sizeof(bytes); ++i) id[i] = (WCHAR)bytes[i];
+            id[i] = 0;
+            ok = cx_d04_uuid4(id);
+        }
+        if (ok && forAdmission) *forAdmission = file;
+        else CloseHandle(file);
+    }
+    HeapFree(GetProcessHeap(), 0, path);
+    return ok;
+}
+
 static BOOL cx_d04_epoch_valid(const WCHAR *value) {
     int i, n = lstrlenW(value);
     if (n < 1 || n > 16 || value[0] == L'0' || (n == 16 && lstrcmpW(value,L"9007199254740991") > 0)) return FALSE;
@@ -550,12 +621,15 @@ static BOOL cx_d04_epoch_after(const WCHAR *later, const WCHAR *earlier) {
     int a = lstrlenW(later), b = lstrlenW(earlier);
     return a > b || (a == b && lstrcmpW(later,earlier) > 0);
 }
-static BOOL cx_d04_pin_valid(const CX_DEVICE_D04_PIN *pin) {
+static BOOL cx_admission_digest(const WCHAR *value) {
     DWORD i;
-    if (!cx_d04_epoch_valid(pin->epoch) || lstrlenW(pin->subject) != 64) return FALSE;
-    for (i = 0; i < 64; ++i) if (!((pin->subject[i] >= L'a' && pin->subject[i] <= L'f') ||
-        (pin->subject[i] >= L'0' && pin->subject[i] <= L'9'))) return FALSE;
+    if (lstrlenW(value) != 64) return FALSE;
+    for (i = 0; i < 64; ++i) if (!((value[i] >= L'a' && value[i] <= L'f') ||
+        (value[i] >= L'0' && value[i] <= L'9'))) return FALSE;
     return TRUE;
+}
+static BOOL cx_d04_pin_valid(const CX_DEVICE_D04_PIN *pin) {
+    return cx_d04_epoch_valid(pin->epoch) && cx_admission_digest(pin->subject);
 }
 /* Return an optional nested pin; malformed/ambiguous must not mean legacy. */
 static BOOL cx_admission_pin(const char *text, const JT *t, int state, CX_DEVICE_D04_PIN *pin) {
@@ -567,6 +641,36 @@ static BOOL cx_admission_pin(const char *text, const JT *t, int state, CX_DEVICE
         && cx_d04_pin_valid(pin));
 }
 
+/* A NULL scope is for local ID lookup only. Require a well-formed marker
+   even then. Admission and renewal always supply the exact credential scope. */
+static BOOL cx_admission_marker_scope(const char *text, const JT *t, int state, const WCHAR *scope) {
+    int value = cx_admission_member(text, t, state, L"scope");
+    WCHAR digest[CX_ADMISSION_SCOPE_CAP];
+    if (scope) return cx_admission_token_eq(text, t, value, scope);
+    return cx_admission_read_id(text, t, value, digest, ARRAYSIZE(digest)) && cx_admission_digest(digest);
+}
+
+static BOOL cx_admission_read_confirmed(const char *text, const JT *t, const WCHAR *scope, CX_ADMISSION_PENDING *out) {
+    int state, settings, renew;
+    WCHAR recorded[CX_DEVICE_ID_CAP];
+    state = cx_admission_member(text, t, 0, L"nativeDeviceAdmissionConfirmed");
+    settings = cx_admission_member(text, t, 0, L"settings");
+    renew = cx_admission_member(text,t,state,L"renewEpoch");
+    if (renew != -1 && (renew < 0 || !cx_admission_read_id(text,t,renew,out->renewEpoch,ARRAYSIZE(out->renewEpoch))
+        || !cx_d04_epoch_valid(out->renewEpoch))) return FALSE;
+    if (state < 0 || t[state].type != '{' || settings < 0 || !cx_admission_pin(text,t,state,&out->pin)
+        || t[state].count != (out->pin.subject[0] ? (renew >= 0 ? 10 : 8) : 4)
+        || (renew >= 0 && (!out->pin.subject[0] || !cx_d04_epoch_after(out->renewEpoch,out->pin.epoch)))
+        || (out->pin.subject[0] && !cx_admission_read_id(text,t,cx_admission_member(text,t,state,L"clientInstance"),
+            out->instance,ARRAYSIZE(out->instance)))
+        || !cx_admission_marker_scope(text, t, state, scope)
+        || !cx_admission_read_id(text, t, cx_admission_member(text, t, state, L"deviceId"), recorded, ARRAYSIZE(recorded))
+        || !cx_admission_token_eq(text, t, cx_admission_member(text, t, settings, L"common.settings.device-id"), recorded)) return FALSE;
+    if (out->pin.subject[0] && (!cx_d04_uuid4(recorded) || !cx_d04_uuid4(out->instance))) return FALSE;
+    lstrcpyW(out->id,recorded);
+    return TRUE;
+}
+
 static BOOL cx_admission_load(const WCHAR *path, const WCHAR *scope,
     CX_ADMISSION_PENDING *pending, BOOL *resume) {
     char *text = NULL;
@@ -574,6 +678,7 @@ static BOOL cx_admission_load(const WCHAR *path, const WCHAR *scope,
     DWORD length = 0;
     BOOL missing = FALSE, ok = FALSE;
     int settings, id = -1, state, retried, stopped, count;
+    BOOL confirmedD04 = FALSE;
     *resume = FALSE;
     if (!cx_config_read_file(path, &text, &length, &missing)) return missing;
     if (!length || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)length, NULL, 0)) goto done;
@@ -590,18 +695,23 @@ static BOOL cx_admission_load(const WCHAR *path, const WCHAR *scope,
     /* This entry is registration, never renewal. A damaged or foreign proven
        marker must not fall through to a legacy POST or a second slot. */
     state = cx_admission_member(text,t,0,L"nativeDeviceAdmissionConfirmed");
-    if (state != -1 && (state < 0 || t[state].type != '{' || t[state].count != 4 ||
+    if (state != -1 && !scope) {
+        CX_ADMISSION_PENDING recorded = {0};
+        if (!cx_admission_read_confirmed(text, t, NULL, &recorded)) goto done;
+        confirmedD04 = recorded.pin.subject[0] != 0;
+    } else if (state != -1 && (state < 0 || t[state].type != '{' || t[state].count != 4 ||
         cx_admission_member(text,t,state,L"d04") != -1 || !pending->id[0])) goto done;
     state = cx_admission_member(text, t, 0, L"nativeDeviceAdmissionPending");
     if (state == -1 || (state >= 0 && t[state].type == 'p' && jeq(text, t, state, "null"))) {
         ok = TRUE; goto done;
     }
+    if (confirmedD04) goto done;
     stopped = cx_admission_member(text,t,state,L"stopped");
     if (stopped != -1 && (stopped < 0 || t[stopped].type != 'p' || !jeq(text,t,stopped,"true"))) goto done;
     pending->stopped = stopped >= 0;
     if (state < 0 || t[state].type != '{' || !cx_admission_pin(text,t,state,&pending->pin)
         || t[state].count != (pending->pin.subject[0] ? (pending->stopped ? 12 : 10) : 8) || (pending->pin.subject[0] && id != -1) ||
-        !cx_admission_token_eq(text, t, cx_admission_member(text, t, state, L"scope"), scope) ||
+        !cx_admission_marker_scope(text, t, state, scope) ||
         !cx_admission_read_id(text, t, cx_admission_member(text, t, state, L"deviceId"), pending->id, ARRAYSIZE(pending->id)) ||
         !cx_admission_read_id(text, t, cx_admission_member(text, t, state, L"clientInstance"), pending->instance, ARRAYSIZE(pending->instance)))
         goto done;
@@ -617,13 +727,27 @@ done:
     return ok;
 }
 
+BOOL cx_device_host_agreement_id(const WCHAR *configPath, WCHAR *out, DWORD cap) {
+    CX_ADMISSION_PENDING candidate = {0};
+    BOOL resume, ok;
+    HANDLE lock;
+    if (!configPath || !configPath[0] || !out || cap < CX_DEVICE_ID_CAP) return FALSE;
+    lock = cx_admission_lock(configPath, TRUE);
+    if (lock == INVALID_HANDLE_VALUE) return FALSE;
+    ok = cx_admission_load(configPath, NULL, &candidate, &resume) && !candidate.stopped &&
+        (candidate.id[0] || cx_agreement_seed_locked(configPath, candidate.id, NULL));
+    if (ok) lstrcpyW(out, candidate.id);
+    CloseHandle(lock);
+    return ok;
+}
+
 static BOOL cx_admission_confirmed(const WCHAR *path, const WCHAR *base, const WCHAR *key, CX_ADMISSION_PENDING *out) {
     char *text = NULL;
     JT *t = NULL;
-    WCHAR scope[CX_ADMISSION_SCOPE_CAP], recorded[CX_DEVICE_ID_CAP];
+    WCHAR scope[CX_ADMISSION_SCOPE_CAP];
     DWORD length = 0;
     BOOL missing = FALSE, ok = FALSE;
-    int state, settings, pending, renew;
+    int pending;
     if (!path || !out || !cx_admission_base_allowed(base)
         || !cx_admission_scope(base, key, scope) || !cx_config_read_file(path, &text, &length, &missing)) return FALSE;
     if (!length || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, (int)length, NULL, 0)) goto done;
@@ -631,22 +755,7 @@ static BOOL cx_admission_confirmed(const WCHAR *path, const WCHAR *base, const W
     if (!t || jparse(text, (int)length, t, (int)length + 1) <= 0 || t[0].type != '{') goto done;
     pending = cx_admission_member(text, t, 0, L"nativeDeviceAdmissionPending");
     if (pending != -1 && (pending < 0 || t[pending].type != 'p' || !jeq(text, t, pending, "null"))) goto done;
-    state = cx_admission_member(text, t, 0, L"nativeDeviceAdmissionConfirmed");
-    settings = cx_admission_member(text, t, 0, L"settings");
-    renew = cx_admission_member(text,t,state,L"renewEpoch");
-    if (renew != -1 && (renew < 0 || !cx_admission_read_id(text,t,renew,out->renewEpoch,ARRAYSIZE(out->renewEpoch))
-        || !cx_d04_epoch_valid(out->renewEpoch))) goto done;
-    if (state < 0 || t[state].type != '{' || settings < 0 || !cx_admission_pin(text,t,state,&out->pin)
-        || t[state].count != (out->pin.subject[0] ? (renew >= 0 ? 10 : 8) : 4)
-        || (renew >= 0 && (!out->pin.subject[0] || !cx_d04_epoch_after(out->renewEpoch,out->pin.epoch)))
-        || (out->pin.subject[0] && !cx_admission_read_id(text,t,cx_admission_member(text,t,state,L"clientInstance"),
-            out->instance,ARRAYSIZE(out->instance)))
-        || !cx_admission_token_eq(text, t, cx_admission_member(text, t, state, L"scope"), scope)
-        || !cx_admission_read_id(text, t, cx_admission_member(text, t, state, L"deviceId"), recorded, ARRAYSIZE(recorded))
-        || !cx_admission_token_eq(text, t, cx_admission_member(text, t, settings, L"common.settings.device-id"), recorded)) goto done;
-    if (out->pin.subject[0] && (!cx_d04_uuid4(recorded) || !cx_d04_uuid4(out->instance))) goto done;
-    lstrcpyW(out->id,recorded);
-    ok = TRUE;
+    ok = cx_admission_read_confirmed(text, t, scope, out);
 done:
     if (t) HeapFree(GetProcessHeap(), 0, t);
     if (text) HeapFree(GetProcessHeap(), 0, text);
@@ -784,7 +893,7 @@ BOOL cx_device_host_d04_restore(const WCHAR *path, const WCHAR *base, const WCHA
     HANDLE lock;
     BOOL conflict, ok = FALSE;
     if (!path || !path[0] || !device || !ops || !ops->select || !ops->post || !cx_admission_scope(base,key,scope)) return FALSE;
-    lock = cx_admission_lock(path);
+    lock = cx_admission_lock(path, FALSE);
     if (lock == INVALID_HANDLE_VALUE) return FALSE;
     if (!cx_admission_confirmed(path,base,key,&stored) || lstrcmpW(stored.id,device) || !stored.pin.subject[0]
         || ops->select(device,stored.instance,ctx,&live) != CX_D04_REQUIRED || !cx_d04_pin_valid(&live)
@@ -815,7 +924,7 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     WCHAR scope[CX_ADMISSION_SCOPE_CAP], previousId[CX_DEVICE_ID_CAP], previousInstance[CX_DEVICE_INSTANCE_CAP];
     WCHAR *auth = NULL;
     const WCHAR *denial = NULL;
-    HANDLE lock = INVALID_HANDLE_VALUE;
+    HANDLE lock = INVALID_HANDLE_VALUE, seed = INVALID_HANDLE_VALUE;
     BOOL resume, selectFresh, conflict, ok = FALSE;
     if (error && errorCap) error[0] = 0;
     if (noDiskWrite || mode != CX_DEVICE_HOST_ORDINARY || !configPath || !configPath[0]
@@ -828,7 +937,7 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     if (!cx_admission_scope(baseUrl, ordinaryApiKey, scope))
         return cx_admission_fail(error, errorCap, L"普通设备登记地址或凭据不可用");
     timeoutMs = timeoutMs ? timeoutMs : 8000;
-    lock = cx_admission_lock(configPath);
+    lock = cx_admission_lock(configPath, TRUE);
     if (lock == INVALID_HANDLE_VALUE)
         return cx_admission_fail(error, errorCap, L"无法锁定普通设备登记配置，请稍后重试");
     if (!cx_admission_load(configPath, scope, &pending, &resume)) {
@@ -840,12 +949,24 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     if (!auth) { cx_admission_fail(error, errorCap, L"普通设备登记凭据不可用"); goto done; }
     /* An existing business ID or legacy pending record has no D04 provenance. */
     selectFresh = !resume && !pending.id[0];
-    if (!resume &&
-        ((!pending.id[0] && !cx_device_uuid_v4(pending.id, ARRAYSIZE(pending.id))) ||
-         !cx_device_instance_new(pending.instance, ARRAYSIZE(pending.instance)))) goto random_failed;
+    /* A local agreement seed is still a fresh, unregistered candidate.
+       Do not reenter the lock or turn it into a pre-existing business ID. */
+    if (selectFresh && !cx_agreement_seed_locked(configPath, pending.id, &seed)) {
+        cx_admission_fail(error, errorCap, L"无法读取本机协议设备标识");
+        goto done;
+    }
+    if (!resume && !cx_device_instance_new(pending.instance, ARRAYSIZE(pending.instance))) goto random_failed;
     if (!verifyConsent(pending.id, consentContext)) goto consent_failed;
     if ((selectFresh || pending.pin.subject[0]) && !cx_d04_select(d04,consentContext,&pending,resume)) goto consent_failed;
     if (!resume && !cx_admission_save(configPath, scope, &pending, FALSE, error, errorCap)) goto done;
+    if (seed != INVALID_HANDLE_VALUE) {
+        /* The durable pending pair now owns recovery, including any subsequent
+           conflict rotation. A surviving seed can never override that pair. */
+        FILE_DISPOSITION_INFO remove = { TRUE };
+        SetFileInformationByHandle(seed, FileDispositionInfo, &remove, sizeof(remove));
+        CloseHandle(seed);
+        seed = INVALID_HANDLE_VALUE;
+    }
     if (!cx_admission_request(baseUrl, auth, &pending, timeoutMs, d04, consentContext, &conflict, &denial)) {
         if (!conflict) goto receipt_failed;
         if (pending.retried) goto final_conflict;
@@ -883,6 +1004,7 @@ final_conflict:
 receipt_failed:
     cx_admission_fail(error, errorCap, denial ? denial : L"普通设备登记未取得有效回执");
 done:
+    if (seed != INVALID_HANDLE_VALUE) CloseHandle(seed);
     if (auth) {
         SecureZeroMemory(auth, (CX_ADAPTER_TOKEN_CAP + 8) * sizeof(WCHAR));
         HeapFree(GetProcessHeap(), 0, auth);

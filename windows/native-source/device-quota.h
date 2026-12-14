@@ -87,6 +87,11 @@ BOOL cx_device_host_d04_restore(const WCHAR *configPath, const WCHAR *base, cons
 BOOL cx_device_host_confirmed(const WCHAR *configPath, const WCHAR *baseUrl, const WCHAR *ordinaryApiKey,
     WCHAR *id, DWORD cap);
 
+/* Stable local candidate for ordinary agreement review without an API key.
+   Not evidence of binding, admission or consent. Never call from the locked
+   admission callback: that callback already receives its exact candidate. */
+BOOL cx_device_host_agreement_id(const WCHAR *configPath, WCHAR *out, DWORD cap);
+
 /* Explicit ordinary-host admission.
    TRUE only after candidate consent, a matched server receipt and atomic
    local promotion. A rotated candidate needs its own consent; it does not

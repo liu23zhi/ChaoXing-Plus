@@ -246,7 +246,7 @@ BOOL cx_config_select_settings(const char *values, DWORD valuesLen,
     return transform(values, valuesLen, mask, maskLen, out, outCap, outLen, SELECT_SETTINGS, error, errorCap);
 }
 static BOOL separator(WCHAR ch) { return ch == L'\\' || ch == L'/'; }
-static BOOL ensure_parent(const WCHAR *fullPath) {
+BOOL cx_config_ensure_parent(const WCHAR *fullPath) {
     WCHAR *copy; DWORD i, start = 0, length = (DWORD)lstrlenW(fullPath); BOOL ok = TRUE;
     copy = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)(length + 1) * sizeof(WCHAR));
     if (!copy) return FALSE;
@@ -286,7 +286,7 @@ static BOOL replace_file(const WCHAR *fullPath, const char *text, DWORD length,
     if (n + 64 >= CONFIG_PATH_CAP) return fail(error, errorCap, L"Configuration path is too long for a temporary file.");
     temporary = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, CONFIG_PATH_CAP * sizeof(WCHAR));
     if (!temporary) return fail(error, errorCap, L"Unable to allocate configuration temporary path.");
-    if (!ensure_parent(fullPath)) { fail(error, errorCap, L"Unable to create configuration parent directory."); goto done; }
+    if (!cx_config_ensure_parent(fullPath)) { fail(error, errorCap, L"Unable to create configuration parent directory."); goto done; }
     for (attempt = 0; attempt < 64; ++attempt) {
         lstrcpyW(temporary, fullPath); lstrcatW(temporary, L".cx-"); used = (DWORD)lstrlenW(temporary);
         append_number(temporary, &used, GetCurrentProcessId()); temporary[used++] = L'-';

@@ -62,7 +62,8 @@ static BOOL coldFault;
 static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const char *json, DWORD timeout, DWORD limit,
     CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap);
-static DWORD publicRequests;
+static DWORD publicRequests, deviceAgreementRequests;
+static BOOL deviceAgreementFixture;
 static BOOL publicRequestOK;
 static BOOL test_script_address_check(const WCHAR *input, WCHAR *error, DWORD cap) {
     (void)input; (void)error; (void)cap;
@@ -288,6 +289,9 @@ static void exit_diag_observe_request(void) {
 static BOOL test_ready_device_probe(const WCHAR *base, const WCHAR *auth, const WCHAR *device,
     BOOL quota, CX_ADAPTER_REPLY *reply) {
     exit_diag_observe_request();
+#ifdef CX_OWNED_AGREEMENT_DEVICE_PROBE
+    if (CX_OWNED_AGREEMENT_DEVICE_PROBE) return fixture_matrix_probe(base, auth, device, quota, reply);
+#endif
     if (!readyDecisionFixture) return cx_adapter_ordinary_device_probe(base, auth, device, quota, reply);
     if (lstrcmpW(base, L"https://fixture.invalid") || lstrcmpW(auth, L"Bearer owned-count-fixture")
         || lstrcmpW(device, readyTestDevice)) { ++readyTestUnexpected; return FALSE; }
@@ -299,6 +303,25 @@ static BOOL test_ready_device_probe(const WCHAR *base, const WCHAR *auth, const 
 
 static BOOL test_ready_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *auth, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply) {
+    if (deviceAgreementFixture) {
+        static const char hash[] = "f4929c83c2c064a06a9a63585c08e526a702f82f0cec7a3f3f71fc334b8b1c3f";
+        char body[768];
+        if (auth || json || lstrcmpW(base, L"http://127.0.0.1:18060")) return FALSE;
+        ++deviceAgreementRequests;
+        if (!proof && !lstrcmpW(path, L"api/agreements/devices") && !lstrcmpW(method, L"POST"))
+            return ready_test_reply(reply, 201, "{\"deviceId\":\"22222222-2222-4222-8222-222222222222\","
+                "\"deviceCredential\":\"agd_0000000000000000000000000000000000000000000\"}");
+        if (!proof || lstrcmpW(proof, readyTestProof) || lstrcmpW(method, L"GET")) return FALSE;
+        if (!lstrcmpW(path, L"api/agreements/decisions"))
+            wsprintfA(body, "{\"deviceId\":\"22222222-2222-4222-8222-222222222222\",\"version\":\"v1.0\","
+                "\"content_hash\":\"%s\",\"epoch\":0,\"accepted\":false}", hash);
+        else if (!lstrcmpW(path, L"api/agreements/current?version=v1.0"))
+            wsprintfA(body, "{\"type\":\"user_agreement\",\"version\":\"v1.0\",\"content_hash\":\"%s\","
+                "\"summary\":\"Local test\",\"publishedAt\":\"2026-12-14T10:00:00Z\","
+                "\"needsAcceptance\":true,\"body\":\"Current agreement\"}", hash);
+        else return FALSE;
+        return ready_test_reply(reply, 200, body);
+    }
     return test_diagnostic_agreement_request(base, method, path, auth, proof, json, limit, reply, NULL);
 }
 
@@ -1397,6 +1420,11 @@ static void test_title_expansion(HWND window) {
         check(!GetDlgItem(window, HOME_EXAM), "fewer than five clicks keep the additional action out of the menu");
         SendMessageW(title, (i & 1) ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
         SendMessageW(title, WM_LBUTTONUP, 0, MAKELPARAM(5, 5));
+        {
+            WCHAR caption[64];
+            GetWindowTextW(title, caption, ARRAYSIZE(caption));
+            check(!lstrcmpW(caption, L"超星学习助手"), "title stays unchanged throughout the click sequence");
+        }
     }
     check(GetDlgItem(window, HOME_EXAM) && !state->examPage && !GetDlgItem(window, HOME_SCRIPT_URL)
         && !state->worker, "five title clicks reveal only the button");
@@ -2461,21 +2489,28 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     {
         HWND review = GetDlgItem(window, HOME_AGREEMENT_REVIEW), reader = NULL;
         DWORD start = GetTickCount(); BOOL seen = FALSE;
-        check(review && IsWindowEnabled(review), "the public notice is available without a token");
+        WCHAR label[48];
+        GetWindowTextW(review, label, ARRAYSIZE(label));
+        check(review && IsWindowEnabled(review) && !lstrcmpW(label, L"查看用户协议"),
+            "the device agreement is available without a token");
+        deviceAgreementFixture = TRUE;
         SendMessageW(review, BM_CLICK, 0, 0);
         while (state->worker && GetTickCount() - start < 7000) {
             clear_messages();
             if (!seen && (reader = owned_window(HA_READER)) && IsWindowVisible(reader)) {
                 WCHAR body[40];
                 GetDlgItemTextW(reader, HA_BODY, body, ARRAYSIZE(body));
-                seen = !GetDlgItem(reader, HA_ACCEPT) && !lstrcmpW(body, L"Public notice");
+                seen = GetDlgItem(reader, HA_ACCEPT) && !IsWindowEnabled(GetDlgItem(reader, HA_ACCEPT))
+                    && !lstrcmpW(body, L"Current agreement");
                 PostMessageW(reader, WM_CLOSE, 0, 0);
             }
             MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
         }
-        check(seen && publicRequests == 1 && publicRequestOK && !state->worker && state->operationOK &&
-            !state->deviceInitialized && !state->admittedOwner.key[0] && !state->agreementMemory,
-            "address test performs one unauthenticated public GET and grants no consent or business access");
+        deviceAgreementFixture = FALSE;
+        check(seen && deviceAgreementRequests == 3 && !publicRequests && !state->worker && !state->operationOK
+            && !state->deviceInitialized && !state->admittedOwner.key[0] && state->agreementMemory
+            && !state->agreementOwner.deviceOnly && ordinary_text_prefix(window, HOME_STATUS, L"用户协议未签署"),
+            "closing the keyless device reader gives a clear unsigned notice and grants no business access");
         if (state->worker) ExitProcess(6);
     }
     SendMessageW(window, WM_VSCROLL, SB_TOP, 0);

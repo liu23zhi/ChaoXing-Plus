@@ -86,24 +86,37 @@ static void home_ordinary_stop_after_withdrawal(HOME_STATE *home) {
             && !lstrcmpW(scope->owner.device, owner->device)
             && !lstrcmpW(scope->owner.logicalDevice, owner->logicalDevice)) InterlockedExchange(&scope->revoked, 1);
     }
-    home_diagnostic_revoke(home);
+    if (ha_memory_only(home)) InterlockedIncrement(&home->diagnosticEpoch);
+    else home_diagnostic_revoke(home);
 }
 
 /* Read the exact confirmed subject before presenting the native confirmation.
  * A stale revision, offline request, wrong receipt or cancelled dialog never
  * becomes authorization or a different device's decision. */
 static BOOL home_ordinary_withdraw(HOME_STATE *home) {
-    const HA_NATIVE_OWNER *owner = &home->admittedOwner;
-    WCHAR auth[CX_HOME_API_KEY_CAP + 8];
+    const HA_NATIVE_OWNER *owner = home_agreement_subject(home);
+    WCHAR bearer[CX_HOME_API_KEY_CAP + 8] = {0};
+    const WCHAR *auth = NULL;
     HA_STATUS seen = {0}, confirmed = {0};
     char epoch[17];
     BOOL success = FALSE;
     home_copy(home->error, ARRAYSIZE(home->error), L"当前没有可在本机撤回的已确认协议同意。");
-    if (home->examPage || home->options->noDiskWrite || ha_cancelled(home) || !home->deviceInitialized
-        || !owner->key[0] || !ha_device(owner->device) || !ha_device(owner->logicalDevice) || !ha_proof(owner->proof)
-        || !ha_version(owner->version) || !ha_digest(owner->hash)
-        || lstrcmpW(owner->device, home->deviceId) || !home_ordinary_config_matches(owner, &home->pendingConfig)) return FALSE;
-    lstrcpyW(auth, L"Bearer "); lstrcatW(auth, owner->key);
+    if (home->examPage || ha_cancelled(home) || !ha_device(owner->device) || !ha_device(owner->logicalDevice)
+        || !ha_proof(owner->proof) || !ha_version(owner->version) || !ha_digest(owner->hash)) return FALSE;
+    if (owner->deviceOnly) {
+        WCHAR base[CX_HOME_ADAPTER_URL_CAP], local[CX_DEVICE_ID_CAP];
+        if (!cx_ordinary_source_base(home->pendingConfig.adapterBaseUrl, base, ARRAYSIZE(base))
+            || CompareStringOrdinal(owner->base, -1, base, -1, FALSE) != CSTR_EQUAL) return FALSE;
+        if (home->deviceInitialized) home_copy(local, ARRAYSIZE(local), home->deviceId);
+        else if (!ha_local_candidate(home, local, ARRAYSIZE(local))) return FALSE;
+        if (lstrcmpW(owner->device, local)) return FALSE;
+    } else {
+        /* A legacy account-bound proof still requires its original authority. */
+        if (ha_memory_only(home) || !home->deviceInitialized || !owner->key[0]
+            || lstrcmpW(owner->device, home->deviceId) || !home_ordinary_config_matches(owner, &home->pendingConfig)) return FALSE;
+        lstrcpyW(bearer, L"Bearer "); lstrcatW(bearer, owner->key);
+        auth = bearer;
+    }
     if (!ha_status_subject(owner->base, auth, owner->proof, owner->logicalDevice, &seen, NULL)
         || !seen.epoch[0] || lstrcmpA(seen.version, owner->version) || lstrcmpA(seen.hash, owner->hash)) {
         home_copy(home->error, ARRAYSIZE(home->error), L"无法在线核对本机当前协议与撤回状态，未提交。");
@@ -131,7 +144,7 @@ static BOOL home_ordinary_withdraw(HOME_STATE *home) {
     if (!success) home_copy(home->error, ARRAYSIZE(home->error),
         L"本机已停止授权，但未确认服务端撤回。请重新联网核实；程序不会自动重试。");
 done:
-    SecureZeroMemory(auth, sizeof(auth));
+    SecureZeroMemory(bearer, sizeof(bearer));
     return success;
 }
 
@@ -160,7 +173,15 @@ static BOOL home_ordinary_candidate(const WCHAR *device, void *context) {
         home_copy(home->error, ARRAYSIZE(home->error), L"请先关闭普通会话，再确认新的设备标识。");
         return FALSE;
     }
-    return home_agreement_admit_for(home, device, &home->pendingOwner);
+    if (!home_agreement_admit_for(home, device, &home->pendingOwner)) return FALSE;
+    /* A device decision alone never authorizes a business registration.
+       Validate the bearer and this exact proof before the admission POST. */
+    if (home->pendingOwner.deviceOnly &&
+        home_ordinary_consent_decision(&home->pendingOwner, NULL) != HOME_NATIVE_CURRENT) {
+        home_copy(home->error, ARRAYSIZE(home->error), L"本机已签署用户协议，但未通过访问令牌核验，暂时无法使用搜题等联网功能。");
+        return FALSE;
+    }
+    return TRUE;
 }
 
 /* The subject fingerprint commits to the precise origin/account/runtime ID and
@@ -249,7 +270,7 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
     const CX_HOME_CONFIG *cfg = &home->pendingConfig;
     BOOL justAccepted = FALSE;
     if (home->examPage || cfg->examTestPage || cfg->scriptIdentity[0] || cx_script_lease_active()
-        || home->options->noDiskWrite || !cfg->apiKey[0] || !cx_adapter_agreement_base(cfg->adapterBaseUrl, base, ARRAYSIZE(base))
+        || ha_memory_only(home) || !cfg->apiKey[0] || !cx_adapter_agreement_base(cfg->adapterBaseUrl, base, ARRAYSIZE(base))
         || !home_device_config_path(home, path, ARRAYSIZE(path))) {
         home_copy(home->error, ARRAYSIZE(home->error), L"普通会话需要可写配置、HTTPS 服务地址、个人访问令牌和当前协议签收。");
         return FALSE;
@@ -269,7 +290,9 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
         if (!home_agreement_admit_decision(home, id, &home->pendingOwner, &justAccepted)
             || !home_ordinary_owner_current(&home->pendingOwner)) {
             if (!home->error[0]) home_copy(home->error, ARRAYSIZE(home->error), L"当前设备没有有效绑定或授权。");
-            SecureZeroMemory(&home->pendingOwner, sizeof(home->pendingOwner));
+            /* Keep only a freshly verified device decision available for
+               withdrawal if the independent access check failed. */
+            if (!home->pendingOwner.deviceOnly) SecureZeroMemory(&home->pendingOwner, sizeof(home->pendingOwner));
             return FALSE;
         }
         home->pendingOwner.d04Bound = cx_d04_provider_matches(base)
@@ -284,7 +307,7 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
         || lstrcmpW(id, home->pendingOwner.device) || ha_cancelled(home)) {
         if (!home->error[0]) home_copy(home->error, ARRAYSIZE(home->error),
             error[0] ? error : L"普通设备登记未确认，未启动浏览器。");
-        SecureZeroMemory(&home->pendingOwner, sizeof(home->pendingOwner));
+        if (!home->pendingOwner.deviceOnly) SecureZeroMemory(&home->pendingOwner, sizeof(home->pendingOwner));
         return FALSE;
     }
     home->pendingOwner.d04Bound = cx_d04_provider_matches(base)

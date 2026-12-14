@@ -21,8 +21,10 @@
 } } while (0)
 
 static const WCHAR fixturePath[] = L"owned-device-config.json";
+static const WCHAR seedPath[] = L"owned-device-config.json.device-agreement-id";
 static const WCHAR resource[] = L"https://fixture.invalid";
 static const WCHAR *expectedResource = resource;
+static const WCHAR *expectedAuthorization = L"Bearer fixture-key-only";
 static const WCHAR fixtureKey[] = L"fixture-key-only";
 static const WCHAR oldID[] = L"exe:owned-confirmed";
 static const char oldFile[] = "{\"version\":9,\"opaque\":[{\"keep\":true}],\"settings\":{"
@@ -100,6 +102,13 @@ static BOOL admit(const WCHAR *url, const WCHAR *key, BOOL diskless, BOOL script
     return admitResult(url, key, diskless, script, out, err, ARRAYSIZE(err));
 }
 
+static BOOL agreementMatches(const WCHAR *expected) {
+    WCHAR id[CX_DEVICE_ID_CAP] = L"unchanged";
+    unsigned before = requests;
+    BOOL ok = cx_device_host_agreement_id(fixturePath, id, ARRAYSIZE(id));
+    return requests == before && (expected ? ok && !lstrcmpW(expected, id) : !ok && !lstrcmpW(id, L"unchanged"));
+}
+
 static int field(const char *json, JT *tokens, int object, const char *key) {
     return jkey(json, tokens, object, key);
 }
@@ -137,7 +146,7 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
        inspect the supplied authorization or model any binding. */
     if (lstrcmpW(base, expectedResource)) return FALSE;
     if (index >= ARRAYSIZE(devices) || lstrcmpW(method, L"POST")
-        || lstrcmpW(path, L"/api/user/device-admission") || lstrcmpW(auth, L"Bearer fixture-key-only")
+        || lstrcmpW(path, L"/api/user/device-admission") || lstrcmpW(auth, expectedAuthorization)
         || !timeout || limit > 4096 || !reply || !json ||
         jparse(json, lstrlenA(json), t, ARRAYSIZE(t)) < 1 || t[0].type != '{' || t[0].count != 4)
         return FALSE;
@@ -194,6 +203,7 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
     }
     if (scenario == REENTER && index == 0) {
         WCHAR out[CX_DEVICE_ID_CAP];
+        if (!agreementMatches(NULL)) return FALSE; /* the same lock cannot be reentered */
         reentered = admit(resource, fixtureKey, FALSE, FALSE, out);
     }
     if (lstrcmpW(remoteDevice, devices[index])) { ++committed; lstrcpyW(remoteDevice, devices[index]); }
@@ -210,6 +220,89 @@ void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) { ZeroMemory(reply, sizeof(*
 
 static void phase(enum SCENARIO next) {
     requests = committed = 0; remoteDevice[0] = 0; scenario = next; reentered = FALSE;
+}
+
+typedef struct LOOKUP_RESULT {
+    HANDLE start;
+    BOOL ok;
+    WCHAR id[CX_DEVICE_ID_CAP];
+} LOOKUP_RESULT;
+
+static DWORD WINAPI lookupThread(void *context) {
+    LOOKUP_RESULT *result = (LOOKUP_RESULT *)context;
+    lstrcpyW(result->id, L"unchanged");
+    if (WaitForSingleObject(result->start, 5000) != WAIT_OBJECT_0) return 1;
+    result->ok = cx_device_host_agreement_id(fixturePath, result->id, ARRAYSIZE(result->id));
+    return 0;
+}
+
+static int firstLaunchDirectory(void) {
+    WCHAR path[1024], id[CX_DEVICE_ID_CAP], out[CX_DEVICE_ID_CAP], error[128];
+    phase(ACCEPT);
+    CHECK(CreateDirectoryW(L"owned-empty-host", NULL) && SetCurrentDirectoryW(L"owned-empty-host"));
+    CHECK(cx_device_config_path(NULL, NULL, path, ARRAYSIZE(path)));
+    CHECK(!cx_device_host_admit(path, resource, fixtureKey, CX_DEVICE_HOST_ORDINARY, TRUE,
+        4000, ownedConsent, NULL, NO_D04_OPS out, ARRAYSIZE(out), error, ARRAYSIZE(error)));
+    CHECK(GetFileAttributesW(L"windows") == INVALID_FILE_ATTRIBUTES);
+    CHECK(cx_device_host_agreement_id(path, id, ARRAYSIZE(id)));
+    CHECK(cx_device_host_agreement_id(L".\\windows\\data\\config.json", out, ARRAYSIZE(out)) && !lstrcmpW(id, out));
+    CHECK(!requests && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+    CHECK(DeleteFileW(L"windows\\data\\config.json.device-agreement-id"));
+    CHECK(RemoveDirectoryW(L"windows\\data") && RemoveDirectoryW(L"windows"));
+    CHECK(SetCurrentDirectoryW(L"..") && RemoveDirectoryW(L"owned-empty-host"));
+    puts("fresh host: private identity before config exists, no directories in diskless mode");
+    return 0;
+}
+
+static int agreementCandidates(void) {
+    HANDLE start = CreateEventW(NULL, TRUE, FALSE, NULL), threads[6], file;
+    LOOKUP_RESULT results[ARRAYSIZE(threads)] = {0};
+    WCHAR id[CX_DEVICE_ID_CAP], out[CX_DEVICE_ID_CAP] = L"unchanged";
+    char after[8192]; DWORD i, written, successes = 0;
+    phase(ACCEPT);
+    CHECK(start && writeFixture(neverAdmitted));
+    CHECK(!cx_device_host_agreement_id(L"owned-device-config.json\\child.json", out, ARRAYSIZE(out)));
+    CHECK(!cx_device_host_agreement_id(fixturePath, out, 1) && !cx_device_host_agreement_id(L"", out, ARRAYSIZE(out)));
+    CHECK(!admit(resource, fixtureKey, TRUE, FALSE, out) && !admit(resource, fixtureKey, FALSE, TRUE, out));
+    CHECK(GetFileAttributesW(seedPath) == INVALID_FILE_ATTRIBUTES && !lstrcmpW(out, L"unchanged"));
+    for (i = 0; i < ARRAYSIZE(threads); ++i) {
+        results[i].start = start;
+        threads[i] = CreateThread(NULL, 0, lookupThread, &results[i], 0, NULL);
+        CHECK(threads[i]);
+    }
+    CHECK(SetEvent(start) && WaitForMultipleObjects(ARRAYSIZE(threads), threads, TRUE, 10000) == WAIT_OBJECT_0);
+    CHECK(CloseHandle(start) && cx_device_host_agreement_id(fixturePath, id, ARRAYSIZE(id)));
+    CHECK(lstrlenW(id) == 36 && id[14] == L'4' && agreementMatches(id));
+    for (i = 0; i < ARRAYSIZE(threads); ++i) {
+        CHECK(CloseHandle(threads[i]));
+        if (results[i].ok) ++successes;
+        CHECK(!lstrcmpW(results[i].id, results[i].ok ? id : L"unchanged"));
+    }
+    CHECK(successes && !requests && readFixture(after, sizeof(after)) && !strcmp(after, neverAdmitted));
+    CHECK(!cx_device_host_confirmed(fixturePath, resource, fixtureKey, out, ARRAYSIZE(out)));
+    /* Failure to create pending must not lose the reviewed identity. */
+    file = CreateFileW(fixturePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE && !admit(resource, fixtureKey, FALSE, FALSE, out));
+    CHECK(CloseHandle(file) && !requests && !lstrcmpW(checkedCandidate, id) && agreementMatches(id));
+    CHECK(!lstrcmpW(out, L"unchanged") && readFixture(after, sizeof(after)) && !strcmp(after, neverAdmitted));
+    CHECK(admit(resource, fixtureKey, FALSE, FALSE, out) && !lstrcmpW(out, id) && !lstrcmpW(devices[0], id));
+    CHECK(GetFileAttributesW(seedPath) == INVALID_FILE_ATTRIBUTES && checkConfig(id, FALSE) && agreementMatches(id));
+
+    phase(ACCEPT);
+    CHECK(writeFixture(neverAdmitted));
+    file = CreateFileW(seedPath, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE && WriteFile(file, "truncated", 9, &written, NULL) && CloseHandle(file));
+    CHECK(agreementMatches(NULL) && !admit(resource, fixtureKey, FALSE, FALSE, out) && !requests);
+    CHECK(readFixture(after, sizeof(after)) && !strcmp(after, neverAdmitted));
+    CHECK(writeFixture(oldFile) && agreementMatches(oldID)); /* existing business identity outranks the seed */
+    CHECK(DeleteFileW(seedPath));
+    CHECK(writeFixture("{\"nativeDeviceAdmissionPending\":{\"scope\":\"bad\",\"deviceId\":\"test\","
+        "\"clientInstance\":\"instance\",\"retried\":false}}") && agreementMatches(NULL));
+    CHECK(writeFixture("{\"nativeDeviceAdmissionConfirmed\":{\"scope\":\"bad\",\"deviceId\":\"test\"},"
+        "\"settings\":{\"common.settings.device-id\":\"test\"}}") && agreementMatches(NULL));
+    CHECK(GetFileAttributesW(seedPath) == INVALID_FILE_ATTRIBUTES && !requests && DeleteFileW(fixturePath));
+    puts("agreement ID: one concurrent candidate, no public ID or receipt, failed local writes never replace it");
+    return 0;
 }
 
 static int denialMessages(void) {
@@ -256,6 +349,9 @@ static int consentGate(void) {
     CHECK(!ok && requests == 0 && consentChecks == 1 && !lstrcmpW(out, L"unchanged") &&
         !strcmp(before, after) && !strstr(after, CX_DEVICE_ID_KEY) &&
         !strstr(after, "nativeDeviceAdmissionPending"));
+    /* Token first: dismissing the consent prompt must leave the same local
+       subject visible to a later agreement review without a credential. */
+    CHECK(agreementMatches(checkedCandidate) && DeleteFileW(seedPath));
 
 #ifdef CX_DEVICE_HOST_CONSENT_REQUIRED
     {
@@ -285,6 +381,7 @@ NO_D04_OPS out, CX_DEVICE_ID_CAP, error, ARRAYSIZE(error)));
     CHECK(requests == 1 && committed == 0 && consentChecks == 2 && !lstrcmpW(devices[0], oldID) &&
         lstrcmpW(checkedCandidate, devices[0]) && !lstrcmpW(out, L"unchanged") && checkConfig(oldID, TRUE));
     CHECK(readFixture(after, sizeof(after)) && strstr(after, "\"deviceId\":\"exe:owned-confirmed\"") != NULL);
+    CHECK(agreementMatches(oldID)); /* an unreviewed replacement cannot become pending */
     printf("conflict without current consent for replacement: admitted=0 posts=%u candidate_not_promoted=1\n", requests);
     /* A persisted pending identity is not permission after a restart or
        after loss of current agreement; leave an exact retry state intact. */
@@ -304,6 +401,8 @@ static BOOL d04Admit(WCHAR *);
 static unsigned d04Posts;
 static int splitProcess(BOOL reopen, BOOL d04) {
     const WCHAR *stateFile = L"owned-modeled-remote.bin";
+    const WCHAR *other = L"owned-profile\\nested\\second-config.json";
+    WCHAR cold[CX_DEVICE_ID_CAP] = {0}, error[128];
     WCHAR out[CX_DEVICE_ID_CAP], previous[CX_DEVICE_ID_CAP], priorInstance[CX_DEVICE_INSTANCE_CAP];
     HANDLE file;
     DWORD got;
@@ -313,10 +412,14 @@ static int splitProcess(BOOL reopen, BOOL d04) {
         CHECK(!(d04 ? d04Admit(out) : admit(resource, fixtureKey, FALSE, FALSE, out)));
         CHECK(d04Posts == (d04 ? 1u : 0u));
         CHECK(requests == 1 && committed == 1 && checkConfig(NULL, TRUE) && !lstrcmpW(out, L"unchanged"));
+        CHECK(agreementMatches(devices[0]));
+        CHECK(cx_device_host_agreement_id(other, cold, ARRAYSIZE(cold)) && lstrcmpW(cold, devices[0]));
+        CHECK(GetFileAttributesW(other) == INVALID_FILE_ATTRIBUTES && requests == 1);
         file = CreateFileW(stateFile, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         CHECK(file != INVALID_HANDLE_VALUE);
         CHECK(WriteFile(file, devices[0], sizeof(previous), &got, NULL) && got == sizeof(previous));
         CHECK(WriteFile(file, instances[0], sizeof(priorInstance), &got, NULL) && got == sizeof(priorInstance));
+        CHECK(WriteFile(file, cold, sizeof(cold), &got, NULL) && got == sizeof(cold));
         CHECK(CloseHandle(file));
         puts("first native process: one modeled commit, publication unchanged, pending durable");
         return 0;
@@ -325,8 +428,10 @@ static int splitProcess(BOOL reopen, BOOL d04) {
     CHECK(file != INVALID_HANDLE_VALUE);
     CHECK(ReadFile(file, previous, sizeof(previous), &got, NULL) && got == sizeof(previous));
     CHECK(ReadFile(file, priorInstance, sizeof(priorInstance), &got, NULL) && got == sizeof(priorInstance));
+    CHECK(ReadFile(file, cold, sizeof(cold), &got, NULL) && got == sizeof(cold));
     CHECK(CloseHandle(file));
     phase(ACCEPT); committed = 1; lstrcpyW(remoteDevice, previous);
+    CHECK(agreementMatches(previous) && !requests);
     CHECK(d04 ? d04Admit(out) : admit(resource, fixtureKey, FALSE, FALSE, out));
     CHECK(d04Posts == (d04 ? 1u : 0u));
     CHECK(requests == 1 && committed == 1 && !lstrcmpW(previous, devices[0]) &&
@@ -336,6 +441,7 @@ static int splitProcess(BOOL reopen, BOOL d04) {
         unsigned totalPosts = requests;
         CHECK(cx_device_host_confirmed(fixturePath, resource, fixtureKey, confirmed, ARRAYSIZE(confirmed))
             && !lstrcmpW(confirmed, out) && requests == totalPosts);
+        CHECK(agreementMatches(confirmed));
         CHECK(!cx_device_host_confirmed(fixturePath, resource, L"another-owned-key", confirmed, ARRAYSIZE(confirmed))
             && !cx_device_host_confirmed(fixturePath, L"https://other.invalid", fixtureKey, confirmed, ARRAYSIZE(confirmed))
             && requests == totalPosts);
@@ -343,6 +449,17 @@ static int splitProcess(BOOL reopen, BOOL d04) {
     }
     CHECK(DeleteFileW(stateFile) && DeleteFileW(fixturePath));
     puts("second native process: same id and instance; modeled binding still one");
+    phase(ACCEPT);
+    CHECK(cx_device_host_agreement_id(other, out, ARRAYSIZE(out)) && !lstrcmpW(out, cold));
+    CHECK(!requests && !committed && GetFileAttributesW(other) == INVALID_FILE_ATTRIBUTES);
+    expectedAuthorization = L"Bearer tk_owned-after-local-review";
+    CHECK(cx_device_host_admit(other, resource, L"tk_owned-after-local-review", CX_DEVICE_HOST_ORDINARY,
+        FALSE, 4000, ownedConsent, NULL, NO_D04_OPS out, ARRAYSIZE(out), error, ARRAYSIZE(error)));
+    CHECK(requests == 1 && committed == 1 && !lstrcmpW(checkedCandidate, cold) && !lstrcmpW(devices[0], cold) &&
+        !lstrcmpW(out, cold) && DeleteFileW(other));
+    CHECK(GetFileAttributesW(L"owned-profile\\nested\\second-config.json.device-agreement-id") == INVALID_FILE_ATTRIBUTES);
+    CHECK(RemoveDirectoryW(L"owned-profile\\nested") && RemoveDirectoryW(L"owned-profile"));
+    puts("second config: token-free review survived a restart and supplied the first authenticated candidate");
     return 0;
 }
 
@@ -429,7 +546,10 @@ static int d04Admission(void) {
     char disk[8192];
     phase(LOST_AFTER_ACCEPT); d04Posts = 0;
     CHECK(writeFixture(neverAdmitted));
+    CHECK(cx_device_host_agreement_id(fixturePath, chosen, ARRAYSIZE(chosen)) && !requests &&
+        readFixture(disk, sizeof(disk)) && !strcmp(disk, neverAdmitted));
     CHECK(!d04Admit(out));
+    CHECK(!lstrcmpW(chosen, devices[0]) && agreementMatches(chosen));
     printf("fresh lost receipt: d04=%u legacy=%u committed=%u\n",d04Posts,requests-d04Posts,committed);
     CHECK(d04Posts == 1 && requests == 1 && committed == 1 && checkConfig(NULL, TRUE));
 #ifdef CX_DEVICE_HOST_D04
@@ -466,10 +586,12 @@ static int d04Admission(void) {
         && lstrcmpW(devices[0],devices[1]) && !lstrcmpW(checkedCandidate,out));
     phase(CONFLICT_ALWAYS); d04Posts = 0;
     CHECK(writeFixture(neverAdmitted) && !d04Admit(out) && d04Posts == 2 && requests == 2 && !committed);
+    CHECK(agreementMatches(NULL));
     scenario = ACCEPT;
     CHECK(!d04Admit(out) && !d04Admit(out) && d04Posts == 2 && requests == 2 && !committed);
     phase(CONFLICT_THEN_LOST); d04Posts = 0;
     CHECK(writeFixture(neverAdmitted) && !d04Admit(out) && d04Posts == 2 && requests == 2 && committed == 1);
+    CHECK(agreementMatches(devices[1]) && lstrcmpW(devices[0], devices[1]));
     CHECK(!d04Admit(out) && d04Posts == 3 && requests == 3 && committed == 1);
     scenario = ACCEPT;
     CHECK(d04Admit(out) && d04Posts == 4 && requests == 4 && committed == 1
@@ -525,6 +647,8 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && !strcmp(argv[1], "--d04")) return d04Admission();
     CHECK(argc == 1);
+    CHECK(firstLaunchDirectory() == 0);
+    CHECK(agreementCandidates() == 0);
     CHECK(d04Admission() == 0);
     CHECK(transportPolicy() == 0);
     CHECK(denialMessages() == 0);
@@ -546,6 +670,7 @@ int main(int argc, char **argv) {
     CHECK(writeFixture(oldFile)); lstrcpyW(out, oldID);
     CHECK(!admit(resource, fixtureKey, FALSE, FALSE, out));
     CHECK(requests == 2 && committed == 0 && !lstrcmpW(out, oldID) && checkConfig(oldID, TRUE));
+    CHECK(agreementMatches(devices[1]) && lstrcmpW(devices[1], oldID));
     lstrcpyW(chosen, devices[1]); lstrcpyW(instance, instances[1]);
     CHECK(!admit(resource, fixtureKey, FALSE, FALSE, out));
     CHECK(requests == 3 && !lstrcmpW(chosen, devices[2]) && !lstrcmpW(instance, instances[2]) && checkConfig(oldID, TRUE));

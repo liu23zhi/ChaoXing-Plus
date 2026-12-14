@@ -8,6 +8,9 @@
 
 #define CX_CONFIG_JSON_CAP 65536
 
+/* Prepare parent directories for an absolute configuration or sidecar path. */
+BOOL cx_config_ensure_parent(const WCHAR *fullPath);
+
 /* Inputs are complete UTF-8 objects and must not overlap output. On failure,
    output and its length remain unchanged. Lengths exclude the trailing NUL. */
 BOOL cx_config_merge_settings(const char *base, DWORD baseLen,

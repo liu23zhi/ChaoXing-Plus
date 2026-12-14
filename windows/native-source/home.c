@@ -47,7 +47,6 @@
 #define HOME_NATIVE_WITHDRAW 1424
 #define HOME_D04_INSPECT 1425
 #define HOME_AGREEMENT_REVIEW 1428
-#define HOME_PUBLIC_REVIEW 1429
 #define HOME_TITLE_CLICKS 5
 #define HOME_TITLE_INTERVAL 3000
 #define HOME_SCRIPT_RESOLVE 1426
@@ -129,6 +128,7 @@ typedef struct HA_NATIVE_OWNER {
     WCHAR logicalDevice[37], proof[48];
     char version[49], hash[65], epoch[17];
     int d04Notice; /* -1 unavailable, 0 not reviewed, 1 freshly verified; never cached */
+    BOOL deviceOnly; /* The agreement proof is independent of the business token. */
     BOOL d04Bound; /* host-private: never part of the child authorization result */
 } HA_NATIVE_OWNER;
 
@@ -189,6 +189,9 @@ typedef struct HOME_STATE {
     /* ---- 设备槽位（141 §5/§8） ---- */
     WCHAR deviceId[CX_DEVICE_ID_CAP];
     HA_NATIVE_OWNER admittedOwner, pendingOwner;
+    /* Never use this keyless receipt for business authorization. */
+    HA_NATIVE_OWNER agreementOwner;
+    WCHAR volatileAgreementId[CX_DEVICE_ID_CAP];
     BOOL pendingAdmitted;
     WCHAR injectDeviceId[CX_DEVICE_ID_CAP];
     /* 会话注入上下文：只在「启动临时浏览器会话」那一次调用前由 home_work 填好。
@@ -349,6 +352,10 @@ static void home_show_exam(HOME_STATE *state);
 static void home_show_main(HOME_STATE *state);
 static void home_exam(HOME_STATE *state);
 static void home_initialize_device(HOME_STATE *state);
+static const WCHAR home_unsigned[] = L"用户协议未签署，暂时无法使用搜题等联网功能。";
+static const HA_NATIVE_OWNER *home_agreement_subject(const HOME_STATE *state) {
+    return state->agreementOwner.deviceOnly ? &state->agreementOwner : &state->admittedOwner;
+}
 
 static BOOL home_build_script_identity(WCHAR *out, DWORD cap) { return cx_script_identity(out, cap); }
 
@@ -1359,9 +1366,13 @@ static void home_refresh_status(HOME_STATE *state) {
     if (state->ordinaryLayout && GetDlgItem(state->window, HOME_DEVICE)) {
         const WCHAR *display = text;
         if (home_agreement_withdrawal_held(state))
-            display = L"设备状态：已停止业务联网，可重新签署用户协议。";
-        else if (!state->deviceInitialized && !state->config->apiKey[0])
-            display = L"设备状态：请在「服务与令牌」中填写个人访问令牌，再签署用户协议。";
+            display = L"已停止搜题等联网功能。可点击“查看用户协议”重新签署。";
+        else if (state->operation == HOME_AGREEMENT_REVIEW && !state->operationOK && !lstrcmpW(state->error, home_unsigned))
+            display = L"点击“查看用户协议”即可阅读并签署，无需访问令牌。";
+        else if (!state->config->apiKey[0])
+            display = state->agreementOwner.deviceOnly
+                ? L"使用搜题等联网功能还需在“服务与令牌”中填写访问令牌。"
+                : L"未签署用户协议前，无法使用搜题等联网功能。签署无需访问令牌。";
         else if (!state->deviceInitialized && state->options->noDiskWrite)
             display = L"设备状态：本次运行未检查。";
         else if (!state->quota.known &&
@@ -1954,10 +1965,8 @@ static DWORD WINAPI home_work(LPVOID context) {
     HOME_NATIVE_SCOPE *scope = NULL;
     BOOL forceRefresh;
     state->operationOK = FALSE; state->error[0] = 0;
-    if (state->operation == HOME_PUBLIC_REVIEW) {
-        state->operationOK = home_public_notice(state);
-        if (!state->operationOK) home_copy(state->error, ARRAYSIZE(state->error),
-            L"无法读取公开协议，请检查服务地址、网络和协议发布状态。");
+    if (state->operation == HOME_AGREEMENT_REVIEW) {
+        state->operationOK = home_review_agreement(state);
         goto done;
     }
     if (state->operation == HOME_SCRIPT_CHECK || state->operation == HOME_SCRIPT_RESOLVE) {
@@ -2098,19 +2107,16 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     static const int ids[] = { HOME_EDGE, HOME_CHROME, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE, HOME_SCRIPT_URL, HOME_SCRIPT_CHECK, HOME_EXAM_START, HOME_EXAM_BACK, HOME_EXAM_DIAGNOSTICS };
     DWORD i;
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) EnableWindow(GetDlgItem(state->window, ids[i]), enabled);
-    SetDlgItemTextW(state->window, HOME_AGREEMENT_REVIEW, state->config->apiKey[0]
-        ? L"阅读并签署用户协议" : L"测试服务地址 · 查看公开协议");
     EnableWindow(GetDlgItem(state->window, HOME_AGREEMENT_REVIEW),
-        enabled && state->ordinaryLayout && !state->examPage &&
-        (!state->config->apiKey[0] || (!state->options->noDiskWrite
-            && (!state->deviceInitialized || home_agreement_withdrawal_held(state)))));
+        enabled && state->ordinaryLayout && !state->examPage && !state->closing);
     EnableWindow(GetDlgItem(state->window, HOME_UPDATE), enabled && !state->examPage
         && state->deviceInitialized && !home_agreement_withdrawal_held(state));
     EnableWindow(GetDlgItem(state->window, HOME_D04_INSPECT),
         enabled && !state->examPage && !state->options->noDiskWrite && !home_agreement_withdrawal_held(state)
         && state->admittedOwner.d04Bound);
     EnableWindow(GetDlgItem(state->window, HOME_NATIVE_WITHDRAW),
-        enabled && !state->examPage && !state->options->noDiskWrite && state->admittedOwner.key[0] && state->admittedOwner.epoch[0]);
+        enabled && state->ordinaryLayout && !state->examPage && home_agreement_subject(state)->epoch[0]
+        && (state->agreementOwner.deviceOnly || (state->deviceInitialized && state->admittedOwner.key[0])));
 }
 
 static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser, const CX_HOME_CONFIG *config) {
@@ -2121,7 +2127,7 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     InterlockedIncrement(&state->readyGeneration);
     isNewSession = operation == HOME_EDGE || operation == HOME_CHROME;
     if (isNewSession && !cx_script_lease_valid()) { SendMessageW(state->window, WM_CLOSE, 0, 0); return; }
-    if (isNewSession || operation == HOME_ORDINARY_ADMIT || operation == HOME_PUBLIC_REVIEW) {
+    if (isNewSession || operation == HOME_ORDINARY_ADMIT || operation == HOME_AGREEMENT_REVIEW) {
         InterlockedExchange(&state->agreementCancelled, 0);
         ZeroMemory(&state->pendingOwner, sizeof(state->pendingOwner));
         state->pendingAdmitted = FALSE;
@@ -2149,7 +2155,7 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     home_copy(state->pendingBrowser, 16, browser); state->operation = operation;
     home_buttons(state, FALSE);
     home_status(state, operation == HOME_NATIVE_WITHDRAW ? L"正在核对本机协议同意…"
-        : operation == HOME_PUBLIC_REVIEW ? L"正在读取服务器的公开用户协议…"
+        : operation == HOME_AGREEMENT_REVIEW ? L"正在核对本机用户协议…"
         : operation == HOME_ORDINARY_ADMIT ? L"正在确认普通宿主协议与设备登记…"
         : state->ordinaryLayout && !state->examPage && operation == HOME_UPDATE ? L"正在检查扩展更新…"
         : operation == HOME_SCRIPT_CHECK ? L"正在只读检查脚本地址…"
@@ -2693,26 +2699,18 @@ static void home_exam(HOME_STATE *state) {
 }
 
 static void home_reset_title(HOME_STATE *state) {
-    if (state->titleClicks) {
-        state->titleClicks = 0;
-        SetDlgItemTextW(state->window, HOME_TITLE, L"超星学习助手");
-    }
+    state->titleClicks = 0;
 }
 
 /* The heading expands a menu item only. No navigation or authorization is
    performed by a click sequence, and its state belongs to this HWND only. */
 static void home_title_click(HOME_STATE *state, DWORD now) {
     HWND window = state->window;
-    WCHAR hint[64];
     if (!state->ordinaryLayout || state->examPage || state->worker || state->closing
         || state->editingSource || GetDlgItem(window, HOME_EXAM)) return;
     if (now - state->titleClickStart > HOME_TITLE_INTERVAL) state->titleClicks = 0;
     if (!state->titleClicks) state->titleClickStart = now;
-    if (++state->titleClicks < HOME_TITLE_CLICKS) {
-        wsprintfW(hint, L"超星学习助手 · 再点 %u 次显示考试客户端", HOME_TITLE_CLICKS - state->titleClicks);
-        SetDlgItemTextW(window, HOME_TITLE, hint);
-        return;
-    }
+    if (++state->titleClicks < HOME_TITLE_CLICKS) return;
     home_reset_title(state);
     if (home_control(0, L"BUTTON", L"考试客户端", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, window, HOME_EXAM)) {
         home_layout_main(state);
@@ -2746,13 +2744,20 @@ static void home_edit_source(HOME_STATE *state, BOOL sourceDialog) {
     if (!removed && (sourceDialog || different) && !cx_ordinary_source_save(state->options, candidate, error, ARRAYSIZE(error))) {
         home_status(state, error[0] ? error : L"地址保存失败，原设置未变。"); goto done;
     }
+    if (different) {
+        WCHAR previous[CX_HOME_ADAPTER_URL_CAP];
+        if (!cx_ordinary_source_base(state->config->adapterBaseUrl, previous, ARRAYSIZE(previous)) ||
+            CompareStringOrdinal(previous, -1, candidate->adapterBaseUrl, -1, FALSE) != CSTR_EQUAL) {
+            SecureZeroMemory(&state->agreementOwner, sizeof(state->agreementOwner));
+            ha_free_record(state->agreementMemory);
+            state->agreementMemory = NULL;
+            SecureZeroMemory(state->agreementMemoryScope, sizeof(state->agreementMemoryScope));
+            InterlockedExchange(&state->agreementWithdrawalHold, 0);
+        }
+    }
     if (removed || (state->admittedOwner.key[0] && !home_ordinary_config_matches(&state->admittedOwner, candidate))) {
         state->diagnosticReadyCount = 0;
         if (!state->options->noDiskWrite && !state->options->executionModeMemory) home_diagnostic_revoke(state);
-        ha_free_record(state->agreementMemory);
-        state->agreementMemory = NULL;
-        SecureZeroMemory(state->agreementMemoryScope, sizeof(state->agreementMemoryScope));
-        InterlockedExchange(&state->agreementWithdrawalHold, 0);
         SecureZeroMemory(&state->admittedOwner, sizeof(state->admittedOwner));
         SecureZeroMemory(state->deviceId, sizeof(state->deviceId));
         ZeroMemory(&state->quota, sizeof(state->quota));
@@ -2766,7 +2771,7 @@ static void home_edit_source(HOME_STATE *state, BOOL sourceDialog) {
         home_status(state, L"设置已更新。");
     } else if (!candidate->apiKey[0]) {
         home_status(state, state->options->noDiskWrite || state->options->executionModeMemory ? L"服务地址已应用，仅本次运行有效。"
-            : L"服务地址已保存，可点击“测试服务地址”查看公开协议。");
+            : L"服务地址已保存。");
     } else if (state->deviceInitialized) home_status(state, L"设置已更新。");
     home_initialize_device(state);
 done:
@@ -2830,6 +2835,24 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             if (state->closing) home_begin(state, HOME_EXIT, NULL, NULL);
             return 0;
         }
+        /* A new or unconfirmed document invalidates the previous business
+           authorization. The device receipt itself cannot replace it. */
+        if (state->operation == HOME_AGREEMENT_REVIEW && state->deviceInitialized
+            && (!state->operationOK || !home_ready_same_scope(&state->admittedOwner, &state->pendingOwner))) {
+            state->deviceInitialized = FALSE;
+            state->diagnosticReadyCount = 0;
+            InterlockedIncrement(&state->diagnosticScope);
+            InterlockedIncrement(&state->statusGeneration);
+            ZeroMemory(&state->quota, sizeof(state->quota));
+            home_clear_ordinary_device_notices(state);
+        }
+        if (state->pendingOwner.deviceOnly && state->pendingOwner.epoch[0]) {
+            CopyMemory(&state->agreementOwner, &state->pendingOwner, sizeof(state->agreementOwner));
+            SecureZeroMemory(state->agreementOwner.key, sizeof(state->agreementOwner.key));
+        } else if (state->operation == HOME_AGREEMENT_REVIEW || state->pendingAdmitted
+            || (!state->operationOK && !lstrcmpW(state->error, home_unsigned))) {
+            SecureZeroMemory(&state->agreementOwner, sizeof(state->agreementOwner));
+        }
         if (state->pendingAdmitted) {
             BOOL scopeChanged = !home_ordinary_same_owner(&state->admittedOwner, &state->pendingOwner);
             if (scopeChanged) {
@@ -2858,6 +2881,11 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             ZeroMemory(&state->pendingReadyAt, sizeof(state->pendingReadyAt));
         }
         if (state->operation == HOME_NATIVE_WITHDRAW && home_agreement_withdrawal_held(state)) {
+            if (state->operationOK) {
+                SecureZeroMemory(&state->agreementOwner, sizeof(state->agreementOwner));
+                state->admittedOwner.epoch[0] = 0;
+            }
+            state->deviceInitialized = FALSE;
             state->diagnosticReadyCount = 0;
             state->deviceOperation = 0;
             ZeroMemory(&state->quota, sizeof(state->quota));
@@ -2866,6 +2894,8 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         }
         cx_home_config_clear(&state->pendingConfig); home_buttons(state, TRUE); home_refresh_list(state);
         if (!state->operationOK) {
+            if (state->operation == HOME_AGREEMENT_REVIEW || state->operation == HOME_ORDINARY_ADMIT)
+                home_refresh_status(state);
             home_status(state, state->ordinaryLayout && !state->examPage && state->operation == HOME_UPDATE
                 ? L"扩展更新检查失败；请检查连接后重试。" : state->error);
             if (state->closing && state->operation != HOME_EXIT) home_begin(state, HOME_EXIT, NULL, NULL);
@@ -2883,13 +2913,15 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (state->operation == HOME_UPDATE) {
             home_copy(state->error, 512, L"已校验在线扩展 "); home_append(state->error, 512, state->extensionVersion);
             home_append(state->error, 512, L"；新会话将获取当前发布版本。"); home_status(state, state->error);
-        } else home_status(state, state->operation == HOME_NATIVE_WITHDRAW ? L"已撤回本机同意；普通功能与诊断回传已停止。"
+        } else home_status(state, state->operation == HOME_NATIVE_WITHDRAW ? L"已撤回本机对当前用户协议的同意。"
             : state->operation == HOME_CLOSE_SESSION ? L"已关闭并清理临时会话"
-            : state->operation == HOME_PUBLIC_REVIEW ? L"服务地址可用。公开协议只供阅读，尚未签署。"
+            : state->operation == HOME_AGREEMENT_REVIEW ? L"本机已签署当前用户协议。"
             : state->operation == HOME_ORDINARY_ADMIT ? L"普通宿主协议与设备登记已确认"
             : L"临时会话已启动；关闭浏览器窗口后资料会自动清理");
         home_refresh_status(state);
         if (state->closing) home_begin(state, HOME_EXIT, NULL, NULL);
+        else if (state->operation == HOME_AGREEMENT_REVIEW && !state->deviceInitialized && state->config->apiKey[0])
+            home_initialize_device(state);
         return 0;
     }
     if (message == WM_TIMER) { home_poll_sessions(state); return 0; }
@@ -2944,15 +2976,11 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         case HOME_AGREEMENT_REVIEW:
             if (!lParam || (HWND)lParam != GetDlgItem(window, HOME_AGREEMENT_REVIEW)
                 || !state->ordinaryLayout || state->examPage || state->closing) return 0;
-            if (!state->config->apiKey[0]) {
-                home_begin(state, HOME_PUBLIC_REVIEW, NULL, state->config);
-            } else if (!state->options->noDiskWrite && (!state->deviceInitialized || home_agreement_withdrawal_held(state))) {
-                home_begin(state, HOME_ORDINARY_ADMIT, NULL, state->config);
-            }
+            home_begin(state, HOME_AGREEMENT_REVIEW, NULL, state->config);
             return 0;
         case HOME_NATIVE_WITHDRAW:
             if (!lParam || (HWND)lParam != GetDlgItem(window, HOME_NATIVE_WITHDRAW)
-                || !state->examRun || state->examPage || state->options->noDiskWrite || state->closing) return 0;
+                || !state->ordinaryLayout || state->examPage || state->closing) return 0;
             home_begin(state, HOME_NATIVE_WITHDRAW, NULL, state->config); return 0;
         case HOME_NATIVE_DIAGNOSTICS: {
             BOOL enabled;
@@ -3055,7 +3083,8 @@ static void home_initialize_device(HOME_STATE *state) {
     if (!state || !state->ordinaryLayout || state->worker || state->examPage) return;
     home_buttons(state, TRUE);
     if (state->deviceInitialized) return;
-    if (state->config->apiKey[0] && !state->options->noDiskWrite && !cx_script_lease_active())
+    if (state->config->apiKey[0] && !home_agreement_withdrawal_held(state)
+        && !ha_memory_only(state) && !cx_script_lease_active())
         home_begin(state, HOME_ORDINARY_ADMIT, NULL, state->config);
     else home_refresh_status(state);
 }
@@ -3186,7 +3215,7 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     EnableWindow(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS), !options->noDiskWrite);
     if (state->ordinaryLayout && CX_D04_PROVIDER_ORIGIN[0]) home_control(0, L"BUTTON", L"检查本宿主诊断状态",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_D04_INSPECT);
-    if (state->ordinaryLayout) home_control(0, L"BUTTON", L"阅读并签署用户协议",
+    if (state->ordinaryLayout) home_control(0, L"BUTTON", L"查看用户协议",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_AGREEMENT_REVIEW);
     if (state->ordinaryLayout) home_control(0, L"BUTTON", L"撤回本机协议同意",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_NATIVE_WITHDRAW);

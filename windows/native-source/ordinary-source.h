@@ -5,7 +5,7 @@
 #include "adapter-account.h"
 
 /* This is the editable, ordinary Windows provider. The HTTP exception is
-   restricted to an explicit local address, for reading the public notice.
+   restricted to an explicit local address for device-only agreements.
    Authenticated native requests still use cx_adapter_agreement_base. */
 static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) {
     static const WCHAR loopback[] = L"http://127.0.0.1";
@@ -48,7 +48,13 @@ static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) 
     if (input[i] && input[i] != L'/') return FALSE;
     if (!local) return cx_adapter_agreement_base(input, base, cap);
     while (n && input[n - 1] == L'/') --n;
-    lstrcpynW(base, input, (int)n + 1);
+    if (n > i) {
+        const WCHAR *suffix = input + i;
+        if (!((n - i == 4 && CompareStringOrdinal(suffix, 4, L"/api", 4, TRUE) == CSTR_EQUAL) ||
+              (n - i == 16 && CompareStringOrdinal(suffix, 16, L"/adapter-service", 16, TRUE) == CSTR_EQUAL))) return FALSE;
+    }
+    lstrcpyW(base, loopback);
+    if (port && port != 80) wsprintfW(base + start, L":%u", port);
     return TRUE;
 }
 
@@ -75,7 +81,7 @@ static BOOL cx_ordinary_source_apply(CX_HOME_CONFIG *config, const WCHAR *addres
     } else if (token && !cx_ordinary_personal_token(token)) {
         problem = L"请填写有效的个人访问令牌，或留空只保存地址。";
     } else if (token && CompareStringOrdinal(next, 8, L"https://", 8, TRUE) != CSTR_EQUAL) {
-        problem = L"本机 HTTP 仅供查看公开协议。使用访问令牌需要 HTTPS。";
+        problem = L"本机 HTTP 可以查看和签署用户协议。使用访问令牌需要 HTTPS。";
     }
     if (!problem) {
         same = cx_ordinary_source_base(config->adapterBaseUrl, previous, ARRAYSIZE(previous))

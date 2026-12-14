@@ -8,6 +8,31 @@ static void check(BOOL condition, const char *message) {
     if (condition) { out("PASS "); out(message); out("\r\n"); return; }
     out("FAIL "); out(message); out("\r\n"); ExitProcess(1);
 }
+static const WCHAR proof[] = L"agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+static const WCHAR bearer[] = L"Bearer fixture-access-token";
+static void device_agreement(const WCHAR *base) {
+    static const struct {
+        const WCHAR *method, *path, *credential;
+        const char *body;
+        DWORD status;
+    } cases[] = {
+        {L"POST", L"api/agreements/devices", NULL, NULL, 201},
+        {L"GET", L"api/agreements/status", proof, NULL, 200},
+        {L"GET", L"api/agreements/current?version=v1.3-extension", proof, NULL, 200},
+        {L"GET", L"api/agreements/decisions", proof, NULL, 200},
+        {L"POST", L"api/agreements/decisions", proof, "{\"action\":\"accept\"}", 200},
+        {L"POST", L"api/agreements/decisions", proof, "{\"action\":\"withdraw\"}", 200},
+        {L"GET", L"api/agreements/current?version=v1.0", proof, NULL, 302}
+    };
+    DWORD i;
+    CX_ADAPTER_REPLY reply;
+    for (i = 0; i < ARRAYSIZE(cases); ++i) {
+        check(cx_adapter_agreement_request(base, cases[i].method, cases[i].path, NULL,
+            cases[i].credential, cases[i].body, 1024, &reply) && reply.status == cases[i].status,
+            "device agreement requires no bearer and never follows a redirect");
+        cx_adapter_reply_free(&reply);
+    }
+}
 void WinMainCRTStartup(void) {
     static WCHAR base[2048], scenario[64], error[512], version[128];
     BYTE *package = NULL; DWORD size = 0; BOOL ok;
@@ -49,13 +74,19 @@ void WinMainCRTStartup(void) {
         check(reply.status == expected, "transport preserves success and authorization failures");
         cx_adapter_reply_free(&reply);
         check(!reply.body && !reply.length && !reply.status, "reply released");
+    } else if (!lstrcmpW(scenario, L"agreement")) {
+        device_agreement(base);
     } else if (!lstrcmpW(scenario, L"insecure")) {
         CX_ADAPTER_REPLY reply;
-        check(!cx_adapter_agreement_request(base, L"POST", L"api/agreements/devices", NULL, NULL,
-            NULL, 1024, &reply), "ordinary agreement requires HTTPS");
+        check(!cx_adapter_agreement_base(base, version, ARRAYSIZE(version)), "secure service origin still requires HTTPS");
+        check(!cx_adapter_agreement_request(base, L"GET", L"api/agreements/status", bearer, proof,
+            NULL, 1024, &reply), "a bearer never crosses HTTP, including on loopback");
         check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/extension-logs/receipt-policy?mode=native_browser",
-            L"Bearer fixture-access-token", L"agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG",
-            NULL, 1024, &reply, NULL), "ordinary diagnostics require HTTPS");
+            bearer, proof, NULL, 1024, &reply, NULL), "ordinary diagnostics require HTTPS");
+        check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/agreements/status", NULL, proof,
+            NULL, 1024, &reply, NULL), "a null stop event does not authorize anonymous diagnostics");
+        check(!cx_adapter_ordinary_device_probe(base, bearer, L"12345678-1234-1234-1234-123456789abc", TRUE, &reply),
+            "device quota requires HTTPS");
     } else {
         ok = cx_adapter_extension_fetch(base, L"EDGE", &package, &size, version, 128, error, 512);
         if (!lstrcmpW(scenario, L"extension")) {

@@ -17,24 +17,43 @@ function run(exe, env) {
   });
 }
 
-test('native adapter keeps bearer transport, HTTPS consent boundaries and verified public downloads', {
+test('native adapter keeps device consent separate from protected transport and public downloads', {
   skip: !process.env.CX_NATIVE_ADAPTER_EXE,
   timeout: 180_000
 }, async () => {
   const packageBytes = Buffer.from('Cr24mock-crx-package');
   assert.equal(packageBytes.length, 20);
   const hash = createHash('sha256').update(packageBytes).digest('hex');
+  const agreement = [
+    ['POST', '/api/agreements/devices', '', 201],
+    ['GET', '/api/agreements/status', '', 200],
+    ['GET', '/api/agreements/current?version=v1.3-extension', '', 200],
+    ['GET', '/api/agreements/decisions', '', 200],
+    ['POST', '/api/agreements/decisions', '{"action":"accept"}', 200],
+    ['POST', '/api/agreements/decisions', '{"action":"withdraw"}', 200],
+    ['GET', '/api/agreements/current?version=v1.0', '', 302]
+  ];
   let scenario = '', requests = [], handlerError;
   const server = http.createServer(async (req, res) => {
     try {
       const body = Buffer.concat(await Array.fromAsync(req)).toString('utf8');
       requests.push(req.url);
-      assert.equal(body, '');
       assert.equal(req.headers['x-script-identity'], undefined);
       assert.equal(req.headers['x-script-launcher'], undefined);
-      assert.equal(req.headers['x-agreement-device'], undefined);
+      assert.equal(req.headers['x-device-id'], undefined);
       assert.equal(req.headers.cookie, undefined, 'native requests must not reuse web cookies');
       const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+      if (scenario === 'agreement') {
+        const [method, url, expectedBody, status] = agreement[requests.length - 1];
+        assert.deepEqual([req.method, req.url, body], [method, url, expectedBody]);
+        assert.equal(req.headers.authorization, undefined);
+        assert.equal(req.headers['x-agreement-device'], url === '/api/agreements/devices'
+          ? undefined : 'agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG');
+        if (status === 302) res.setHeader('Location', '/unexpected-redirect');
+        return json(status, {});
+      }
+      assert.equal(body, '');
+      assert.equal(req.headers['x-agreement-device'], undefined);
       if (scenario === 'script-address') {
         assert.equal(req.method, 'HEAD');
         assert.equal(req.headers.authorization, undefined);
@@ -70,10 +89,10 @@ test('native adapter keeps bearer transport, HTTPS consent boundaries and verifi
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    for (scenario of ['script-address', 'bearer', 'unauthorized', 'insecure', 'extension', 'hash', 'size', 'version', 'source', 'url', 'redirect']) {
+    for (scenario of ['script-address', 'bearer', 'unauthorized', 'agreement', 'insecure', 'extension', 'hash', 'size', 'version', 'source', 'url', 'redirect']) {
       requests = []; handlerError = undefined;
       const result = await run(process.env.CX_NATIVE_ADAPTER_EXE, {
-        CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}${scenario === 'script-address' ? '' : '/adapter-service'}`,
+        CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}${['script-address', 'agreement', 'insecure'].includes(scenario) ? '' : '/adapter-service'}`,
         CX_ADAPTER_TEST_SCENARIO: scenario
       });
       if (handlerError) throw handlerError;
@@ -82,7 +101,8 @@ test('native adapter keeps bearer transport, HTTPS consent boundaries and verifi
       if (scenario === 'script-address') {
         assert.deepEqual(requests, ['/available', '/', '/available', '/available', '/available', '/no-marker', '/web-ui', '/redirect']);
       }
-      if (scenario === 'insecure') assert.deepEqual(requests, [], 'no ordinary agreement or diagnostic request over HTTP');
+      if (scenario === 'agreement') assert.deepEqual(requests, agreement.map(([, url]) => url));
+      if (scenario === 'insecure') assert.deepEqual(requests, [], 'no authenticated, diagnostic or quota request over HTTP');
       if (scenario === 'bearer' || scenario === 'unauthorized') {
         assert.deepEqual(requests, ['/api/user/device-quota'], 'a rejected token must not trigger another request');
       }

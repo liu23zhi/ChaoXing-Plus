@@ -2,6 +2,8 @@
    consent write, launcher, certificate change, or external process. */
 #include <stdio.h>
 #include <wchar.h>
+/* Even an eligible D04 origin cannot use the proof-only route. */
+#define CX_D04_PROVIDER_ORIGIN L"https://owned.fixture.test"
 #include "../adapter-account.c"
 
 static const WCHAR origin[] = L"https://owned.fixture.test";
@@ -23,7 +25,7 @@ static const char badEpoch[] = DECISION_PREFIX
 
 static const WCHAR *expectedMethod, *expectedPath;
 static const char *expectedBody;
-static BOOL expectedAuth;
+static BOOL expectedAuth, expectedProofOnly;
 static DWORD responseCode, remaining, limit;
 static int opened, sent, issues, failures;
 
@@ -65,7 +67,9 @@ static BOOL WINAPI fake_headers(HINTERNET r,LPCWSTR h,DWORD n,DWORD f) {
     const WCHAR *run = wcsstr(h,L"X-Script-Identity:");
     (void)r;(void)n;(void)f;
     if (wcsstr(h,L"Cookie:") || wcsstr(h,L"X-Device-Id:")) ++issues;
-    if (expectedAuth) {
+    if (expectedProofOnly) {
+        if (auth || run || !scope || !wcsstr(scope,L"X-Agreement-Device: agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n")) ++issues;
+    } else if (expectedAuth) {
         if (!auth || !wcsstr(auth,L"Authorization: Bearer sr_synthetic_receipt_123456789\r\n") ||
             !scope || !wcsstr(scope,L"X-Agreement-Device: agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n") ||
             !run || !wcsstr(run,L"X-Script-Identity: 1111111111111111111111111111111111111111111111111111111111111111\r\n")) ++issues;
@@ -92,7 +96,75 @@ static BOOL WINAPI fake_read(HINTERNET r,LPVOID out,DWORD cap,LPDWORD got) {
 static BOOL WINAPI fake_close(HINTERNET h) { (void)h;return TRUE; }
 static void expect_request(const WCHAR *m,const WCHAR *p,const char *b,BOOL a,DWORD status,DWORD size) {
     expectedMethod=m;expectedPath=p;expectedBody=b;expectedAuth=a;
+    expectedProofOnly=FALSE;
     responseCode=status;remaining=size;limit=8500;opened=sent=issues=0;
+}
+static void ordinary_device_agreements(void) {
+    static const WCHAR bearer[] = L"Bearer tk_fixture";
+    static const WCHAR *invalidBase[] = {
+        L"http://localhost", L"http://[::1]", L"http://127.1", L"http://127.0.0.2", L"http://127.0.0.1.invalid",
+        L"http://127.0.0.1@owned.fixture.test", L"http://owned.fixture.test@127.0.0.1", L"http://127.0.0.1:0",
+        L"http://127.0.0.1:", L"http://127.0.0.1:65537", L"http://127.0.0.1:80:80", L"http://127.0.0.1:80x",
+        L"http://127.0.0.1/prefix", L"http://127.0.0.1?query", L"http://127.0.0.1/#fragment",
+        L"https://owned.fixture.test:65979", L"https://owned.fixture.test/a/../b", L"https://owned.fixture.test/%2fother",
+        L"https://owned.fixture.test\\other", L"https://owned.fixture.test//other"
+    };
+    static const struct {
+        const WCHAR *method, *path, *auth, *credential;
+        const char *body;
+    } denied[] = {
+        {L"POST", L"api/agreements/devices", bearer, NULL, NULL},
+        {L"POST", L"api/agreements/devices", NULL, proof, NULL},
+        {L"POST", L"api/agreements/devices", NULL, NULL, "{}"},
+        {L"GET", L"api/agreements/status", NULL, NULL, NULL},
+        {L"GET", L"api/agreements/status", NULL, L"invalid", NULL},
+        {L"GET", L"api/agreements/status", L"", proof, NULL},
+        {L"GET", L"api/agreements/status", NULL, proof, "{}"},
+        {L"GET", L"api/agreements/status\u00ad", NULL, proof, NULL},
+        {L"GET", L"api/agreements/current?version=", NULL, proof, NULL},
+        {L"GET", L"api/agreements/current?version=v1&extra=1", NULL, proof, NULL},
+        {L"GET", L"api/agreements/current?version=v1%23other", NULL, proof, NULL},
+        {L"POST", L"api/agreements/decisions", NULL, proof, NULL},
+        {L"PUT", L"api/agreements/decisions", NULL, proof, decision},
+        {L"POST", L"api/agreements/consents", NULL, proof, decision},
+        {L"POST", L"api/extension-logs/batches", NULL, proof, "{}"},
+        {L"GET", L"api/extension-logs/receipt-policy?mode=native_browser", NULL, proof, NULL},
+        {L"POST", CX_D04_ADMISSION_PATH, NULL, proof, "{}"},
+        {L"POST", CX_D04_STATUS_PREFIX L"40000000-0000-4000-8000-000000000004", NULL, proof, "{}"},
+        {L"GET", L"api/user/device-quota", NULL, proof, NULL}
+    };
+    CX_ADAPTER_REPLY r = {0};
+    DWORD i;
+    expect_request(L"POST", L"/api/agreements/devices", NULL, FALSE, 201, 0);
+    check(cx_adapter_agreement_request(origin, L"POST", L"api/agreements/devices", NULL, NULL, NULL, 2048, &r)
+        && opened == 1 && sent == 1 && !issues && r.status == 201, "ordinary HTTPS enrollment sends no credentials");
+    cx_adapter_reply_free(&r);
+    expect_request(L"GET", L"/school/api/agreements/current?version=v1.3-extension", NULL, FALSE, 200, 1);
+    expectedProofOnly = TRUE;
+    check(cx_adapter_agreement_request(L"https://owned.fixture.test:443/school/", L"GET",
+        L"api/agreements/current?version=v1.3-extension", NULL, proof, NULL, 2048, &r)
+        && opened == 1 && sent == 1 && !issues && r.status == 200, "ordinary HTTPS notice preserves the service path and only sends the device proof");
+    cx_adapter_reply_free(&r);
+    for (i = 0; i < 2; ++i) {
+        const char *body = i ? withdrawal : decision;
+        expect_request(L"POST", L"/api/agreements/decisions", body, FALSE, 200, 0);
+        expectedProofOnly = TRUE;
+        check(cx_adapter_agreement_request(origin, L"POST", L"api/agreements/decisions", NULL, proof, body, 2048, &r)
+            && opened == 1 && sent == 1 && !issues && r.status == 200, "ordinary HTTPS accept and withdraw use the device proof alone");
+        cx_adapter_reply_free(&r);
+    }
+    expect_request(NULL, NULL, NULL, FALSE, 0, 0);
+    check(cx_d04_transport_allowed(origin, L"POST", CX_D04_ADMISSION_PATH, "{}"),
+        "the D04 origin in this transport fixture is pinned");
+    for (i = 0; i < ARRAYSIZE(invalidBase); ++i)
+        check(!cx_adapter_agreement_request(invalidBase[i], L"GET", L"api/agreements/status", NULL, proof, NULL, 2048, &r)
+            && !opened && !r.body && !r.status, "ambiguous service, port or path rejected before opening WinHTTP");
+    for (i = 0; i < ARRAYSIZE(denied); ++i)
+        check(!cx_adapter_agreement_request(origin, denied[i].method, denied[i].path, denied[i].auth,
+            denied[i].credential, denied[i].body, 2048, &r) && !opened && !r.body && !r.status,
+            "unsupported method, route, credential or payload rejected before opening WinHTTP");
+    check(!cx_adapter_diagnostic_agreement_request(origin, L"GET", L"api/agreements/status", NULL, proof,
+        NULL, 2048, &r, NULL) && !opened, "the synchronous diagnostic channel still requires an access token");
 }
 static FILETIME later(DWORD millis) {
     ULARGE_INTEGER t; FILETIME f;
@@ -108,6 +180,7 @@ int wmain(void) {
     g_http.open=fake_open;g_http.connect=fake_connect;g_http.openRequest=fake_request;
     g_http.setTimeouts=fake_timeouts;g_http.setOption=fake_option;g_http.addHeaders=fake_headers;
     g_http.send=fake_send;g_http.receive=fake_receive;g_http.query=fake_query;g_http.read=fake_read;g_http.close=fake_close;
+    ordinary_device_agreements();
     lstrcpyW(g.service,origin);lstrcpyW(g.token,token);lstrcpyW(g.identity,identity);g.expires=later(60000);
     expect_request(L"POST",L"/api/agreements/devices",NULL,FALSE,201,1);
     check(cx_adapter_exam_agreement_request(origin,&g,CX_EXAM_AGREEMENT_ENROLL,NULL,NULL,NULL,&r)

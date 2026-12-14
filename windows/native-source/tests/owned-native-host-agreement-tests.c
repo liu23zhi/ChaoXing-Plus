@@ -1,16 +1,34 @@
 /* Owned fixture: real Windows host gate and reader, with a bounded synthetic provider.
  * The existing process/package stubs do not open a browser or call a site. */
 #include "../adapter-account.h"
+#include "../device-quota.h"
 
 struct HOME_STATE;
 static BOOL fixture_agreement_request(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *,
     const WCHAR *, const char *, DWORD, CX_ADAPTER_REPLY *);
 static BOOL fixture_agreement_reader(struct HOME_STATE *, const WCHAR *, const WCHAR *, BOOL, BOOL);
 static BOOL fixture_withdraw_confirm(struct HOME_STATE *);
+static BOOL matrixActive;
+/* Discovery must find the two mock paths even on a pristine test machine.
+   The existing test_browser_start never executes either path. */
+static DWORD WINAPI fixture_matrix_attributes(const WCHAR *path) {
+    if (matrixActive && (!lstrcmpW(path, L"C:\\owned-matrix\\Microsoft\\Edge\\Application\\msedge.exe") ||
+        !lstrcmpW(path, L"C:\\owned-matrix\\Google\\Chrome\\Application\\chrome.exe"))) return FILE_ATTRIBUTE_NORMAL;
+    return GetFileAttributesW(path);
+}
+static BOOL fixture_matrix_probe(const WCHAR *, const WCHAR *, const WCHAR *, BOOL, CX_ADAPTER_REPLY *);
+static BOOL fixture_matrix_admit(const WCHAR *, const WCHAR *, const WCHAR *, CX_DEVICE_HOST_MODE, BOOL,
+    DWORD, CX_DEVICE_HOST_CONSENT, void *, const CX_DEVICE_D04_OPS *, WCHAR *, DWORD, WCHAR *, DWORD);
+#define CX_OWNED_AGREEMENT_DEVICE_PROBE matrixActive
+#define GetFileAttributesW fixture_matrix_attributes
+#define cx_device_host_admit fixture_matrix_admit
 #define CX_HOME_AGREEMENT_WITHDRAW_CONFIRM fixture_withdraw_confirm
 #define CX_HOME_AGREEMENT_REQUEST fixture_agreement_request
 #define CX_HOME_AGREEMENT_READER fixture_agreement_reader
 #include "home-tests.c"
+#undef cx_device_host_admit
+#undef GetFileAttributesW
+#undef CX_OWNED_AGREEMENT_DEVICE_PROBE
 
 typedef struct PROJECT_PROOF {
     WCHAR device[37], proof[48], base[120];
@@ -56,7 +74,7 @@ static BOOL fixture_agreement_request(const WCHAR *base, const WCHAR *method, co
         return fixture_reply(reply, 201, json, limit);
     }
     for (i = 0; i < enrolls; ++i) if (credential && !lstrcmpW(fixtureProofs[i].proof, credential)) break;
-    if (!owner || i == enrolls || lstrcmpW(base, fixtureProofs[i].base)
+    if ((authorization && !owner) || i == enrolls || lstrcmpW(base, fixtureProofs[i].base)
         || (fixtureProofs[i].owner && fixtureProofs[i].owner != owner)) return fixture_reply(reply, 401, "{}", limit);
     p = &fixtureProofs[i];
     if (!cx_adapter_agreement_sha256((const BYTE *)fixtureBody[version], (DWORD)lstrlenA(fixtureBody[version]), hash)) return FALSE;
@@ -145,11 +163,62 @@ static PROJECT_PROOF *fixture_current_proof(const HA_NATIVE_OWNER *owner) {
     return NULL;
 }
 static BOOL fixture_withdraw_confirm(HOME_STATE *home) {
-    PROJECT_PROOF *p = fixture_current_proof(&home->admittedOwner);
+    PROJECT_PROOF *p = fixture_current_proof(home_agreement_subject(home));
     ++withdrawPrompts;
     if (withdrawApprove && withdrawEpochChange && p) ++p->epoch;
     return withdrawApprove;
 }
+/* Only the matrix owns this synthetic business registration. Keep the real
+   home consent callback and both post-admission probes in the launch path. */
+static const WCHAR matrixDevice[] = L"11111111-2222-4333-8444-555555555555";
+static int matrixAdmissions, matrixQuota, matrixHealth;
+static BOOL fixture_matrix_admit(const WCHAR *path, const WCHAR *base, const WCHAR *key,
+    CX_DEVICE_HOST_MODE mode, BOOL diskless, DWORD timeout, CX_DEVICE_HOST_CONSENT verify,
+    void *context, const CX_DEVICE_D04_OPS *d04, WCHAR *out, DWORD cap, WCHAR *error, DWORD errorCap) {
+    HOME_STATE *home = (HOME_STATE *)context;
+    if (!matrixActive) return cx_device_host_admit(path,base,key,mode,diskless,timeout,verify,context,d04,out,cap,error,errorCap);
+    if (mode != CX_DEVICE_HOST_ORDINARY || diskless || !verify || cap < ARRAYSIZE(matrixDevice)
+        || lstrcmpW(path, testOptions.configPath) || !verify(matrixDevice, context)
+        || lstrcmpW(home->pendingOwner.base, base) || lstrcmpW(home->pendingOwner.key, key)
+        || lstrcmpW(home->pendingOwner.device, matrixDevice)) return FALSE;
+    ++matrixAdmissions;
+    lstrcpyW(out, matrixDevice);
+    return TRUE;
+}
+static BOOL fixture_matrix_probe(const WCHAR *base, const WCHAR *auth, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply) {
+    if (offline || lstrcmpW(base, L"https://127.0.0.1:1") || lstrcmpW(device, matrixDevice)
+        || (lstrcmpW(auth,L"Bearer owned-a") && lstrcmpW(auth,L"Bearer owned-a-rotated"))) return FALSE;
+    if (quota) ++matrixQuota; else ++matrixHealth;
+    return ready_test_reply(reply, 200, quota
+        ? "{\"schemaReady\":true,\"devices\":[{\"deviceId\":\"11111111-2222-4333-8444-555555555555\"}]}" : NULL);
+}
+
+/* Earlier clients kept an account-scoped DPAPI cache, plus a fallback
+   anchor for revalidating a token rotation against the same account. */
+static BOOL matrix_legacy_cache(HOME_STATE *home) {
+    WCHAR source[128], scope[65], path[HA_PATH_CAP], anchor[HA_PATH_CAP], account[HA_PATH_CAP];
+    DWORD n;
+    char digest[65];
+    HA_RECORD *r = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
+    BOOL exists = FALSE, ok = FALSE;
+    if (!r || !cx_adapter_agreement_base(shared.adapterBaseUrl,source,ARRAYSIZE(source))) goto done;
+    n = (DWORD)lstrlenW(source) + 1;
+    lstrcpyW(source + n, matrixDevice);
+    if (!cx_adapter_agreement_sha256((const BYTE *)source,(n + ARRAYSIZE(matrixDevice)) * sizeof(WCHAR),digest)
+        || !MultiByteToWideChar(CP_UTF8,0,digest,-1,scope,ARRAYSIZE(scope))
+        || !ha_path(home,scope,"device",path) || !ha_load(path,scope,r,&exists) || !exists
+        || !ha_cached_body(r) || lstrcmpW(r->proof,fixtureProofs[0].proof)
+        || !ha_hash_text(shared.apiKey,r->tokenHash)
+        || !ha_path(home,scope,r->tokenHash,account) || !ha_path(home,scope,NULL,anchor)
+        || !ha_store(home,account,scope,r) || !ha_store(home,anchor,scope,r) || !DeleteFileW(path)) goto done;
+    fixtureProofs[0].owner = 1;
+    ok = TRUE;
+done:
+    ha_free_record(r);
+    return ok;
+}
+
 static void ordinary(HOME_STATE *home, DWORD op) {
     DWORD begin = GetTickCount();
     home_begin(home, op, op == HOME_EDGE ? L"edge" : L"chrome", &shared);
@@ -161,7 +230,7 @@ static void ordinary(HOME_STATE *home, DWORD op) {
 }
 static HOME_STATE *make_profile(void) {
     HOME_STATE *state = make_home();
-    home_copy(state->deviceId, CX_DEVICE_ID_CAP, L"11111111-2222-4333-8444-555555555555");
+    home_copy(state->deviceId, CX_DEVICE_ID_CAP, matrixDevice);
     return state;
 }
 
@@ -268,6 +337,8 @@ static void owned_real_withdraw_confirmation(HOME_STATE *state) {
 
 void HomeOwnedAgreementMatrixMain(void) {
     HOME_STATE *state;
+    matrixActive = TRUE;
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", L"C:\\owned-matrix")) ExitProcess(2);
     fetchEntered = CreateEventW(NULL, TRUE, FALSE, NULL);
     fetchRelease = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!fetchEntered || !fetchRelease) ExitProcess(2);
@@ -292,20 +363,24 @@ void HomeOwnedAgreementMatrixMain(void) {
     ordinary(state, HOME_CHROME);
     check(enrolls == 1 && submits == 1 && receipts == 1 && browserStarts == 1,
         "same exact proof -> explicit receipt plus current status admits Chrome");
+    check(matrix_legacy_cache(state), "old account-bound consent and verified DPAPI cache installed");
     free_home(state);
     state = make_profile(); // new HOME_STATE, same host and disk
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"owned-a-rotated");
     ordinary(state, HOME_EDGE);
     check(enrolls == 1 && submits == 1 && browserStarts == 2,
         "same host and source, rotated same-account token revalidates receipt for Edge");
+    free_home(state); state = make_profile();
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"owned-b");
     ordinary(state, HOME_EDGE);
     check(enrolls == 1 && rebinds == 1 && browserStarts == 2,
         "different account cannot inherit previous host consent");
     rebind = TRUE; approve = FALSE;
     ordinary(state, HOME_EDGE);
-    check(enrolls == 2 && submits == 1 && browserStarts == 2,
+    check(enrolls == 2 && submits == 1 && browserStarts == 2 && fixtureProofs[0].owner == 1
+        && fixtureProofs[0].accepted == 1 && !fixtureProofs[1].owner && !fixtureProofs[1].accepted,
         "explicit re-enrollment is not consent for the new account");
+    free_home(state); state = make_profile();
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"owned-a");
     approve = TRUE; offline = TRUE;
     ordinary(state, HOME_EDGE);
@@ -319,7 +394,10 @@ void HomeOwnedAgreementMatrixMain(void) {
         "wrong v2 receipt can never count as authorization");
     badReceipt = FALSE;
     ordinary(state, HOME_EDGE);
-    check(submits == 3 && receipts == 2 && browserStarts == 3, "verified v2 receipt and live status admit");
+    check(submits == 3 && receipts == 2 && browserStarts == 3 && !fixtureProofs[1].owner
+        && fixtureProofs[1].accepted == 2 && fixtureProofs[0].owner == 1 && fixtureProofs[0].accepted == 1,
+        "verified v2 receipt and live status admit");
+    free_home(state); state = make_profile();
     home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://127.0.0.1:2/");
     approve = FALSE;
     ordinary(state, HOME_CHROME);
@@ -328,11 +406,13 @@ void HomeOwnedAgreementMatrixMain(void) {
     approve = TRUE; version = 1; rotateAfterReader = TRUE;
     ordinary(state, HOME_EDGE);
     check(enrolls == 4 && submits == 3 && browserStarts == 3, "release advances after reading: no stale submit or start");
+    check(matrixAdmissions == 3 && matrixQuota == 3 && matrixHealth == 3,
+        "only signed launches reach business admission, quota and health probes");
     {
         CX_ADAPTER_REPLY rejected = {0};
-        check(!cx_adapter_agreement_request(L"http://127.0.0.1:1", L"POST", L"api/agreements/devices",
+        check(!cx_adapter_agreement_request(L"http://127.0.0.2:1", L"POST", L"api/agreements/devices",
             NULL, NULL, NULL, HA_SMALL_LIMIT, &rejected) && rejected.status == 0,
-            "native agreement transport cannot downgrade to HTTP");
+            "native agreement transport cannot send a proof over non-loopback HTTP");
         check(!cx_adapter_agreement_request(L"https://127.0.0.1:1", L"POST", L"api/other",
             NULL, NULL, NULL, HA_SMALL_LIMIT, &rejected) && rejected.status == 0,
             "native agreement transport is limited to the four agreement endpoints");
@@ -399,7 +479,7 @@ static DWORD WINAPI owned_release_cache_lock(void *file) {
 static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candidate, HA_NATIVE_OWNER *owner) {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP], input[CX_HOME_ADAPTER_URL_CAP + CX_DEVICE_ID_CAP + 2];
     WCHAR scope[65], path[HA_PATH_CAP] = {0}, anchor[HA_PATH_CAP] = {0}, temp[MAX_PATH];
-    char hash[65], token[65];
+    char hash[65];
     DWORD len, begin;
     HANDLE file, thread;
     int oldPrompts, oldSubmits;
@@ -416,11 +496,10 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
     }
     lstrcpyW(input, base); len = (DWORD)lstrlenW(input) + 1;
     lstrcpyW(input + len, candidate); len += (DWORD)lstrlenW(candidate) + 1;
-    if (!ha_hash_text(state->pendingConfig.apiKey, token)
-        || !cx_adapter_agreement_sha256((BYTE *)input, len * sizeof(WCHAR), hash)
+    if (!cx_adapter_agreement_sha256((BYTE *)input, len * sizeof(WCHAR), hash)
         || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, hash, -1, scope, ARRAYSIZE(scope))
-        || !ha_path(state, scope, token, path) || !ha_path(state, scope, NULL, anchor)) {
-        check(FALSE, "owned account cache path"); goto done;
+        || !ha_path(state, scope, "device", path) || !ha_path(state, scope, NULL, anchor)) {
+        check(FALSE, "owned device cache path"); goto done;
     }
     /* No registration receipt exists. The first startup must present
        the agreement before a browser, update, quota or admission request. */
@@ -454,7 +533,7 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
     }
     check(TRUE, "owned disk cache seed");
     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) { check(FALSE, "owned account cache file lock"); goto done; }
+    if (file == INVALID_HANDLE_VALUE) { check(FALSE, "owned device cache file lock"); goto done; }
     thread = CreateThread(NULL, 0, owned_release_cache_lock, file, 0, NULL);
     if (!thread) { CloseHandle(file); check(FALSE, "owned cache unlock thread"); goto done; }
     oldPrompts = prompts; oldSubmits = submits;
@@ -467,6 +546,56 @@ done:
     if (path[0]) DeleteFileW(path);
     if (anchor[0]) DeleteFileW(anchor);
     DeleteFileW(testOptions.configPath);
+}
+
+/* Use the real agreement reader path and mock only its provider and
+   confirmation controls. No bearer is needed to consent or withdraw. */
+static void owned_device_consent_without_key(void) {
+    const WCHAR *keys[] = {L"owned-a", L"owned-a-rotated", L"owned-b"};
+    HOME_STATE *state;
+    PROJECT_PROOF *subject;
+    WCHAR candidate[CX_DEVICE_ID_CAP];
+    int firstEnroll = enrolls, firstSubmit = submits, firstPrompt = prompts, views;
+    DWORD i;
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.noDiskWrite = TRUE;
+    state = make_home();
+    state->ordinaryLayout = TRUE;
+    state->operation = HOME_AGREEMENT_REVIEW;
+    home_copy(state->pendingConfig.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://device.fixture.invalid");
+    approve = TRUE;
+    check(home_review_agreement(state) && state->pendingOwner.deviceOnly && !state->pendingOwner.key[0]
+        && !state->deviceInitialized && !state->pendingAdmitted && !state->admittedOwner.key[0]
+        && enrolls == firstEnroll + 1 && submits == firstSubmit + 1 && prompts == firstPrompt + 1,
+        "ordinary consent is device-only and does not admit a business device");
+    subject = fixture_current_proof(&state->pendingOwner);
+    if (!subject) ExitProcess(9);
+    check(!subject->owner && subject->accepted == version, "the server decision carries no account identity");
+    home_copy(candidate, ARRAYSIZE(candidate), state->pendingOwner.device);
+    CopyMemory(&state->agreementOwner, &state->pendingOwner, sizeof(state->agreementOwner));
+    views = readonlyViews;
+    check(home_review_agreement(state) && readonlyViews == views + 1 && submits == firstSubmit + 1,
+        "an accepted device can view the current body again without another signature");
+    state->operation = HOME_ORDINARY_ADMIT;
+    check(!home_ordinary_candidate(candidate, state) && !state->pendingAdmitted,
+        "a signed device without a token cannot authorize business access");
+    home_copy(state->pendingConfig.apiKey, CX_HOME_API_KEY_CAP, L"unrecognized");
+    check(!home_ordinary_candidate(candidate, state) && !state->pendingAdmitted,
+        "an unrecognized token is rejected separately from valid device consent");
+    for (i = 0; i < ARRAYSIZE(keys); ++i) {
+        home_copy(state->pendingConfig.apiKey, CX_HOME_API_KEY_CAP, keys[i]);
+        check(home_ordinary_candidate(candidate, state) && state->pendingOwner.deviceOnly
+            && !lstrcmpW(state->pendingOwner.key, keys[i]) && !lstrcmpW(state->pendingOwner.proof, subject->proof)
+            && !subject->owner && !state->pendingAdmitted && enrolls == firstEnroll + 1 && submits == firstSubmit + 1,
+            "changing the bearer rechecks business eligibility without copying or repeating the device signature");
+    }
+    SecureZeroMemory(state->pendingConfig.apiKey, sizeof(state->pendingConfig.apiKey));
+    withdrawApprove = TRUE; withdrawEpochChange = FALSE;
+    check(home_ordinary_withdraw(state) && !subject->accepted && !subject->owner && submits == firstSubmit + 2
+        && home_agreement_withdrawal_held(state), "the device can withdraw after the token was removed");
+    ha_free_record(state->agreementMemory);
+    state->agreementMemory = NULL;
+    free_home(state);
 }
 
 void HomeOwnedAgreementBackoffMain(void) {
@@ -629,5 +758,6 @@ void HomeOwnedAgreementBackoffMain(void) {
     ha_free_record(state->agreementMemory);
     state->agreementMemory = NULL;
     free_home(state);
+    owned_device_consent_without_key();
     ExitProcess(failures ? 1 : 0);
 }
