@@ -95,7 +95,7 @@ func TestChaoXingThreeModeHTTP(t *testing.T) {
 	driver := filepath.Join(client, "scripts/ci/three-mode-contract.senders.mjs")
 	args := []string{"--permission", "--allow-fs-read=" + dir}
 	for _, name := range []string{"package.json", "scripts/ci/three-mode-contract.senders.mjs", "src/extension-diagnostics.js",
-		"windows/node-source/extension-diagnostics.mjs", "windows/node-source/extension-log-core.mjs"} {
+		"scripts/ci/legacy-exam-sender.mjs", "src/extension-log-core.mjs"} {
 		args = append(args, "--allow-fs-read="+filepath.Join(client, name))
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

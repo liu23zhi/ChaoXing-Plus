@@ -1,119 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-
-import {
-  createConfigStore,
-  DEVICE_ID_KEY,
-  DEVICE_INSTANCE_KEY,
-  hostDeviceId
-} from '../windows/node-source/config.mjs';
-
-/*
-  设备槽位（141 号文档 §5/§8）的落地钉子。
-
-  这里刻意分两类用例：
-    A) 行为级：真的建临时目录、真的读回磁盘，验证 device_id 生成/复用/不写盘。
-    B) 跨文件结构级：device_id 的三处存储键名必须逐字一致，以及
-       「C5-2 只提醒不拦截」在源码层面确实没有拦截分支。
-  B 类必须配合变异验证读（把 C5-2 改成拦截 → 必红），否则只是字符串断言。
-*/
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const DEVICE_SOURCE = path.join(root, 'windows', 'native-source', 'device-quota.c');
 const DEVICE_HEADER = path.join(root, 'windows', 'native-source', 'device-quota.h');
 const HOME_SOURCE = path.join(root, 'windows', 'native-source', 'home.c');
-const CONFIG_SOURCE = path.join(root, 'windows', 'node-source', 'config.mjs');
-
-async function makeTempConfig() {
-  const directory = await mkdtemp(path.join(tmpdir(), 'cx-device-'));
-  return { directory, file: path.join(directory, 'config.json') };
-}
-
-async function readJson(file) {
-  return JSON.parse(await fs.readFile(file, 'utf8'));
-}
 
 /* 剥掉 C 注释，避免把「反例说明」误判成「又改回去了」。 */
 function stripComments(source) {
   return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
 }
 
-test('device id survives a reload and is reused instead of regenerated', async () => {
-  const { directory, file } = await makeTempConfig();
-  try {
-    const first = createConfigStore(file, { debounceMs: 0 });
-    await first.load();
-    const generated = first.deviceId();
-    assert.match(generated, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
-      'device id must be a lowercase RFC 4122 version 4 uuid');
-    await first.flush();
-    await first.close();
-
-    const onDisk = await readJson(file);
-    assert.equal(onDisk.settings[DEVICE_ID_KEY], generated,
-      'device id must be persisted under settings[DEVICE_ID_KEY]');
-
-    const second = createConfigStore(file, { debounceMs: 0 });
-    await second.load();
-    assert.equal(second.deviceId(), generated,
-      'a restart must reuse the persisted device id (R5: the host slot is stable)');
-    await second.close();
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test('--no-disk-write keeps the device id in memory and writes nothing', async () => {
-  const { directory, file } = await makeTempConfig();
-  try {
-    const store = createConfigStore(file, { debounceMs: 0, persistEnabled: false });
-    await store.load();
-    const generated = store.deviceId();
-    assert.match(generated, /^[0-9a-f-]{36}$/u, 'a device id is still minted for this run');
-    await store.flush();
-    await store.close();
-    await assert.rejects(fs.access(file), (error) => error.code === 'ENOENT',
-      'no-disk-write must not create the configuration file');
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test('an existing device id in the config file is reused as-is', async () => {
-  const { directory, file } = await makeTempConfig();
-  try {
-    await fs.writeFile(file, `${JSON.stringify({ settings: { [DEVICE_ID_KEY]: 'fixed-device-id' } }, null, 2)}\n`, 'utf8');
-    const store = createConfigStore(file, { debounceMs: 0 });
-    await store.load();
-    assert.equal(store.deviceId(), 'fixed-device-id');
-    await store.close();
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test('hostDeviceId rejects malformed values instead of trusting the file', () => {
-  assert.equal(hostDeviceId({}), '');
-  assert.equal(hostDeviceId({ [DEVICE_ID_KEY]: '' }), '');
-  assert.equal(hostDeviceId({ [DEVICE_ID_KEY]: 42 }), '');
-  assert.equal(hostDeviceId({ [DEVICE_ID_KEY]: 'x'.repeat(65) }), '');
-  assert.equal(hostDeviceId({ [DEVICE_ID_KEY]: 'ok-id' }), 'ok-id');
-});
-
-/*
-  三处存储键一致性：扩展（src/runtime/device-identity.ts）、
-  node 宿主（config.mjs）、原生宿主（device-quota.h）。
-  任何一处改名，注入到 chrome.storage 的键扩展就读不到 —— 症状是「设备系统静默不生效」。
-*/
-test('device storage keys are identical in the node host and the native host', async () => {
-  assert.equal(DEVICE_ID_KEY, 'common.settings.device-id');
-  assert.equal(DEVICE_INSTANCE_KEY, 'common.settings.device-instance');
-
+test('the browser and native host share the same device storage keys', async () => {
+  const identity = await fs.readFile(path.join(root, 'src/runtime/device-identity.ts'), 'utf8');
+  assert.match(identity, /DEVICE_ID_STORAGE_KEY = 'common\.settings\.device-id'/u);
+  assert.match(identity, /HOST_BROWSER_STORAGE_KEY = 'common\.settings\.device-instance'/u);
   const header = await fs.readFile(DEVICE_HEADER, 'utf8');
   assert.match(header, /#define CX_DEVICE_ID_KEY "common\.settings\.device-id"/u);
   assert.match(header, /#define CX_DEVICE_INSTANCE_KEY "common\.settings\.device-instance"/u);
@@ -167,11 +71,4 @@ test('device reporting is fail-open: failures only change the status text', asyn
     'a failed device call must never fail the local operation');
   assert.doesNotMatch(settleBody, /state->closing\s*=/u,
     'a failed device call must never change the shutdown flow');
-});
-
-test('config.mjs documents that the device keys are shared with the extension', async () => {
-  const source = await fs.readFile(CONFIG_SOURCE, 'utf8');
-  assert.match(source, /DEVICE_ID_KEY/u);
-  assert.match(source, /device-identity/u,
-    'config.mjs must point at the extension-side owner of the same key names');
 });

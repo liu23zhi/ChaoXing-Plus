@@ -104,9 +104,13 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         SendMessageW(found, WM_CLOSE, 0, 0);
     }
     else {
-        SetWindowTextW(edits[4], L"tk_mock-existing");
-        SendMessageW(found, WM_COMMAND, 1603, 0);
-        check(!IsWindowEnabled(GetDlgItem(found, 1603)), "network request disables actions");
+        if (!lstrcmpW(scenario, L"accept")) {
+            SetWindowTextW(edits[4], L"tk_mock-existing");
+            SendMessageW(found, WM_COMMAND, 1603, 0);
+            return 0;
+        }
+        SendMessageW(found, WM_COMMAND, 1601, 0);
+        check(!IsWindowEnabled(GetDlgItem(found, 1603)), "pending login-provider request disables actions");
         if (!lstrcmpW(scenario, L"quit")) check(PostThreadMessageW(mainThread, WM_QUIT, 17, 0), "WM_QUIT posted to modal thread");
         else if (lstrcmpW(scenario, L"accept")) { SendMessageW(found, WM_CLOSE, 0, 0); check(IsWindow(found), "closing waits for in-flight network worker"); }
     }
@@ -122,14 +126,12 @@ void WinMainCRTStartup(void) {
     inspector = CreateThread(NULL, 0, inspect_window, NULL, 0, NULL); check(inspector != NULL, "UI inspector created");
     accepted = cx_account_window(NULL, &config);
     WaitForSingleObject(inspector, INFINITE); CloseHandle(inspector);
-    if (!lstrcmpW(scenario, L"accept")) check(accepted && !lstrcmpW(config.apiKey, L"tk_mock-existing"), "verified API key applies only on success");
+    if (!lstrcmpW(scenario, L"accept")) check(accepted && !lstrcmpW(config.apiKey, L"tk_mock-existing"), "explicit key is staged locally for agreement verification");
     else check(!accepted && !config.apiKey[0], "cancel or quit does not apply credentials");
     elapsed = GetTickCount() - started;
     wsprintfA(info, "INFO scenario elapsed=%lu ms", (unsigned long)elapsed); out(info); out("\r\n");
-    /* Only accept/close/quit start the deliberately delayed API key verification request, so only
-       those scenarios can prove that the modal joins the in-flight network worker. The CAPTCHA
-       scenarios never queue that request and their wall clock time is not evidence of anything. */
-    if (!lstrcmpW(scenario, L"accept") || !lstrcmpW(scenario, L"close") || !lstrcmpW(scenario, L"quit"))
+    /* Only close/quit wait on the deliberately delayed login-provider response. */
+    if (!lstrcmpW(scenario, L"close") || !lstrcmpW(scenario, L"quit"))
         check(elapsed >= 200, "modal cleanup joins pending network worker");
     if (!lstrcmpW(scenario, L"quit")) {
         while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) if (message.message == WM_QUIT) { sawQuit = TRUE; break; }

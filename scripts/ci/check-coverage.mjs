@@ -10,7 +10,7 @@
 //
 //   因此门禁分三组，各自只对**真正被统计到**的文件负责：
 //
-//   A. windows/node-source/**   Node 宿主（已冻结，但仍是可执行代码）
+//   A. src/extension-log-core.mjs  旧诊断传输契约
 //   B. windows/share-file/**    构建/打包/参数生成等共享脚本
 //   C. src/**                   统计的是 **.ts 源码**，不是同名 .js 影子文件（见下）
 //
@@ -27,7 +27,7 @@
 //   所以覆盖率作业通过 `--import ./scripts/ci/coverage-register.mjs` 注册一个
 //   resolve hook（scripts/ci/ts-source-hooks.mjs），把指向 src/**/*.js 的解析改指
 //   同名 .ts，与构建的解析顺序对齐。同一逻辑不会算两遍：影子 .js 根本不会被加载。
-//   hook 只影响 src/ 下的解析，windows/ 两组统计的是 .mjs，不受影响。
+//   hook 只影响 src/ 下的解析，单独统计的诊断核心和共享脚本均为 .mjs。
 //
 //   src/projects/** 与 src/runtime/** 的覆盖率由浏览器回归覆盖，
 //   它们的正确性靠行为断言而不是行覆盖率 —— 这是本仓库的既有策略，不是本门禁的疏漏。
@@ -57,30 +57,8 @@ const DIR = /^#( +)(.+?)\s*\|\s*\|\s*\|\s*\|?\s*$/u;
 const THRESHOLDS = {
   // 按 2026-11-09 实测值向下留 3-5 个百分点余量。改这些数字要在 PR 里写依据。
   //
-  // windows 两组统计的是 .mjs，不受 src 的 .ts 解析 hook 影响；下面是本轮
-  // 用 `--import ./scripts/ci/coverage-register.mjs` 重测后的实际值，未漂移：
-  //   windows/node-source  line 90.65 / branch 78.80 / funcs 84.61
-  //   windows/share-file   line 92.38 / branch 86.19 / funcs 93.52
-  // ⚠️ line 83 → 79（2026-11-15，CI run 43666425749 / 43669774784）。
-  //
-  // 不是代码质量下降，是**本作业的统计范围变了**：
-  //
-  //   · ci.yml 把 22 个「含 puppeteer.launch(」的测试文件移交给 Windows 的浏览器回归作业
-  //     （Ubuntu 24.04 的 AppArmor 限制 user namespaces，Chrome 起不来，见该步骤注释）；
-  //   · windows-selection-window.test.mjs 里 4 条依赖 PowerShell 窗口契约的用例改为 skip
-  //     （生产代码在非 Windows 上直接返回 {status:'unavailable', reason:'not-windows'}），
-  //     这 4 条原本也在覆盖 selection-window.mjs。
-  //
-  // 实测：全量 168 个文件时 83.12%（阈值 83 的余量只有 0.12% —— 那个阈值早已实质性失效，
-  // 任何统计范围变动都会跌破）；现在 146 个文件时 82.34%。按本文件既有约定
-  // 「实测值向下留 3-5 个百分点」，取 79。
-  //
-  // 低覆盖的集中在 selection-window.mjs(35.75) / package-node-exe.mjs(30.95) /
-  // launch.mjs(53.93) / main.mjs(68.10) —— 这四个文件的覆盖主力正是被移交的那批用例，
-  // 它们在 Windows 单元作业与浏览器作业里仍被独立执行。
-  //
-  // 门禁仍然有效：Ubuntu 侧对这些文件的可达覆盖若再下降 3 个点以上，这里会红。
-  'windows/node-source': { line: 79, branch: 71, funcs: 77 },
+  // 迁移到 src 的诊断核心单独计数，沿用原所在组的要求。
+  'src/extension-log-core.mjs': { line: 79, branch: 71, funcs: 77 },
   'windows/share-file': { line: 89, branch: 73, funcs: 90 },
   // src 组改为统计 .ts 源码后重测（3 个文件：request.ts / string.ts / tiku-adapter-error.ts）
   //   line 99.01 / branch 90.25 / funcs 100.00
@@ -106,7 +84,7 @@ function groupOf(fullPath) {
   // 看不到，计入只会让门禁数字失真。逻辑正确性由 tiku-adapter-search-task.test.mjs 负责
   // （编译后直接 require 并断言行为，不依赖覆盖率）。
   if (fullPath === 'src/core/answer-wrapper/task-poller.ts') return undefined;
-  if (fullPath.startsWith('windows/node-source/')) return 'windows/node-source';
+  if (fullPath === 'src/extension-log-core.mjs') return fullPath;
   if (fullPath.startsWith('windows/share-file/')) return 'windows/share-file';
   if (fullPath.startsWith('src/')) return 'src';
   return undefined;

@@ -8,17 +8,7 @@ import path from 'node:path';
 
 const root = path.resolve('.');
 const examplePath = path.join(root, 'windows', 'share-file', 'config.example.json');
-const hostScript = path.join(root, 'windows', 'node-source', 'main.mjs');
 const nativeExe = process.env.CX_NATIVE_HOST_EXE;
-
-function runNode(args, timeout = 60000) {
-  return spawnSync(process.execPath, [hostScript, ...args], {
-    encoding: 'utf8',
-    timeout,
-    windowsHide: true,
-    env: { ...process.env, CXPLUS_NO_LOG_FILE: '1' }
-  });
-}
 
 function parseSingleJsonLine(stdout, label) {
   const lines = stdout.trim().split(/\r?\n/u);
@@ -54,31 +44,6 @@ test('config.example.json 保持 ASCII、结构受支持且不含内部原型能
     'common.settings.windows-answer-key'
   ]) {
     assert.equal(key in example.settings, true, `示例配置缺少常用设置：${key}`);
-  }
-});
-
-test('Node 宿主可直接解析 config.example.json 且 print-effective-config 不写盘', async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'cx-example-node-'));
-  try {
-    const configPath = path.join(directory, 'example.json');
-    const exampleText = await readFile(examplePath, 'utf8');
-    await writeFile(configPath, exampleText, 'utf8');
-    const result = runNode([
-      '--print-effective-config',
-      '--config', configPath,
-      '--data-dir', path.join(directory, 'data'),
-      '--no-disk-write'
-    ]);
-    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-    const settings = parseSingleJsonLine(result.stdout, 'Node --print-effective-config');
-    assert.equal(settings['common.settings.windows-panel-theme'], 'pink');
-    assert.equal(settings['common.settings.windows-answer-mode'], 'auto');
-    assert.equal(settings['common.settings.windows-answer-key'], 'F8');
-    assert.equal(settings['common.settings.windows-no-disk-write'], true);
-    assert.deepEqual(await readdir(directory), ['example.json'], 'print-effective-config 不得创建额外文件');
-    assert.equal(await readFile(configPath, 'utf8'), exampleText, 'print-effective-config 不得改写示例配置');
-  } finally {
-    await rm(directory, { recursive: true, force: true });
   }
 });
 
@@ -133,4 +98,3 @@ test('示例配置中的托管设置与宿主默认值一致', async () => {
   }
   assert.equal(existsSync(examplePath), true);
 });
-

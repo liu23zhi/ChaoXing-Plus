@@ -20,7 +20,8 @@ import {
   type ServiceStatusFetcher,
   type ServiceStatusSnapshot
 } from './status-panel.js';
-import { tikuAdapterAdmittedDeviceHeaders } from '../runtime/device-identity.js';
+import { authorizedReadHeaders } from '../runtime/device-identity.js';
+import { AgreementRequiredError } from '../runtime/agreement-gate.js';
 
 /**
  * 请求通道签名：给一个绝对 URL，返回已解析的 JSON。
@@ -28,7 +29,7 @@ import { tikuAdapterAdmittedDeviceHeaders } from '../runtime/device-identity.js'
  * 失败时**必须**把 HTTP 状态码挂在 error 的 `status` 上（下方 `readHttpStatus` 依赖它），
  * 否则 403 与「网络不通」会被混成同一件事。
  */
-export type ServiceStatusRequester = (url: string, init?: RequestInit) => Promise<unknown>;
+export type ServiceStatusRequester = (url: string, init?: RequestInit, stillCurrent?: () => boolean) => Promise<unknown>;
 
 /** 状态页取数的超时。状态页是旁路展示，不值得为它长时间占住连接。 */
 export const SERVICE_STATUS_REQUEST_TIMEOUT_MS = 8000;
@@ -207,7 +208,7 @@ export function createServiceStatusHttpFetcher(options: ServiceStatusHttpFetcher
       };
       const request = (address: string) => {
         if (!stillCurrent()) return Promise.reject(new Error('service configuration changed'));
-        return options.requester(address, requestInit);
+        return options.requester(address, requestInit, stillCurrent);
       };
       if (!options.includeSearchHistory) {
         const snapshot = await request(url);
@@ -219,8 +220,10 @@ export function createServiceStatusHttpFetcher(options: ServiceStatusHttpFetcher
       // configuration can be revoked while the first request is in flight.
       const historyRead = options.getConfig ? null : Promise.allSettled([request(historyUrl)]);
       const [summary] = await summaryRead;
+      if (summary.status === 'rejected' && summary.reason instanceof AgreementRequiredError) throw summary.reason;
       if (!stillCurrent()) return null;
       const [history] = await (historyRead ?? Promise.allSettled([request(historyUrl)]));
+      if (history.status === 'rejected' && history.reason instanceof AgreementRequiredError) throw history.reason;
       if (!stillCurrent()) return null;
       // 主摘要被拒绝时不展示任何图；网络故障则允许独立历史请求继续提供真实数据。
       if (summary.status === 'rejected' && [401, 403].includes(readHttpStatus(summary.reason) ?? 0)) {
@@ -254,6 +257,9 @@ export function createServiceStatusHttpFetcher(options: ServiceStatusHttpFetcher
         searchHistoryTiming: historySnapshot?.searchHistoryTiming } : null;
     } catch (error) {
       if (!stillCurrent()) return null;
+      if (error instanceof AgreementRequiredError) {
+        return { ...createNoTokenServiceStatusSnapshot(), kind: 'agreement-required' };
+      }
       // 401 与 403 必须分开：两者用户要做的事完全不同。
       //   401 = key 无效/被禁用/是脚本令牌 → 看服务端原因，可能要换令牌
       //   403 = 身份不够 → 找管理员
@@ -312,18 +318,20 @@ export function readServerMessage(error: unknown): string {
  * **只有服务端才知道**的原因，前端猜不出来、也不该猜。统一成「无权限」会把
  * 用户真正需要的指引丢掉。
  */
-export const fetchServiceStatusRequester: ServiceStatusRequester = async (url, init) => {
+export const fetchServiceStatusRequester: ServiceStatusRequester = async (url, init, stillCurrent = () => true) => {
+  const mayDispatch = () => stillCurrent() && !init?.signal?.aborted;
+  const source = resolveTikuAdapterRequestIdentity(url, (init?.headers as Record<string, string> | undefined) ?? {});
   // 141 §7：状态页是 5 处请求入口之一。漏了它，账号在限设备时会出现
   // 「搜题能用但状态页 403」这种最难排查的形态。
   // 设备头放在调用方 headers **之前**：调用方若显式给了同名字段，仍以调用方为准。
   const requestInit = {
     ...init,
     headers: {
-      ...await tikuAdapterAdmittedDeviceHeaders(resolveTikuAdapterRequestIdentity(url,
-        (init?.headers as Record<string, string> | undefined) ?? {}), { readOnly: true }),
+      ...await authorizedReadHeaders(source, mayDispatch),
       ...(init?.headers as Record<string, string> | undefined)
     }
   };
+  if (!mayDispatch()) throw new Error('service configuration changed or request canceled');
   const response = await fetch(url, requestInit);
   if (!response.ok) {
     const error = new Error(`service-status HTTP ${response.status}`) as Error & {

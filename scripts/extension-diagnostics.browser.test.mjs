@@ -151,13 +151,13 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
   await popup.evaluate(({device, token}) => chrome.storage.local.set({
     'common.settings.device-id': device, 'common.settings.tiku-adapter.key': token
   }), {device, token});
-  await status(popup, '尚未授权回传').catch(error => { t.diagnostic('owned route counts: ' + JSON.stringify([...routeCounts])); throw error; });
+  await status(popup, '请先确认当前用户协议').catch(error => { t.diagnostic('owned route counts: ' + JSON.stringify([...routeCounts])); throw error; });
   // Forged display state cannot replace the still-pending server record.
   await popup.evaluate(() => chrome.storage.local.set({'agreement.view.v1': {phase:'accepted'}}));
-  const beforeDenied = deniedPolicies.length;
   const preConsent = await openDiagnosticPage(browser);
-  await eventually(() => deniedPolicies.length > beforeDenied && deniedPolicies.includes('consent'),
-    'lookup before consent not observed');
+  await popup.reload();
+  await status(popup, '请先确认当前用户协议');
+  assert.equal(policies, 0, 'not even the diagnostic policy is requested before consent');
   assert.equal(await popup.evaluate(k => chrome.storage.local.get(k).then(v => Object.hasOwn(v,k)), outboxKey), false);
   assert.deepEqual([packets.length,durable.size,forbiddenCalls], [0,0,0]);
   stage = 'manual consent';

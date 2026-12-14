@@ -2657,6 +2657,8 @@ function createTikuAdapterConfigSection() {
       const content = result.state === 'ok'
         ? `✅ 服务器正常，访问令牌有效（${result.latencyMs ?? 0}ms）。${existingDevicesOverLimit
           ? `\n⚠️ 当前已绑定 ${result.deviceUsed} 台，超过设备上限 ${result.deviceLimit} 台。本机可继续使用，新设备将受限；请在个人中心移除不用的设备。` : ''}`
+        : result.state === 'agreement-required'
+          ? '请先联网确认并同意当前用户协议，再测试连接。'
         : result.state === 'invalid-key'
           ? `⚠️ 服务器正常，但访问令牌无效或无权使用（HTTP ${result.httpStatus}）。`
           : result.state === 'device-limit-exceeded'

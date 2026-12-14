@@ -235,6 +235,8 @@ int wmain(void) {
     CX_OWNED_EXAM_CONSENT *c;
     CX_OWNED_EXAM_READY e={0};
     int seen;
+    check(xco_approved_v1(NULL,"v1.2-retention","5375c27baf3a133e59e9f00e2b636dfb4474d8e258106fb1e67f3db7c2e26567") &&
+        !xco_approved_v1(NULL,"v1.2-retention",DIGEST), "configurable retention requires its own exact notice");
     if (!cx_load_http()||!cx_grant_capture(&g,origin,token,identity,L"2099-01-01T00:00:00Z")) return 2;
     g_http.open=open_http;g_http.connect=connect_http;g_http.openRequest=request_http;
     g_http.setTimeouts=timeouts_http;g_http.setOption=options_http;g_http.addHeaders=headers_http;

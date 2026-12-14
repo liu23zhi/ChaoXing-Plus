@@ -1158,7 +1158,7 @@ BOOL cx_options_merge(CX_OPTIONS *destination, const CX_OPTIONS *layer,
 #undef CX_COPY_IF
 #undef CX_BOOL_IF
 
-/* 静默场景固定调参：与 Node 静默入口同语义，但不依赖 Node。
+/* 静默场景使用以下默认参数。
    显式 --scan-mode 仍然优先（调试入口用它跳过全盘回退）。 */
 static void cx_apply_silent_scenario(CX_OPTIONS *o) {
     if (!o->silentScenario) return;

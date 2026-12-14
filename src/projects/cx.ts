@@ -19,7 +19,7 @@ import { Project, $gm, runtimeStore } from '../runtime/index.js';
 import { $message, $modal } from '../runtime/message.js';
 import { sleep } from '../runtime/dom.js';
 import { readOrdinaryCourseAttachments } from '../runtime/ordinary-course-attachments.js';
-import { AGREEMENT_REQUIRED_MESSAGE, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
+import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { isBrowserExamPreviewPath } from '../extension-exam-preview.js';
 import { reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
 import { requestExamPreviewConfirmation } from '../runtime/browser-exam-preview.js';
@@ -8719,10 +8719,11 @@ async function mappingRecognize(doc: Document = document) {
   }
 }
 
-async function loadTyprMapping(): Promise<Record<string, number>> {
+async function loadTyprMapping(): Promise<Record<string, number> | undefined> {
   try {
     $console.log('正在加载繁体字库。');
     return await request('https://cdn.ocsjs.com/resources/font/table.json', {
+      authorize: usesBrowserAgreementGate() ? isTikuWorkAllowed : undefined,
       type: 'fetch',
       method: 'get',
       responseType: 'json',
@@ -8730,6 +8731,8 @@ async function loadTyprMapping(): Promise<Record<string, number>> {
       retry: { maxAttempts: 3, delayMs: 500 }
     });
   } catch (err) {
+    // A denied lookup must not cache an empty mapping after re-consent.
+    if (err instanceof AgreementRequiredError) return undefined;
     $console.error('繁体字库加载失败，请刷新页面重试：', String(err));
     return Object.create({});
   }

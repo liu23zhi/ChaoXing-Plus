@@ -194,6 +194,18 @@ static BOOL h_decode_script_bootstrap(const WCHAR *encoded, char *out, DWORD cap
     }
     out[at] = 0; *length = at; return at > 0;
 }
+/* Presence of an environment variable alone does not establish a script
+ * launch. Only a complete ticket can enter the deferred activation flow. */
+static BOOL h_has_script_ticket(const char *json, int length) {
+    int settings, ticket, endpoint;
+    if (jparse(json, length, h_ui_tokens, HOST_REPLY_TOKENS) < 1 || h_ui_tokens[0].type != '{') return FALSE;
+    settings = jkey(json, h_ui_tokens, 0, "settings");
+    if (settings < 0 || h_ui_tokens[settings].type != '{') return FALSE;
+    ticket = jkey(json, h_ui_tokens, settings, "common.settings.tiku-adapter.script-activation-token");
+    endpoint = jkey(json, h_ui_tokens, settings, "common.settings.tiku-adapter.script-session-url");
+    return ticket >= 0 && h_ui_tokens[ticket].type == 's' && h_ui_tokens[ticket].end > h_ui_tokens[ticket].start
+        && endpoint >= 0 && h_ui_tokens[endpoint].type == 's' && h_ui_tokens[endpoint].end > h_ui_tokens[endpoint].start;
+}
 static BOOL h_load_script_bootstrap(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     DWORD length, decoded = 0;
     if (!options) return FALSE;
@@ -217,6 +229,7 @@ static BOOL h_load_script_bootstrap(CX_OPTIONS *options, WCHAR *error, DWORD err
     if (length >= sizeof(h_script_bootstrap_b64) / sizeof(h_script_bootstrap_b64[0])
         || !h_decode_script_bootstrap(h_script_bootstrap_b64, h_script_bootstrap_json,
                                       sizeof(h_script_bootstrap_json), &decoded)
+        || !h_has_script_ticket(h_script_bootstrap_json, (int)decoded)
         || !cx_options_apply_json_utf8(options, h_script_bootstrap_json, (int)decoded, error, errorCap)) {
         h_zero(h_script_bootstrap_b64, sizeof(h_script_bootstrap_b64));
         h_zero(h_script_bootstrap_json, sizeof(h_script_bootstrap_json));
@@ -3188,7 +3201,14 @@ static void h_capture_window_diagnostics(void) {
 static BOOL h_open_pending_script_session(WCHAR *error, DWORD errorCap) {
     if (!h_script_session_pending || !h_script_session_config || !h_script_session_options) return TRUE;
     h_script_session_pending = FALSE;
-    if (!cx_home_config_apply_options(h_script_session_config, h_script_session_options, error, errorCap)) return FALSE;
+    if (!h_script_session_config->verifiedExam.token[0]
+        && !cx_home_config_apply_options(h_script_session_config, h_script_session_options, error, errorCap)) return FALSE;
+    if (!cx_script_lease_current_grant(&h_script_session_config->verifiedExam) ||
+        !cx_grant_matches(&h_script_session_config->verifiedExam, h_script_session_config->adapterBaseUrl,
+            h_script_session_config->apiKey, h_script_session_config->scriptIdentity)) {
+        h_error(error, errorCap, L"未取得有效的脚本短期访问令牌。");
+        return FALSE;
+    }
     if (!cx_home_config_apply_session(h_script_session_config, h_script_session_options, error, errorCap)) return FALSE;
     /* 注入给页面的设置来自 h_config 快照，它是在激活前算的：这里必须重算，
        否则页面拿不到会话令牌与身份码（面板显示“缺少题库 key”）。 */
@@ -3883,7 +3903,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     "      --wipe-retries <1-20>（默认 5） --wipe-retry-delay <50-5000 ms>（默认 200）\n"
     "      --wipe-runtime-retry|--no-wipe-runtime-retry --wipe-runtime-interval <1-86400 秒>（默认 30）\n"
             "  无参数启动显示首页，可创建 Edge/Chrome 临时会话，或进入考试客户端选择窗口。\n"
-            "  --exam-test（直接进入考试客户端测试；空地址无需脚本特殊令牌）\n"
+            "  --exam-test（进入脚本授权页，须取得有效的脚本短期访问令牌）\n"
             "  --script-url [URL或PowerShell命令]（单独使用时只读检查，不获取授权或启动客户端）\n"
             "  浏览器扩展仅从 tikuAdapter 在线获取；关闭临时会话后清理资料。\n"
             "  common 只检查常见根目录及一级子目录；fallback-all 仅在常规无结果时递归。\n"
@@ -4009,6 +4029,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     if (!h_default_gui && !h_base_options.listClients && !h_exam_test && !h_script_bootstrap_present
         && !h_base_options.silentScenario)
         return h_script_address_diagnostics(NULL);
+    if (h_base_options.silentScenario && !h_base_options.listClients && !h_script_bootstrap_present && !h_script_test_input[0]) {
+        if (!h_base_options.quiet) h_print(L"考试模式需要已签收协议的脚本授权。");
+        return 1;
+    }
     if (h_base_options.elevateOnStart && !h_base_options.listClients && !h_base_options.attachPortSet) {
         DWORD childCode = 1;
         if (!h_base_options.elevated && !cx_elevation_query(&elevated)) {
@@ -4051,6 +4075,12 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
                 h_script_session_options = &h_base_options;
             } else {
                 ok = cx_home_config_apply_options(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
+                if (ok && h_script_bootstrap_present && !h_default_gui && !h_exam_test &&
+                    (!cx_script_lease_current_grant(&homeConfig->verifiedExam) ||
+                    !cx_grant_matches(&homeConfig->verifiedExam, homeConfig->adapterBaseUrl, homeConfig->apiKey, homeConfig->scriptIdentity))) {
+                    h_error(h_main_error, HOST_ERROR_CAP, L"脚本未签发有效的短期访问令牌。");
+                    ok = FALSE;
+                }
                 if (ok) ok = cx_home_config_apply_session(homeConfig, &h_base_options, h_main_error, HOST_ERROR_CAP);
             }
         }

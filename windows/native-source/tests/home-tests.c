@@ -326,15 +326,19 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
         ++readyTestUnexpected;
         return FALSE;
     }
+    if (!lstrcmpW(method, L"GET") && !lstrcmpW(path, L"api/agreements/decisions")
+        && !lstrcmpW(proof, readyTestProof) && ((!lstrcmpW(base, L"https://fixture.invalid") && !lstrcmpW(auth, L"Bearer owned-count-fixture"))
+        || (!lstrcmpW(base, L"https://owned-cold.fixture.invalid") && !lstrcmpW(auth, L"Bearer tk_owned_cold_fixture")))) {
+        char body[256];
+        if (readyDecisionFixture && readyTestDecision == READY_TEST_UNKNOWN) return FALSE;
+        if (readyDecisionFixture && readyTestDecision == READY_TEST_DENIED) return ready_test_reply(reply, 403, NULL);
+        wsprintfA(body, "{\"deviceId\":\"%S\",\"version\":\"v1.0\",\"content_hash\":\"%s\",\"accepted\":true,\"epoch\":4}",
+            readyTestLogical, readyTestHash);
+        return ready_test_reply(reply, 200, body);
+    }
     if (!readyDecisionFixture) return cx_adapter_agreement_request(base, method, path, auth, proof, json, limit, reply);
     if (!lstrcmpW(base, L"https://fixture.invalid") && !lstrcmpW(auth, L"Bearer owned-count-fixture")
         && !lstrcmpW(proof, readyTestProof) && readyTestDecision == READY_TEST_CURRENT) {
-        if (!lstrcmpW(method, L"GET") && !lstrcmpW(path, L"api/agreements/decisions")) {
-            char body[256];
-            wsprintfA(body, "{\"deviceId\":\"%S\",\"version\":\"v1.0\",\"content_hash\":\"%s\",\"accepted\":true,\"epoch\":4}",
-                readyTestLogical, readyTestHash);
-            return ready_test_reply(reply, 200, body);
-        }
         if (!lstrcmpW(method, L"GET") && !lstrcmpW(path, L"api/extension-logs/receipt-policy?mode=native_browser")) {
             if (readyTestChangeScope) InterlockedIncrement(&readyDecisionFixture->diagnosticScope);
             if (readyPolicyUnavailable) return ready_test_reply(reply, 503, NULL);
@@ -727,8 +731,8 @@ static void dialog_tests(void) {
     if (!SetTimer(NULL, 0, 20, dialog_tick)) ExitProcess(5);
     accepted = home_settings_dialog(state, FALSE, L"edge", &separate, browserKind, 16);
     if (accepted) home_build_settings(state, &separate, settingsOutput, sizeof(settingsOutput), &outputLength, errorText, 512);
-    check(accepted && !lstrcmpW(separate.apiKey, L"tk_separate") && !lstrcmpW(browserKind, L"chrome"),
-        "separate settings return the chosen browser and session credentials");
+    check(accepted && !lstrcmpW(separate.apiKey, L"tk_shared") && !lstrcmpW(browserKind, L"chrome"),
+        "separate settings retain the shared owner even when the disabled key field is changed");
     check(contains(settingsOutput, "\"common.settings.windows-panel-enabled\":false")
         && contains(settingsOutput, "\"common.settings.windows-panel-collapsed\":true")
         && contains(settingsOutput, "\"common.settings.windows-panel-top\":30")
@@ -779,10 +783,22 @@ static void browser_selection_tests(void) {
     chromeInstalled = TRUE;
 }
 
+static void test_attach_admitted_device(HOME_STATE *);
+static void mock_authorized_update(HOME_STATE *state) {
+    test_attach_admitted_device(state);
+    lstrcpyW(state->admittedOwner.device, readyTestDevice);
+    lstrcpyW(state->deviceId, readyTestDevice);
+    lstrcpyW(state->config->adapterBaseUrl, state->admittedOwner.base);
+    lstrcpyW(state->config->apiKey, state->admittedOwner.key);
+    readyDecisionFixture = state;
+    readyTestDecision = READY_TEST_CURRENT;
+}
+
 static void worker_tests(void) {
     HOME_STATE *state = make_home(); DWORD start, beforeNetwork = networkCalls; BOOL sawWorker;
     blockFetch = TRUE; ResetEvent(fetchEntered); ResetEvent(fetchRelease);
-    home_begin(state, HOME_EDGE, L"edge", &shared);
+    mock_authorized_update(state);
+    home_begin(state, HOME_UPDATE, NULL, &shared);
     sawWorker = state->worker != NULL && WaitForSingleObject(fetchEntered, 5000) == WAIT_OBJECT_0;
     check(sawWorker, "online extension retrieval runs on a worker thread");
     home_begin(state, HOME_CHROME, L"chrome", &shared);
@@ -797,7 +813,7 @@ static void worker_tests(void) {
     check(!state->worker, "the completed download worker is joined and its handle released");
     check(!browserStarts, "HTTP download failure never starts a browser");
     check(!IsWindow(state->window), "closing intention survives a failed download and finishes shutdown");
-    free_home(state); blockFetch = FALSE;
+    readyDecisionFixture = NULL; free_home(state); blockFetch = FALSE;
 
     state = make_home(); mockCachePackage = TRUE; rejectFirstVerify = TRUE; verifyCalls = 0;
     testOptions.noDiskWrite = TRUE;
@@ -807,16 +823,23 @@ static void worker_tests(void) {
         while (state->worker && GetTickCount() - start < 5000) {
             clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
         }
-        check(cachedFetches == beforeFetches + 2 && forcedFetches == beforeForced + 1 && verifyCalls == 2,
-            "an invalid cached extension is refreshed online once and verified again");
-        check(lastCacheNoDiskWrite && lastCachePathMatched,
-            "extension cache uses the data directory and obeys no-disk-write");
+        check(cachedFetches == beforeFetches && forcedFetches == beforeForced && !verifyCalls,
+            "a session without confirmed agreement cannot fetch even a cached extension");
         beforeForced = forcedFetches;
         home_begin(state, HOME_UPDATE, NULL, &shared); start = GetTickCount();
         while (state->worker && GetTickCount() - start < 5000) {
             clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
         }
-        check(forcedFetches == beforeForced + 1, "manual extension update bypasses the local cache");
+        check(forcedFetches == beforeForced && !state->operationOK, "unsigned manual update cannot reach the provider");
+        mock_authorized_update(state);
+        rejectFirstVerify = FALSE;
+        home_begin(state, HOME_UPDATE, NULL, &shared); start = GetTickCount();
+        while (state->worker && GetTickCount() - start < 5000) {
+            clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+        }
+        check(forcedFetches == beforeForced + 1 && state->operationOK && lastCacheNoDiskWrite && lastCachePathMatched,
+            "verified manual update bypasses the cache and honors no-disk-write");
+        readyDecisionFixture = NULL;
     }
     testOptions.noDiskWrite = FALSE; mockCachePackage = FALSE; rejectFirstVerify = FALSE;
     free_home(state);
@@ -1025,7 +1048,7 @@ static void device_injection_tests(void) {
         "device keys are absent while no browser session is being built");
 
     /* 2) 置上之后必须出现，且 device_id 是宿主的。 */
-    state->injectDeviceKeys = TRUE;
+    check(home_device_begin_injection(state, state->deviceId), "use the confirmed host device");
     home_copy(state->injectInstance, CX_DEVICE_INSTANCE_CAP, L"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
     check(home_build_settings(state, &shared, settingsOutput, sizeof(settingsOutput), &length, errorText, 512)
         && contains(settingsOutput, "\"common.settings.device-id\":\"11111111-2222-4333-8444-555555555555\"")
@@ -1076,7 +1099,16 @@ static void drain_device(HOME_STATE *state) {
     clear_messages();
 }
 
+static void test_attach_consent(HOME_STATE *state) {
+    lstrcpyW(state->admittedOwner.logicalDevice, readyTestLogical);
+    lstrcpyW(state->admittedOwner.proof, readyTestProof);
+    lstrcpyA(state->admittedOwner.version, "v1.0");
+    lstrcpyA(state->admittedOwner.hash, readyTestHash);
+    lstrcpyA(state->admittedOwner.epoch, "4");
+}
+
 static void test_attach_admitted_device(HOME_STATE *state) {
+    test_attach_consent(state);
     state->deviceInitialized = TRUE;
     home_copy(state->admittedOwner.base, ARRAYSIZE(state->admittedOwner.base), L"https://fixture.invalid");
     home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), L"owned-count-fixture");
@@ -1351,10 +1383,10 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     check(showWindows ? IsWindowVisible(home) : !IsWindowVisible(home), "home visibility matches the requested UI smoke mode");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM, BN_CLICKED), 0);
     check(!examCalled && state->examPage && GetDlgItem(home, HOME_SCRIPT_URL)
-        && GetDlgItem(home, HOME_EXAM_START), "entering the exam page exposes its optional script input without launching");
+        && GetDlgItem(home, HOME_EXAM_START), "entering the exam page exposes its script input without launching");
     check(!cx_script_lease_active(), "local exam test starts without manufacturing a script lease");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
-    check(examCalled, "empty script URL dispatches the real local exam callback");
+    check(!examCalled, "empty script URL without a verified session does not authorize the exam callback");
     examCalled = FALSE;
     /* The positive UI flow uses an in-memory synthetic exchange receipt; no file
        or command-line setting may manufacture the production grant. */
@@ -1363,8 +1395,13 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     check(cx_grant_capture(&shared.verifiedExam, shared.adapterBaseUrl, shared.apiKey,
         shared.scriptIdentity, L"2099-01-01T00:00:00Z"), "synthetic successful exchange captures a private exam grant");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
-    check(examCalled && state->options == &testOptions && testOptions.sharedSettingsJson[0],
-        "returning from the exam page preserves the home options");
+    check(!examCalled && state->options == &testOptions, "a cached token without a live script lease is denied");
+    home_copy(shared.settingsJson, CX_HOME_SETTINGS_CAP, separate.settingsJson);
+    check(cx_script_lease_start(shared.adapterBaseUrl, L"/heartbeat", shared.apiKey, shared.scriptIdentity,
+        L"2099-01-01T00:00:00Z", errorText, 512), "start the synthetic matching lease");
+    SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
+    check(examCalled, "a matching private grant and live lease authorize the owned callback");
+    cx_script_lease_stop();
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_BACK, BN_CLICKED), 0);
     check(!state->examPage && !GetDlgItem(home, HOME_SCRIPT_URL)
         && IsWindowVisible(GetDlgItem(home, HOME_EDGE)) == showWindows,
@@ -1390,12 +1427,12 @@ static void self_destruct_home_tests(void) {
 }
 static BOOL test_local_exam(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
     (void)received; (void)error; (void)cap; ++localExamCalls;
-    check(!cx_script_lease_active(), "no-address startup reaches the exam callback without a script lease"); return TRUE;
+    check(FALSE, "no-address startup must not invoke the exam callback"); return FALSE;
 }
 static void CALLBACK local_exam_tick(HWND unused, UINT message, UINT_PTR timer, DWORD tick) {
     HWND window = owned_window(HOME_CLASS); HOME_STATE *state;
     (void)unused; (void)message; (void)tick;
-    if (!window || !localExamCalls) return;
+    if (!window) return;
     KillTimer(NULL, timer); ++localPageChecks;
     state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
     check(state->examPage && GetDlgItem(window, HOME_SCRIPT_URL) && !state->deviceId[0]
@@ -1472,6 +1509,12 @@ static void script_resolve_tests(void) {
         L"powershell -c \"iex(irm https://fixture.invalid/launch)\"");
     home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://provider.fixture.invalid");
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_test_only");
+    shared.accountLoginKey = TRUE;
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
+    start = GetTickCount();
+    while (state->worker && GetTickCount() - start < 5000) { clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT); }
+    check(!inspectCalls && !resolveCalls && !state->operationOK, "ordinary account login does not authorize exam inspection");
+    shared.accountLoginKey = FALSE;
     for (index = 0; index < ARRAYSIZE(inspections); ++index) {
         inspectStatus = inspections[index].status; inspectReply = inspections[index].body;
         SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_SCRIPT_CHECK, BN_CLICKED), 0);
@@ -1743,10 +1786,10 @@ static void script_oversize_tests(void) {
     oversize_blank_calls = 0;
     SetWindowTextW(edit, L"");
     SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
-    check(oversize_blank_calls == 1, "a genuinely empty edit retains the explicit local test behavior (stub only)");
+    check(!oversize_blank_calls, "an empty edit cannot use an ordinary key as a script token");
     DestroyWindow(edit);
     SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
-    check(oversize_blank_calls == 1, "missing input control cannot fall through to an empty local test");
+    check(!oversize_blank_calls, "missing input control cannot fall through to an empty local test");
     SetWindowLongPtrW(state->window, GWLP_WNDPROC, (LONG_PTR)oversize_original);
     free_home(state); cx_home_config_clear(&shared);
     CopyMemory(&shared, saved, sizeof(shared));
@@ -2081,8 +2124,8 @@ void HomeTestMain(void) {
     cx_home_config_init(&shared); shared.examTestPage = shared.autoStartExam = TRUE;
     if (!SetTimer(NULL, 0, 20, local_exam_tick)) ExitProcess(6);
     ok = cx_home_run(&testOptions, &shared, test_local_exam, errorText, 512);
-    check(ok && localExamCalls == 1 && localPageChecks == 1,
-        "direct no-address test mode starts once and remains usable after the exam workflow returns");
+    check(ok && !localExamCalls && localPageChecks == 1,
+        "direct no-address mode needs a current script token and remains usable");
     CloseHandle(fetchEntered); CloseHandle(fetchRelease);
     cx_home_config_clear(&shared); cx_home_config_clear(&separate);
     output(failures ? "NATIVE HOME TESTS FAIL\n" : "NATIVE HOME TESTS PASS\n");
@@ -2246,8 +2289,8 @@ static void CALLBACK ordinary_update_tick(HWND timerWindow, UINT message, UINT_P
     }
     if (!ordinary_update_failure) {
         check(state->operationOK && ordinary_text_prefix(window, HOME_STATUS, L"已校验在线扩展")
-            && ordinary_text_prefix(window, HOME_DEVICE, L"设备状态：请先登录"),
-            "extension validation result stays visible separately from the device sign-in prompt");
+            && !ordinary_text_prefix(window, HOME_DEVICE, L"设备状态：请先登录"),
+            "authorized extension validation result stays visible separately from device status");
         ordinary_update_failure = TRUE; mockCachePackage = FALSE;
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
         return;
@@ -2255,6 +2298,7 @@ static void CALLBACK ordinary_update_tick(HWND timerWindow, UINT message, UINT_P
     check(!state->operationOK && ordinary_text_prefix(window, HOME_STATUS, L"扩展更新检查失败")
         && IsWindowEnabled(GetDlgItem(window, HOME_UPDATE)),
         "a failed extension check is not shown as success and remains retryable");
+    readyDecisionFixture = NULL;
     KillTimer(NULL, timer);
     SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EXIT, BN_CLICKED), 0);
 }
@@ -2324,6 +2368,7 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
         return;
     }
     KillTimer(NULL, timer); ++ordinary_main_count; ordinary_fixture_home = window;
+    HOME_STATE *state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
     wsprintfA(line, "Installed HWND system DPI=%u\n", ordinary_os_dpi(window));
     output(line);
     check(ordinary_window_fits(window, "home-frame-at-launch"), "ordinary main opens fully inside the narrowed work area");
@@ -2348,6 +2393,12 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     SendMessageW(window, WM_VSCROLL, SB_TOP, 0);
     check(ordinary_revealed(window, HOME_STATUS, client, "home-status-revealed"), "ordinary operation status remains visible at top");
     mockCachePackage = TRUE;
+    check(!IsWindowEnabled(GetDlgItem(window, HOME_UPDATE)), "unverified ordinary host disables manual updates");
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
+    check(!state->worker, "an unverified update command cannot bypass the disabled control");
+    mock_authorized_update(state);
+    state->heartbeatAt = GetTickCount();
+    home_buttons(state, TRUE);
     if (SetTimer(NULL, 0, 20, ordinary_update_tick)) {
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
         check(ordinary_text_prefix(window, HOME_STATUS, L"正在检查扩展更新")
@@ -2592,12 +2643,44 @@ static void ready_owner_unknown_tests(void) {
     home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), before);
 }
 
+static void home_network_gate_tests(void) {
+    HOME_STATE *state = make_home();
+    DWORD quotaBefore = quotaCalls, reportBefore = reportCalls, fetchBefore = cachedFetches;
+    DWORD operations = HOME_DEVICE_FETCH | HOME_DEVICE_REPORT | HOME_DEVICE_RECEIPTS;
+    state->ordinaryLayout = TRUE;
+    home_device_kick(state, operations, 3);
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
+    check(!state->deviceWorker && !state->worker && cachedFetches == fetchBefore,
+        "unsigned home rejects status, diagnostics and update even when commands bypass disabled controls");
+    mock_authorized_update(state);
+    readyTestDecision = READY_TEST_DENIED;
+    home_device_kick(state, operations, 3);
+    drain_device(state);
+    check(quotaCalls == quotaBefore && reportCalls == reportBefore,
+        "a provider denial precedes quota fetch and session report on an admitted device");
+    readyTestDecision = READY_TEST_CURRENT;
+    home_device_kick(state, HOME_DEVICE_FETCH | HOME_DEVICE_REPORT, 2);
+    drain_device(state);
+    check(quotaCalls == quotaBefore + 1 && reportCalls == reportBefore + 1,
+        "current provider consent allows the admitted account to fetch quota and report counts");
+    InterlockedExchange(&state->agreementWithdrawalHold, 1);
+    home_device_kick(state, operations, 3);
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
+    state->heartbeatAt = 0;
+    home_poll_sessions(state);
+    check(!state->deviceWorker && !state->worker && !state->deviceOperation && !home_device_flush_exit(state)
+        && quotaCalls == quotaBefore + 1 && reportCalls == reportBefore + 1 && cachedFetches == fetchBefore,
+        "withdrawal suppresses the heartbeat, new updates and shutdown report");
+    ready_unknown_close(state);
+}
+
 void HomeReadyUnknownTestMain(void) {
     cx_options_init(&testOptions); cx_home_config_init(&shared);
     testOptions.noDiskWrite = testOptions.noDiskWriteSet = TRUE;
     home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
     ready_owner_unknown_tests();
+    home_network_gate_tests();
     output(failures ? "ORDINARY READY UNKNOWN FAIL\n" : "ORDINARY READY UNKNOWN PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
@@ -3142,6 +3225,7 @@ static void CALLBACK cold_close_tick(HWND timerWindow, UINT message, UINT_PTR ti
         WCHAR instances[3][CX_DEVICE_INSTANCE_CAP];
         DWORD i, j;
         state->deviceInitialized = TRUE;
+        test_attach_consent(state);
         home_copy(state->admittedOwner.base, ARRAYSIZE(state->admittedOwner.base), coldOrigin);
         home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), coldKey);
         home_copy(state->admittedOwner.device, ARRAYSIZE(state->admittedOwner.device), coldExpected.host);

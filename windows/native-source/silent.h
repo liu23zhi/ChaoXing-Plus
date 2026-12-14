@@ -1,6 +1,5 @@
 /* 原生静默场景：程序文件清理 + 自毁状态机。
  *
- * 与 Node 宿主同语义，但不依赖 Node：
  *  - 启动后删除程序本体（每文件最多 5 次，失败不阻塞，运行期继续重试）；
  *  - CXExam 与 runtime 运行时永不出现在删除计划里；
  *  - Ctrl+Alt+Shift+E / F8 或 CXExam 退出全屏 / 进程结束触发自毁；
@@ -51,7 +50,7 @@ typedef struct {
     int protectedCount;
 } CX_CLEANUP_PLAN;
 
-/** 固定两组自毁快捷键（与 Node 静默场景一致）。 */
+/** 固定两组自毁快捷键。 */
 void cx_silent_init(CX_SILENT *silent, BOOL fullscreenExit);
 /** 自定义自毁触发条件：keys 为快捷键数组，fullscreenExit 是否监听退出全屏。 */
 void cx_silent_configure(CX_SILENT *silent, const WCHAR *const *keys, int keyCount,

@@ -212,6 +212,9 @@ test('private authority requires the approved source and existing device credent
   assert.equal(hits.length,0);
   await storage.set({[proofField]:{deviceId,deviceCredential:secret}, [bound]:base,
     'agreement.approved-provider.v1':{base, rawBase:base, key}});
+  assert.deepEqual(await controller.diagnosticAuthority(), {state:'waiting-agreement'}, 'enrollment alone must not even probe diagnostic policy');
+  const offlineProof = await digest(JSON.stringify([keyHash,secret,null]));
+  await storage.set({['agreement.cache.' + scope]: {deviceId, acceptedVersion:'v1', document:{version:'v1'}, offlineProof}});
   const authority = await controller.diagnosticAuthority();
   assert.deepEqual(Object.keys(authority).sort(),['binding','deviceId','send']);
   assert.doesNotMatch(JSON.stringify(authority), /owned-fixture-key|agd_/);
@@ -357,11 +360,18 @@ test('withdrawal fence changes only local binding and invalidates old transport 
   const hits = [];
   const core = createAgreementController({read:storage.get,write:storage.set,remove:storage.remove,defaultBase:base,
     request:async (url,options)=>{hits.push({url,options});return Response.json({enabled:true,transport:'receipt-v1'});}});
+  const signed = async fence => storage.set({['agreement.cache.' + scope]: {
+    deviceId, acceptedVersion:'v1', document:{version:'v1'}, offlineProof:await digest(JSON.stringify([keyHash,secret,fence]))
+  }});
+  await signed(null);
   const before = await core.diagnosticAuthority();
   const nonce = '4075530c-7398-40eb-b5b1-9f1ce331f762';
   await storage.set({'agreement.diagnostics-withdrawal-fence.v1':nonce});
   assert.deepEqual(await before.send(null,new AbortController().signal),{status:403});
   assert.equal(hits.length,0,'old transport ended before network dispatch');
+  assert.deepEqual(await core.diagnosticAuthority(), {state:'waiting-agreement'});
+  assert.equal(hits.length,0);
+  await signed(nonce);
   const after = await core.diagnosticAuthority();
   assert.notEqual(after.binding,before.binding);
   assert.deepEqual(Object.keys(after).sort(),['binding','deviceId','send']);

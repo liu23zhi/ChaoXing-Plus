@@ -9,7 +9,6 @@ if exist "%~dp0..\native-source\build-windows.ps1" (
 for %%d in ("%CXPLUS_ROOT%") do set "CXPLUS_ROOT=%%~fd"
 cd /d "%CXPLUS_ROOT%" || exit /b 1
 rem Native debug entry: keeps this console visible and waits for the host.
-rem Node fallback: start-windows-node-debug.cmd
 if not exist "%CXPLUS_EXE%" (echo [windows] chaoxing_plus.exe is missing next to this launcher.& echo [windows] Build it with: windows\native-source\build-windows.cmd& exit /b 9009)
 "%CXPLUS_EXE%" --console --ui gui --show-inject-reasons %*
 set "EXIT_CODE=%ERRORLEVEL%"

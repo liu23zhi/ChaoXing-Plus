@@ -84,3 +84,85 @@ test('ordinary answer application and final save/submit revalidate even if work 
   assert.match(homework, /work: async \(ctx\) => \{\s*await requireTikuWorkAgreement\(\)/);
   assert.match(source, /await waitForTabAnswerContinue\(\);\s*await requireTikuWorkAgreement\(\);\s*if \(shouldSubmit\)/);
 });
+
+for (const native of [false, true]) {
+  test((native ? 'ordinary native' : 'extension') + ' status, health and polling need a current grant for each network read', async t => {
+    const names = ['chrome', 'window', 'navigator', 'fetch', '__CXPLUS_BROWSER_AGREEMENT_GATE__', '__CXPLUS_ORDINARY_NATIVE__',
+      '__CXPLUS_PRIVATE_SETTINGS__'];
+    const previous = names.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+    t.after(() => {
+      for (const [k, old] of previous) {
+        if (old) Object.defineProperty(globalThis, k, old);
+        else delete globalThis[k];
+      }
+    });
+    const baseurl = 'https://owned.fixture.invalid/provider', key = 'owned-key';
+    const id = '87b7affd-0846-48d7-b169-bb5caf48eb81';
+    const identity = { deviceId: 'owned-device', clientInstance: id };
+    const sent = [], checks = [];
+    let allowed = false, revokeAt = '', revision = 1, onAuthorize;
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } });
+    globalThis.__CXPLUS_BROWSER_AGREEMENT_GATE__ = true;
+    globalThis.__CXPLUS_ORDINARY_NATIVE__ = native;
+    globalThis.__CXPLUS_PRIVATE_SETTINGS__ = {
+      has: () => true, revision: () => revision, set: () => assert.fail('no new identity'),
+      get: k => ({ 'common.settings.device-id': identity.deviceId, 'common.settings.device-instance': native ? id : '',
+        'common.settings.tiku-adapter.baseurl': baseurl })[k]
+    };
+    globalThis.chrome = { runtime: { id: 'owned', async sendMessage(message) {
+      if (message.operation === 'admit-device') return identity;
+      checks.push(message);
+      onAuthorize?.();
+      return { allowed };
+    } } };
+    globalThis.fetch = async (url, init) => {
+      const path = url.slice(baseurl.length);
+      sent.push(path);
+      assert.equal(init.headers.Authorization, 'Bearer ' + key);
+      assert.equal(init.headers['X-Device-Id'], identity.deviceId);
+      if (path === revokeAt) allowed = false;
+      if (path === '/api/search/health') return Response.json({ success: true, status: 'succeeded', taskId: 'probe',
+        statusUrl: baseurl + '/api/search/status?taskId=probe' });
+      if (path === '/api/search/status?taskId=probe') return Response.json({ success:true, status:'succeeded',
+        taskId:'probe', result:{ answer:{} } });
+      if (path === '/api/search/tasks') return Response.json({ success:true, status:'pending', taskId:'started',
+        statusUrl:baseurl + '/api/search/status?taskId=started' });
+      return Response.json({ status:'healthy', retained: 0, searchPoints: [] });
+    };
+    const http = await loadCompiledTypeScriptModule('src/projects/status-panel-http.ts');
+    const cfg = await loadCompiledTypeScriptModule('src/projects/tiku-adapter-config.ts');
+    const refresh = http.createServiceStatusHttpFetcher({
+      getConfig: () => ({ baseurl, accessKey:key, revision }),
+      includeSearchHistory: true, requester:http.fetchServiceStatusRequester
+    });
+    const current = () => refresh({ now:Date.now() });
+    const denied = await current();
+    assert.deepEqual(sent, [], 'cached device information is not a grant for server status');
+    assert.equal(denied.kind, 'agreement-required');
+    assert.equal((await cfg.testTikuAdapterConfig({baseurl,key})).state, 'agreement-required');
+    const { gmRequest } = await loadCompiledTypeScriptModule('src/runtime/gm.ts');
+    await assert.rejects(gmRequest(baseurl + '/api/search', { headers: { Authorization: 'Bearer ' + key } }), /阅读并同意/);
+    assert.deepEqual(sent, []);
+    allowed = true;
+    revokeAt = '/api/service-status/summary';
+    assert.equal((await current()).kind, 'agreement-required');
+    assert.deepEqual(sent.splice(0), [revokeAt], 'withdrawal during the summary must suppress the series and its previous data');
+    allowed = true;
+    revokeAt = '';
+    onAuthorize = () => revision++;
+    assert.equal(await current(), null);
+    assert.deepEqual(sent, [], 'an old provider cannot receive a request after a source change during authorization');
+    onAuthorize = undefined;
+    await current();
+    assert.deepEqual(sent.splice(0), ['/api/service-status/summary','/api/service-status/series']);
+    assert.equal((await cfg.testTikuAdapterConfig({baseurl,key})).state, 'ok');
+    assert.deepEqual(sent.splice(0), ['/api/search/health']);
+    revokeAt = '/api/search/tasks';
+    await assert.rejects(cfg.requestTikuAdapterSearchTask({baseurl,key}, {}, {
+      pollIntervalMs: 1, maxConsecutiveFailures: 1, retryAttempts: 1, statusTimeoutMs: 500, healthProbeDelayMs: 0
+    }));
+    assert.deepEqual(sent, ['/api/search/health', '/api/search/status?taskId=probe', '/api/search/tasks']);
+    assert.ok(checks.every(c => c.operation === 'authorize' && (native ? !('base' in c || 'keyHash' in c) : c.base === baseurl)));
+  });
+}

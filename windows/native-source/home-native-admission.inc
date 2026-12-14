@@ -17,16 +17,34 @@ static BOOL home_ordinary_owner_probe(const HA_NATIVE_OWNER *owner, const WCHAR 
         : cx_adapter_ordinary_device_probe(owner->base, bearer, owner->device, quota, reply);
 }
 
-static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
+/* Agreement checks are the only probes allowed before current consent.
+ * Never send a quota, status or diagnostic request on a cached grant alone. */
+static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
     WCHAR bearer[CX_HOME_API_KEY_CAP + 8];
     HA_STATUS status = {0};
     DWORD httpStatus = 0;
+    BOOL ok;
+    if (cx_or_stopped(stop) || !owner || !owner->key[0] || !ha_device(owner->logicalDevice)
+        || !ha_proof(owner->proof) || !ha_version(owner->version) || !ha_digest(owner->hash)) return HOME_NATIVE_UNKNOWN;
+    lstrcpyW(bearer, L"Bearer "); lstrcatW(bearer, owner->key);
+    ok = ha_status_request(NULL, NULL, owner->base, bearer, owner->proof, owner->logicalDevice, &status, &httpStatus, stop);
+    SecureZeroMemory(bearer, sizeof(bearer));
+    if (httpStatus == 401 || httpStatus == 403) return HOME_NATIVE_DENIED;
+    if (!ok || cx_or_stopped(stop)) return HOME_NATIVE_UNKNOWN;
+    return !status.pending && !lstrcmpA(status.version, owner->version) && !lstrcmpA(status.hash, owner->hash)
+        && (!owner->epoch[0] || !lstrcmpA(status.epoch, owner->epoch)) ? HOME_NATIVE_CURRENT : HOME_NATIVE_DENIED;
+}
+
+static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
+    WCHAR bearer[CX_HOME_API_KEY_CAP + 8];
     CX_ADAPTER_REPLY reply = {0};
     JT *tokens = NULL;
     int schema, devices, i, matches = 0;
-    HOME_NATIVE_DECISION decision = HOME_NATIVE_UNKNOWN;
-    if (cx_or_stopped(stop) || !owner || !owner->key[0] || !ha_device(owner->device) || !ha_device(owner->logicalDevice)
-        || !ha_proof(owner->proof) || !ha_version(owner->version) || !ha_digest(owner->hash)) return decision;
+    HOME_NATIVE_DECISION decision;
+    if (!owner || !ha_device(owner->device)) return HOME_NATIVE_UNKNOWN;
+    decision = home_ordinary_consent_decision(owner, stop);
+    if (decision != HOME_NATIVE_CURRENT) return decision;
+    decision = HOME_NATIVE_UNKNOWN;
     lstrcpyW(bearer, L"Bearer "); lstrcatW(bearer, owner->key);
     if (!home_ordinary_owner_probe(owner, bearer, TRUE, &reply, stop) || reply.status != 200) goto done;
     tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, 8192 * sizeof(JT));
@@ -44,13 +62,9 @@ static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *
     if (matches != 1) { if (matches == 0) decision = HOME_NATIVE_DENIED; goto done; }
     ha_release(&reply);
     if (cx_or_stopped(stop) || !home_ordinary_owner_probe(owner, bearer, FALSE, &reply, stop) || reply.status != 200) goto done;
-    if (ha_status_request(NULL, NULL, owner->base, bearer, owner->proof, owner->logicalDevice, &status, &httpStatus, stop)) {
-        decision = !status.pending && !lstrcmpA(status.version, owner->version) && !lstrcmpA(status.hash, owner->hash)
-            && (!owner->epoch[0] || !lstrcmpA(status.epoch, owner->epoch))
-            ? HOME_NATIVE_CURRENT : HOME_NATIVE_DENIED;
-    }
+    decision = HOME_NATIVE_CURRENT;
 done:
-    if (reply.status == 401 || reply.status == 403 || httpStatus == 401 || httpStatus == 403)
+    if (reply.status == 401 || reply.status == 403)
         decision = HOME_NATIVE_DENIED;
     if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
     ha_release(&reply);
@@ -62,6 +76,19 @@ static BOOL home_ordinary_owner_current(const HA_NATIVE_OWNER *owner) {
     return home_ordinary_owner_decision(owner, NULL) == HOME_NATIVE_CURRENT;
 }
 
+static void home_ordinary_stop_after_withdrawal(HOME_STATE *home) {
+    const HA_NATIVE_OWNER *owner = &home->admittedOwner;
+    DWORD i;
+    InterlockedExchange(&home->agreementWithdrawalHold, 1);
+    for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
+        HOME_NATIVE_SCOPE *scope = home->sessions[i].native;
+        if (scope && home_ordinary_same_owner(&scope->owner, owner)
+            && !lstrcmpW(scope->owner.device, owner->device)
+            && !lstrcmpW(scope->owner.logicalDevice, owner->logicalDevice)) InterlockedExchange(&scope->revoked, 1);
+    }
+    home_diagnostic_revoke(home);
+}
+
 /* Read the exact confirmed subject before presenting the native confirmation.
  * A stale revision, offline request, wrong receipt or cancelled dialog never
  * becomes authorization or a different device's decision. */
@@ -70,7 +97,6 @@ static BOOL home_ordinary_withdraw(HOME_STATE *home) {
     WCHAR auth[CX_HOME_API_KEY_CAP + 8];
     HA_STATUS seen = {0}, confirmed = {0};
     char epoch[17];
-    DWORD i;
     BOOL success = FALSE;
     home_copy(home->error, ARRAYSIZE(home->error), L"当前没有可在本机撤回的已确认协议同意。");
     if (home->examPage || home->options->noDiskWrite || ha_cancelled(home) || !home->deviceInitialized
@@ -84,6 +110,7 @@ static BOOL home_ordinary_withdraw(HOME_STATE *home) {
         goto done;
     }
     if (seen.pending) {
+        home_ordinary_stop_after_withdrawal(home);
         home_copy(home->error, ARRAYSIZE(home->error), L"服务端已没有本机当前有效同意，无需再次提交撤回。");
         goto done;
     }
@@ -94,14 +121,7 @@ static BOOL home_ordinary_withdraw(HOME_STATE *home) {
 
     /* Stop current authorization and queued diagnostics before dispatch. Do
      * not resume because of a timeout or a stale/mismatched receipt. */
-    InterlockedExchange(&home->agreementWithdrawalHold, 1);
-    for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
-        HOME_NATIVE_SCOPE *scope = home->sessions[i].native;
-        if (scope && home_ordinary_same_owner(&scope->owner, owner)
-            && !lstrcmpW(scope->owner.device, owner->device)
-            && !lstrcmpW(scope->owner.logicalDevice, owner->logicalDevice)) InterlockedExchange(&scope->revoked, 1);
-    }
-    home_diagnostic_revoke(home);
+    home_ordinary_stop_after_withdrawal(home);
     success = !ha_cancelled(home)
         && ha_submit_decision(owner->base, auth, owner->proof, owner->logicalDevice, &seen, FALSE, epoch)
         && !ha_cancelled(home)
@@ -257,10 +277,8 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
         home->pendingAdmitted = TRUE;
         return TRUE;
     }
-    if (home->operation == HOME_ORDINARY_ADMIT) {
-        home_copy(home->error, ARRAYSIZE(home->error), L"首次使用请点击新会话，在 Windows 宿主确认并登记普通设备。");
-        return FALSE;
-    }
+    /* A first startup uses the same explicit decision callback as a new
+       session. The admission request is issued only after it succeeds. */
     if (!cx_device_host_admit(path, base, cfg->apiKey, CX_DEVICE_HOST_ORDINARY, FALSE, 8000,
         home_ordinary_candidate, home, &home_d04_ops, id, ARRAYSIZE(id), error, ARRAYSIZE(error))
         || lstrcmpW(id, home->pendingOwner.device) || ha_cancelled(home)) {

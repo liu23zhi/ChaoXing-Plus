@@ -1,6 +1,6 @@
 /// <reference path="../types.d.ts" />
 import md5 from 'md5';
-import { AGREEMENT_REQUIRED_MESSAGE, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
+import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { type SearchInformation, type QuestionEvidence } from '../core/index.js';
 import type { AnswererWrapper } from '../core/answer-wrapper/interface.js';
 import { pollTikuAdapterSearchTask, pollTikuAdapterTask, type TikuAdapterTaskEnvelope } from '../core/answer-wrapper/task-poller.js';
@@ -17,7 +17,7 @@ import {
   TIKU_ADAPTER_QUOTA_FAILURE_MESSAGE,
   TIKU_ADAPTER_UPSTREAM_FAILURE_MESSAGE
 } from '../core/utils/tiku-adapter-error.js';
-import { DEVICE_ID_HEADER, isDeviceIdConflict, recoverDeviceIdAfterConflict, tikuAdapterAdmittedDeviceHeaders } from '../runtime/device-identity.js';
+import { authorizedReadHeaders, DEVICE_ID_HEADER, isDeviceIdConflict, recoverDeviceIdAfterConflict, tikuAdapterAdmittedDeviceHeaders } from '../runtime/device-identity.js';
 
 export const TIKU_ADAPTER_BASEURL_KEY = 'common.settings.tiku-adapter.baseurl';
 export const TIKU_ADAPTER_KEY_KEY = 'common.settings.tiku-adapter.key';
@@ -36,7 +36,7 @@ export const TIKU_ADAPTER_AI_FALLBACK_WORKER_TIMEOUT_SECONDS = 1260;
 export type TikuAdapterConfigProblem = 'missing-baseurl' | 'invalid-baseurl' | 'missing-key';
 
 export type TikuAdapterConfigTestResult = {
-  state: 'ok' | 'invalid-key' | 'device-limit-exceeded' | 'rate-limited' | 'server-error' | 'invalid-config';
+  state: 'ok' | 'agreement-required' | 'invalid-key' | 'device-limit-exceeded' | 'rate-limited' | 'server-error' | 'invalid-config';
   httpStatus?: number;
   latencyMs?: number;
   problem?: TikuAdapterConfigProblem;
@@ -166,10 +166,12 @@ export async function testTikuAdapterConfig(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), Math.max(1, Math.floor(timeoutMs)));
   try {
+    const deviceHeaders = await authorizedReadHeaders({ baseurl, key }, () => !controller.signal.aborted);
+    if (controller.signal.aborted) throw controller.signal.reason;
     const response = await fetch(createTikuAdapterSearchHealthUrl(baseurl), {
       method: 'GET',
       headers: {
-        ...await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { readOnly: true }),
+        ...deviceHeaders,
         Authorization: createTikuAdapterAuthorizationHeader(key),
         ...(String(config.scriptIdentity ?? '').trim()
           ? { 'X-Script-Identity': String(config.scriptIdentity).trim() }
@@ -224,7 +226,8 @@ export async function testTikuAdapterConfig(
       result.deviceUsed = access.used;
     }
     return result;
-  } catch {
+  } catch (error) {
+    if (error instanceof AgreementRequiredError) return { state: 'agreement-required' };
     return { state: 'server-error' };
   } finally {
     clearTimeout(timeout);
@@ -506,7 +509,7 @@ function getHTTPStatus(error: unknown) {
 }
 
 function isAuthenticationError(error: unknown) {
-  return getHTTPStatus(error) === 401 || getHTTPStatus(error) === 403;
+  return error instanceof AgreementRequiredError || getHTTPStatus(error) === 401 || getHTTPStatus(error) === 403;
 }
 
 function notifyScriptSessionExpired() {
@@ -895,11 +898,10 @@ async function requestTikuAdapterJSON<T>(
     try {
       const mayDispatch = () => !controller.signal.aborted;
       const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders(identity, { mayDispatch });
-      // The device reservation is not an agreement grant. Check immediately
-      // before each possible write, after probes, receipt waits and retries.
-      if (usesBrowserAgreementGate() && (options.method === 'POST' || deviceConflictRetried)
-        && !(await hasTikuAgreement(identity.baseurl, key, mayDispatch))) {
-        throw new Error(AGREEMENT_REQUIRED_MESSAGE);
+      // Recheck probes and polling too: the agreement may be withdrawn
+      // after a task was created or while device admission was pending.
+      if (usesBrowserAgreementGate() && !await hasTikuAgreement(identity.baseurl, key, mayDispatch)) {
+        throw new AgreementRequiredError();
       }
       if (controller.signal.aborted) throw controller.signal.reason;
       const response = await fetch(url, {

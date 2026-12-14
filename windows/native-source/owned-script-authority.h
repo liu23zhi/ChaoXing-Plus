@@ -40,10 +40,15 @@ static __inline BOOL cx_grant_capture(CX_OWNED_RUN_GRANT *g,const WCHAR *service
     lstrcpynW(g->service,service,1024);lstrcpynW(g->token,token,4096);lstrcpynW(g->identity,identity,128);return TRUE;
 }
 typedef void (*CX_OWNED_DISPATCH)(void *context);
-static __inline BOOL cx_grant_dispatch(const CX_OWNED_RUN_GRANT *g,const WCHAR *service,const WCHAR *token,const WCHAR *identity,CX_OWNED_DISPATCH next,void *context) {
+static __inline BOOL cx_grant_matches(const CX_OWNED_RUN_GRANT *g, const WCHAR *service, const WCHAR *token, const WCHAR *identity) {
     FILETIME now;
-    if(!g||!service||lstrcmpW(g->service,service)||!g->token[0]||!g->identity[0]||!token||!identity||!next||lstrcmpW(g->token,token)||lstrcmpW(g->identity,identity))return FALSE;
-    GetSystemTimeAsFileTime(&now); if(CompareFileTime(&g->expires,&now)<=0)return FALSE;
+    if (!g || !service || !token || !identity || !g->token[0] || !g->identity[0] ||
+        lstrcmpW(g->service, service) || lstrcmpW(g->token, token) || lstrcmpW(g->identity, identity)) return FALSE;
+    GetSystemTimeAsFileTime(&now);
+    return CompareFileTime(&g->expires, &now) > 0;
+}
+static __inline BOOL cx_grant_dispatch(const CX_OWNED_RUN_GRANT *g,const WCHAR *service,const WCHAR *token,const WCHAR *identity,CX_OWNED_DISPATCH next,void *context) {
+    if (!next || !cx_grant_matches(g, service, token, identity)) return FALSE;
     next(context);return TRUE;
 }
 #endif

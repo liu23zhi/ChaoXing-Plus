@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,14 +15,7 @@ const multiRuntimeFiles = [
 ];
 
 function runPackager(args) {
-  // 夹具默认不内嵌真实 node.exe（约 100MB），避免每个用例都拷一遍；
-  // 需要验证自带运行时行为的用例显式传 --runtime-exe。
-  // 夹具默认按"原生 + Node 备用"布局断言；新的默认（只打原生）由专门用例覆盖。
-  let effective = args.includes('--with-node') || args.includes('--no-node') || args.includes('--skip-native')
-    ? args
-    : [...args, '--with-node'];
-  if (!effective.includes('--no-runtime') && !effective.includes('--runtime-exe')) effective = [...effective, '--no-runtime'];
-  return spawnSync(process.execPath, [packageScript, ...effective], {
+  return spawnSync(process.execPath, [packageScript, ...args], {
     encoding: 'utf8', timeout: 300000, windowsHide: true
   });
 }
@@ -42,28 +34,6 @@ async function createFixture() {
   await writeFixtureFile(path.join(dist, 'vendor', 'sweetalert2.min.css'), '/* css */\n');
   await writeFixtureFile(path.join(dist, 'package-manifest.json'), '{"version":"9.9.9"}\n');
 
-  const host = path.join(directory, 'host');
-  await writeFixtureFile(path.join(host, 'main.mjs'), [
-    "import { launch } from './launch.mjs';",
-    "launch();"
-  ].join('\n'));
-  await writeFixtureFile(path.join(host, 'launch.mjs'), [
-    "import { promises as fs } from 'node:fs';",
-    'export function launch() { return fs; }'
-  ].join('\n'));
-  for (const script of ['launch-client.ps1', 'scan-progress-window.ps1', 'selection-window.ps1', 'system-probe.ps1', 'silent-launch.vbs']) {
-    await writeFixtureFile(path.join(host, script), '# fixture runtime script\n');
-  }
-  // 这些文件属于内部原型/构建期模块，不得进入发布包运行闭包。
-  for (const decoy of ['chrome75-syntax.mjs', 'trampoline.js', 'wipe-runtime.mjs']) {
-    await writeFixtureFile(path.join(host, decoy), '// internal prototype\n');
-  }
-  const launcher = path.join(directory, 'start-windows.cmd');
-  await writeFixtureFile(launcher, '@echo off\n');
-  const debugLauncher = path.join(directory, 'start-windows-debug.cmd');
-  await writeFixtureFile(debugLauncher, '@echo off\n');
-  const silentLauncher = path.join(directory, 'start-windows-silent.cmd');
-  await writeFixtureFile(silentLauncher, '@echo off\n');
   const configExample = path.join(directory, 'config.example.json');
   await writeFixtureFile(configExample, '{"settings":{"common.settings.windows-panel-theme":"pink"}}\n');
   const verifier = path.join(root, 'windows', 'share-file', 'verify-release.mjs');
@@ -75,125 +45,23 @@ async function createFixture() {
   }
   await writeFixtureFile(path.join(multiDir, 'debug-test.exe'), 'not a release runtime\n');
   await writeFixtureFile(path.join(multiDir, 'package-to-single', 'stale-wrapper.exe'), 'not a release runtime\n');
-  return { directory, dist, host, launcher, debugLauncher, silentLauncher, configExample, verifier, exe, multiDir };
+  return { directory, dist, configExample, verifier, exe, multiDir };
 }
 
-async function sha256(filePath) {
-  const hash = createHash('sha256');
-  hash.update(await fs.readFile(filePath));
-  return hash.digest('hex').toUpperCase();
-}
-
-test('发布打包脚本生成原生 + Node 双入口包、校验和与 zip', { skip: process.platform !== 'win32' }, async (t) => {
+test('已下线的宿主不能通过旧参数打包，缺失原生 EXE 也不回退', async (t) => {
   const fixture = await createFixture();
   t.after(() => fs.rm(fixture.directory, { recursive: true, force: true }));
   const out = path.join(fixture.directory, 'out');
-  const result = runPackager([
-    '--dist-dir', fixture.dist,
-    '--host-dir', fixture.host,
-    '--launcher', fixture.launcher,
-    '--silent-launcher', fixture.silentLauncher, '--debug-launcher', fixture.debugLauncher,
-    '--config-example', fixture.configExample,
-    '--verifier', fixture.verifier,
-    '--exe', fixture.exe,
-    '--multi-dir', fixture.multiDir,
-    '--out', out,
-    '--name', 'fixture-package',
-    '--version', '9.9.9',
-    '--skip-docs'
-  ]);
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  const summary = JSON.parse(result.stdout);
-  assert.equal(summary.ok, true);
-  assert.equal(summary.name, 'fixture-package');
-  assert.equal(summary.nativeHost, true);
-  const packageRoot = path.join(out, 'fixture-package');
-  assert.equal(summary.packageRoot, packageRoot);
-
-  const files = [];
-  async function walk(directory, base) {
-    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-      const absolute = path.join(directory, entry.name);
-      if (entry.isDirectory()) await walk(absolute, base);
-      else files.push(path.relative(base, absolute).split(path.sep).join('/'));
-    }
+  const args = ['--dist-dir', fixture.dist, '--out', out, '--version', '9.9.9'];
+  for (const flag of ['--with-node', '--skip-native', '--runtime-exe', '--host-dir', '--launcher']) {
+    const result = runPackager([...args, '--exe', fixture.exe, flag, 'unused']);
+    assert.equal(result.status, 2, flag);
+    assert.ok(result.stderr.includes('未知参数：' + flag), result.stderr);
   }
-  await walk(packageRoot, packageRoot);
-  for (const expected of [
-    'chaoxing_plus.exe', 'start-windows-node.cmd', 'start-windows-node-debug.cmd', 'start-windows-node-silent.cmd',
-    'start-windows-node-silent-debug.cmd', 'start-windows-node-silent-no-full-scan-debug.cmd',
-    'start-windows.cmd', 'start-windows-debug.cmd', 'start-windows-silent.cmd',
-    'start-windows-silent-debug.cmd', 'start-windows-silent-no-full-scan-debug.cmd',
-    'dist-windows/windows-bootstrap.js', 'dist-windows/chaoxing-plus.windows.js',
-    'dist-windows/trampoline.js', 'dist-windows/vendor/sweetalert2.min.css',
-    'dist-windows/package-manifest.json',
-    'windows/node-source/main.mjs', 'windows/node-source/launch.mjs',
-    'windows/node-scripts/launch-client.ps1', 'windows/node-scripts/selection-window.ps1',
-    'windows/node-scripts/scan-progress-window.ps1',
-    'windows/node-scripts/system-probe.ps1', 'windows/node-scripts/silent-launch.vbs',
-    'windows/share-file/config.example.json', 'verify-release.mjs',
-    'release-info.json', 'SHA256SUMS.txt'
-  ]) {
-    assert.equal(files.includes(expected), true, expected);
-  }
-  assert.equal(await fs.readFile(path.join(packageRoot, 'windows', 'share-file', 'config.example.json'), 'utf8'),
-    '{"settings":{"common.settings.windows-panel-theme":"pink"}}\n', '发布包必须携带首跑配置模板');
-  for (const forbidden of ['chrome75-syntax.mjs', 'trampoline.js']) {
-    assert.equal(files.some((name) => name === `windows/node-source/${forbidden}`), false, forbidden);
-  }
-  assert.equal(files.some((name) => name.startsWith('windows/data/')), false,
-    '发布包不得包含运行期数据或日志目录');
-  assert.equal(files.some((name) => /(?:^|\/)host-[^/]*\.log$/u.test(name) || name.endsWith('.log')), false,
-    '发布包不得包含宿主日志文件');
-
-  const info = JSON.parse(await fs.readFile(path.join(packageRoot, 'release-info.json'), 'utf8'));
-  assert.equal(info.name, 'fixture-package');
-  assert.equal(info.version, '9.9.9');
-  assert.equal(info.nativeHost, true);
-  assert.equal(info.nodeHost, true);
-  assert.deepEqual(info.entrypoints, {
-    native: 'chaoxing_plus.exe', node: 'start-windows-node.cmd', nodeDebug: 'start-windows-node-debug.cmd', nodeSilent: 'start-windows-node-silent.cmd', nodeSilentDebug: 'start-windows-node-silent-debug.cmd', nodeSilentNoFullScanDebug: 'start-windows-node-silent-no-full-scan-debug.cmd'
-  });
-  assert.equal(info.payloadFiles, files.length - 2, 'payload files exclude release-info and SHA256SUMS');
-  assert.equal(info.verifier, 'verify-release.mjs');
-
-  const sums = (await fs.readFile(path.join(packageRoot, 'SHA256SUMS.txt'), 'utf8')).trim().split(/\r?\n/u);
-  assert.equal(sums.length, files.length - 1, 'SHA256SUMS 覆盖 release-info 与全部 payload');
-  const byPath = new Map(sums.map((line) => {
-    const match = line.match(/^([0-9A-F]{64}) \*(.+)$/u);
-    assert.notEqual(match, null, line);
-    return [match[2], match[1]];
-  }));
-  for (const relative of files) {
-    if (relative === 'SHA256SUMS.txt') continue;
-    assert.equal(byPath.get(relative), await sha256(path.join(packageRoot, relative)), relative);
-  }
-
-  const verify = spawnSync(process.execPath, [path.join(packageRoot, 'verify-release.mjs')], {
-    encoding: 'utf8', timeout: 60000, windowsHide: true
-  });
-  assert.equal(verify.status, 0, `${verify.stdout}\n${verify.stderr}`);
-  assert.match(verify.stdout, /发布包完整性校验通过/u);
-  const tampered = path.join(packageRoot, 'start-windows-node.cmd');
-  await fs.appendFile(tampered, '\nrem tampered\n');
-  const verifyFailure = spawnSync(process.execPath, [path.join(packageRoot, 'verify-release.mjs')], {
-    encoding: 'utf8', timeout: 60000, windowsHide: true
-  });
-  assert.equal(verifyFailure.status, 1, `${verifyFailure.stdout}\n${verifyFailure.stderr}`);
-  assert.match(verifyFailure.stderr, /摘要不匹配：start-windows-node\.cmd/u);
-  await fs.writeFile(tampered, '@echo off\n', 'utf8');
-  const zipPath = path.join(out, 'fixture-package.zip');
-  assert.equal(summary.archive, zipPath);
-  assert.equal((await fs.stat(zipPath)).size > 0, true);
-  const zipList = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    `Add-Type -AssemblyName System.IO.Compression.FileSystem; ` +
-    `[System.IO.Compression.ZipFile]::OpenRead('${zipPath.replace(/'/g, "''")}').Entries | ForEach-Object { $_.FullName }`
-  ], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
-  assert.equal(zipList.status, 0, zipList.stderr);
-  const entries = zipList.stdout.split(/\r?\n/u).filter(Boolean).map((name) => name.replace(/\\/gu, '/'));
-  for (const relative of files) {
-    assert.equal(entries.includes(`fixture-package/${relative}`), true, relative);
-  }
+  const missing = runPackager([...args, '--exe', path.join(fixture.directory, 'missing.exe')]);
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /缺少原生 EXE/u);
+  await assert.rejects(fs.access(out), {code: 'ENOENT'});
 });
 
 test('发布包保留 GUI 主程序、Console 辅助入口和明确列出的多文件运行资源', async (t) => {
@@ -202,20 +70,16 @@ test('发布包保留 GUI 主程序、Console 辅助入口和明确列出的多�
   const out = path.join(fixture.directory, 'out-variants');
   const result = runPackager([
     '--dist-dir', fixture.dist,
-    '--host-dir', fixture.host,
-    '--launcher', fixture.launcher,
-    '--silent-launcher', fixture.silentLauncher, '--debug-launcher', fixture.debugLauncher,
     '--config-example', fixture.configExample,
     '--verifier', fixture.verifier,
     '--exe', fixture.exe,
     '--multi-dir', fixture.multiDir,
     '--out', out,
     '--name', 'variant-package',
-    '--version', '9.9.9',
-    '--skip-docs', '--skip-zip'
+    '--version', '9.9.9'
   ]);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  const packageRoot = path.join(out, 'variant-package');
+  const packageRoot = out;
   assert.equal(await fs.readFile(path.join(packageRoot, 'single-file', 'chaoxing_plus.exe'), 'utf8'), 'MZ fake native host');
   for (const relative of multiRuntimeFiles) {
     assert.equal(await fs.readFile(path.join(packageRoot, 'multi-file', relative), 'utf8'), `fixture multi runtime ${relative}\n`);
@@ -265,8 +129,8 @@ test('多文件构建缺少任一运行文件时拒绝打包且保留原输出',
     const bytes = await fs.readFile(target);
     await fs.rm(target);
     const result = runPackager([
-      '--no-node', '--dist-dir', fixture.dist, '--exe', fixture.exe,
-      '--multi-dir', fixture.multiDir, '--out', out, '--version', '9.9.9', '--skip-zip', '--skip-docs'
+      '--dist-dir', fixture.dist, '--exe', fixture.exe,
+      '--multi-dir', fixture.multiDir, '--out', out, '--version', '9.9.9'
     ]);
     assert.equal(result.status, 2, `${relative}: ${result.stderr || result.stdout}`);
     assert.ok(result.stderr.includes(`多文件构建缺少运行文件：${relative}`), result.stderr);
@@ -280,9 +144,9 @@ test('未生成多文件构建时只发布 single-file GUI EXE', async (t) => {
   t.after(() => fs.rm(fixture.directory, { recursive: true, force: true }));
   const out = path.join(fixture.directory, 'single-package');
   const result = runPackager([
-    '--no-node', '--dist-dir', fixture.dist, '--exe', fixture.exe,
+    '--dist-dir', fixture.dist, '--exe', fixture.exe,
     '--multi-dir', path.join(fixture.directory, 'missing-multi'), '--out', out,
-    '--version', '9.9.9', '--skip-zip', '--skip-docs'
+    '--version', '9.9.9'
   ]);
   assert.equal(result.status, 0, result.stderr || result.stdout);
   const info = JSON.parse(await fs.readFile(path.join(out, 'release-info.json'), 'utf8'));
@@ -301,8 +165,8 @@ test('禁用 multi 后保留的用户文件和嵌套空目录不触发多文件�
   await fs.mkdir(empty, { recursive: true });
   const out = path.join(fixture.directory, 'disabled-multi-package');
   const result = runPackager([
-    '--no-node', '--dist-dir', fixture.dist, '--exe', fixture.exe,
-    '--multi-dir', fixture.multiDir, '--out', out, '--version', '9.9.9', '--skip-zip', '--skip-docs'
+    '--dist-dir', fixture.dist, '--exe', fixture.exe,
+    '--multi-dir', fixture.multiDir, '--out', out, '--version', '9.9.9'
   ]);
   assert.equal(result.status, 0, result.stderr || result.stdout);
   const info = JSON.parse(await fs.readFile(path.join(out, 'release-info.json'), 'utf8'));
@@ -321,17 +185,13 @@ test('发布打包拒绝包含本地调试注入日志的构建', async (t) => {
   await writeFixtureFile(path.join(fixture.dist, 'package-manifest.json'), '{"version":"9.9.9","features":{"injectionLog":true}}\n');
   const result = runPackager([
     '--dist-dir', fixture.dist,
-    '--host-dir', fixture.host,
-    '--launcher', fixture.launcher,
-    '--silent-launcher', fixture.silentLauncher, '--debug-launcher', fixture.debugLauncher,
     '--config-example', fixture.configExample,
     '--verifier', fixture.verifier,
     '--exe', fixture.exe,
     '--multi-dir', fixture.multiDir,
     '--out', path.join(fixture.directory, 'out-debug'),
     '--name', 'debug-package',
-    '--version', '9.9.9',
-    '--skip-docs'
+    '--version', '9.9.9'
   ]);
   assert.equal(result.status, 2, result.stderr || result.stdout);
   assert.match(result.stderr, /injectionLog/u);
@@ -343,95 +203,18 @@ test('发布打包拒绝与发布版本不一致的 dist 构建', async (t) => {
   await writeFixtureFile(path.join(fixture.dist, 'package-manifest.json'), '{"version":"9.9.8"}\n');
   const result = runPackager([
     '--dist-dir', fixture.dist,
-    '--host-dir', fixture.host,
-    '--launcher', fixture.launcher,
-    '--silent-launcher', fixture.silentLauncher, '--debug-launcher', fixture.debugLauncher,
     '--config-example', fixture.configExample,
     '--verifier', fixture.verifier,
     '--exe', fixture.exe,
     '--multi-dir', fixture.multiDir,
     '--out', path.join(fixture.directory, 'out-stale'),
     '--name', 'stale-package',
-    '--version', '9.9.9',
-    '--skip-docs'
+    '--version', '9.9.9'
   ]);
   assert.equal(result.status, 2, result.stderr || result.stdout);
   assert.match(result.stderr, /9\.9\.8/u);
   assert.match(result.stderr, /不一致/u);
   assert.match(result.stderr, /build:windows/u);
-});
-
-test('--skip-native 生成仅 Node 宿主发布包', async (t) => {
-  const fixture = await createFixture();
-  t.after(() => fs.rm(fixture.directory, { recursive: true, force: true }));
-  const out = path.join(fixture.directory, 'out-node');
-  const result = runPackager([
-    '--dist-dir', fixture.dist,
-    '--host-dir', fixture.host,
-    '--launcher', fixture.launcher,
-    '--silent-launcher', fixture.silentLauncher, '--debug-launcher', fixture.debugLauncher,
-    '--config-example', fixture.configExample,
-    '--verifier', fixture.verifier,
-    '--out', out,
-    '--name', 'node-only',
-    '--version', '9.9.9',
-    '--skip-native',
-    '--skip-zip',
-    '--skip-docs'
-  ]);
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  const summary = JSON.parse(result.stdout);
-  assert.equal(summary.nativeHost, false);
-  assert.equal(summary.archive, null);
-  const packageRoot = path.join(out, 'node-only');
-  assert.equal((await fs.stat(path.join(packageRoot, 'start-windows-node.cmd'))).isFile(), true);
-  assert.equal((await fs.stat(path.join(packageRoot, 'start-windows-node-silent.cmd'))).isFile(), true);
-  assert.equal((await fs.stat(path.join(packageRoot, 'start-windows-node-debug.cmd'))).isFile(), true);
-  assert.equal((await fs.stat(path.join(packageRoot, 'start-windows-node-silent-debug.cmd'))).isFile(), true);
-  assert.equal((await fs.stat(path.join(packageRoot, 'start-windows-node-silent-no-full-scan-debug.cmd'))).isFile(), true);
-  assert.equal((await fs.stat(path.join(packageRoot, 'windows', 'node-scripts', 'silent-launch.vbs'))).isFile(), true);
-  assert.equal((await fs.stat(path.join(packageRoot, 'windows', 'share-file', 'config.example.json'))).isFile(), true);
-  assert.equal((await fs.stat(path.join(packageRoot, 'verify-release.mjs'))).isFile(), true);
-  assert.equal(await fs.access(path.join(packageRoot, 'chaoxing_plus.exe')).then(() => true, () => false), false);
-  const info = JSON.parse(await fs.readFile(path.join(packageRoot, 'release-info.json'), 'utf8'));
-  assert.equal(info.nativeHost, false);
-  assert.deepEqual(info.entrypoints, { node: 'start-windows-node.cmd', nodeDebug: 'start-windows-node-debug.cmd', nodeSilent: 'start-windows-node-silent.cmd', nodeSilentDebug: 'start-windows-node-silent-debug.cmd', nodeSilentNoFullScanDebug: 'start-windows-node-silent-no-full-scan-debug.cmd' });
-});
-
-test('打包脚本对缺失资源、内部原型和外部依赖失败关闭', async (t) => {
-  const fixture = await createFixture();
-  t.after(() => fs.rm(fixture.directory, { recursive: true, force: true }));
-  const commonArgs = [
-    '--dist-dir', fixture.dist, '--host-dir', fixture.host, '--launcher', fixture.launcher,
-    '--silent-launcher', fixture.silentLauncher, '--debug-launcher', fixture.debugLauncher, '--config-example', fixture.configExample, '--verifier', fixture.verifier,
-    '--out', path.join(fixture.directory, 'out-fail'), '--version', '9.9.9', '--skip-native', '--skip-zip', '--skip-docs'
-  ];
-
-  const help = runPackager(['--help']);
-  assert.equal(help.status, 0);
-  assert.match(help.stdout, /用法: node windows\/share-file\/package-windows\.mjs/u);
-  assert.match(help.stdout, /--multi-dir/u);
-  assert.doesNotMatch(help.stdout, /--console-exe/u);
-
-  const unknown = runPackager(['--unknown-flag']);
-  assert.equal(unknown.status, 2);
-  assert.match(unknown.stderr, /未知参数/u);
-
-  const missingDist = runPackager(['--dist-dir', path.join(fixture.directory, 'missing'), ...commonArgs.slice(2)]);
-  assert.equal(missingDist.status, 2);
-  assert.match(missingDist.stderr, /缺少 dist-windows 目录/u);
-
-  await writeFixtureFile(path.join(fixture.host, 'main.mjs'), "import { launch } from './launch.mjs';\n");
-  await writeFixtureFile(path.join(fixture.host, 'launch.mjs'), "import chalk from 'chalk';\nexport function launch() { return chalk; }\n");
-  const external = runPackager(commonArgs);
-  assert.equal(external.status, 2);
-  assert.match(external.stderr, /只能依赖 Node 内置模块/u);
-
-  await writeFixtureFile(path.join(fixture.host, 'launch.mjs'), "export function launch() { return 1; }\n");
-  await writeFixtureFile(path.join(fixture.host, 'main.mjs'), "import './chrome75-syntax.mjs';\n");
-  const prototype = runPackager(commonArgs);
-  assert.equal(prototype.status, 2);
-  assert.match(prototype.stderr, /内部原型/u);
 });
 
 test('本地打包入口与发布目录仍有明确约定', async () => {
@@ -472,48 +255,6 @@ test('原生构建脚本保持 ASCII 且不依赖 PowerShell 模块自动加载'
   assert.equal(packageJson.scripts['build:native'], 'powershell -NoProfile -ExecutionPolicy Bypass -File windows/native-source/build-windows.ps1 -BuildTests -BuildConsole');
 });
 
-test('发布包内嵌 Node 运行时到 runtime/node.exe 并被校验和覆盖', { skip: process.platform !== 'win32' }, async (t) => {
-  const fixture = await createFixture();
-  t.after(() => fs.rm(fixture.directory, { recursive: true, force: true }));
-  const out = path.join(fixture.directory, 'out');
-  const runtimeStub = path.join(fixture.directory, 'fake-node.exe');
-  await fs.writeFile(runtimeStub, Buffer.from('MZ fake node runtime'));
-  const baseArgs = [
-    '--dist-dir', fixture.dist,
-    '--host-dir', fixture.host,
-    '--launcher', fixture.launcher,
-    '--silent-launcher', fixture.silentLauncher, '--debug-launcher', fixture.debugLauncher,
-    '--config-example', fixture.configExample,
-    '--verifier', fixture.verifier,
-    '--exe', fixture.exe,
-    '--multi-dir', fixture.multiDir,
-    '--out', out,
-    '--skip-docs',
-    '--skip-zip'
-  ];
-
-  const withRuntime = runPackager([...baseArgs, '--name', 'runtime-pack', '--version', '9.9.9', '--runtime-exe', runtimeStub]);
-  assert.equal(withRuntime.status, 0, withRuntime.stderr || withRuntime.stdout);
-  const runtimeRoot = path.join(out, 'runtime-pack');
-  const bundled = path.join(runtimeRoot, 'runtime', 'node.exe');
-  assert.equal(await fs.readFile(bundled, 'utf8'), 'MZ fake node runtime', '运行时必须落在 runtime/node.exe');
-  const info = JSON.parse(await fs.readFile(path.join(runtimeRoot, 'release-info.json'), 'utf8'));
-  assert.equal(info.runtime, 'runtime/node.exe');
-  const sums = (await fs.readFile(path.join(runtimeRoot, 'SHA256SUMS.txt'), 'utf8')).trim().split(/\r?\n/u);
-  assert.equal(sums.some((line) => line.endsWith('*runtime/node.exe')), true, '运行时必须进入 SHA256SUMS');
-  const verify = spawnSync(process.execPath, [path.join(runtimeRoot, 'verify-release.mjs')], {
-    encoding: 'utf8', timeout: 60000, windowsHide: true, cwd: runtimeRoot
-  });
-  assert.equal(verify.status, 0, verify.stderr || verify.stdout);
-
-  const without = runPackager([...baseArgs, '--name', 'plain-pack', '--version', '9.9.9', '--no-runtime']);
-  assert.equal(without.status, 0, without.stderr || without.stdout);
-  const plainRoot = path.join(out, 'plain-pack');
-  await assert.rejects(fs.access(path.join(plainRoot, 'runtime', 'node.exe')));
-  const plainInfo = JSON.parse(await fs.readFile(path.join(plainRoot, 'release-info.json'), 'utf8'));
-  assert.equal(plainInfo.runtime, '', '--no-runtime 时不得声明自带运行时');
-});
-
 test('原生发布只生成运行目录并清理旧文档和 ZIP，保留其他文件', async (t) => {
   const fixture = await createFixture();
   t.after(() => fs.rm(fixture.directory, { recursive: true, force: true }));
@@ -528,13 +269,9 @@ test('原生发布只生成运行目录并清理旧文档和 ZIP，保留其他�
     cwd: path.join(out, 'multi-file'), windowsHide: true, stdio: ['pipe', 'ignore', 'ignore']
   });
   await once(holder, 'spawn');
-  // 直接调用打包脚本：不附加 --with-node，验证默认行为。
   let result;
   try { result = spawnSync(process.execPath, [packageScript,
     '--dist-dir', fixture.dist,
-    '--host-dir', fixture.host,
-    '--launcher', fixture.launcher,
-    '--silent-launcher', fixture.silentLauncher, '--debug-launcher', fixture.debugLauncher,
     '--config-example', fixture.configExample,
     '--verifier', fixture.verifier,
     '--exe', fixture.exe,
@@ -595,6 +332,12 @@ test('原生发布只生成运行目录并清理旧文档和 ZIP，保留其他�
     encoding: 'utf8', timeout: 60000, windowsHide: true, cwd: packageRoot
   });
   assert.equal(verify.status, 0, verify.stderr || verify.stdout);
+  await fs.appendFile(path.join(out, 'single-file', 'chaoxing_plus.exe'), 'changed');
+  const changed = spawnSync(process.execPath, [path.join(packageRoot, 'verify-release.mjs')], {
+    encoding: 'utf8', timeout: 60000, windowsHide: true, cwd: packageRoot
+  });
+  assert.equal(changed.status, 1, changed.stderr || changed.stdout);
+  assert.match(changed.stderr, /chaoxing_plus\.exe/u);
 });
 
 test('原生发布拒绝覆盖源码或带无关文件的输出目录', async (t) => {
@@ -602,13 +345,13 @@ test('原生发布拒绝覆盖源码或带无关文件的输出目录', async (t
   t.after(() => fs.rm(fixture.directory, { recursive: true, force: true }));
   const sentinel = path.join(fixture.directory, 'keep.txt');
   await fs.writeFile(sentinel, 'user-owned');
-  const result = runPackager(['--no-node', '--dist-dir', fixture.dist, '--exe', fixture.exe,
-    '--multi-dir', fixture.multiDir, '--out', fixture.directory, '--version', '9.9.9', '--skip-zip']);
+  const result = runPackager(['--dist-dir', fixture.dist, '--exe', fixture.exe,
+    '--multi-dir', fixture.multiDir, '--out', fixture.directory, '--version', '9.9.9']);
   assert.equal(result.status, 2, result.stderr || result.stdout);
   assert.equal(await fs.readFile(sentinel, 'utf8'), 'user-owned');
   assert.equal(await fs.readFile(fixture.exe, 'utf8'), 'MZ fake native host');
   for (const name of ['../user-backup', '..\\user-backup', 'C:backup']) {
-    const unsafeName = runPackager(['--no-node', '--dist-dir', fixture.dist, '--exe', fixture.exe,
+    const unsafeName = runPackager(['--dist-dir', fixture.dist, '--exe', fixture.exe,
       '--multi-dir', fixture.multiDir, '--out', path.join(fixture.directory, 'safe-output'), '--version', '9.9.9', '--name', name]);
     assert.equal(unsafeName.status, 2, unsafeName.stderr || unsafeName.stdout);
     assert.match(unsafeName.stderr, /原生发布名称不能包含路径/u);
@@ -616,5 +359,19 @@ test('原生发布拒绝覆盖源码或带无关文件的输出目录', async (t
   }
 });
 
-
-
+test('原生单文件发布保留构建产物与应用图标', async (t) => {
+  const native = path.join(root, 'windows/native-build/release/single-file/chaoxing_plus.exe');
+  try { await fs.access(native); } catch { return t.skip('Native build is not present'); }
+  const image = await fs.readFile(native);
+  assert.deepEqual(image, await fs.readFile(path.join(root, 'windows/native-build/bin/chaoxing_plus.exe')));
+  const icon = await fs.readFile(path.join(root, 'windows/share-file/assets/app-icon.ico'));
+  const count = icon.readUInt16LE(4);
+  assert.ok(count > 0);
+  for (let i = 0; i < count; i++) {
+    const entry = 6 + i * 16;
+    const length = icon.readUInt32LE(entry + 8);
+    const offset = icon.readUInt32LE(entry + 12);
+    assert.ok(length && offset + length <= icon.length);
+    assert.ok(image.includes(icon.subarray(offset, offset + length)), 'missing icon image ' + i);
+  }
+});

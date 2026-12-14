@@ -74,45 +74,38 @@ test('原生 PowerShell、CMD、Bash 与 npm 构建入口统一使用 build-wind
   for (const source of launchers) assert.match(source, /native-source\\build-windows\.ps1/u);
 });
 
-test('build-windows-node.sh 只构建备用 Node 包，并声明 Node 已弃用', async () => {
-  const script = await readFile(path.join(root, 'windows/node-source/build-windows-node.sh'), 'utf8');
-  assert.match(script, /^#!\/usr\/bin\/env bash\n/u);
-  assert.doesNotMatch(script, /\r\n/u, 'shell 脚本必须使用 LF 换行');
-  for (const expected of [
-    'npm run build:windows -- --release',
-    'npm run release:windows -- --skip-native',
-    'windows/node-build',
-    '--out',
-    'verify-release.mjs',
-    'start-windows-node-silent.cmd'
-  ]) {
-    assert.equal(script.includes(expected), true, `备用构建缺少：${expected}`);
-  }
-  // 备用入口不得再构建原生 EXE。
-  assert.equal(script.includes('native/build-windows.ps1'), false, '备用脚本不得调用原生构建');
-  assert.match(script, /已弃用/u);
+test('Windows 仅保留原生宿主，扩展构建无需已移除的宿主源码', async () => {
+  const entries = await readdir(path.join(root, 'windows'));
+  for (const dir of ['node-source', 'node-scripts']) assert.ok(!entries.includes(dir));
+  const manifest = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+  assert.ok(manifest.scripts['build:windows']);
+  assert.ok(manifest.scripts['build:native']);
+  assert.ok(!Object.keys(manifest.scripts).some(k => k.startsWith('windows:node') || k.startsWith('build:node:')));
 });
 
-test('Node 宿主弃用已在 README 声明', async () => {
-  // 弃用声明只断言仓库内仅存的 README.md。
-  const readme = await readFile(path.join(root, 'README.md'), 'utf8');
-  assert.match(readme, /build-windows-node\.sh/u);
-});
-test('build-windows.cmd / build-windows-node.cmd 是不依赖 Git Bash 的 CMD 入口', async () => {
-  const cases = [
-    ['build-windows.cmd', ['npm run build:windows -- --release', 'windows\\native-source\\build-windows.ps1', 'windows\\native-build', 'native-build\\release\\single-file', 'native-build\\release\\multi-file', 'npm run release:windows', 'verify-release.mjs', 'chaoxing_plus.exe', 'chaoxing_plus.com', 'package-to-single\\chaoxing_plus.exe', '-BuildConsole', 'multi-file']],
-    ['build-windows-node.cmd', ['npm run build:windows -- --release', '--skip-native', 'windows\\node-build', '--out', 'start-windows-node.cmd', 'verify-release.mjs']]
+test('build-windows.cmd 是不依赖 Git Bash 的 CMD 入口', async () => {
+  const name = 'build-windows.cmd';
+  const expected = [
+    'npm run build:windows -- --release',
+    'windows\\native-source\\build-windows.ps1',
+    'windows\\native-build',
+    'native-build\\release\\single-file',
+    'native-build\\release\\multi-file',
+    'npm run release:windows',
+    'verify-release.mjs',
+    'chaoxing_plus.exe',
+    'chaoxing_plus.com',
+    'package-to-single\\chaoxing_plus.exe',
+    '-BuildConsole',
+    'multi-file'
   ];
-  for (const [name, expected] of cases) {
-    const sourceDirectory = name.includes('-node') ? 'node-source' : 'native-source';
-    const bytes = await readFile(path.join(root, 'windows', sourceDirectory, name));
-    assert.equal(bytes.includes(13), false, `${name} 必须使用 LF 换行`);
-    assert.equal(bytes.filter((value) => value > 127).length, 0, `${name} 必须保持纯 ASCII`);
-    const text = bytes.toString('utf8');
-    for (const token of expected) assert.equal(text.includes(token), true, `${name} 缺少步骤：${token}`);
-    assert.doesNotMatch(text, /bash build-windows/u, `${name} 不得依赖 Git Bash`);
-    assert.match(text, /--skip-tests/u, `${name} 必须支持 --skip-tests`);
-  }
+  const bytes = await readFile(path.join(root, 'windows', 'native-source', name));
+  assert.equal(bytes.includes(13), false, `${name} 必须使用 LF 换行`);
+  assert.equal(bytes.filter((value) => value > 127).length, 0, `${name} 必须保持纯 ASCII`);
+  const text = bytes.toString('utf8');
+  for (const token of expected) assert.equal(text.includes(token), true, `${name} 缺少步骤：${token}`);
+  assert.doesNotMatch(text, /bash build-windows/u, `${name} 不得依赖 Git Bash`);
+  assert.match(text, /--skip-tests/u, `${name} 必须支持 --skip-tests`);
 });
 
 test('非交互调用构建入口不得停在提示上（否则成功编译会被判成失败）', async () => {
@@ -164,26 +157,22 @@ test('发布自检直接调用入口而不是 Start-Process -Wait（后者实测
   assert.match(bash, /if \[ \$\? -ne 0 \]; then/u, 'sh 必须显式判定自检退出码');
 });
 
-test('迁移后的两个 CMD 构建入口从项目外执行 --help 只显示帮助', { skip: process.platform !== 'win32' }, () => {
-  for (const [directory, name] of [
-    ['native-source', 'build-windows.cmd'],
-    ['node-source', 'build-windows-node.cmd']
-  ]) {
-    const launcher = path.join(root, 'windows', directory, name);
-    const result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${launcher}" --help`], {
-      encoding: 'utf8', timeout: 15000, windowsHide: true, windowsVerbatimArguments: true,
-      cwd: tmpdir(),
-      // 帮助无需工具链；解析回归也不能意外触发真正的构建。
-      env: { ...process.env, PATH: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32') }
-    });
-    assert.equal(result.status, 0, `${name}: ${result.stdout}\n${result.stderr}`);
-    const lines = result.stdout.trim().split(/\r?\n/u);
-    assert.equal(lines.length, 2, `${name} 只能输出用法和描述`);
-    assert.equal(lines[0], `Usage: ${name} [--skip-tests]`);
-    assert.match(lines[1], /^\s*Builds /u);
-    assert.doesNotMatch(result.stdout, /\bbuilding\b|npm run|vite/iu);
-    assert.equal(result.stderr, '');
-  }
+test('原生 CMD 构建入口从项目外执行 --help 只显示帮助', { skip: process.platform !== 'win32' }, () => {
+  const name = 'build-windows.cmd';
+  const launcher = path.join(root, 'windows', 'native-source', name);
+  const result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${launcher}" --help`], {
+    encoding: 'utf8', timeout: 15000, windowsHide: true, windowsVerbatimArguments: true,
+    cwd: tmpdir(),
+    // 帮助无需工具链；解析回归也不能意外触发真正的构建。
+    env: { ...process.env, PATH: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32') }
+  });
+  assert.equal(result.status, 0, `${name}: ${result.stdout}\n${result.stderr}`);
+  const lines = result.stdout.trim().split(/\r?\n/u);
+  assert.equal(lines.length, 2, `${name} 只能输出用法和描述`);
+  assert.equal(lines[0], `Usage: ${name} [--skip-tests]`);
+  assert.match(lines[1], /^\s*Builds /u);
+  assert.doesNotMatch(result.stdout, /\bbuilding\b|npm run|vite/iu);
+  assert.equal(result.stderr, '');
 });
 
 test('原生 Bash 构建入口从源码目录按 basename 执行 --help', (t) => {
@@ -205,21 +194,17 @@ test('缺失宿主的发布入口不会回退调用仓库开发文件', { skip: 
   await mkdir(releaseDirectory, { recursive: true });
   const directory = await mkdtemp(path.join(releaseDirectory, 'launcher-missing-host-'));
   t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
-  for (const [sourceDirectory, name] of [
-    ['node-scripts', 'start-windows-node-debug.cmd'],
-    ['native-scripts', 'start-windows-debug.cmd']
-  ]) {
-    const launcher = path.join(directory, name);
-    await copyFile(path.join(root, 'windows', sourceDirectory, name), launcher);
-    // --help 即使在旧回退行为重新出现时也只做只读检查，绝不启动客户端。
-    const result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${launcher}" --help`], {
-      encoding: 'utf8', timeout: 15000, windowsHide: true, windowsVerbatimArguments: true,
-      cwd: tmpdir(), env: { ...process.env, CXPLUS_NO_LOG_FILE: '1' }
-    });
-    assert.equal(result.status, 9009, `${name}: ${result.stdout}\n${result.stderr}`);
-    assert.doesNotMatch(result.stdout, /--capabilities/u, '缺失包文件时不得输出开发宿主的帮助');
-    assert.deepEqual((await readdir(directory)).filter((entry) => entry !== 'start-windows-node-debug.cmd' && entry !== 'start-windows-debug.cmd'), []);
-  }
+  const name = 'start-windows-debug.cmd';
+  const launcher = path.join(directory, name);
+  await copyFile(path.join(root, 'windows', 'native-scripts', name), launcher);
+  // --help 即使在旧回退行为重新出现时也只做只读检查，绝不启动客户端。
+  const result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${launcher}" --help`], {
+    encoding: 'utf8', timeout: 15000, windowsHide: true, windowsVerbatimArguments: true,
+    cwd: tmpdir(), env: { ...process.env, CXPLUS_NO_LOG_FILE: '1' }
+  });
+  assert.equal(result.status, 9009, `${name}: ${result.stdout}\n${result.stderr}`);
+  assert.doesNotMatch(result.stdout, /--capabilities/u, '缺失包文件时不得输出开发宿主的帮助');
+  assert.deepEqual((await readdir(directory)).filter((entry) => entry !== 'start-windows-debug.cmd'), []);
 });
 
 test('浏览器扩展入口按本机平台构建，保持和原生宿主入口独立', async () => {
@@ -242,7 +227,6 @@ test('浏览器扩展入口按本机平台构建，保持和原生宿主入口�
   assert.equal(entries.includes('build-browser.sh'), true);
   for (const name of [
     'windows/native-source/build-windows.cmd',
-    'windows/node-source/build-windows-node.cmd',
     'windows/share-file/README.md'
   ]) {
     assert.equal((await readFile(path.join(root, name))).length > 0, true, `缺少 ${name}`);
@@ -257,7 +241,7 @@ test('Windows 专用文件归入三目录，插件构建继续使用原位共享
   const windowsEntries = await readdir(path.join(root, 'windows'));
   assert.equal(windowsEntries.includes('host'), false);
   assert.equal(windowsEntries.includes('native'), false);
-  for (const directory of ['node-source', 'native-source', 'native-scripts', 'node-scripts', 'share-file']) {
+  for (const directory of ['native-source', 'native-scripts', 'share-file']) {
     assert.equal(windowsEntries.includes(directory), true, `缺少 ${directory}`);
   }
   const browserBuild = await readFile(path.join(root, 'build.mjs'), 'utf8');
@@ -269,7 +253,7 @@ test('Windows 专用文件归入三目录，插件构建继续使用原位共享
   assert.equal(packageJson.scripts.build, 'node build.mjs');
 });
 test('windows 脚本保持纯 ASCII，避免控制台/PS 5.1 解码乱码', async () => {
-  const directories = ['windows/native-source', 'windows/native-scripts', 'windows/node-source', 'windows/node-scripts', 'windows/share-file'];
+  const directories = ['windows/native-source', 'windows/native-scripts', 'windows/share-file'];
   const extensions = ['.cmd', '.ps1', '.vbs'];
   for (const directory of directories) {
     let entries;
@@ -291,4 +275,3 @@ test('windows 脚本保持纯 ASCII，避免控制台/PS 5.1 解码乱码', asyn
     }
   }
 });
-

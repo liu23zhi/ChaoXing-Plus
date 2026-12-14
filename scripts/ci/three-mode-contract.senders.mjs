@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ACK, BASE, BROWSER, DEVICE, KEY, LAUNCH, createDiagnostics } from '../../src/extension-diagnostics.js';
-import { startHostExamDiagnostics } from '../../windows/node-source/extension-diagnostics.mjs';
+import { sendLegacyExamFixture } from './legacy-exam-sender.mjs';
 
 assert.equal(process.permission.has('child'), false, 'sender must not be able to launch a process');
 assert.equal(process.permission.has('fs.write'), false, 'sender must not be able to write files');
@@ -143,7 +143,7 @@ for (const [i, browser] of browsers.entries()) {
 const leaseKey = 'common.settings.tiku-adapter.script-session-token', binding = 'common.settings.tiku-adapter.script-identity';
 const grant = { ...settings(f.lease), [leaseKey]: f.lease, [binding]: f.identity };
 const activation = { identity: f.identity, expiresAt: f.expiresAt };
-const exam = (cfg, active) => startHostExamDiagnostics(cfg, active, { version, send: transport('native_exam', f.lease) });
+const exam = (cfg, active) => sendLegacyExamFixture(cfg, active, { version, send: transport('native_exam', f.lease) });
 for (const [cfg, active] of [[{ ...grant, [KEY]: f.normalA, [leaseKey]: f.normalA }, activation],
   [grant, { ...activation, identity: 'cd'.repeat(32) }], [grant, { ...activation, expiresAt: '2000-01-01T00:00:00Z' }]]) {
   assert.equal(await onWire([], () => exam(cfg, active)), false);

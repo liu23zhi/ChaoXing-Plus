@@ -27,7 +27,7 @@ const sha256Spki = certPath => {
 const waitUi = (page, text) => page.waitForFunction(values => {
   const status = document.getElementById('cx-plus-agreement')?.shadowRoot.querySelector('.status').textContent;
   return values.some(value => status?.includes(value));
-}, { timeout: 12000 }, Array.isArray(text) ? text : [text]);
+}, { timeout: 12000, polling: 75 }, Array.isArray(text) ? text : [text]);
 const visibleReader = page => page.waitForFunction(() => {
   const host = document.getElementById('cx-plus-agreement');
   return !!host && !host.hidden && !host.shadowRoot.querySelector('.card').hidden;
@@ -60,7 +60,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   let searches = 0, broken = false, unavailable = true, healthHits = 0, holdLookup = false, agreementStatusHits = 0;
   let previewCalls = 0;
   const examSearches = [];
-  let denyAgreementStatus = false, outageHits = 0, acceptanceMetadataHits = 0, lastEnrollmentFailureAt = 0;
+  let denyAgreementStatus = false, outageHits = 0, acceptanceMetadataHits = 0;
   const statusHits = [];
   const course = '<!doctype html><title>Owned course</title><input id="curCourseId" value="course">' +
     '<input id="curClazzId" value="class"><input id="curChapterId" value="chapter">' +
@@ -154,7 +154,6 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     if (unavailable && path.startsWith('/api/agreements/')) {
       outageHits++;
-      if (path === '/api/agreements/devices') lastEnrollmentFailureAt = Date.now();
       return res.destroy();
     }
     const reply = (data, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(data));
@@ -244,8 +243,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const browser = await puppeteer.launch({
     headless: true, defaultViewport: { width: 1200, height: 900 },
     userDataDir: profile, executablePath: process.env.CX_BROWSER_EXECUTABLE,
-    enableExtensions: [extensionPath],
-    args: ['--no-sandbox', '--ignore-certificate-errors-spki-list=' + fixtureSpki, '--disable-background-networking', '--no-proxy-server',
+    pipe: true, enableExtensions: true,
+    args: ['--load-extension=' + extensionPath, '--no-sandbox', '--ignore-certificate-errors-spki-list=' + fixtureSpki, '--disable-background-networking', '--no-proxy-server',
       '--host-resolver-rules=MAP owned.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1']
   });
   t.after(() => browser.close());
@@ -287,7 +286,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const cold = await browser.newPage();
   await cold.goto(ownedPage);
   await setup.waitForFunction(async (key, alarm) => (await chrome.storage.local.get(key))[key]?.phase === 'unavailable'
-    && (await chrome.alarms.get(alarm))?.periodInMinutes === 5, { timeout: 12000 }, agreementViewKey, recheckAlarm);
+    && (await chrome.alarms.get(alarm))?.periodInMinutes === 5, { timeout: 12000, polling: 75 }, agreementViewKey, recheckAlarm);
   assert.ok(outageHits > 0, 'fresh install actually checked the unavailable provider');
   await hiddenReader(cold);
   const coldPane = await agreementPane(cold);
@@ -310,7 +309,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     const existing = new Set(browser.targets());
     const opening = browser.waitForTarget(target => !existing.has(target)
       && target.type() === 'page' && target.url() === readerURL, { timeout: 12000 });
-    const [target] = await Promise.all([opening, setup.click('#open-agreement')]);
+    const toolbar = await setup.waitForSelector('#open-agreement', { visible: true });
+    const [target] = await Promise.all([opening, toolbar.press('Enter')]);
     return target.page();
   }
   // The toolbar link, not the site, opens the private reader during an outage.
@@ -330,7 +330,9 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     .some(([key, state]) => key.startsWith('agreement.retry.') && Date.now() < state.until),
     { timeout: 12000, polling: 75 });
   // Manual retry bypasses passive status backoff, not the separate enrollment rate guard.
-  await new Promise(resolve => setTimeout(resolve, Math.max(0, lastEnrollmentFailureAt + 5200 - Date.now())));
+  // Chrome observes the failure after the fixture closes its socket.
+  // Start the wait from the worker's recorded failure, not the server timestamp.
+  await new Promise(resolve => setTimeout(resolve, 5100));
   denyAgreementStatus = true;
   unavailable = false;
   await page.bringToFront();
@@ -539,7 +541,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     }
     try {
       await chooseAction('自动保存');
-      await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key] === 'save', { timeout: 6000 }, preference);
+      await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key] === 'save', { timeout: 6000, polling: 75 }, preference);
       await chooseTab('overview');
       await chooseTab('answer');
       assert.equal(await first.$$eval(answerPanel + ' button[aria-pressed="true"]', buttons =>
@@ -548,7 +550,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       await chooseTab('answer');
       await chooseAction(before[preference] === 'save' ? '自动保存' : '自动提交');
       if (!Object.hasOwn(before, preference)) {
-        await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key] === 'submit', { timeout: 6000 }, preference);
+        await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key] === 'submit', { timeout: 6000, polling: 75 }, preference);
         await setup.evaluate(key => chrome.storage.local.remove(key), preference);
       }
       await chooseTab('overview');
@@ -565,7 +567,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       await hiddenReader(work);
       await setup.waitForFunction(async key => (await chrome.storage.local.get(key))[key]?.phase === 'accepted-offline'
         && (await chrome.alarms.get('agreement.offline-recheck'))?.periodInMinutes === 5,
-      { timeout: 6000 }, agreementViewKey);
+      { timeout: 6000, polling: 75 }, agreementViewKey);
       const panel = '#panel-common-work-results';
       await work.waitForSelector(panel, { timeout: 6000 });
       assert.ok(await work.$eval(panel, node => node.getClientRects().length > 0));
@@ -585,7 +587,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       await work.setOfflineMode(false);
       await work.waitForFunction(() => navigator.onLine);
       await waitUi(work, '已确认同意');
-      await setup.waitForFunction(async () => !await chrome.alarms.get('agreement.offline-recheck'), { timeout: 6000 });
+      await setup.waitForFunction(async () => !await chrome.alarms.get('agreement.offline-recheck'), { timeout: 6000, polling: 75 });
       assert.deepEqual({ reads, consents, searches }, before, 'same version does not re-download the body or re-consent');
     } finally {
       unavailable = false;
@@ -768,8 +770,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const beforeStatus = statusHits.length;
   await first.bringToFront();
   await byText(first, '题库状态');
-  for (let n = 0; n < 60 && statusHits.length < beforeStatus + 2; n++) await new Promise(resolve => setTimeout(resolve, 75));
-  assert.deepEqual(statusHits.slice(beforeStatus), Array(2).fill({ second: false, authorized: true, hasAuthorization: true }));
+  await first.waitForSelector('[data-cx-status-kind="agreement-required"]', { timeout: 8000 });
+  assert.equal(statusHits.length, beforeStatus, 'the updated agreement must be signed before either status read');
   await click(first, 'dismiss');
   await byText(first, '题库配置');
   const iframe = await first.waitForSelector('iframe[data-cx-tiku-settings-frame]', { visible: true });
@@ -800,6 +802,22 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       const observed = await tab.$eval('.source-status', node => node.textContent);
       throw new Error('题库配置状态：期望 ' + text + '，实际 ' + JSON.stringify(observed), { cause });
     });
+  await sourceMessage(settings, '同意当前用户协议');
+  assert.equal(healthHits, beforeDiagnosis, 'diagnosing an approved provider still requires current consent');
+  const updated = await openPrivateReader();
+  try {
+    await visibleReader(updated);
+    await updated.$eval('pierce/.body', el => { el.scrollTop = el.scrollHeight; });
+    await enabled(updated);
+    await click(updated, 'accept');
+    await waitUi(updated, '服务端已确认同意当前版本');
+  } finally { await updated.close(); }
+  await first.bringToFront();
+  await byText(first, '题库状态');
+  for (let n = 0; n < 60 && statusHits.length < beforeStatus + 2; n++) await new Promise(resolve => setTimeout(resolve, 75));
+  assert.deepEqual(statusHits.slice(beforeStatus), Array(2).fill({ second: false, authorized: true, hasAuthorization: true }));
+  await byText(first, '题库配置');
+  await clickSetting('source-probe');
   await sourceMessage(settings, '已用 3/2 台');
   assert.equal(healthHits, beforeDiagnosis + 1);
   const beforeSwitch = statusHits.length;

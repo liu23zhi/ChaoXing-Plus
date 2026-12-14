@@ -55,7 +55,10 @@ test('ordinary HTTP stays blocked without a receipt and uses only the worker pai
   await assert.rejects(request(url, { headers: authorization, timeoutMs: 2000 }), { message: new RegExp(known) });
   assert.equal(f.requests.length, 0);
   assert.deepEqual(f.messages, [{ kind: 'chaoxing-plus:agreement', operation: 'admit-device', base, keyHash }]);
-  f.reply = () => ({ deviceId: accepted, clientInstance });
+  f.reply = m => m.operation === 'authorize' ? { allowed: false } : { deviceId: accepted, clientInstance };
+  await assert.rejects(request(url, { headers: authorization, timeoutMs: 2000 }), /阅读并同意/);
+  assert.equal(f.requests.length, 0, 'a previously confirmed device does not outlive withdrawal');
+  f.reply = m => m.operation === 'authorize' ? { allowed: true } : { deviceId: accepted, clientInstance };
   await request(url, { headers: authorization, timeoutMs: 2000 });
   assert.equal(f.requests[0]['X-Device-Id'], accepted);
   assert.equal(f.requests[0]['X-Device-Instance'], clientInstance);
@@ -82,6 +85,7 @@ test('switching provider settings while conflict replay awaits consent preserves
   const consent = new Promise(resolve => { allowReplay = resolve; });
   f.reply = message => {
     if (message.operation === 'authorize') {
+      if (!f.requests.length) return { allowed: true };
       signalChecking();
       return consent;
     }
@@ -158,3 +162,17 @@ test('ordinary worker accepts inherited same-origin child documents but not opaq
   }
   assert.equal(reads, 2);
 });
+
+test('an extension-owned resource retry checks consent again without leaking device identity to the resource host', () => owned(async f => {
+  f.allowedUrl = 'https://owned-resource.invalid/table.json';
+  let allowed = true, checks = 0;
+  f.answer = () => {
+    allowed = false;
+    return Response.json({}, { status: 503 });
+  };
+  await assert.rejects(request(f.allowedUrl, {
+    authorize: async () => { checks++; return allowed; }, retry: {maxAttempts: 3, delayMs: 0}
+  }), /阅读并同意/);
+  assert.equal(checks, 2);
+  assert.deepEqual(f.requests, [undefined]);
+}));

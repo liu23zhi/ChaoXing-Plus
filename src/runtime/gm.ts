@@ -1,4 +1,6 @@
-import { tikuAdapterDeviceHeaders } from './device-identity.js';
+import { resolveTikuAdapterRequestIdentity } from '../core/utils/tiku-adapter-error.js';
+import { usesBrowserAgreementGate } from './agreement-gate.js';
+import { authorizedReadHeaders, tikuAdapterDeviceHeaders } from './device-identity.js';
 
 export const $gm = {
   unsafeWindow: window,
@@ -17,11 +19,16 @@ export const $gm = {
  * 这样调用方要覆盖 `X-Device-Id` 时仍然说了算，不会被这里静默改回去。
  */
 export async function gmRequest<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = (init?.headers as Record<string, string> | undefined) ?? {};
+  const device = usesBrowserAgreementGate()
+    ? await authorizedReadHeaders(resolveTikuAdapterRequestIdentity(url, headers), () => !init?.signal?.aborted)
+    : tikuAdapterDeviceHeaders();
+  if (init?.signal?.aborted) throw init.signal.reason;
   const response = await fetch(url, {
     ...init,
     headers: {
-      ...tikuAdapterDeviceHeaders(),
-      ...(init?.headers as Record<string, string> | undefined)
+      ...device,
+      ...headers
     }
   });
   return (await response.json()) as T;

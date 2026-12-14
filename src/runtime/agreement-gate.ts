@@ -3,6 +3,13 @@ declare const __CXPLUS_BROWSER_AGREEMENT_GATE__: boolean;
 declare const __CXPLUS_ORDINARY_NATIVE__: boolean;
 export const AGREEMENT_REQUIRED_MESSAGE = '请先阅读并同意当前用户协议，再试一次。';
 
+export class AgreementRequiredError extends Error {
+  constructor() {
+    super(AGREEMENT_REQUIRED_MESSAGE);
+    this.name = 'AgreementRequiredError';
+  }
+}
+
 type ExtensionRuntime = {
   id?: string;
   getURL?: (path: string) => string;
@@ -45,7 +52,7 @@ export async function hasTikuAgreement(base: string, key: string, mayDispatch?: 
           if (mayDispatch && !mayDispatch()) return;
           return runtime.sendMessage?.({ kind: 'chaoxing-plus:agreement', operation: 'authorize', ...ordinaryScope });
         })
-        .then(answer => finish(answer?.allowed === true && navigator.onLine), onLeave);
+        .then(answer => finish(answer?.allowed === true && navigator.onLine && (!mayDispatch || mayDispatch())), onLeave);
     });
   } catch {
     return false;

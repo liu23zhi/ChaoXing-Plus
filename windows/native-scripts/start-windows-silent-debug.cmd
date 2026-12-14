@@ -10,7 +10,6 @@ for %%d in ("%CXPLUS_ROOT%") do set "CXPLUS_ROOT=%%~fd"
 cd /d "%CXPLUS_ROOT%" || exit /b 1
 rem Native silent debug entry: same scenario with --silent-delete-simulate (report only).
 rem Ctrl+Alt+Shift+E or F8 stops this assistant, simulates cleanup and leaves CXExam.exe running.
-rem Node fallback: start-windows-node-silent-debug.cmd
 if not exist "%CXPLUS_EXE%" (echo [windows] chaoxing_plus.exe is missing next to this launcher.& echo [windows] Build it with: windows\native-source\build-windows.cmd& exit /b 9009)
 for %%d in ("%CXPLUS_EXE%") do set "CXPLUS_EXE_DIR=%%~dpd"
 rem Empty input starts the real exam-client workflow in local test mode.

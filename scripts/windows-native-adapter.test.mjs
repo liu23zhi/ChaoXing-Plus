@@ -149,6 +149,10 @@ test('native account HWND supports DPI, keyboard limits, icons and safe in-fligh
   const server = http.createServer((req, res) => {
     requests.push(req.url);
     if (req.url === '/api/public/register-status') {
+      if (uiScenario === 'close' || uiScenario === 'quit') {
+        setTimeout(() => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{"captchaProvider":"remote"}'); }, 300);
+        return;
+      }
       const remote = uiScenario === 'remote-captcha';
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ captchaProvider: remote ? 'remote' : 'local', captchaApiBaseUrl: 'https://captcha.example.test', captchaType: 'SLIDER' }));
@@ -160,28 +164,24 @@ test('native account HWND supports DPI, keyboard limits, icons and safe in-fligh
       res.end(JSON.stringify({ challengeId: 'challenge-1', imageData: `data:image/png;base64,${captchaPNG().toString('base64')}` }));
       return;
     }
-    if (req.url === '/api/search/health') {
-      assert.equal(req.headers.authorization, 'Bearer tk_mock-existing');
-      requestCount++;
-      setTimeout(() => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{}'); }, 300);
-      return;
-    }
     assert.fail(`unexpected account window request ${req.method} ${req.url}`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     for (const [scenario, dpi] of [['cancel', '96'], ['accept', '96'], ['close', '144'], ['quit', '96'], ['local-captcha', '96'], ['remote-captcha', '96'], ['invalid-login-url', '96']]) {
       uiScenario = scenario;
+      const before = requests.length;
       const result = await run(process.env.CX_NATIVE_ACCOUNT_WINDOW_EXE, {
         CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}`,
         CX_ACCOUNT_TEST_SCENARIO: scenario, CXPLUS_NATIVE_UI_DPI: dpi
       });
       assert.equal(result.code, 0, `${scenario}/${dpi}: ${result.stdout}${result.stderr}`);
       assert.match(result.stdout, /NATIVE ACCOUNT WINDOW TESTS PASS/);
+      if (scenario === 'accept') assert.equal(requests.length, before, 'entering a key never probes search or server status');
     }
-    assert.equal(requestCount, 4, 'API-key acceptance and in-flight close/quit plus local captcha each complete one data request');
-    assert.equal(requests.filter(url => url === '/api/public/register-status').length, 2,
-      'local and remote CAPTCHA detection must fetch public auth settings');
+    assert.equal(requestCount, 1, 'only local CAPTCHA fetches a challenge');
+    assert.equal(requests.filter(url => url === '/api/public/register-status').length, 4,
+      'close and quit exercise the same public login-provider lookup as CAPTCHA detection');
     assert.equal(requests.filter(url => url === '/api/public/captcha/challenge').length, 1,
       'only the local provider may request an image challenge');
   } finally { await new Promise(resolve => server.close(resolve)); }

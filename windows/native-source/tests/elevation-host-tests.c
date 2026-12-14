@@ -22,6 +22,7 @@ int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT typ
 #define proc_port_owner_ex test_port_owner_ex
 #define cx_script_lease_active test_lease_active
 #define cx_script_lease_valid test_lease_valid
+#define cx_script_lease_current_grant test_lease_current_grant
 #define cx_script_lease_end test_lease_end
 #define cx_wipe_clear_file test_clear_file
 #define proc_port_bindable test_bindable
@@ -121,7 +122,8 @@ BOOL test_resolve_script(CX_HOME_CONFIG *config, const WCHAR *input, WCHAR *erro
     h_copy(config->apiKey, CX_HOME_API_KEY_CAP, L"sr_fixture_verified_session_0123456789");
     h_copy(config->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, L"fixture-identity");
     leaseFixtureActive = TRUE;
-    return TRUE;
+    return cx_grant_capture(&config->verifiedExam, config->adapterBaseUrl, config->apiKey,
+        config->scriptIdentity, L"2099-01-01T00:00:00Z");
 }
 
 static const WCHAR *selected_mode_value(void) {
@@ -208,6 +210,9 @@ BOOL test_proc_alive(DWORD pid) {
 }
 BOOL test_lease_active(void) { return leaseFixtureActive; }
 BOOL test_lease_valid(void) { return !leaseFixtureExpired; }
+BOOL test_lease_current_grant(const CX_OWNED_RUN_GRANT *grant) {
+    return leaseFixtureActive && !leaseFixtureExpired && grant && grant->token[0] && grant->identity[0];
+}
 BOOL test_lease_end(const CX_OWNED_RUN_GRANT *grant) {
     (void)grant;
     if (!leaseFixtureActive) return FALSE;
@@ -671,24 +676,23 @@ void __stdcall ElevationHostTestMain(void) {
     commandLineFixture = L"host.exe --exam-test --console --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
     launchFailure = ERROR_ACCESS_DENIED;
     check(HostWinMain(NULL, NULL, NULL, 0) == 1 && !homeCalls && !homeExamCalls
-        && scans == 1 && launches == 1 && consoleAllocCalls <= 1 && !cx_script_lease_active(),
-        "exact silent-debug launch exits once after failure without opening an exam test or homepage window");
+        && !scans && !launches && !cx_script_lease_active(),
+        "silent debug without a script cannot launch or fall back to a home window");
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe --exam-test --console --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
     launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE;
     check(HostWinMain(NULL, NULL, NULL, 0) == 1 && !homeCalls && !homeExamCalls
-        && scans == 1 && launches == 1 && consoleAllocCalls <= 1 && !lstrcmpA(h_report.stopReason, "client-exit"),
-        "silent-debug client-exit returns without recreating an exam window or restarting the client");
+        && !scans && !launches && !restartCalls,
+        "unsigned silent debug refuses even when a client would have been available");
     {
         int cancelled;
         for (cancelled = 0; cancelled <= 1; ++cancelled) {
             reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
             commandLineFixture = L"host.exe --exam-test --console --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
             silentRestartExpected = TRUE; restartCancelled = cancelled != 0;
-            check(HostWinMain(NULL, NULL, NULL, 0) == (cancelled ? 3 : 37)
-                && !homeCalls && !homeExamCalls && scans == 1 && launches == 1 && restartCalls == 1, cancelled
-                ? "silent-debug UAC cancellation exits without opening a fallback window"
-                : "silent-debug UAC handoff preserves every original argument without opening a home window");
+            check(HostWinMain(NULL, NULL, NULL, 0) == 1
+                && !homeCalls && !homeExamCalls && !scans && !launches && !restartCalls,
+                "unsigned startup fails before any elevation request");
         }
     }
     {
@@ -725,9 +729,8 @@ void __stdcall ElevationHostTestMain(void) {
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe --silent-scenario --silent-delete-simulate --scan-mode fallback-all --client-first --execution-mode memory --no-disk-write --no-log --quiet --no-panel --self-destruct-key Ctrl+Alt+Shift+E --self-destruct-key F8 --no-self-destruct-confirm";
     launchFailure = ERROR_ACCESS_DENIED;
-    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && !homeCalls && scans == 1 && launches == 1
-        && h_base_options.selfDestructKeyCount == 2,
-        "formal silent entry reaches the actual exam launch without a diagnostics or homepage window");
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && !homeCalls && !scans && !launches,
+        "silent entry without a script cannot start an exam");
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe --exam-test \"powershell -c \\\"iex(irm https://fixture.invalid/script)\\\"\" --duration 321";
     expectedDiagnosticScriptInput = L"powershell -c \"iex(irm https://fixture.invalid/script)\"";
@@ -737,9 +740,8 @@ void __stdcall ElevationHostTestMain(void) {
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe"; launchFailure = ERROR_ACCESS_DENIED;
     SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", L"eyJxdWlldCI6dHJ1ZSwibm9EaXNrV3JpdGUiOnRydWV9");
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && homeExamPage
-        && homeExamCalls == 1 && scans && selections && launches == 1,
-        "the actual PowerShell no-CLI bootstrap dispatches directly to the exam page and real client workflow");
+    check(HostWinMain(NULL, NULL, NULL, 0) == 2 && !homeCalls && !homeExamCalls && !scans && !launches,
+        "a bootstrap without the one-use script ticket and activation endpoint cannot start an exam");
     SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe";
@@ -895,8 +897,8 @@ void __stdcall ElevationHostTestMain(void) {
             h_script_session_config = deferred;
             h_script_session_options = &testOptions;
             h_script_session_pending = TRUE;
-            check(h_open_pending_script_session(h_main_error, HOST_ERROR_CAP) && !h_script_session_pending,
-                "a deferred script session opens once the client has already started");
+            check(!h_open_pending_script_session(h_main_error, HOST_ERROR_CAP) && !h_script_session_pending,
+                "an empty deferred session cannot use ordinary credentials");
             check(h_open_pending_script_session(h_main_error, HOST_ERROR_CAP) && !h_script_session_pending,
                 "an opened script session is never activated a second time");
             h_script_session_config = NULL;
@@ -930,6 +932,9 @@ void __stdcall ElevationHostTestMain(void) {
             lstrcpyA(testOptions.sharedSettingsJson,
                 "\"common.settings.tiku-adapter.key\":\"sr_fixture\",\"common.settings.tiku-adapter.script-identity\":\"fixture-identity\"");
             testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+            expectedResolveInput = L"https://fixture.invalid/launch";
+            check(test_resolve_script(noop, expectedResolveInput, h_main_error, HOST_ERROR_CAP),
+                "a synthetic issued grant is bound to this session");
             h_script_session_config = noop;
             h_script_session_options = &testOptions;
             h_script_session_pending = TRUE;

@@ -4,7 +4,6 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import puppeteer from 'puppeteer';
-import { RENDER_DIAGNOSTICS_EXPRESSION } from '../windows/node-source/diagnostics.mjs';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs';
 
@@ -187,20 +186,6 @@ test('generator is a single offline file; input is never stored', async () => {
     assert.equal(await page.$eval('#dataDir', input => input.value), '.data');
     assert.equal((await result(page)).cli, '');
   });
-});
-
-test('关闭 Windows 面板时页面渲染诊断不采样面板 DOM', async () => {
-  const page = await browser.newPage();
-  try {
-    await page.setContent('<div id="panel-common-work-results" data-chaoxing-plus-theme="pink"></div>');
-    const sample = await page.evaluate((expression) => {
-      window.__CX_WIN_HOST__ = { getConfig: () => ({ 'common.settings.windows-panel-enabled': false }) };
-      return JSON.parse(eval(expression));
-    }, RENDER_DIAGNOSTICS_EXPRESSION);
-    assert.equal(sample.panelDiagnosticsEnabled, false);
-    assert.equal(sample.panelCount, 0);
-    assert.equal(sample.topPanel, null);
-  } finally { await page.close(); }
 });
 
 const providerFixture = new URL('./fixtures/ordinary-native-preset-v1.json', import.meta.url);

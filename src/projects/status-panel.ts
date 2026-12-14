@@ -292,10 +292,11 @@ export type SearchEndpointStatus = {
  * 归一化成「一个全 0 的快照」——那正是任务书点名的那个最容易做错的坑。
  */
 /**
- * 快照语义。五态互斥，**不能合并**——每种对应完全不同的用户动作。
+ * 快照语义。各状态互斥，**不能合并**——每种对应完全不同的用户动作。
  *
  * - `ok`：有数据（含「全失败」，那也走 ok）
  * - `empty`：窗口内没有请求（正常夜间）
+ * - `agreement-required`：未确认当前协议，禁止联网读取状态
  * - `no-token`：**前端就知道**没配访问令牌，压根没发请求 → 引导去填令牌
  * - `rejected`：发了请求但被拒（401/403）→ 显示服务端原因（key 失效/被禁用/是脚本令牌）
  * - `forbidden`：**当前无任何产出点**，见下方说明
@@ -308,7 +309,7 @@ export type SearchEndpointStatus = {
  * ## ⚠️ `forbidden` 是死分支（2026-11-14 端到端实测确认）
  *
  * 当前**没有任何代码产出 `kind='forbidden'`**：`status-panel-http.ts` 只产出
- * `no-token` 与 `rejected` 两种「看不了」。检索 `kind: 'forbidden'` 零命中，
+ * `no-token`、`agreement-required` 与 `rejected` 三种「看不了」。检索 `kind: 'forbidden'` 零命中，
  * 只有消费点（渲染层）。
  *
  * 为什么留着而不是删掉：将来接管理员视图时，需要表达「有 key 但角色不足」这一态。
@@ -326,7 +327,7 @@ export type SearchEndpointStatus = {
  * 根本到不了。`RequireAdmin` 的 403 只对「合法 JWT 但 role != admin」生效，
  * 而 PLUS 没有登录态，永远拿不到 JWT。
  */
-export type ServiceStatusSnapshotKind = 'ok' | 'empty' | 'no-token' | 'rejected' | 'forbidden';
+export type ServiceStatusSnapshotKind = 'ok' | 'empty' | 'agreement-required' | 'no-token' | 'rejected' | 'forbidden';
 
 /** `rejected` 的子因由。渲染文案据此分流。 */
 export type ServiceStatusAuthProblem = 'unauthorized' | 'forbidden';
@@ -952,6 +953,9 @@ type StatusTone = { color: string; text: string };
 function resolveStatusTone(snapshot: ServiceStatusSnapshot | null, theme: ServiceStatusPanelTheme): StatusTone {
   // 「看不了」优先于一切：它既不是异常也不是无数据，必须有自己的文案，
   // 否则用户会把权限问题读成「服务挂了」。
+  if (snapshot?.kind === 'agreement-required') {
+    return { color: theme.muted, text: '协议未确认' };
+  }
   if (snapshot?.kind === 'no-token') {
     return { color: theme.muted, text: '未配置访问令牌' };
   }
@@ -999,7 +1003,7 @@ function createSearchStatusCard(
 
   const search = snapshot?.search ?? null;
   let tone: StatusTone;
-  if (snapshot?.kind === 'no-token' || snapshot?.kind === 'rejected' || snapshot?.kind === 'forbidden') {
+  if (snapshot?.kind === 'agreement-required' || snapshot?.kind === 'no-token' || snapshot?.kind === 'rejected' || snapshot?.kind === 'forbidden') {
     tone = resolveStatusTone(snapshot, theme);
   } else if (!search || search.samples === 0 || search.status === 'unknown') {
     tone = { color: theme.muted, text: '无数据' };
@@ -1036,7 +1040,9 @@ function createSearchStatusCard(
   headRow.append(dot, label);
   card.append(headRow);
 
-  if (snapshot?.kind === 'no-token') {
+  if (snapshot?.kind === 'agreement-required') {
+    card.append(createHintLine(theme, '请先联网确认并同意当前用户协议，再刷新题库状态。'));
+  } else if (snapshot?.kind === 'no-token') {
     card.append(createHintLine(theme, '状态数据需要通过访问令牌读取。请在「题库配置」里填写 tikuAdapter 访问令牌后刷新。'));
   } else if (snapshot?.kind === 'rejected' || snapshot?.kind === 'forbidden') {
     const serverMessage = String(snapshot.serverMessage ?? '').trim();
@@ -1367,7 +1373,7 @@ export function createStatusPanelSection(options: ServiceStatusPanelOptions): HT
   container.append(createSearchStatusCard(snapshot, theme, options.onRequestRefresh));
   if (snapshot?.searchHistory !== undefined
     && (snapshot.searchHistory !== null || snapshot.search !== null)
-    && !['no-token', 'rejected', 'forbidden'].includes(snapshot?.kind ?? '')) {
+    && !['agreement-required', 'no-token', 'rejected', 'forbidden'].includes(snapshot?.kind ?? '')) {
     const now = Number.isFinite(options.now) ? Number(options.now) : Date.now();
     container.append(createSearchHistoryBand(snapshot, theme, now));
   }

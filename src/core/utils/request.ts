@@ -13,7 +13,7 @@ import {
   recoverDeviceIdAfterConflict,
   matchesOrdinaryDeviceProvider, tikuAdapterAdmittedDeviceHeaders, usesOrdinaryDeviceAdmission
 } from '../../runtime/device-identity.js';
-import { hasTikuAgreement } from '../../runtime/agreement-gate.js';
+import { AgreementRequiredError, hasTikuAgreement, usesBrowserAgreementGate } from '../../runtime/agreement-gate.js';
 import { runtimeStore } from '../../runtime/store.js';
 
 export async function request<T extends 'json' | 'text'>(
@@ -26,6 +26,8 @@ export async function request<T extends 'json' | 'text'>(
     data?: Record<string, any>;
     timeoutMs?: number;
     signal?: AbortSignal;
+    /** Local permission check for extension resources outside the configured provider. */
+    authorize?: () => Promise<boolean>;
     retry?: {
       maxAttempts?: number;
       delayMs?: number;
@@ -115,6 +117,15 @@ export async function request<T extends 'json' | 'text'>(
             || !(await beforeConflictDeadline(deadlineAt, opts?.signal,
               () => hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key, mayDispatch)))))) throw conflictReplay.error;
         if (!mayDispatch()) throw conflictReplay.error;
+      } else if (tikuIdentity && usesBrowserAgreementGate()) {
+        // The device receipt also survives a withdrawal. It cannot authorize
+        // an initial request or a transport retry by itself.
+        if (!await hasTikuAgreement(tikuIdentity.baseurl, tikuIdentity.key, mayDispatch)) throw new AgreementRequiredError();
+        if (!mayDispatch()) throw controller.signal.reason ?? new Error('request timeout');
+      }
+      if (opts.authorize) {
+        if (!await opts.authorize()) throw new AgreementRequiredError();
+        if (!mayDispatch()) throw controller.signal.reason ?? new Error('request timeout');
       }
       // Consent and admission are asynchronous. A reply for the prior source
       // cannot authorize dispatch after the browser has hydrated new settings.

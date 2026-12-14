@@ -44,6 +44,7 @@
 #define HOME_SESSION_HEADING 1423
 #define HOME_NATIVE_WITHDRAW 1424
 #define HOME_D04_INSPECT 1425
+#define HOME_AGREEMENT_REVIEW 1428
 #define HOME_SCRIPT_RESOLVE 1426
 #define HOME_EXAM_DIAGNOSTICS 1427
 #define HOME_FIXED_STYLE (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
@@ -210,6 +211,7 @@ struct HOME_NATIVE_SCOPE {
     volatile LONG revoked;
 };
 static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop);
+static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER *owner, HANDLE stop);
 static BOOL home_ordinary_d04_notice_current(const HA_NATIVE_OWNER *owner, HANDLE stop);
 typedef struct HOME_RECEIPT_GUARD {
     HOME_STATE *home;
@@ -338,7 +340,7 @@ static BOOL home_json_append_pair(char *out, DWORD cap, DWORD *at, const char *k
     const WCHAR *value, BOOL *first);
 static void home_show_exam(HOME_STATE *state);
 static void home_show_main(HOME_STATE *state);
-static void home_exam(HOME_STATE *state, BOOL requireGrant);
+static void home_exam(HOME_STATE *state);
 static void home_initialize_device(HOME_STATE *state);
 
 static BOOL home_build_script_identity(WCHAR *out, DWORD cap) { return cx_script_identity(out, cap); }
@@ -445,16 +447,16 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
         || !sessionToken[0]) {
         home_copy(error, errorCap, L"脚本会话响应无效，未继续启动。"); ok = FALSE; goto done;
     }
-    home_copy(config->apiKey, CX_HOME_API_KEY_CAP, sessionToken);
     if (!home_response_string(&reply, "expiresAt", expiresAt, 64)
         || !home_response_string(&reply, "heartbeatUrl", heartbeatUrl, CX_OPTIONS_PATH_CAP)
+        || !cx_grant_capture(&config->verifiedExam, config->adapterBaseUrl, sessionToken, identity, expiresAt)
         || !cx_script_lease_start(config->adapterBaseUrl, heartbeatUrl, sessionToken, identity, expiresAt, error, errorCap)) {
+        if (error && errorCap && !error[0]) home_copy(error, errorCap, L"脚本未提供有效的短期访问令牌。");
         ok = FALSE; goto done;
     }
+    config->accountLoginKey = FALSE;
+    home_copy(config->apiKey, CX_HOME_API_KEY_CAP, sessionToken);
     home_copy(config->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, identity);
-    expiresAt[0]=0;
-    (void)home_response_string(&reply, "expiresAt", expiresAt, 64);
-    (void)cx_grant_capture(&config->verifiedExam, config->adapterBaseUrl, sessionToken, identity, expiresAt);
     ok = TRUE;
 done:
     cx_adapter_reply_free(&reply);
@@ -743,6 +745,11 @@ static void home_layout_main(HOME_STATE *state) {
         home_place(window, view, HOME_D04_INSPECT, margin, y, width, home_px(34));
         y += home_px(34);
     }
+    if (GetDlgItem(window, HOME_AGREEMENT_REVIEW)) {
+        y += gap;
+        home_place(window, view, HOME_AGREEMENT_REVIEW, margin, y, width, home_px(34));
+        y += home_px(34);
+    }
     if (GetDlgItem(window, HOME_NATIVE_WITHDRAW)) {
         y += gap;
         home_place(window, view, HOME_NATIVE_WITHDRAW, margin, y, width, home_px(34));
@@ -976,9 +983,9 @@ static BOOL home_inspect_script(const CX_HOME_CONFIG *config, const WCHAR *input
     BOOL first = TRUE, ok = FALSE;
     CX_ADAPTER_REPLY reply = {0};
     if (ready) *ready = FALSE;
-    if (!config || config->scriptIdentity[0] || lstrlenW(config->apiKey) <= 3
+    if (!config || config->accountLoginKey || config->scriptIdentity[0] || lstrlenW(config->apiKey) <= 3
         || CompareStringOrdinal(config->apiKey, 3, L"tk_", 3, FALSE) != CSTR_EQUAL) {
-        home_copy(text, cap, L"请先在普通题库账户设置中配置 API Key，再检查脚本地址。"); return FALSE;
+        home_copy(text, cap, L"请先在多浏览器设置中填写访问令牌。账号登录凭据不能用于脚本检查。"); return FALSE;
     }
     keyLength = (DWORD)lstrlenW(config->apiKey);
     for (i = 3; i < keyLength; ++i) {
@@ -1074,6 +1081,7 @@ BOOL cx_home_config_resolve_script(CX_HOME_CONFIG *config, const WCHAR *input,
     if (!converted) goto done;
     candidate->settingsJson[converted] = 0;
     home_copy(candidate->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, origin);
+    candidate->accountLoginKey = FALSE;
     home_copy(candidate->apiKey, CX_HOME_API_KEY_CAP, token);
     home_copy(candidate->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, identity);
     if (!cx_grant_capture(&candidate->verifiedExam, origin, token, identity, expiry)
@@ -1129,8 +1137,7 @@ done:
      device_id        = 宿主 device_id   ← 所有会话相同（R7 要求全关能回落到 1）
      client_instance  = 该会话新生成的    ← 每个会话必须不同
    只在 injectDeviceKeys 为 TRUE（= 正在为临时浏览器会话构造 settings）时写入。
-   这两个键名必须与扩展侧 src/runtime/device-identity.ts 和
-   windows/node-source/config.mjs 的 DEVICE_ID_KEY / DEVICE_INSTANCE_KEY 逐字一致。
+   这两个键名必须与扩展侧 src/runtime/device-identity.ts 逐字一致。
 */
 static BOOL home_device_patch(const HOME_STATE *state, char *patch, DWORD cap) {
     DWORD n = 0;
@@ -1345,8 +1352,10 @@ static void home_refresh_status(HOME_STATE *state) {
     }
     if (state->ordinaryLayout && GetDlgItem(state->window, HOME_DEVICE)) {
         const WCHAR *display = text;
-        if (!state->deviceInitialized && !state->config->apiKey[0])
-            display = L"设备状态：请先登录或配置 API key。";
+        if (home_agreement_withdrawal_held(state))
+            display = L"设备状态：已停止业务联网，可重新签署用户协议。";
+        else if (!state->deviceInitialized && !state->config->apiKey[0])
+            display = L"设备状态：请先登录或配置访问令牌，再签署用户协议。";
         else if (!state->deviceInitialized && state->options->noDiskWrite)
             display = L"设备状态：本次运行未检查。";
         else if (!state->quota.known &&
@@ -1375,15 +1384,19 @@ static DWORD WINAPI home_device_work(LPVOID context) {
     HOME_STATE *state = (HOME_STATE *)context;
     HOME_DEVICE_JOB *job = state ? state->deviceJob : NULL;
     if (!state || !job) { if (state) PostMessageW(state->window, HOME_DEVICE_DONE, 0, 0); return 0; }
-    if (job->operation & HOME_DEVICE_FETCH) {
-        job->quotaOk = cx_device_quota_fetch(job->owner.base, job->owner.key, 8000, &job->quota);
-    }
-    if (job->operation & HOME_DEVICE_REPORT) {
-        WCHAR error[256];
-        error[0] = 0;
-        /* UI snapshots the current count. Any newer report is queued for the next worker. */
-        job->reportOk = cx_device_sessions_report(job->owner.base, job->owner.key, job->owner.device, job->count, 8000, error, 256);
-        home_copy(job->reportError, 256, error);
+    /* Authorize the background job independently of the optional log switch.
+       In particular an old quota response must not authorize another report. */
+    if ((job->operation & (HOME_DEVICE_FETCH | HOME_DEVICE_REPORT)) &&
+        !home_agreement_withdrawal_held(state) &&
+        home_ordinary_consent_decision(&job->owner, job->diagnosticGuard.stop) == HOME_NATIVE_CURRENT) {
+        if ((job->operation & HOME_DEVICE_FETCH) && !home_agreement_withdrawal_held(state)) {
+            job->quotaOk = cx_device_quota_fetch(job->owner.base, job->owner.key, 8000, &job->quota);
+        }
+        if ((job->operation & HOME_DEVICE_REPORT) && !home_agreement_withdrawal_held(state)) {
+            WCHAR error[256] = {0};
+            job->reportOk = cx_device_sessions_report(job->owner.base, job->owner.key, job->owner.device, job->count, 8000, error, 256);
+            home_copy(job->reportError, 256, error);
+        }
     }
     if ((job->operation & HOME_DEVICE_RECEIPTS) && !cx_or_stopped(job->diagnosticGuard.stop)
         && home_diagnostic_current(&job->diagnosticGuard)
@@ -1426,7 +1439,8 @@ static DWORD WINAPI home_device_work(LPVOID context) {
    最新的一次天然覆盖旧的。
 */
 static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
-    if (!state || !state->deviceInitialized || !state->admittedOwner.key[0]) return;
+    if (!state || !state->deviceInitialized || !state->admittedOwner.key[0]
+        || state->examPage || home_agreement_withdrawal_held(state)) return;
     if (state->closing) operation &= ~(HOME_DEVICE_RECEIPTS | HOME_DEVICE_INSPECT);
     if (operation & HOME_DEVICE_REPORT) {
         /* 没有 device_id 时上报无意义（服务端无从定位设备）；查询配额仍可做。 */
@@ -1543,6 +1557,8 @@ static BOOL home_device_flush_exit(HOME_STATE *state) {
         state->deviceJob = NULL;
     }
     error[0] = 0;
+    if (home_agreement_withdrawal_held(state) || state->examPage
+        || !state->admittedOwner.epoch[0]) return FALSE;
     confirmed = cx_device_sessions_report(state->admittedOwner.base, state->admittedOwner.key, state->admittedOwner.device, 0, 3000, error, 256);
     if (error[0]) home_device_notice(state, error);
     return confirmed;
@@ -1556,6 +1572,10 @@ static void home_device_settle(HOME_STATE *state) {
     state->devicePending = FALSE;
     state->deviceOperation = 0;
     if (!job) { home_refresh_status(state); return; }
+    if (home_agreement_withdrawal_held(state) || state->examPage) {
+        home_device_release_stop(job);
+        return;
+    }
     if (job->retryBeforeOutbox) {
         job->retryBeforeOutbox = FALSE;
         /* A heartbeat queued before this result is not a new retry opportunity. */
@@ -1872,7 +1892,7 @@ static void home_poll_sessions(HOME_STATE *state) {
     }
     /* 时机 5：心跳。复用本 500ms 的 poll 循环做 60 秒分频（不新开 timer）。
        心跳同时刷新配额，服务端 3 分钟收不到就把它记 0（141 §5.4）。 */
-    if (state->deviceInitialized && !state->examPage && !state->closing) {
+    if (state->deviceInitialized && !state->examPage && !state->closing && !home_agreement_withdrawal_held(state)) {
         DWORD now = GetTickCount();
         if (!state->heartbeatAt || now - state->heartbeatAt >= HOME_HEARTBEAT_MS) {
             state->heartbeatAt = now;
@@ -1929,7 +1949,13 @@ static DWORD WINAPI home_work(LPVOID context) {
     BOOL forceRefresh;
     state->operationOK = FALSE; state->error[0] = 0;
     if (state->operation == HOME_SCRIPT_CHECK || state->operation == HOME_SCRIPT_RESOLVE) {
-        if (state->operation == HOME_SCRIPT_CHECK) {
+        if (state->config->accountLoginKey) {
+            home_copy(state->error, 512, L"考试模式不使用账号登录凭据。请在多浏览器设置中填写访问令牌后再检查脚本。");
+        } else if (state->ordinaryLayout && (!state->deviceInitialized || home_agreement_withdrawal_held(state)
+            || !home_ordinary_config_matches(&state->admittedOwner, state->config)
+            || !home_ordinary_owner_current(&state->admittedOwner))) {
+            home_copy(state->error, 512, L"请先在多浏览器中签署当前用户协议并配置访问令牌。");
+        } else if (state->operation == HOME_SCRIPT_CHECK) {
             state->operationOK = home_inspect_script(state->config, state->pendingScriptUrl, state->error, 512, NULL);
         } else if (state->examRun) {
             BOOL ready = FALSE;
@@ -1962,10 +1988,19 @@ static DWORD WINAPI home_work(LPVOID context) {
         state->operationOK = home_ordinary_withdraw(state);
         goto done;
     }
-    if (state->operation == HOME_ORDINARY_ADMIT) {
+    if (state->operation == HOME_UPDATE) {
+        if (state->examPage || !state->deviceInitialized || home_agreement_withdrawal_held(state)
+            || !home_ordinary_config_matches(&state->admittedOwner, &state->pendingConfig)
+            || !home_ordinary_owner_current(&state->admittedOwner)) {
+            home_copy(state->error, 512, L"请先确认当前用户协议，再检查扩展更新。");
+            goto done;
+        }
+    } else {
         if (!home_ordinary_device_admit(state)) goto done;
-        state->operationOK = TRUE;
-        goto done;
+        if (state->operation == HOME_ORDINARY_ADMIT) {
+            state->operationOK = TRUE;
+            goto done;
+        }
     }
     browserPath = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, CX_HOME_EXTENSION_PATH_CAP * sizeof(WCHAR));
     cacheDir = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_HOME_EXTENSION_PATH_CAP * sizeof(WCHAR));
@@ -2000,7 +2035,6 @@ static DWORD WINAPI home_work(LPVOID context) {
         if (!cx_browser_extension_verify_ordinary(data, size, HOME_ORDINARY_EXTENSION_ID, state->error, 512)) goto done;
     }
     if (state->operation == HOME_UPDATE) { state->operationOK = TRUE; goto done; }
-    if (!home_ordinary_device_admit(state)) goto done;
     /* 注入上下文只在这里填：这就是「临时浏览器会话」那一次构造。
        考试模式（home_exam）与设置对话框的预览/校验都走 home_build_settings，
        但它们不会置 injectDeviceKeys，所以天然不带设备两键（红线 2）。
@@ -2054,8 +2088,14 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     static const int ids[] = { HOME_EDGE, HOME_CHROME, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE, HOME_SCRIPT_URL, HOME_SCRIPT_CHECK, HOME_EXAM_START, HOME_EXAM_BACK, HOME_EXAM_DIAGNOSTICS };
     DWORD i;
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) EnableWindow(GetDlgItem(state->window, ids[i]), enabled);
+    EnableWindow(GetDlgItem(state->window, HOME_AGREEMENT_REVIEW),
+        enabled && state->ordinaryLayout && !state->examPage && !state->options->noDiskWrite
+        && state->config->apiKey[0] && (!state->deviceInitialized || home_agreement_withdrawal_held(state)));
+    EnableWindow(GetDlgItem(state->window, HOME_UPDATE), enabled && !state->examPage
+        && state->deviceInitialized && !home_agreement_withdrawal_held(state));
     EnableWindow(GetDlgItem(state->window, HOME_D04_INSPECT),
-        enabled && !state->examPage && !state->options->noDiskWrite && state->admittedOwner.d04Bound);
+        enabled && !state->examPage && !state->options->noDiskWrite && !home_agreement_withdrawal_held(state)
+        && state->admittedOwner.d04Bound);
     EnableWindow(GetDlgItem(state->window, HOME_NATIVE_WITHDRAW),
         enabled && !state->examPage && !state->options->noDiskWrite && state->admittedOwner.key[0] && state->admittedOwner.epoch[0]);
 }
@@ -2382,6 +2422,7 @@ static BOOL settings_read(SETTINGS_STATE *state) {
     WCHAR error[256]; BOOL ok;
     GetWindowTextW(state->baseUrl, state->value.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP);
     GetWindowTextW(state->apiKey, state->value.apiKey, CX_HOME_API_KEY_CAP);
+    if (lstrcmpW(state->value.apiKey, state->home->config->apiKey)) state->value.accountLoginKey = FALSE;
     buffers = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_OPTIONS_JSON_CAP * 4);
     if (!buffers) return FALSE;
     custom = buffers; patch = custom + CX_OPTIONS_JSON_CAP; merged = patch + CX_OPTIONS_JSON_CAP;
@@ -2612,14 +2653,12 @@ done:
     if (options) { SecureZeroMemory(options, sizeof(*options)); HeapFree(GetProcessHeap(), 0, options); }
 }
 
-static void home_exam(HOME_STATE *state, BOOL requireGrant) {
+static void home_exam(HOME_STATE *state) {
     if (!state || !state->config || !state->examRun) return;
-    /* 本地无地址测试可以启动客户端，但不会伪造脚本授权或占用服务端租约。 */
-    if (!requireGrant && !cx_script_lease_active()) { home_authorized_exam(state); return; }
-    if (!cx_script_lease_active() || !cx_script_lease_valid() ||
+    if (!cx_script_lease_current_grant(&state->config->verifiedExam) ||
         !cx_grant_dispatch(&state->config->verifiedExam, state->config->adapterBaseUrl, state->config->apiKey, state->config->scriptIdentity,
                            home_authorized_exam, state)) {
-        home_status(state, L"脚本授权已失效，请重新填写脚本 URL 获取授权。");
+        home_status(state, L"需要有效的脚本短期访问令牌，请填写已签收协议的脚本指令。");
         SetFocus(GetDlgItem(state->window, HOME_SCRIPT_URL));
     }
 }
@@ -2666,7 +2705,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
             cx_home_config_clear(&state->pendingConfig);
             home_status(state, state->operationOK ? L"脚本授权已就绪，可以启动考试客户端。" : state->error);
-            if (state->operationOK && !state->closing) home_exam(state, TRUE);
+            if (state->operationOK && !state->closing) home_exam(state);
             if (state->closing) home_begin(state, HOME_EXIT, NULL, NULL);
             return 0;
         }
@@ -2699,7 +2738,10 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         }
         if (state->operation == HOME_NATIVE_WITHDRAW && home_agreement_withdrawal_held(state)) {
             state->diagnosticReadyCount = 0;
-            state->deviceOperation &= ~HOME_DEVICE_RECEIPTS;
+            state->deviceOperation = 0;
+            ZeroMemory(&state->quota, sizeof(state->quota));
+            home_clear_ordinary_device_notices(state);
+            home_refresh_status(state);
         }
         cx_home_config_clear(&state->pendingConfig); home_buttons(state, TRUE); home_refresh_list(state);
         if (!state->operationOK) {
@@ -2746,7 +2788,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (LOWORD(wParam) != HOME_D04_INSPECT) InterlockedIncrement(&state->readyGeneration);
         switch (LOWORD(wParam)) {
         case HOME_SCRIPT_CHECK:
-            if (state->closing) return 0;
+            if (state->closing || (state->examRun && !state->examPage)) return 0;
             if (!home_read_pending_script(state)) return 0;
             if (!state->pendingScriptUrl[0]) { home_status(state, L"请填写脚本 URL 或题库生成的命令。"); return 0; }
             home_begin(state, HOME_SCRIPT_CHECK, NULL, NULL);
@@ -2754,7 +2796,11 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             return 0;
         case HOME_EDGE: home_begin(state, HOME_EDGE, L"auto", state->config); return 0;
         case HOME_CHROME: home_begin(state, HOME_CHROME, L"chrome", state->config); return 0;
-        case HOME_UPDATE: home_begin(state, HOME_UPDATE, NULL, state->config); return 0;
+        case HOME_UPDATE:
+            if (!state->deviceInitialized || state->examPage || home_agreement_withdrawal_held(state)) {
+                home_status(state, L"请先确认当前用户协议，再检查扩展更新。"); return 0;
+            }
+            home_begin(state, HOME_UPDATE, NULL, state->config); return 0;
         case HOME_SEPARATE:
             separate = (CX_HOME_CONFIG *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*separate));
             if (!separate) return 0;
@@ -2773,6 +2819,11 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             }
             home_status(state, L"正在检查本宿主的诊断状态；证据不足时不报零。");
             home_device_kick(state, HOME_DEVICE_INSPECT | HOME_DEVICE_RECEIPTS, 0); return 0;
+        case HOME_AGREEMENT_REVIEW:
+            if (!lParam || (HWND)lParam != GetDlgItem(window, HOME_AGREEMENT_REVIEW)
+                || !state->ordinaryLayout || state->examPage || state->closing || state->options->noDiskWrite
+                || !state->config->apiKey[0] || (state->deviceInitialized && !home_agreement_withdrawal_held(state))) return 0;
+            home_begin(state, HOME_ORDINARY_ADMIT, NULL, state->config); return 0;
         case HOME_NATIVE_WITHDRAW:
             if (!lParam || (HWND)lParam != GetDlgItem(window, HOME_NATIVE_WITHDRAW)
                 || !state->examRun || state->examPage || state->options->noDiskWrite || state->closing) return 0;
@@ -2798,6 +2849,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         case HOME_SETTINGS:
         case HOME_ACCOUNT: {
             BOOL changed;
+            if (!state->ordinaryLayout || state->examPage || state->closing || cx_script_lease_active()) return 0;
             if (home_open_sessions(state)) {
                 home_status(state, L"请先关闭普通会话，再修改宿主设置或账号。"); return 0;
             }
@@ -2827,16 +2879,15 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             return 0;
         case HOME_EXAM_BACK: home_show_main(state); return 0;
         case HOME_EXAM_START:
-            if (!state->examRun || state->closing) return 0;
+            if (!state->examRun || !state->examPage || state->closing) return 0;
             if (!home_read_pending_script(state)) return 0;
             if (state->pendingScriptUrl[0] && (lstrcmpW(state->pendingScriptUrl, state->resolvedScriptUrl)
                 || !cx_script_lease_active() || !cx_script_lease_valid())) {
                 home_begin(state, HOME_SCRIPT_RESOLVE, NULL, NULL);
                 if (!state->worker) SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
             } else {
-                BOOL requireGrant = state->pendingScriptUrl[0] != 0;
                 SecureZeroMemory(state->pendingScriptUrl, sizeof(state->pendingScriptUrl));
-                home_exam(state, requireGrant);
+                home_exam(state);
             }
             return 0;
         case HOME_EXIT: SendMessageW(window, WM_CLOSE, 0, 0); return 0;
@@ -2896,7 +2947,9 @@ static BOOL CALLBACK home_restore_main_control(HWND child, LPARAM unused) {
     return TRUE;
 }
 static void home_initialize_device(HOME_STATE *state) {
-    if (!state || state->deviceInitialized || state->worker || state->examPage) return;
+    if (!state || !state->ordinaryLayout || state->worker || state->examPage) return;
+    home_buttons(state, TRUE);
+    if (state->deviceInitialized) return;
     if (state->config->apiKey[0] && !state->options->noDiskWrite && !cx_script_lease_active())
         home_begin(state, HOME_ORDINARY_ADMIT, NULL, state->config);
     else home_refresh_status(state);
@@ -2914,13 +2967,13 @@ static void home_show_exam(HOME_STATE *state) {
         SetWindowPos(state->window, NULL, 0, 0, home_px(840), home_px(572),
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
-    SetWindowTextW(state->window, L"考试客户端 · 测试启动");
+    SetWindowTextW(state->window, L"考试客户端 · 脚本授权");
     home_control(0, L"STATIC", L"考试客户端", WS_CHILD | WS_VISIBLE, 24, 20, 700, 32, state->window, 0);
     home_control(0, L"STATIC", L"检查地址不会启动客户端；填入脚本后点击启动才会按正式流程获取授权。", WS_CHILD | WS_VISIBLE, 24, 56, 780, 28, state->window, 0);
     home_script_controls(state->window, 96);
     state->status = home_control(0, L"STATIC", cx_script_lease_active()
         ? L"当前脚本授权仍有效；长短命令共用本次运行会话。"
-        : L"当前为无地址测试模式；未取得脚本特殊令牌。", WS_CHILD | WS_VISIBLE, 24, 142, 780, 72, state->window, HOME_EXAM_STATUS);
+        : L"请填写已签收协议的脚本指令，取得短期访问令牌后方可启动。", WS_CHILD | WS_VISIBLE, 24, 142, 780, 72, state->window, HOME_EXAM_STATUS);
     home_control(0, L"BUTTON", L"启动考试客户端", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 230, 160, 34, state->window, HOME_EXAM_START);
     home_control(0, L"BUTTON", L"返回多浏览器", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 200, 230, 140, 34, state->window, HOME_EXAM_BACK);
     if (state->examRun && !state->options->quiet && !state->options->silentScenario)
@@ -3022,6 +3075,8 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     EnableWindow(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS), !options->noDiskWrite);
     if (state->ordinaryLayout && CX_D04_PROVIDER_ORIGIN[0]) home_control(0, L"BUTTON", L"检查本宿主诊断状态",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_D04_INSPECT);
+    if (state->ordinaryLayout) home_control(0, L"BUTTON", L"阅读并签署用户协议",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_AGREEMENT_REVIEW);
     if (state->ordinaryLayout) home_control(0, L"BUTTON", L"撤回本机协议同意",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_NATIVE_WITHDRAW);
     if (config->examTestPage) home_show_exam(state);
@@ -3029,7 +3084,8 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     ShowWindow(window, SW_SHOW); ShowWindow(window, SW_SHOW); UpdateWindow(window); SetTimer(window, HOME_TIMER, 500, NULL);
     if (config->autoStartExam) PostMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
     home_refresh_list(state);
-    /* A previously confirmed zero-browser slot is checked read-only on launch. */
+    /* Start the agreement flow before enabling ordinary network actions. */
+    home_buttons(state, TRUE);
     if (!config->examTestPage) home_initialize_device(state);
 message_loop:
     while ((got = GetMessageW(&message, NULL, 0, 0)) > 0) {

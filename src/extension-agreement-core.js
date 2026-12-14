@@ -366,6 +366,9 @@ export function createAgreementController({
     try {
       await ensureCurrent(cfg);
       await bindKey(cfg);
+      const view = await refresh(cfg);
+      if (view.phase === 'unavailable' || view.phase === 'accepted-offline') return { state: 'connection-failed' };
+      if (view.phase !== 'accepted' || offline()) return { state: 'agreement-required' };
       await ensureCurrent(cfg);
       const started = now();
       const response = await request(cfg.base + '/api/search/health', {
@@ -422,17 +425,24 @@ export function createAgreementController({
     } };
   }
   async function readDiagnosticScope(cfg) {
-    const { credentialsKey } = names(cfg);
+    const { credentialsKey, cacheKey } = names(cfg);
     const bound = 'agreement.key-base.' + cfg.keyHash;
     // Read mode, source, identity, private grant, opt-out and fence together:
     // a second storage read must not combine an old scope with a new proof.
-    const values = await read([...CONFIG_SNAPSHOT, credentialsKey, bound, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]);
+    const values = await read([...CONFIG_SNAPSHOT, credentialsKey, cacheKey, bound, DIAGNOSTICS_OPT_OUT, DIAGNOSTICS_WITHDRAWAL_FENCE]);
     try { await ensureCurrent(cfg, values); } catch { return null; }
     const saved = values[credentialsKey], choice = values[APPROVED_SOURCE], fence = values[DIAGNOSTICS_WITHDRAWAL_FENCE];
     if (values[DIAGNOSTICS_OPT_OUT] === false || values[bound] !== cfg.base
       || choice?.base !== cfg.base || choice?.rawBase !== cfg.rawBase || choice?.key !== cfg.key
       || !uuidOK(saved?.deviceId) || !/^agd_[A-Za-z0-9_-]{43}$/.test(text(saved?.deviceCredential))
       || (fence !== undefined && !uuidOK(fence))) return null;
+    // Enrollment can precede consent. Suppress even diagnostic policy reads
+    // until a confirmation matches this credential and withdrawal generation.
+    // The server must still authorize every policy read and receipt write.
+    const confirmation = values[cacheKey];
+    if (confirmation?.deviceId !== saved.deviceId || !versionOK(confirmation.acceptedVersion)
+      || confirmation.document?.version !== confirmation.acceptedVersion
+      || confirmation.offlineProof !== await offlineProof(cfg, saved.deviceCredential, fence)) return null;
     const admission = values[CONFIRMED_ADMISSION];
     const d04Grant = !values[PENDING_ADMISSION] && admission?.base === cfg.base
       && admission.keyHash === cfg.keyHash && admission.deviceId === cfg.sharedDevice

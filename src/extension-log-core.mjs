@@ -101,7 +101,7 @@ export function createDiagnostics({ storage, session, version, nativeExam, send 
       service = cfg.url;
       if (!cfg.scope || !session) { state = cfg.reason || 'unavailable'; pending = []; return; }
       const owned = batch.filter(e => e.scope === cfg.scope);
-      // The standalone Node host keeps its existing eager handshake behavior.
+      // The pinned exam contract expects an initial handshake.
       const hostStamp = nativeExam ? await launchID() : undefined; if (!live()) return;
       const disable = async () => {
         pending = []; state = 'disabled';
@@ -150,7 +150,7 @@ export function createDiagnostics({ storage, session, version, nativeExam, send 
       if (!live()) return;
       state = 'unavailable';
       pending = [...batch.filter(e => !e.retried).map(e => ({...e,retried:true})), ...pending].slice(-64);
-      // Retry a quiet/offline policy refresh once (an explicit Node host may also handshake here).
+      // Retry a quiet/offline policy refresh once.
       if (!batch.length && !refreshRetried) { refreshRetried = true; wantRefresh = true; }
       backoff = true;
     }).finally(() => { active = undefined; later(backoff ? retryDelay : batchDelay); });

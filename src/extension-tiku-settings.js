@@ -83,6 +83,7 @@
         ? `（已用 ${result.deviceUsed}/${result.deviceLimit} 台）` : '';
       const messages = { ok: '连接正常，访问令牌有效' + used + '。', 'missing-key': '请先配置访问令牌。',
         'invalid-config': '已保存的题库地址无效：远程使用 HTTPS，本机 127.0.0.1 可用 HTTP。',
+        'agreement-required': '请先联网确认并同意当前用户协议，再测试连接。',
         'device-unavailable': '无法读取本地协议设备状态。请重新加载扩展后重试。',
         'mode-unavailable': '当前模式不能在此测试题库连接。',
         'source-unconfirmed': '请先确认当前题库地址。',

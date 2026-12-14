@@ -271,13 +271,13 @@ void HomeOwnedAgreementMatrixMain(void) {
     fetchEntered = CreateEventW(NULL, TRUE, FALSE, NULL);
     fetchRelease = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!fetchEntered || !fetchRelease) ExitProcess(2);
-    cx_options_init(&options); cx_home_config_init(&shared);
-    options.configPathSet = TRUE;
-    GetCurrentDirectoryW(CX_OPTIONS_PATH_CAP, options.configPath);
+    cx_options_init(&testOptions); cx_home_config_init(&shared);
+    testOptions.configPathSet = TRUE;
+    GetCurrentDirectoryW(CX_OPTIONS_PATH_CAP, testOptions.configPath);
     {
         WCHAR name[80];
         wsprintfW(name, L"\\fixture-matrix-%08lx-%08lx.json", GetCurrentProcessId(), GetTickCount());
-        home_append(options.configPath, CX_OPTIONS_PATH_CAP, name);
+        home_append(testOptions.configPath, CX_OPTIONS_PATH_CAP, name);
     }
     home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://127.0.0.1:1/");
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"owned-a");
@@ -351,9 +351,9 @@ void HomeOwnedAgreementOnlineFirstMain(void) {
     HA_NATIVE_OWNER owner = {0};
     HOME_STATE *state;
     int priorViews;
-    cx_options_init(&options);
+    cx_options_init(&testOptions);
     cx_home_config_init(&shared);
-    options.noDiskWrite = TRUE;
+    testOptions.noDiskWrite = TRUE;
     home_instance = GetModuleHandleW(NULL);
     home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(3);
@@ -403,12 +403,12 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
     DWORD len, begin;
     HANDLE file, thread;
     int oldPrompts, oldSubmits;
-    options.noDiskWrite = FALSE;
-    options.configPathSet = TRUE;
+    testOptions.noDiskWrite = FALSE;
+    testOptions.configPathSet = TRUE;
     /* Attach to a unique short temp file: deep runner working directories plus
      * two full cache hashes can exceed the Win32 file path limit. */
     len = GetTempPathW(ARRAYSIZE(temp), temp);
-    if (!len || len >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxA", 0, options.configPath)) {
+    if (!len || len >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxA", 0, testOptions.configPath)) {
         check(FALSE, "owned cache temporary config path"); return;
     }
     if (!cx_adapter_agreement_base(state->pendingConfig.adapterBaseUrl, base, ARRAYSIZE(base))) {
@@ -421,6 +421,33 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
         || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, hash, -1, scope, ARRAYSIZE(scope))
         || !ha_path(state, scope, token, path) || !ha_path(state, scope, NULL, anchor)) {
         check(FALSE, "owned account cache path"); goto done;
+    }
+    /* No registration receipt exists. The first startup must present
+       the agreement before a browser, update, quota or admission request. */
+    {
+        char seed[160];
+        DWORD written = 0;
+        DWORD bytes = wsprintfA(seed, "{\"settings\":{\"common.settings.device-id\":\"%S\"}}", candidate);
+        file = CreateFileW(testOptions.configPath, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) { check(FALSE, "owned startup settings file"); goto done; }
+        if (!WriteFile(file, seed, bytes, &written, NULL) || written != bytes) {
+            CloseHandle(file); check(FALSE, "owned startup settings seed"); goto done;
+        }
+        CloseHandle(file);
+        shared = state->pendingConfig;
+        oldPrompts = prompts; oldSubmits = submits;
+        approve = FALSE;
+        begin = GetTickCount();
+        home_initialize_device(state);
+        while (state->worker && GetTickCount() - begin < 6000) {
+            clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+        }
+        if (state->worker) ExitProcess(7);
+        check(prompts == oldPrompts + 1 && submits == oldSubmits && !state->deviceInitialized
+            && !state->operationOK && !cachedFetches && !quotaCalls && !reportCalls && !browserStarts,
+            "first startup without a confirmed registration prompts before any ordinary network feature");
+        state->pendingConfig = shared;
+        approve = TRUE;
     }
     if (!home_agreement_admit_for(state, candidate, owner)) {
         check(FALSE, "owned disk cache seed"); goto done;
@@ -439,7 +466,7 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
 done:
     if (path[0]) DeleteFileW(path);
     if (anchor[0]) DeleteFileW(anchor);
-    DeleteFileW(options.configPath);
+    DeleteFileW(testOptions.configPath);
 }
 
 void HomeOwnedAgreementBackoffMain(void) {
@@ -450,9 +477,9 @@ void HomeOwnedAgreementBackoffMain(void) {
     int oldStatus, oldAttempts, oldPrompts, oldViews, oldSubmits;
     PROJECT_PROOF *withdrawProof;
     BOOL recovered;
-    cx_options_init(&options);
+    cx_options_init(&testOptions);
     cx_home_config_init(&shared);
-    options.noDiskWrite = TRUE;
+    testOptions.noDiskWrite = TRUE;
     home_instance = GetModuleHandleW(NULL);
     home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(3);
@@ -553,7 +580,7 @@ void HomeOwnedAgreementBackoffMain(void) {
 
     /* In-memory verified setup gives this harness only the exact synthetic
        owner; the production operation requires a writable/confirmed host. */
-    options.noDiskWrite = TRUE;
+    testOptions.noDiskWrite = TRUE;
     check(home_agreement_admit_for(state, candidate, &owner) && owner.epoch[0],
         "explicit decision establishes the exact native owner and revision");
     legacyDecisionRead = TRUE;
@@ -563,7 +590,7 @@ void HomeOwnedAgreementBackoffMain(void) {
     legacyDecisionRead = FALSE;
     check(home_agreement_admit_for(state, candidate, &owner) && owner.epoch[0],
         "modern server revalidation retains a current decision epoch");
-    options.noDiskWrite = FALSE;
+    testOptions.noDiskWrite = FALSE;
     state->deviceInitialized = TRUE;
     CopyMemory(&state->admittedOwner, &owner, sizeof(owner));
     withdrawProof = fixture_current_proof(&owner);
@@ -581,17 +608,17 @@ void HomeOwnedAgreementBackoffMain(void) {
     check(!home_ordinary_withdraw(state) && submits == oldSubmits + 1 && withdrawPrompts == 2
         && home_agreement_withdrawal_held(state) && withdrawProof->accepted == version,
         "a stale native withdrawal does not retry or stay authorized after an ambiguous decision");
-    options.noDiskWrite = TRUE;
+    testOptions.noDiskWrite = TRUE;
     check(!home_agreement_admit_for(state, candidate, &owner) && submits == oldSubmits + 1,
         "stale pending local withdrawal cannot be undone by reading old accepted authorization");
-    options.noDiskWrite = FALSE;
+    testOptions.noDiskWrite = FALSE;
     withdrawEpochChange = FALSE;
     check(home_ordinary_withdraw(state) && submits == oldSubmits + 2 && withdrawPrompts == 3
         && !withdrawProof->accepted && home_agreement_withdrawal_held(state),
         "confirmed native withdrawal sends once, verifies pending status and holds diagnostics");
     check(!home_ordinary_withdraw(state) && submits == oldSubmits + 2 && withdrawPrompts == 3,
         "already withdrawn current device does not send a duplicate decision");
-    options.noDiskWrite = TRUE;
+    testOptions.noDiskWrite = TRUE;
     approve = FALSE;
     check(!home_agreement_admit_for(state, candidate, &owner) && submits == oldSubmits + 2,
         "declining the fresh read after withdrawal still denies");

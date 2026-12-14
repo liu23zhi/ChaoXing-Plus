@@ -100,7 +100,7 @@ async function main() {
     builtAt: new Date().toISOString(),
     chromiumTarget: '75 (CEF 75.1.4 / Chromium 75.0.3770.100)',
     features,
-    entry: 'windows/node-source/main.mjs',
+    entry: 'chaoxing_plus.exe',
     files,
     notes: [
       '业务 bundle 由 vite 以 chrome75 为目标构建；内嵌 SweetAlert2 一并转译。',
@@ -117,4 +117,3 @@ main().catch((error) => {
   console.error('[build:windows] 失败：', error && error.message ? error.message : error);
   process.exitCode = 1;
 });
-

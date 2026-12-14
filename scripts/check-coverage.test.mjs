@@ -9,8 +9,8 @@ import { createTestDirectory, resolveTestPath } from './test-helpers/temp-direct
 //
 // TAP 覆盖率报告是**缩进式目录树**：
 //   # windows |
-//   #  node-source |
-//   #   main.mjs | 77.56 | ...
+//   #  share-file |
+//   #   package-windows.mjs | 77.56 | ...
 //
 // 最初的解析器只看最后一段文件名、不维护目录栈，于是每个文件都被算成"未归组"，
 // 门禁在**一个文件都没检查**的情况下照样打印"覆盖率门禁通过"。这比没有门禁更危险：
@@ -53,12 +53,10 @@ function tapFor(rows) {
 test('覆盖率门禁按缩进深度还原完整路径，不会把文件算成未归组', () => {
   const tap = tapFor([
     '# windows |        |          |         |',
-    '#  node-source |        |          |         |',
-    '#   main.mjs |  99.00 |    99.00 |   99.00 |',
-    '#   inject.mjs |  99.00 |    99.00 |   99.00 |',
     '#  share-file |        |          |         |',
     '#   package-windows.mjs |  99.00 |    99.00 |   99.00 |',
     '# src |        |          |         |',
+    '#  extension-log-core.mjs |  99.00 |    99.00 |   99.00 |',
     '#  core |        |          |         |',
     '#   utils |        |          |         |',
     '#    request.js |  99.00 |    99.00 |   99.00 |',
@@ -69,7 +67,7 @@ test('覆盖率门禁按缩进深度还原完整路径，不会把文件算成�
 
   // 三组都要真的被统计到，而不是"未统计到任何文件"
   assert.doesNotMatch(result.output, /未统计到任何文件/u, result.output);
-  assert.match(result.output, /windows\/node-source\s+2 文件/u, result.output);
+  assert.match(result.output, /src\/extension-log-core\.mjs\s+1 文件/u, result.output);
   assert.match(result.output, /windows\/share-file\s+1 文件/u, result.output);
   assert.match(result.output, /src\s+1 文件/u, result.output);
 });
@@ -77,11 +75,10 @@ test('覆盖率门禁按缩进深度还原完整路径，不会把文件算成�
 test('覆盖率低于阈值时门禁失败并指出具体指标', () => {
   const tap = tapFor([
     '# windows |        |          |         |',
-    '#  node-source |        |          |         |',
-    '#   main.mjs |  10.00 |    10.00 |   10.00 |',
     '#  share-file |        |          |         |',
     '#   package-windows.mjs |  99.00 |    99.00 |   99.00 |',
     '# src |        |          |         |',
+    '#  extension-log-core.mjs |  10.00 |    10.00 |   10.00 |',
     '#  core |        |          |         |',
     '#   utils |        |          |         |',
     '#    request.js |  99.00 |    99.00 |   99.00 |',
@@ -90,12 +87,12 @@ test('覆盖率低于阈值时门禁失败并指出具体指标', () => {
   const result = runGate(tap);
   assert.equal(result.code, 1, result.output);
   // 必须点名是哪一组、哪个指标、实际值
-  assert.match(result.output, /windows\/node-source/u, result.output);
+  assert.match(result.output, /src\/extension-log-core\.mjs/u, result.output);
   assert.match(result.output, /line 10\.00% < 要求 \d+%/u, result.output);
 });
 
 test('某组一个文件都没统计到时判失败，不静默通过', () => {
-  // 只给 src，不给 windows 两组：这两组必须报"未统计到任何文件"并让门禁失败
+  // 只给 src，不给诊断核心和共享脚本：这两组必须报"未统计到任何文件"并让门禁失败
   const tap = tapFor([
     '# src |        |          |         |',
     '#  core |        |          |         |',
@@ -105,7 +102,7 @@ test('某组一个文件都没统计到时判失败，不静默通过', () => {
 
   const result = runGate(tap);
   assert.equal(result.code, 1, result.output);
-  assert.match(result.output, /windows\/node-source\s+✗ 未统计到任何文件/u, result.output);
+  assert.match(result.output, /src\/extension-log-core\.mjs\s+✗ 未统计到任何文件/u, result.output);
 });
 
 test('报告为空时以退出码 2 报错，不当作通过', () => {

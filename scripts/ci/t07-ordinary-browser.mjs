@@ -199,9 +199,9 @@ async function verifyWithdrawnTarget(browser, internal) {
       const [local, session] = await Promise.all([
         chrome.storage.local.get([outboxKey, optOutKey]), chrome.storage.session.get(launchKey)
       ]);
-      // A real policy denial, not a locally disabled preference or a new
-      // stream waiting to upload once the provider is restored.
-      return result?.state === 'policy-disabled' && local[optOutKey] !== false &&
+      // The persisted withdrawal blocks even a remote policy check. Keep
+      // the ordinary preference on to prove this is the consent boundary.
+      return result?.state === 'waiting-agreement' && local[optOutKey] !== false &&
         !Object.hasOwn(local, outboxKey) && !Object.hasOwn(session, launchKey);
     }, {outboxKey: outboxSetting, launchKey: launchSetting, optOutKey: diagnosticsEnabledSetting}), 'withdrawn-cold-policy');
   } finally {
@@ -302,9 +302,9 @@ async function main() {
     let workerURL;
     const internal = path => new URL(path, workerURL).href;
     const launch = async () => {
-      browser = await puppeteer.launch({headless: true, pipe: true, acceptInsecureCerts: false, enableExtensions: [extension], signal: timeout,
+      browser = await puppeteer.launch({headless: true, pipe: true, acceptInsecureCerts: false, enableExtensions: true, signal: timeout,
         userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 25000, protocolTimeout: 18000,
-        args: diagnosticBrowserArgs});
+        args: [...diagnosticBrowserArgs, '--load-extension=' + extension]});
       if (!workerURL) {
         const worker = await browser.waitForTarget(t => t.type() === 'service_worker' &&
           /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(t.url()), {timeout: 15000});

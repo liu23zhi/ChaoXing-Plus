@@ -17,24 +17,28 @@ test('ordinary startup schedules explicit T07 admission, never speculates a bind
   assert.match(init, /home_begin\(state,\s*HOME_ORDINARY_ADMIT/)
 })
 
-test('a verified signed ordinary package precedes T07, and T07 precedes browser launch and readiness', () => {
+test('agreement precedes extension network access and signed package validation still precedes browser launch', () => {
   const work = inside('static DWORD WINAPI home_work(LPVOID context) {', 'static void home_buttons')
   const checked = work.lastIndexOf('cx_browser_extension_verify_ordinary')
   const admitted = work.lastIndexOf('home_ordinary_device_admit(state)')
-  assert.ok(checked >= 0 && admitted > checked)
+  const download = work.indexOf('cx_adapter_extension_fetch_cached')
+  assert.ok(admitted >= 0 && admitted < download && download < checked)
+  assert.ok(work.indexOf('home_ordinary_owner_current(&state->pendingOwner)') > checked)
   for (const next of ['home_device_begin_injection', 'cx_browser_start']) {
-    assert.ok(work.indexOf(next) > admitted, next)
+    assert.ok(work.indexOf(next) > checked, next)
   }
   assert.match(work, /HOME_ORDINARY_ADMIT[\s\S]*state->operationOK\s*=\s*TRUE;\s*goto done/)
 })
 
-test('a cold host only probes the previous exact receipt; no background re-registration', () => {
+test('startup checks the exact prior receipt and first use goes through explicit consent', () => {
   const wiring = readFileSync(new URL('../windows/native-source/home-native-admission.inc', import.meta.url), 'utf8')
   const cold = wiring.indexOf('cx_device_host_confirmed')
-  const noFirstPost = wiring.indexOf('home->operation == HOME_ORDINARY_ADMIT')
   const register = wiring.indexOf('cx_device_host_admit(path')
-  assert.ok(cold >= 0 && cold < noFirstPost && noFirstPost < register)
-  assert.match(wiring.slice(cold, noFirstPost), /home_ordinary_owner_current/)
+  assert.ok(cold >= 0 && cold < register)
+  assert.match(wiring.slice(cold, register), /home_ordinary_owner_current/)
+  assert.doesNotMatch(wiring.slice(cold, register), /home->operation == HOME_ORDINARY_ADMIT/)
+  assert.match(wiring.slice(register), /home_ordinary_candidate, home/)
+  assert.match(wiring, /return home_agreement_admit_for\(home, device, &home->pendingOwner\)/)
 })
 
 test('a separate browser keeps the main host registration scope even before first admission', () => {

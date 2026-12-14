@@ -1,2 +1,2 @@
-// Browser source facade. build.mjs embeds the same module used by the standalone host.
-export * from '../windows/node-source/extension-log-core.mjs';
+// Compatibility exports for the pre-receipt diagnostic contract.
+export * from './extension-log-core.mjs';

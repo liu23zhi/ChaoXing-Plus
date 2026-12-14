@@ -27,11 +27,31 @@ void WINAPI fixture_sleep(DWORD milliseconds);
 #define net_http_get_timeout fixture_http_get
 #define cx_wipe_clear_file fixture_clear_file
 #define cx_asset_load fixture_asset_load
+#include "../home.h"
+#include "../script-lease.h"
+/* Keep the signed-path cases offline. Only the private fixture signs a
+ * synthetic exchange result; unsigned input still crosses WinMain itself. */
+static BOOL fixture_exchange(CX_HOME_CONFIG *config, const CX_OPTIONS *options, WCHAR *error, DWORD cap) {
+    (void)options; (void)error; (void)cap;
+    lstrcpyW(config->adapterBaseUrl, L"https://fixture.invalid");
+    lstrcpyW(config->apiKey, L"sr_fixture_verified_session_0123456789");
+    lstrcpyW(config->scriptIdentity, L"fixture-identity");
+    return cx_grant_capture(&config->verifiedExam, config->adapterBaseUrl, config->apiKey,
+        config->scriptIdentity, L"2099-01-01T00:00:00Z");
+}
+static BOOL fixture_current_grant(const CX_OWNED_RUN_GRANT *grant) {
+    return grant && !lstrcmpW(grant->token, L"sr_fixture_verified_session_0123456789")
+        && !lstrcmpW(grant->identity, L"fixture-identity");
+}
+#define cx_home_config_apply_options fixture_exchange
+#define cx_script_lease_current_grant fixture_current_grant
 #define WinMain HostWinMain
 #define WinMainCRTStartup HostMainCRTStartup
 #include "../host.c"
 #undef WinMain
 #undef WinMainCRTStartup
+#undef cx_home_config_apply_options
+#undef cx_script_lease_current_grant
 /* Keep the actual window procedure and HWND construction in this fixture. */
 #include "../home.c"
 #undef CreateWindowExW

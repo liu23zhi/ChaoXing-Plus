@@ -32,7 +32,10 @@ test('no own service address, key or existing device: no request and no replacem
   }
 });
 test('default enabled starts before ordinary events; only structured fields reach the service',async()=>{
-  const f=fixture(); await f.d.record('not.a.diagnostic'); await f.d.record('sync.success',11);
+  // Flush via status() after all three events. An actual 5ms timer can split
+  // this batch when hashing the fixture key on a busy CI worker.
+  const f=fixture({schedule:()=>0,cancel:()=>{}});
+  await f.d.record('not.a.diagnostic'); await f.d.record('sync.success',11);
   await f.d.record('sync.success',{text:'not an event field'}); await f.d.record('runtime.error','unused input'); await f.d.status();
   assert.deepEqual(f.paths(),['/policy','/start','']);
   const [policy,start,batch]=f.calls; assert.equal(policy.method,'GET'); assert.equal(new URL(policy.url).searchParams.get('mode'),'extension'); assert.equal(start.method,'POST');
@@ -99,21 +102,21 @@ test('managed browsers use each host-owned session ID, never the runtime page in
   assert.deepEqual(results,ids);
 });
 
-test('owned exam host uses only a live bound short session: same identity on all calls, no ordinary-token fallback',async()=>{
-  const {startHostExamDiagnostics}=await import('../windows/node-source/extension-diagnostics.mjs');
+test('pinned exam contract accepts only a live bound short session: same identity on all calls, no ordinary-token fallback',async()=>{
+  const {sendLegacyExamFixture}=await import('./ci/legacy-exam-sender.mjs');
   const key='sr_'+ 'q'.repeat(36), identity='fixture-bound-identity';
   const params={...settings,[KEY]:key,'common.settings.tiku-adapter.script-session-token':key,'common.settings.tiku-adapter.script-identity':identity};
   const activation={identity,expiresAt:new Date(Date.now()+30000).toISOString()},calls=[];
   const options={version:'6.3.0',send:async(url,req)=>{calls.push({url,...req});return req.method==='GET'?response(200,{enabled:true}):response(204);}};
-  assert.equal(await startHostExamDiagnostics(params,activation,options),true);assert.equal(calls.length,3);
+  assert.equal(await sendLegacyExamFixture(params,activation,options),true);assert.equal(calls.length,3);
   assert.equal(new URL(calls[0].url).searchParams.get('mode'),'native_exam');
   for(const call of calls){assert.equal(call.headers.Authorization,'Bearer '+key);assert.equal(call.headers['X-Script-Identity'],identity);
     if(call.body){const b=JSON.parse(call.body);assert.equal(b.mode,'native_exam');assert.equal(b.browser_id,undefined);assert.equal(b.device_id,settings[DEVICE]);}}
   const n=calls.length;
-  assert.equal(await startHostExamDiagnostics({...params,[KEY]:'ordinary'},activation,options),false);
-  assert.equal(await startHostExamDiagnostics({...params,[KEY]:'ordinary','common.settings.tiku-adapter.script-session-token':'ordinary'},activation,options),false);
-  assert.equal(await startHostExamDiagnostics(params,{...activation,identity:'other'},options),false);
-  assert.equal(await startHostExamDiagnostics(params,{...activation,expiresAt:'2000-01-01T00:00:00Z'},options),false);
+  assert.equal(await sendLegacyExamFixture({...params,[KEY]:'ordinary'},activation,options),false);
+  assert.equal(await sendLegacyExamFixture({...params,[KEY]:'ordinary','common.settings.tiku-adapter.script-session-token':'ordinary'},activation,options),false);
+  assert.equal(await sendLegacyExamFixture(params,{...activation,identity:'other'},options),false);
+  assert.equal(await sendLegacyExamFixture(params,{...activation,expiresAt:'2000-01-01T00:00:00Z'},options),false);
   assert.equal(calls.length,n);
 });
 
@@ -190,8 +193,8 @@ test('worker accepts event records only from a top-frame target-page content scr
 });
 
 
-test('explicitly bound Node host keeps its eager handshake and appends subsequent real events to that launch', async () => {
-  const key = 'sr_' + 'n'.repeat(36), identity = 'owned-node-fixture';
+test('legacy exam transport keeps its eager handshake and appends subsequent real events to that launch', async () => {
+  const key = 'sr_' + 'n'.repeat(36), identity = 'owned-legacy-fixture';
   const f = fixture({ local: store({ ...settings, [KEY]: key }),
     nativeExam: () => ({ key, identity, expires: Date.now() + 30000 }) });
   await f.d.wake();

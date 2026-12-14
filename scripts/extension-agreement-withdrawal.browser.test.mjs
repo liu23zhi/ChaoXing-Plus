@@ -55,20 +55,29 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   const windowsGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe');
   const openssl = process.platform === 'win32' && existsSync(windowsGit) ? windowsGit : 'openssl';
   execFileSync(openssl,['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=owned-withdrawal',
-    '-addext','subjectAltName=IP:127.0.0.1','-keyout',keyFile,'-out',certFile], {stdio:'ignore',windowsHide:true});
+    '-addext','subjectAltName=IP:127.0.0.1,DNS:fixture.chaoxing.com','-keyout',keyFile,'-out',certFile], {stdio:'ignore',windowsHide:true});
   const cert=await readFile(certFile), key=await readFile(keyFile);
   const pin=createHash('sha256').update(new X509Certificate(cert).publicKey.export({type:'spki',format:'der'})).digest('base64');
   let accepted=false, epoch=0, decisionReads=0, legacyWrites=0, cutNextAccept=false;
-  const observed=[], fixtureErrors=[];
+  const observed=[], fixtureErrors=[], statusReads=[];
   listener=createServer({cert,key}, async (req,res) => {
     const reply=(obj, code=200)=>res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(obj));
     res.setHeader('Access-Control-Allow-Origin','*');
     res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, X-Agreement-Device');
+    res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance');
     if(req.method==='OPTIONS') return res.writeHead(204).end();
     try {
       const endpoint=new URL(req.url,'https://127.0.0.1');
       const path=endpoint.pathname;
+      if (path==='/owned-status') {
+        return res.writeHead(200, {'Content-Type':'text/html'}).end('<!doctype html><title>Owned status</title><main></main>');
+      }
+      if(path==='/api/service-status/summary' || path==='/api/service-status/series'){
+        statusReads.push(path);
+        assert.equal(accepted, true);
+        assert.equal(req.headers.authorization, 'Bearer '+token);
+        return reply({status: 'healthy', retained: 0, searchPoints: []});
+      }
       if(path==='/api/agreements/devices'&&req.method==='POST') return reply({deviceId,deviceCredential},201);
       if(req.headers['x-agreement-device']!==deviceCredential) return reply({},401);
       const status={version,content_hash:contentHash,deviceId,needsAcceptance:!accepted};
@@ -103,7 +112,8 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   const base='https://127.0.0.1:'+listener.address().port;
   await writeFile(join(ext,'extension-agreement-config.js'),'export const defaultBase = '+JSON.stringify(base)+';\n');
   browser=await puppeteer.launch({headless:true,pipe:true,enableExtensions:true,executablePath:process.env.CX_BROWSER_EXECUTABLE,
-    userDataDir:join(root,'profile'),args:[...diagnosticBrowserArgs,'--load-extension='+ext,'--ignore-certificate-errors-spki-list='+pin]});
+    userDataDir:join(root,'profile'),args:[...diagnosticBrowserArgs.map(arg=>arg.replace('MAP * ~NOTFOUND','MAP fixture.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND')),
+      '--load-extension='+ext,'--ignore-certificate-errors-spki-list='+pin]});
   const worker=await browser.waitForTarget(target=>target.type()==='service_worker'&&
     /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()),{timeout:15000});
   const readerURL=new URL('extension-agreement.html',worker.url()).href;
@@ -120,10 +130,29 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   // Source storage change can leave a byte-identical worker view; this must
   // reach the same pending reader without any manual click on Re-fetch.
   await ui(reader,'完整阅读并同意');
+  // Keep the real status consumer mounted across withdrawal and re-consent.
+  // Only this owned listener and the inert document are reachable.
+  const statusPage=await browser.newPage();
+  await statusPage.goto('https://fixture.chaoxing.com:'+listener.address().port+'/owned-status');
+  const inspectStatus=async kind=>{
+    await statusPage.bringToFront();
+    await statusPage.waitForSelector('[data-cx-panel-tab="status"]');
+    await statusPage.evaluate(() => {
+      document.querySelector('[data-cx-panel-tab="overview"]').click();
+      document.querySelector('[data-cx-panel-tab="status"]').click();
+    });
+    await statusPage.waitForSelector('[data-cx-status-kind="'+kind+'"]',{timeout:10000});
+  };
+  await inspectStatus('agreement-required');
+  assert.deepEqual(statusReads, []);
   const tabA=await openDiagnosticPage(browser),tabB=await openDiagnosticPage(browser);
   assert.equal(await tabA.$('pierce/.withdraw-start'),null,'withdrawal has no website control');
   await sign(reader);
   assert.equal(observed.length,1);
+  const expectedReads=['/api/service-status/summary','/api/service-status/series'];
+  await inspectStatus('empty');
+  assert.deepEqual(statusReads.splice(0), expectedReads);
+  await reader.bringToFront();
   const before=decisionReads;
   await click(reader,'withdraw-start');await visible(reader,'withdraw-confirm');
   assert.equal(decisionReads,before+1,'fresh decision observed before showing confirmation');
@@ -139,6 +168,8 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   await Promise.all([ui(tabA,'完整阅读并同意'),ui(tabB,'完整阅读并同意')]);
   assert.deepEqual(observed.map(x=>[x.action,x.epoch]),[['accept',0],['withdraw',1]]);
   assert.equal(accepted,false);
+  await inspectStatus('agreement-required');
+  assert.deepEqual(statusReads, [], 'withdrawn profiles do not fetch summary or series');
   cutNextAccept = true;
   await clickAccept(reader);
   await ui(reader, '已在本机记录同意').catch(async error => {
@@ -167,6 +198,8 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   assert.deepEqual(observed[2], observed[3], 'the alarm sent the same pending decision, not a new one');
   assert.equal(await reader.evaluate(async key => (await chrome.storage.local.get(key))[key], intentKey), undefined);
   assert.equal(accepted,true);
+  await inspectStatus('empty');
+  assert.deepEqual(statusReads, expectedReads, 'same mounted status consumer recovers after a confirmed re-consent');
   assert.equal(legacyWrites,0);
   assert.deepEqual(fixtureErrors,[]);
 });

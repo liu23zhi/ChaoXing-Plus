@@ -40,12 +40,12 @@ static void CALLBACK close_fixture(HWND hwnd,UINT msg,UINT_PTR timer,DWORD tick)
 static void test_window(BOOL invalid, BOOL visible) {
     DWORD before=endRequests;
     invalidClose=invalid;
-    cx_options_init(&options); options.noDiskWrite=TRUE;
+    cx_options_init(&testOptions); testOptions.noDiskWrite=TRUE;
     cx_home_config_init(&shared); shared.examTestPage=TRUE;
     check(start_fixture(endOrigin,endPath,endToken,&shared.verifiedExam),"test window has an active grant");
     showWindows=visible;
     if (!SetTimer(NULL,0,20,close_fixture)) ExitProcess(5);
-    check(cx_home_run(&options,&shared,test_home_exam_noop,NULL,0),"test window closed normally");
+    check(cx_home_run(&testOptions,&shared,test_home_exam_noop,NULL,0),"test window closed normally");
     check(endRequests-before==(!invalid && visible ? 1u : 0u) && !cx_script_lease_active(), invalid ?
         "invalidated window close makes no release POST" : visible ?
         "visible normal window close sends exactly one end and clears local lease" :

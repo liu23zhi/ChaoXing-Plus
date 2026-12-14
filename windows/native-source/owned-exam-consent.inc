@@ -239,13 +239,13 @@ static BOOL xco_send(CX_OWNED_EXAM_CONSENT *c,const CX_OWNED_RUN_GRANT *g,const 
     event.consentedIdentity=c->grant.identity;
     return cx_adapter_report_owned_exam_ready(&c->grant,&event);
 }
-/* Only the reviewed diagnostics v1.0 is approved for this component.
-   Never mistake an arbitrary, internally consistent notice for permission.
-   A future notice requires independent approval and an updated pin. */
+/* Pin the exact event notices. A matching version alone is insufficient. */
 static BOOL xco_approved_v1(void *ctx,const char *version,const char *digest) {
     (void)ctx;
-    return !lstrcmpA(version,"v1.0") &&
-        !lstrcmpA(digest,"bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed");
+    return (!lstrcmpA(version,"v1.0") &&
+        !lstrcmpA(digest,"bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed")) ||
+        (!lstrcmpA(version,"v1.2-retention") &&
+        !lstrcmpA(digest,"5375c27baf3a133e59e9f00e2b636dfb4474d8e258106fb1e67f3db7c2e26567"));
 }
 
 static BOOL xco_owned_transport(void *ctx,XCO_ROUTE route,const WCHAR *platform,const CX_OWNED_RUN_GRANT *g,

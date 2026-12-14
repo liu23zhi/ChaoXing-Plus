@@ -4,7 +4,7 @@
  * Client instances are never persisted in a clonable profile.
  */
 import { runtimeStore } from './store.js';
-import { browserExtensionRuntime, usesBrowserAgreementGate } from './agreement-gate.js';
+import { AgreementRequiredError, browserExtensionRuntime, hasTikuAgreement, usesBrowserAgreementGate } from './agreement-gate.js';
 
 declare const __CXPLUS_ORDINARY_NATIVE__: boolean;
 declare const __DEFAULT_TIKU_BASE_URL__: string;
@@ -227,6 +227,16 @@ export async function tikuAdapterAdmittedDeviceHeaders(source: AdmissionSource, 
   if (identity) return asHeaders(identity);
   if (options.readOnly) return {};
   throw new Error(DEVICE_ADMISSION_REQUIRED_MESSAGE);
+}
+
+// Read-only requests may have no previous device admission. In either case
+// the stored device pair is never permission to contact the provider.
+export async function authorizedReadHeaders(source: AdmissionSource, mayDispatch: () => boolean) {
+  const headers = await tikuAdapterAdmittedDeviceHeaders(source, { readOnly: true, mayDispatch });
+  if (!mayDispatch() || !await hasTikuAgreement(source.baseurl, source.key, mayDispatch)) {
+    throw new AgreementRequiredError();
+  }
+  return headers;
 }
 
 /**

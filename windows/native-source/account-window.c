@@ -130,8 +130,6 @@ static DWORD WINAPI aw_work(LPVOID context) {
             if (!lstrcmpiW(state->authSettings.captchaProvider, L"local"))
                 state->ok = cx_adapter_captcha_begin(state->baseText, &state->captcha, state->error, 512);
         }
-    } else if (state->operation == ACCOUNT_KEY) {
-        state->ok = cx_adapter_key_check(state->baseText, state->keyText, state->error, 512);
     } else if (state->operation == ACCOUNT_LOGIN) {
         state->captchaToken[0] = 0;
         state->ok = cx_adapter_captcha_verify(state->baseText, state->captcha.challengeId,
@@ -156,6 +154,19 @@ static void aw_start(ACCOUNT_WINDOW *state, DWORD operation) {
     state->operation = operation;
     state->createIfMissing = SendMessageW(state->create, BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (!state->baseText[0]) { aw_status(state, L"请填写 tikuAdapter 服务地址。"); return; }
+    if (operation == ACCOUNT_KEY) {
+        /* Configuration is local. The agreement service authenticates the
+           key before the home can contact any business endpoint. */
+        if (lstrlenW(state->keyText) <= 3 || CompareStringOrdinal(state->keyText, 3, L"tk_", 3, FALSE) != CSTR_EQUAL) {
+            aw_status(state, L"请填写有效的个人访问令牌。"); return;
+        }
+        if (lstrcmpW(state->config->apiKey, state->keyText)) state->config->accountLoginKey = FALSE;
+        lstrcpynW(state->config->adapterBaseUrl, state->baseText, CX_HOME_ADAPTER_URL_CAP);
+        lstrcpynW(state->config->apiKey, state->keyText, CX_HOME_API_KEY_CAP);
+        state->accepted = TRUE;
+        DestroyWindow(state->window);
+        return;
+    }
     if (operation == ACCOUNT_LOGIN && (!state->captchaSettingsLoaded
         || lstrcmpiW(state->authSettings.captchaProvider, L"local"))) {
         if (!state->captchaSettingsLoaded)
@@ -229,7 +240,8 @@ static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM
             aw_status(state, L"服务器已配置站内图形验证码。登录后使用已有访问令牌；如无令牌，请先勾选创建选项。");
         } else {
             lstrcpynW(state->config->adapterBaseUrl, state->baseText, CX_HOME_ADAPTER_URL_CAP);
-            lstrcpynW(state->config->apiKey, state->operation == ACCOUNT_KEY ? state->keyText : state->account.apiKey, CX_HOME_API_KEY_CAP);
+            state->config->accountLoginKey = TRUE;
+            lstrcpynW(state->config->apiKey, state->account.apiKey, CX_HOME_API_KEY_CAP);
             state->accepted = TRUE; DestroyWindow(window);
         }
         return 0;
@@ -246,7 +258,7 @@ static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM
 }
 BOOL cx_account_window(HWND parent, CX_HOME_CONFIG *config) {
     ACCOUNT_WINDOW *state; WNDCLASSEXW klass; MSG message; HICON icon; BOOL accepted, sawQuit = FALSE, ownerEnabled; int quitCode = 0, result; RECT bounds;
-    if (!config) return FALSE;
+    if (!config || config->examTestPage || config->autoStartExam || config->scriptIdentity[0]) return FALSE;
     state = (ACCOUNT_WINDOW *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state) return FALSE;
     state->parent = parent; state->config = config; state->dpi = aw_ui_dpi();
@@ -283,8 +295,8 @@ BOOL cx_account_window(HWND parent, CX_HOME_CONFIG *config) {
     aw_control(state, L"STATIC", L"或使用 API key", 0, 24, 220, 110, 24, 0);
     state->key = aw_control(state, L"EDIT", config->apiKey, ES_PASSWORD | ES_AUTOHSCROLL, 140, 215, 330, 28, 0);
     SendMessageW(state->key, EM_SETLIMITTEXT, CX_HOME_API_KEY_CAP - 1, 0);
-    aw_control(state, L"BUTTON", L"验证并使用", 0, 490, 215, 120, 30, ACCOUNT_KEY);
-    state->status = aw_control(state, L"STATIC", L"请先检测服务端验证码类型。API key 和账号凭据只保存在当前进程内存中。", 0, 24, 275, 585, 65, 0);
+    aw_control(state, L"BUTTON", L"使用访问令牌", 0, 490, 215, 120, 30, ACCOUNT_KEY);
+    state->status = aw_control(state, L"STATIC", L"登录时请先检测验证码。访问令牌将在核对用户协议时验证，仅保留在当前进程内存中。", 0, 24, 275, 585, 65, 0);
     state->openLogin = aw_control(state, L"BUTTON", L"打开服务登录页", 0, 24, 350, 170, 30, ACCOUNT_OPEN_LOGIN);
     aw_control(state, L"BUTTON", L"取消", 0, 500, 350, 110, 30, ACCOUNT_CANCEL);
     aw_buttons(state, TRUE);

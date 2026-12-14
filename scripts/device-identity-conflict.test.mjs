@@ -496,7 +496,7 @@ test('a rejected Worker storage write retains the previous device and surfaces t
     });
     assert.deepEqual(calls, [original]);
     assert.equal(f.stored(), original);
-    assert.deepEqual(authorizeOps(f), []);
+    assert.equal(authorizeOps(f).length, 1, 'only the initial request can check consent');
   });
 });
 
@@ -511,7 +511,7 @@ test('recovery does not resend when the Worker no longer sees agreement consent 
       f.commit();
       await rejected;
       assert.equal(f.stored(), replacement);
-      assert.deepEqual(operations(f), ['admit-device', 'recover', 'admit-device', 'authorize']);
+      assert.deepEqual(operations(f), ['admit-device', 'authorize', 'recover', 'admit-device', 'authorize']);
     });
     assert.deepEqual(calls, [original]);
   });
@@ -587,7 +587,7 @@ test('slow Worker confirmation can replay once past the transport slice but with
       assert.equal(signals[0].aborted, false, 'the completed fetch body has no remaining transport timer');
       assert.deepEqual(observed.result, { accepted: true });
       assert.deepEqual(calls, [original, replacement]);
-      assert.deepEqual(operations(f), ['admit-device', 'recover', 'admit-device', 'authorize']);
+      assert.deepEqual(operations(f), ['admit-device', 'authorize', 'recover', 'admit-device', 'authorize']);
     });
   });
 });
@@ -634,7 +634,7 @@ for (const stage of ['admission', 'consent']) {
         assert.equal(settledAtDeadline?.status, 409);
         assert.equal(settledAtDeadline, observed.error);
         assert.deepEqual(calls, [original]);
-        assert.deepEqual(operations(f), ['admit-device', 'recover', 'admit-device',
+        assert.deepEqual(operations(f), ['admit-device', 'authorize', 'recover', 'admit-device',
           ...(stage === 'consent' ? ['authorize'] : [])]);
       });
     });
@@ -656,7 +656,7 @@ test('external cancellation interrupts the pending Worker receipt without author
       await flush();
       assert.equal(f.stored(), replacement, 'a dispatched Worker write can independently complete');
       assert.deepEqual(calls, [original]);
-      assert.deepEqual(operations(f), ['admit-device', 'recover']);
+      assert.deepEqual(operations(f), ['admit-device', 'authorize', 'recover']);
     });
   });
 });
@@ -676,7 +676,7 @@ test('late Worker persistence after the overall deadline cannot start consent or
       await flush();
       assert.equal(f.stored(), replacement);
       assert.deepEqual(calls, [original]);
-      assert.deepEqual(operations(f), ['admit-device', 'recover']);
+      assert.deepEqual(operations(f), ['admit-device', 'authorize', 'recover']);
     });
   });
 });
@@ -709,7 +709,7 @@ for (const end of ['caller abort', 'overall deadline']) {
       let number = 0;
       const started = deferred(), digest = deferred();
       const validDigest = Buffer.from(keyHash, 'hex');
-      const stopAt = { recover: 2, 'admit-device': 3, authorize: 4 }[stage];
+      const stopAt = { recover: 3, 'admit-device': 4, authorize: 5 }[stage];
       const controller = new AbortController();
       try {
         Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { subtle: {
@@ -731,7 +731,7 @@ for (const end of ['caller abort', 'overall deadline']) {
           await withFetch(conflictThenAnswer(f, calls, () => {}), async () => {
             const observed = observeRequest({ ...timedRecovery, timeoutMs: 1200, signal: controller.signal });
             await started.promise;
-            const expected = ['admit-device', 'recover', 'admit-device'].slice(0, stopAt - 1);
+            const expected = ['admit-device', 'authorize', 'recover', 'admit-device'].slice(0, stopAt - 1);
             assert.deepEqual(operations(f), expected);
             if (end === 'caller abort') controller.abort(reason);
             else clock.tick(1200);

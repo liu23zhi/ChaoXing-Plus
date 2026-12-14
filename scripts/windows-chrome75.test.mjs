@@ -116,6 +116,6 @@ test('windows 构建脚本与入口脚本约定', async () => {
   const packageJson = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
   assert.equal(packageJson.scripts['build:windows'], 'node windows/share-file/build.windows.mjs');
   assert.equal(packageJson.scripts.windows, 'windows\\native-scripts\\start-windows.cmd');
-  assert.equal(packageJson.scripts['windows:node'], 'node windows/node-source/main.mjs');
+  assert.equal(packageJson.scripts['windows:node'], undefined);
   assert.equal(packageJson.scripts['windows:self-check'], 'windows\\native-build\\bin\\chaoxing_plus.exe --self-check');
 });

@@ -110,8 +110,7 @@ test('HTTPS provider diagnostics distinguish address, device and transport failu
     ['https://guangzhou.zelly.cn:10086', 'unavailable', false]);
   assert.deepEqual(await unreachable.run('diagnose'), { state: 'connection-failed' });
   assert.deepEqual(unreachable.requests, [
-    { origin: 'https://guangzhou.zelly.cn:10086', operation: 'devices', auth: false },
-    { origin: 'https://guangzhou.zelly.cn:10086', operation: 'health', auth: true }
+    { origin: 'https://guangzhou.zelly.cn:10086', operation: 'devices', auth: false }
   ]);
 });
 
@@ -241,11 +240,17 @@ test('the approved provider can be explicitly diagnosed or cleared without a loo
   const f = fixture();
   await f.run('refresh');
   assert.equal(f.requests.some(r => r.operation === 'health'), false);
+  assert.equal((await f.run('diagnose')).state, 'agreement-required');
+  assert.equal(f.requests.some(r => r.operation === 'health'), false);
+  f.storage.accepted = true;
   const result = await f.run('diagnose');
   assert.equal(result.state, 'ok');
   assert.deepEqual({ limit: result.deviceLimit, used: result.deviceUsed }, { limit: 2, used: 3 });
   assert.equal(JSON.stringify(result).includes(key), false);
   assert.ok(f.requests.some(r => r.operation === 'health' && r.auth));
+  f.storage.accepted = false;
+  assert.equal((await f.run('diagnose')).state, 'agreement-required');
+  assert.equal(f.requests.filter(r => r.operation === 'health').length, 1);
   const count = f.requests.filter(r => r.auth).length;
   assert.equal((await f.run('clear-source-key')).cleared, true);
   assert.equal(f.storage['common.settings.tiku-adapter.key'], '');

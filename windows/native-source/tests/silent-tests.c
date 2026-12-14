@@ -125,7 +125,7 @@ static void test_cleanup(void) {
     write_file(temp, "client-must-survive");
     lstrcpyW(temp, root); lstrcatW(temp, L"\\runtime");
     make_directory(temp);
-    lstrcpyW(temp, root); lstrcatW(temp, L"\\runtime\\node.exe");
+    lstrcpyW(temp, root); lstrcatW(temp, L"\\runtime\\fixture.exe");
     write_file(temp, "runtime-must-survive");
     lstrcpyW(temp, root); lstrcatW(temp, L"\\dist-windows");
     make_directory(temp);
@@ -133,9 +133,9 @@ static void test_cleanup(void) {
     write_file(temp, "asset");
     lstrcpyW(temp, root); lstrcatW(temp, L"\\windows");
     make_directory(temp);
-    lstrcpyW(temp, root); lstrcatW(temp, L"\\windows\\node-source");
+    lstrcpyW(temp, root); lstrcatW(temp, L"\\windows\\share-file");
     make_directory(temp);
-    lstrcpyW(temp, root); lstrcatW(temp, L"\\windows\\node-source\\main.mjs");
+    lstrcpyW(temp, root); lstrcatW(temp, L"\\windows\\share-file\\config.example.json");
     write_file(temp, "host");
     lstrcpyW(temp, root); lstrcatW(temp, L"\\windows\\data");
     make_directory(temp);
@@ -153,7 +153,7 @@ static void test_cleanup(void) {
     check(plan->protectedCount == 1, "exactly one CXExam file is protected");
     check(!plan_contains(plan, L"CXExam.exe"), "CXExam never enters the deletion plan");
     check(!plan_contains(plan, L"runtime"), "runtime directory never enters the deletion plan");
-    check(plan_contains(plan, L"windows\\node-source\\main.mjs"), "host modules are scheduled for deletion");
+    check(plan_contains(plan, L"windows\\share-file\\config.example.json"), "configuration templates are scheduled for deletion");
     check(plan_contains(plan, L"windows\\data\\config.json"), "host data files are scheduled for deletion");
 
     deleted = cx_cleanup_apply(plan, TRUE, 5, &failed);
@@ -171,8 +171,8 @@ static void test_cleanup(void) {
 
     lstrcpyW(temp, root); lstrcatW(temp, L"\\CXExam.exe");
     check(file_exists(temp), "CXExam survives the cleanup");
-    lstrcpyW(temp, root); lstrcatW(temp, L"\\runtime\\node.exe");
-    check(file_exists(temp), "the bundled runtime survives the cleanup");
+    lstrcpyW(temp, root); lstrcatW(temp, L"\\runtime\\fixture.exe");
+    check(file_exists(temp), "the unrelated runtime survives the cleanup");
     lstrcpyW(temp, root); lstrcatW(temp, L"\\windows");
     check(!file_exists(temp), "emptied program directories are removed");
 
@@ -184,7 +184,7 @@ static void test_cleanup(void) {
     DeleteFileW(parked);
 
     lstrcpyW(temp, root); lstrcatW(temp, L"\\CXExam.exe"); DeleteFileW(temp);
-    lstrcpyW(temp, root); lstrcatW(temp, L"\\runtime\\node.exe"); DeleteFileW(temp);
+    lstrcpyW(temp, root); lstrcatW(temp, L"\\runtime\\fixture.exe"); DeleteFileW(temp);
     lstrcpyW(temp, root); lstrcatW(temp, L"\\runtime"); RemoveDirectoryW(temp);
     cx_cleanup_collect(root, plan);
     cx_cleanup_apply(plan, FALSE, 1, &failed);
@@ -198,4 +198,3 @@ void __stdcall SilentTestMain(void) {
     output(failures ? "NATIVE SILENT TESTS FAIL\n" : "NATIVE SILENT TESTS PASS\n");
     ExitProcess(failures ? 1 : 0);
 }
-

@@ -15,6 +15,7 @@
 typedef struct CX_HOME_CONFIG {
     WCHAR adapterBaseUrl[CX_HOME_ADAPTER_URL_CAP];
     WCHAR apiKey[CX_HOME_API_KEY_CAP];
+    BOOL accountLoginKey; /* process-local provenance, cannot authorize an exam or inspect its URL */
     WCHAR scriptIdentity[CX_HOME_SCRIPT_IDENTITY_CAP];
     CX_OWNED_RUN_GRANT verifiedExam; /* only a successful exchange can set this; not serialized */
     WCHAR settingsJson[CX_HOME_SETTINGS_CAP];
