@@ -410,7 +410,12 @@ test('a new explicit automatic-diagnostics agreement supersedes only the legacy 
   const original = {version:'v1.0',hash:'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed'};
   const signed = {deviceId,offlineProof:await digest(JSON.stringify([keyHash,secret,null,doc.hash])),
     document:doc,acceptedVersion:doc.version};
+  const latest = {version:'v1.0',hash:'30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'};
+  const signedLatest = {...signed,document:latest,offlineProof:await digest(JSON.stringify([keyHash,secret,null,latest.hash]))};
   for (const receipt of [
+    {...signed,document:latest},
+    {...signedLatest,document:doc},
+    {...signedLatest,acceptedVersion:null},
     {document:doc,acceptedVersion:null},
     {document:doc,acceptedVersion:original.version}, // Legacy same-number proof without the current digest.
     {document:doc,acceptedVersion:previous.version},
@@ -454,6 +459,21 @@ test('a new explicit automatic-diagnostics agreement supersedes only the legacy 
   assert.deepEqual(await storage.get(OUTBOX_KEY),{});
   await sender.record('extension.ready');
   assert.notEqual((await storage.get(OUTBOX_KEY))[OUTBOX_KEY].streams[0].snapshot.scope.launch_id, oldLaunch);
+  assert.equal((await sender.wake()).state,'received');
+  const firstV1Grant = await controller.diagnosticAuthority();
+  await sender.record('sync.failed');
+  const firstLaunch = (await storage.get(OUTBOX_KEY))[OUTBOX_KEY].streams[0].snapshot.scope.launch_id;
+  assert.deepEqual(requests.splice(0),['GET','GET','POST','GET']);
+  await storage.set({[cache]:signedLatest});
+  const latestGrant = await controller.diagnosticAuthority();
+  assert.equal(latestGrant.binding, await digest(JSON.stringify([base,keyHash,scope,device,deviceId,secret,latest.hash])));
+  assert.notEqual(latestGrant.binding,firstV1Grant.binding);
+  assert.deepEqual(await firstV1Grant.send(null,new AbortController().signal),{status:403});
+  await sender.wake();
+  assert.deepEqual(requests.splice(0),['GET'],'same-version notices cannot exchange queued diagnostics');
+  assert.deepEqual(await storage.get(OUTBOX_KEY),{});
+  await sender.record('extension.ready');
+  assert.notEqual((await storage.get(OUTBOX_KEY))[OUTBOX_KEY].streams[0].snapshot.scope.launch_id,firstLaunch);
   assert.equal((await sender.wake()).state,'received');
   assert.deepEqual(requests,['GET','GET','POST']);
   enabled=false;

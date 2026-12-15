@@ -1,4 +1,5 @@
 #include "adapter-account.h"
+#include "diagnostic-notice.h"
 #include "native-d04.h"
 #include "json.h"
 #include <winhttp.h>
@@ -1025,6 +1026,29 @@ static DWORD cx_exam_agreement_remaining(const CX_OWNED_RUN_GRANT *g) {
     return remaining>=85000000ULL ? 8500 : (DWORD)remaining/10000UL;
 }
 
+static BOOL cx_exam_origin_only(const WCHAR *platform) {
+    DWORD i;
+    for (i = 8; platform[i]; ++i) {
+        const WCHAR c = platform[i];
+        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
+            c == L'.' || c == L'-' || c == L':' || c == L'[' || c == L']')) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL cx_exam_grant_valid(const CX_OWNED_RUN_GRANT *g) {
+    DWORD i;
+    if (!g || !cx_exam_agreement_remaining(g) || g->service[ARRAYSIZE(g->service)-1] || g->identity[64]) return FALSE;
+    for (i = 0; i < 64; ++i) if (!cx_exam_hex(g->identity[i])) return FALSE;
+    if (g->token[0] != L's' || g->token[1] != L'r' || g->token[2] != L'_') return FALSE;
+    for (i = 3; i <= 256 && g->token[i]; ++i) {
+        WCHAR c = g->token[i];
+        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+            (c >= L'0' && c <= L'9') || c == L'-' || c == L'_')) return FALSE;
+    }
+    return i >= 19 && i <= 256;
+}
+
 BOOL cx_adapter_exam_agreement_request(const WCHAR *trustedOrigin, const CX_OWNED_RUN_GRANT *g,
     CX_EXAM_AGREEMENT_ROUTE route, const WCHAR *examProof, const char *version,
     const char *decisionJSON, CX_ADAPTER_REPLY *reply) {
@@ -1035,23 +1059,8 @@ BOOL cx_adapter_exam_agreement_request(const WCHAR *trustedOrigin, const CX_OWNE
     BOOL enroll = route == CX_EXAM_AGREEMENT_ENROLL, ok;
     if (!reply) return FALSE;
     ZeroMemory(reply,sizeof(*reply));
-    if (!g || !trustedOrigin || !cx_exam_agreement_remaining(g) ||
-        g->service[ARRAYSIZE(g->service)-1] || g->identity[64] ||
-        !cx_adapter_agreement_base(trustedOrigin,platform,ARRAYSIZE(platform)) ||
-        lstrcmpW(platform,trustedOrigin) || lstrcmpW(platform,g->service)) return FALSE;
-    for (i = 8; platform[i]; ++i) {
-        const WCHAR c = platform[i];
-        if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
-            c == L'.' || c == L'-' || c == L':' || c == L'[' || c == L']')) return FALSE;
-    }
-    for (i = 0; i < 64; ++i) if (!cx_exam_hex(g->identity[i])) return FALSE;
-    if (g->token[0] != L's' || g->token[1] != L'r' || g->token[2] != L'_') return FALSE;
-    for (i = 3; i <= 256 && g->token[i]; ++i) {
-        WCHAR c = g->token[i];
-        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
-            (c >= L'0' && c <= L'9') || c == L'-' || c == L'_')) return FALSE;
-    }
-    if (i < 19 || i > 256) return FALSE;
+    if (!trustedOrigin || !cx_exam_grant_valid(g) || !cx_adapter_agreement_base(trustedOrigin, platform, ARRAYSIZE(platform))
+        || lstrcmpW(platform, trustedOrigin) || lstrcmpW(platform, g->service) || !cx_exam_origin_only(platform)) return FALSE;
     if (!enroll && !cx_agreement_proof_valid(examProof)) return FALSE;
     switch (route) {
     case CX_EXAM_AGREEMENT_ENROLL:
@@ -1087,16 +1096,104 @@ BOOL cx_adapter_exam_agreement_request(const WCHAR *trustedOrigin, const CX_OWNE
     return ok;
 }
 
-static BOOL cx_exam_policy(const CX_ADAPTER_REPLY *reply) {
+static BOOL cx_exam_policy(const CX_ADAPTER_REPLY *reply, const char *key, const char *expected) {
     JT t[12]; int flag;
     const char *json = reply->body;
     if (reply->status != 200 || !json || jparse(json, (int)reply->length, t, ARRAYSIZE(t)) < 1
         || t[0].type != '{' || t[0].count != 4) return FALSE;
     flag = jkey(json, t, 0, "enabled");
     return flag >= 0 && t[flag].type == 'p' && jeq(json,t,flag,"true")
-        && cx_exam_field(json,t,0,"transport","receipt-v1");
+        && cx_exam_field(json,t,0,key,expected);
 }
 static const char cx_exam_version[] = "6.3.0";
+
+/* Activation may preserve host case, an explicit default port or a root
+   slash. Match only those equivalent spellings, not a path (even /api,
+   which normal service URL handling would otherwise silently strip). */
+static BOOL cx_script_ready_origin(const WCHAR *service, WCHAR *origin, DWORD cap) {
+    DWORD end, i = 8, port = 0;
+    if (!cx_adapter_agreement_base(service, origin, cap) || !cx_exam_origin_only(origin)) return FALSE;
+    end = cx_wlen(service);
+    if (service[end - 1] == L'/') --end;
+    if (service[i] == L'[') {
+        while (i < end && service[i] != L']') ++i;
+        if (i == end) return FALSE;
+        ++i;
+    } else {
+        while (i < end && service[i] != L':') ++i;
+    }
+    if (i < end) {
+        DWORD hostEnd = i;
+        if (service[i++] != L':') return FALSE;
+        for (; i < end; ++i) {
+            if (service[i] < L'0' || service[i] > L'9') return FALSE;
+            port = port * 10 + (service[i] - L'0');
+            if (port > 65535) return FALSE;
+        }
+        if (!port) return FALSE;
+        if (port == 443) end = hostEnd;
+    }
+    return end == cx_wlen(origin) && CompareStringOrdinal(service, end, origin, end, TRUE) == CSTR_EQUAL;
+}
+
+/* A grant can expire or be replaced while waiting for the policy. Keep the
+   original origin and credentials together, and ask the owner before each
+   operation. The callback is never a substitute for the expiry check. */
+static DWORD cx_script_ready_timeout(const CX_OWNED_RUN_GRANT *grant, const CX_OWNED_RUN_GRANT *snapshot,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context) {
+    DWORD remaining;
+    if (!cx_exam_agreement_remaining(snapshot) || !cx_mem_equal(grant, snapshot, sizeof(*grant))
+        || !current(context, grant) || !cx_mem_equal(grant, snapshot, sizeof(*grant))) return 0;
+    remaining = cx_exam_agreement_remaining(snapshot);
+    return remaining < 1200 ? remaining : 1200;
+}
+
+BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context) {
+    static const WCHAR path[] = L"/api/extension-logs/script-ready";
+    CX_OWNED_RUN_GRANT *snapshot;
+    WCHAR origin[1024], auth[264];
+    char packet[sizeof(cx_exam_version) + sizeof(CX_AUTO_DIAGNOSTIC_HASH) + 40];
+    CX_ADAPTER_REPLY reply = {0};
+    DWORD attempt, timeout;
+    BOOL received, confirmed = FALSE;
+    if (!grant || !current) return FALSE;
+    snapshot = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), 0, sizeof(*snapshot));
+    if (!snapshot) return FALSE;
+    CopyMemory(snapshot, grant, sizeof(*snapshot));
+    if (!cx_exam_grant_valid(snapshot) || !cx_script_ready_origin(snapshot->service, origin, ARRAYSIZE(origin))) goto done;
+    lstrcpyW(auth, L"Bearer ");
+    lstrcpyW(auth + 7, snapshot->token);
+    wsprintfA(packet, "{\"version\":\"%s\",\"content_hash\":\"%s\"}", cx_exam_version, CX_AUTO_DIAGNOSTIC_HASH);
+    for (attempt = 0; attempt < 2; ++attempt) {
+        timeout = cx_script_ready_timeout(grant, snapshot, current, context);
+        if (!timeout) break;
+        received = cx_http_url_internal(origin, path, L"GET", auth, snapshot->identity, NULL, timeout, 512,
+            &reply, NULL, 0, FALSE, CX_HTTP_HTTPS_ONLY, NULL, NULL, NULL);
+        if (received && cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)) {
+            cx_adapter_reply_free(&reply);
+            timeout = cx_script_ready_timeout(grant, snapshot, current, context);
+            if (!timeout) break;
+            received = cx_http_url_internal(origin, path, L"POST", auth, snapshot->identity, packet, timeout, 512,
+                &reply, NULL, 0, FALSE, CX_HTTP_HTTPS_ONLY, NULL, NULL, NULL);
+            if (received && reply.status == 204 && !reply.length) {
+                confirmed = cx_script_ready_timeout(grant, snapshot, current, context) != 0;
+                break;
+            }
+        }
+        /* The service deduplicates by run. A single retry starts with a new
+           policy check, never with a replay of an earlier authorization. */
+        if (received && (reply.status < 500 || reply.status >= 600)) break;
+        cx_adapter_reply_free(&reply);
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    SecureZeroMemory(auth, sizeof(auth));
+    SecureZeroMemory(snapshot, sizeof(*snapshot));
+    HeapFree(GetProcessHeap(), 0, snapshot);
+    return confirmed;
+}
+
 static BOOL cx_exam_receipt(const CX_ADAPTER_REPLY *reply, const char *device, const char *launch,
     const char *batch, const char *event) {
     JT t[24]; int scope, ids;
@@ -1159,7 +1256,7 @@ BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *g, const CX_OW
         if (!cx_exam_event_live(g,&a->observed) ||
             !cx_http_url_internal(platform,L"/api/extension-logs/receipt-policy?mode=native_exam",L"GET",
                 auth,g->identity,NULL,1500,2048,&reply,NULL,0,FALSE,CX_HTTP_HTTPS_ONLY,a->proof,NULL,NULL) ||
-            !cx_exam_policy(&reply)) break;
+            !cx_exam_policy(&reply, "transport", "receipt-v1")) break;
         cx_adapter_reply_free(&reply);
         if (!cx_exam_event_live(g,&a->observed)) break;
         sent = cx_http_url_internal(platform,L"/api/extension-logs/batches",L"POST",
@@ -1177,19 +1274,3 @@ done:
 
 #include "owned-exam-consent-view.inc"
 #include "owned-exam-consent.inc"
-#include "owned-exam-launcher-ui.inc"
-
-static INT_PTR cx_exam_open_launcher_dialog(HINSTANCE instance,LPCDLGTEMPLATEW layout,HWND parent,DLGPROC proc,LPARAM data) {
-    return DialogBoxIndirectParamW(instance,layout,parent,proc,data);
-}
-
-BOOL cx_owned_exam_diagnostic_dialog(HWND owner, const WCHAR *trustedOrigin,
-    const CX_OWNED_RUN_GRANT *grant, CX_OWNED_EXAM_CURRENT current, void *context) {
-    WCHAR canonical[1024];
-    DWORD i;
-    if (!grant || !current || !cx_adapter_agreement_base(trustedOrigin,canonical,ARRAYSIZE(canonical))
-        || lstrcmpW(trustedOrigin,canonical) || lstrcmpW(canonical,grant->service)
-        || !current(context,grant)) return FALSE;
-    for (i=8;canonical[i];++i) if (canonical[i]==L'/') return FALSE;
-    return xld_run_dialog(owner,L"考试诊断回传",trustedOrigin,grant,current,context,cx_exam_open_launcher_dialog);
-}

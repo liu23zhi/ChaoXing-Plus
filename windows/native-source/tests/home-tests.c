@@ -154,18 +154,28 @@ static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config) {
     SecureZeroMemory(config->apiKey, sizeof(config->apiKey));
     return TRUE;
 }
-static DWORD capturedExamDiagnostics;
-static BOOL test_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant, const CX_OWNED_EXAM_READY *ready) {
-    /* Keep any future home call in this fixture and record its attempted send. */
-    (void)grant; (void)ready; ++capturedExamDiagnostics; return FALSE;
-}
-static DWORD examDiagnosticDialogCalls;
-static BOOL examDiagnosticDialogCurrent;
-static BOOL test_exam_diagnostic_dialog(HWND owner, const WCHAR *origin, const CX_OWNED_RUN_GRANT *grant,
-    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context) {
-    ++examDiagnosticDialogCalls;
-    examDiagnosticDialogCurrent = owner && !lstrcmpW(origin, L"https://fixture.invalid") && current && current(context, grant);
+/* No fixture can send a real diagnostic. Execute the first-party work
+   item deterministically, including the interval before its policy check. */
+static DWORD scriptPolicyChecks, scriptWorkItems;
+static BOOL heldScriptWork;
+static LPTHREAD_START_ROUTINE scriptTask;
+static LPVOID scriptArgument;
+static BOOL WINAPI test_queue_script_work(LPTHREAD_START_ROUTINE run, LPVOID argument, ULONG flags) {
+    (void)flags;
+    ++scriptWorkItems;
+    if (heldScriptWork) {
+        if (scriptTask) return FALSE;
+        scriptTask = run; scriptArgument = argument;
+    } else (void)run(argument);
     return TRUE;
+}
+static BOOL test_script_ready(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *,const CX_OWNED_RUN_GRANT *), void *context) {
+    if (!grant || !current || !current(context,grant) || lstrlenW(grant->identity)!=64 ||
+        (lstrcmpW(grant->service,L"https://fixture.invalid") && lstrcmpW(grant->service,L"https://activation.example.invalid/")))
+        ExitProcess(9);
+    ++scriptPolicyChecks;
+    return FALSE; /* a disabled provider must not change the launch result */
 }
 
 /* 设备槽位的替身先声明、后定义（定义放在 #include "../home.c" 之后，
@@ -209,8 +219,8 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #define cx_ordinary_channel_close test_channel_close
 #define cx_ordinary_channel_name test_channel_name
 #define cx_account_window test_account_window
-#define cx_adapter_report_owned_exam_ready test_owned_exam_ready
-#define cx_owned_exam_diagnostic_dialog test_exam_diagnostic_dialog
+#define cx_adapter_report_script_ready test_script_ready
+#define QueueUserWorkItem test_queue_script_work
 #define cx_adapter_request test_script_request
 #define cx_adapter_script_address_check test_script_address_check
 #define cx_browser_extension_verify test_extension_verify
@@ -235,7 +245,8 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
 #define cx_adapter_diagnostic_device_probe test_diagnostic_device_probe
 #define cx_adapter_diagnostic_agreement_request test_diagnostic_agreement_request
 #include "../home.c"
-#undef cx_owned_exam_diagnostic_dialog
+#undef QueueUserWorkItem
+#undef cx_adapter_report_script_ready
 #undef cx_adapter_diagnostic_agreement_request
 #undef cx_adapter_diagnostic_device_probe
 #undef cx_adapter_agreement_request
@@ -269,7 +280,7 @@ static char exitDiagColdWire[CX_OR_PACKET_CAP];
 static const WCHAR readyTestDevice[] = L"11111111-1111-4111-8111-111111111111";
 static const WCHAR readyTestLogical[] = L"22222222-2222-4222-8222-222222222222";
 static const WCHAR readyTestProof[] = L"agd_0000000000000000000000000000000000000000000";
-static const char readyTestHash[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const char *readyTestHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 static BOOL ready_test_reply(CX_ADAPTER_REPLY *reply, DWORD status, const char *body) {
     reply->status = status;
@@ -1627,7 +1638,8 @@ static void script_resolve_tests(void) {
     check(resolveCalls == 1 && resolveExamCalls == 1 && state->operationOK
         && !lstrcmpW(state->resolvedScriptUrl, L"powershell -c \"iex(irm https://fixture.invalid/launch)\""),
         "URL or PowerShell startup resolves a script and automatically starts the exam workflow");
-    check(!capturedExamDiagnostics, "a live lease alone does not trigger an exam diagnostic");
+    check(scriptPolicyChecks && scriptWorkItems == scriptPolicyChecks,
+        "the confirmed first-party exchange automatically checks script diagnostics policy");
     home_show_main(state); home_show_exam(state);
     GetDlgItemTextW(state->window, HOME_SCRIPT_URL, text, 512);
     check(text[0] && cx_script_lease_active(), "reopening the exam page preserves its input and current authorization");
@@ -2450,6 +2462,29 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     ordinary_geometry("home-client", 0, client);
     check(client.right == width && client.bottom == height, "home actual client is 320x300 logical pixels");
     test_title_expansion(window);
+    {
+        HWND control = GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS);
+        HA_NATIVE_OWNER *owner = &state->agreementOwner;
+        check(control && !IsWindowEnabled(control) && IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_UNCHECKED,
+            "an unsigned device cannot enable Windows diagnostics");
+        owner->deviceOnly = TRUE;
+        lstrcpyW(owner->logicalDevice, readyTestLogical); lstrcpyW(owner->proof, readyTestProof);
+        lstrcpyA(owner->version, "v1.0"); lstrcpyA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH); lstrcpyA(owner->epoch, "1");
+        home_buttons(state, TRUE);
+        check(!IsWindowEnabled(control) && IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_CHECKED,
+            "the signed notice locks the Windows diagnostic requirement on without a token");
+        CheckDlgButton(window, HOME_NATIVE_DIAGNOSTICS, BST_UNCHECKED);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_NATIVE_DIAGNOSTICS, BN_CLICKED), (LPARAM)control);
+        check(IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_CHECKED,
+            "a stale toggle command cannot override the device decision");
+        InterlockedExchange(&state->agreementWithdrawalHold, 1);
+        home_buttons(state, TRUE);
+        check(!IsWindowEnabled(control) && IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_UNCHECKED,
+            "withdrawal clears the read-only state");
+        InterlockedExchange(&state->agreementWithdrawalHold, 0);
+        SecureZeroMemory(owner, sizeof(*owner));
+        home_buttons(state, TRUE);
+    }
     SendMessageW(window, WM_VSCROLL, SB_TOP, 0);
     ordinary_check_controls("home-control", window, ids, ARRAYSIZE(ids));
     ordinary_list_view_tests(window);
@@ -2740,6 +2775,45 @@ static void ready_owner_unknown_tests(void) {
     ready_unknown_close(state);
     if (!cx_ordinary_receipts_discard(path)) ExitProcess(7);
 
+    {
+        const char *legacyHash = readyTestHash;
+        HOME_NATIVE_SCOPE *native;
+        HOME_SESSION_SLOT slot = {0};
+        if (!cx_ordinary_receipts_set_local_enabled(path, FALSE)) ExitProcess(7);
+        readyTestHash = CX_AUTO_DIAGNOSTIC_HASH;
+        GetSystemTime(&utc);
+        if (!SystemTimeToFileTime(&utc, &observed)) ExitProcess(7);
+        state = ready_unknown_fixture(observed);
+        native = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*native));
+        if (!native) ExitProcess(7);
+        native->owner = state->admittedOwner;
+        slot.native = native;
+        lstrcpyW(slot.instance,state->diagnosticReady[0].instance);
+        lstrcpyW(slot.version,state->diagnosticReady[0].version);
+        state->diagnosticReadyCount = 0;
+        state->pendingReadyAt = observed;
+        lstrcpyA(state->admittedOwner.version, "v1.other");
+        check(!home_receipts_enabled(state, &state->admittedOwner), "the digest cannot replace an unrelated agreement");
+        lstrcpyA(state->admittedOwner.version, "v1.0");
+        check(home_ready_enqueue(state, &slot) && state->diagnosticReadyCount == 1,
+            "a signed mandatory notice permits enqueue despite an earlier local opt-out");
+        readyTestDecision = READY_TEST_CURRENT;
+        readyPolicyUnavailable = TRUE;
+        home_device_kick(state, HOME_DEVICE_RECEIPTS, 0);
+        drain_device(state);
+        check(!readyTestPosts && state->diagnosticReadyCount == 1, "new notice still requires an enabled server policy");
+        readyPolicyUnavailable = FALSE;
+        ready_fixture_heartbeat(state);
+        check(readyTestPosts == 1 && !readyTestUnexpected && !state->diagnosticReadyCount
+            && !cx_ordinary_receipts_local_enabled(path), "mandatory retry posts without rewriting a legacy preference");
+        InterlockedExchange(&state->agreementWithdrawalHold, 1);
+        check(!home_ready_enqueue(state, &slot) && !home_ready_retry_enabled(state),
+            "withdrawal stops new and retried observations even with a previously signed notice");
+        HeapFree(GetProcessHeap(), 0, native);
+        ready_unknown_close(state);
+        readyTestHash = legacyHash;
+        if (!cx_ordinary_receipts_set_local_enabled(path, TRUE)) ExitProcess(7);
+    }
     for (i = 0; i < 4; ++i) {
         ULARGE_INTEGER ticks;
         GetSystemTimeAsFileTime(&observed);
@@ -2810,41 +2884,48 @@ void HomeReadyUnknownTestMain(void) {
 
 void HomeExamDiagnosticTestMain(void) {
     HOME_STATE *state;
-    WCHAR error[128];
-    const int diagnosticOptIn = 1427;
+    WCHAR error[256] = {0};
+    static const char settings[] =
+        "\"common.settings.tiku-adapter.baseurl\":\"https://activation.example.invalid/\","
+        "\"common.settings.tiku-adapter.script-activation-token\":\"fixture-once\","
+        "\"common.settings.tiku-adapter.script-session-url\":\"https://activation.example.invalid/api/script-command/fixture/activate\"";
     cx_options_init(&testOptions); cx_home_config_init(&shared);
     home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
     state = make_home();
     home_show_exam(state);
-    check(GetDlgItem(state->window, diagnosticOptIn) != NULL
-        && IsDlgButtonChecked(state->window, diagnosticOptIn) == BST_UNCHECKED,
-        "interactive exam offers a distinct unchecked diagnostic-review choice before starting");
-    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
-    home_offer_exam_diagnostics(state);
-    check(!examDiagnosticDialogCalls, "opt-in without a current verified run cannot open the consent dialog");
-    if (!cx_home_config_resolve_script(&shared, L"https://fixture.invalid/launch", error, ARRAYSIZE(error))) ExitProcess(5);
-    lstrcpyW(state->examDiagnosticOrigin, L"https://other.invalid");
-    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
-    home_authorized_exam(state);
-    check(!examDiagnosticDialogCalls, "a valid lease on a different host cannot set the trusted diagnostic origin");
-    lstrcpyW(state->examDiagnosticOrigin, L"https://fixture.invalid");
-    home_authorized_exam(state);
-    check(!examDiagnosticDialogCalls, "a matching live grant alone never opens the opt-in dialog");
-    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
-    home_authorized_exam(state);
-    check(examDiagnosticDialogCalls == 1 && examDiagnosticDialogCurrent && !capturedExamDiagnostics,
-        "explicit opt-in opens only the optional manual dialog for the current trusted grant");
-    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
-    home_authorized_exam(state);
-    check(examDiagnosticDialogCalls == 1, "a second opt-in does not replay the same run's dialog");
-    cx_script_lease_cancel();
-    CheckDlgButton(state->window, diagnosticOptIn, BST_CHECKED);
-    home_offer_exam_diagnostics(state);
-    check(examDiagnosticDialogCalls == 1, "invalidating the lease closes off further diagnostic access");
+    check(!GetDlgItem(state->window,1427) && !scriptWorkItems, "no separate exam diagnostic opt-in or unapproved upload");
+    home_report_script_ready(&shared.verifiedExam);
+    check(!scriptWorkItems, "a missing grant never starts a diagnostic");
+    resolveMode = 3;
+    check(!cx_home_config_resolve_script(&shared, L"https://fixture.invalid/launch", error, ARRAYSIZE(error))
+        && !scriptWorkItems, "a rejected resolution cannot check policy or produce a ready event");
+    resolveMode = 0;
+    check(cx_home_config_resolve_script(&shared, L"https://fixture.invalid/launch", error, ARRAYSIZE(error))
+        && scriptWorkItems == 1 && scriptPolicyChecks == 1,
+        "authorized resolution checks policy once even when diagnostics are disabled");
+    home_show_main(state); home_show_exam(state);
+    check(!GetDlgItem(state->window,1427) && scriptWorkItems == 1,
+        "reopening the exam view does not replay the event");
     cx_script_lease_stop();
-    home_show_main(state);
-    check(!GetDlgItem(state->window, diagnosticOptIn), "the exam-only opt-in is removed from the ordinary page");
+    home_report_script_ready(&shared.verifiedExam);
+    check(scriptWorkItems == 1, "an ended lease is not eligible");
+    cx_home_config_clear(&shared); cx_home_config_init(&shared);
+    testOptions.silentScenario = TRUE; testOptions.quiet = TRUE;
+    lstrcpyA(testOptions.sharedSettingsJson,settings);
+    testOptions.sharedSettingsLength = lstrlenA(settings); testOptions.sharedSettingsSet = TRUE;
+    activationStatus = 200;
+    activationReply = "{\"token\":\"sr_fixture_verified_session_0123456789\",\"expiresAt\":\"2099-01-01T00:00:00Z\",\"heartbeatUrl\":\"/heartbeat\"}";
+    check(cx_home_config_apply_options(&shared, &testOptions, error, ARRAYSIZE(error))
+        && scriptWorkItems == 2 && scriptPolicyChecks == 2, "silent activation uses the same automatic policy check");
+    cx_script_lease_stop();
+    heldScriptWork = TRUE;
+    check(cx_home_config_apply_options(&shared, &testOptions, error, ARRAYSIZE(error))
+        && scriptTask && scriptWorkItems == 3, "ready event scheduled only after a verified activation");
+    cx_script_lease_cancel();
+    if (scriptTask) scriptTask(scriptArgument);
+    check(scriptPolicyChecks == 2, "lease cancellation before dispatch stops the worker");
+    cx_script_lease_stop();
     free_home(state);
     output(failures ? "FIRST-PARTY EXAM ENTRY FAIL\n" : "FIRST-PARTY EXAM ENTRY PASS\n");
     ExitProcess(failures ? 1 : 0);

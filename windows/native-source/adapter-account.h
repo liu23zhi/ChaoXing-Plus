@@ -85,6 +85,11 @@ typedef struct CX_OWNED_EXAM_READY {
     FILETIME observed;
 } CX_OWNED_EXAM_READY;
 BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant, const CX_OWNED_EXAM_READY *ready);
+/* A verified script grant may report one fixed readiness signal after the
+   service confirms the script's exact notice and policy. Requires a live
+   caller-owned grant. No installation proof, device data or local queue. */
+BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context);
 BOOL cx_adapter_request_identity(const WCHAR *baseUrl, const WCHAR *method,
     const WCHAR *path, const WCHAR *authorization, const WCHAR *identity, const char *json,
     DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap);

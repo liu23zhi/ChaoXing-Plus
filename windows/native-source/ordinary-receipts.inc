@@ -1,5 +1,6 @@
 /* Ordinary host, receipt-v1; only the host's own ready event can enter this outbox. */
 #include "ordinary-receipts.h"
+#include "diagnostic-notice.h"
 #include "native-d04.h"
 #include "adapter-account.h"
 #include "device-quota.h"
@@ -333,6 +334,7 @@ static void cx_or_shift(CX_OR_QUEUE *queue) {
 typedef struct CX_OR_LOCATION {
     WCHAR root[MAX_PATH], path[MAX_PATH], temp[MAX_PATH], optOut[MAX_PATH];
     HANDLE mutex;
+    BOOL mandatory;
 } CX_OR_LOCATION;
 
 static BOOL cx_or_locate(const WCHAR *dir, CX_OR_LOCATION *location) {
@@ -350,6 +352,7 @@ static BOOL cx_or_locate(const WCHAR *dir, CX_OR_LOCATION *location) {
     wsprintfW(location->temp, L"%s.tmp", location->path);
     wsprintfW(location->optOut, L"%s%s%s", location->root, separator, CX_OR_OPT_OUT);
     location->mutex = NULL;
+    location->mandatory = FALSE;
     return TRUE;
 }
 
@@ -401,10 +404,43 @@ static CX_OR_MODE cx_or_local_mode(const CX_OR_LOCATION *location) {
         && !data.nFileSizeHigh && !data.nFileSizeLow ? CX_OR_MODE_OFF : CX_OR_MODE_UNREADABLE;
 }
 
+/* The host supplies the accepted digest and epoch, never a user setting.
+   Match exact ASCII code units and the host's positive safe-integer range. */
+static BOOL cx_or_bind_generation(CX_OR_LOCATION *location, const WCHAR *generation) {
+    static const char hash[] = CX_AUTO_DIAGNOSTIC_HASH;
+    DWORD i;
+    BOOL exact = TRUE;
+    if (!generation || sizeof(hash) != 65) return FALSE;
+    for (i = 0; i < 64; ++i) {
+        WCHAR c = generation[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return FALSE;
+        if (c != (WCHAR)hash[i]) exact = FALSE;
+    }
+    if (generation[64] != L':' || generation[65] < L'1' || generation[65] > L'9') return FALSE;
+    generation += 65;
+    for (i = 1; generation[i]; ++i)
+        if (i >= 16 || generation[i] < L'0' || generation[i] > L'9') return FALSE;
+    if (i == 16 && CompareStringOrdinal(generation, 16, L"9007199254740991", 16, FALSE) == CSTR_GREATER_THAN)
+        return FALSE;
+    location->mandatory = exact;
+    return TRUE;
+}
+
+static BOOL cx_or_locally_allowed(const CX_OR_LOCATION *location) {
+    CX_OR_MODE mode = cx_or_local_mode(location);
+    return mode == CX_OR_MODE_ON || (location->mandatory && mode == CX_OR_MODE_OFF);
+}
+
 static void cx_or_try_off_cleanup(CX_OR_LOCATION *location) {
     if (!cx_or_lock(location, 0)) return;
-    if (cx_or_local_mode(location) != CX_OR_MODE_ON) (void)cx_or_purge(location);
+    if (!cx_or_locally_allowed(location)) (void)cx_or_purge(location);
     cx_or_unlock(location);
+}
+
+BOOL cx_ordinary_receipts_enabled_for_generation(const WCHAR *dir, const WCHAR *consentGeneration) {
+    CX_OR_LOCATION location;
+    return cx_or_locate(dir, &location) && cx_or_bind_generation(&location, consentGeneration)
+        && cx_or_locally_allowed(&location);
 }
 
 BOOL cx_ordinary_receipts_local_enabled(const WCHAR *dir) {
@@ -452,7 +488,7 @@ BOOL cx_ordinary_receipts_discard(const WCHAR *dir) {
 }
 
 static BOOL cx_or_running(const CX_OR_LOCATION *location, BOOL (*keep)(void *), void *context) {
-    return (!keep || keep(context)) && cx_or_local_mode(location) == CX_OR_MODE_ON;
+    return (!keep || keep(context)) && cx_or_locally_allowed(location);
 }
 
 static BOOL cx_or_absent(const WCHAR *path) {
@@ -503,10 +539,11 @@ BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, co
     if (!base || lstrlenW(base) < 9 || lstrlenW(base) >= CX_ADAPTER_TOKEN_CAP
         || CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL || !cx_or_key(ordinaryKey, agreementProof)
         || !cx_or_ascii(device, deviceId, sizeof(deviceId)) || !cx_or_identifier(deviceId)
-        || (consentGeneration && (!consentGeneration[0] || lstrlenW(consentGeneration) > 81))
         || (recordReady && (!cx_or_ascii(browser, browserId, sizeof(browserId)) || !cx_or_identifier(browserId)
             || !cx_or_ascii(version, release, sizeof(release)) || !cx_or_version(release)))) return FALSE;
-    if (!cx_or_locate(dir, &location) || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts) - (consentGeneration ? 0 : 1), binding)
+    if (!cx_or_locate(dir, &location)
+        || (consentGeneration && (!cx_or_bind_generation(&location, consentGeneration) || (location.mandatory && !keep)))
+        || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts) - (consentGeneration ? 0 : 1), binding)
         || !cx_or_lock_until(&location, 1500, stop)) return FALSE;
     if (!cx_or_running(&location, keep, context)) goto cancelled;
     if (cx_or_stopped(stop)) goto done;
@@ -586,7 +623,7 @@ release:
     cx_or_unlock(&location);
     /* OFF could have been published just before we released the queue, after
        our last in-lock check. Either we now purge, or its new owner will. */
-    if (cx_or_local_mode(&location) != CX_OR_MODE_ON) {
+    if (!cx_or_locally_allowed(&location)) {
         cx_or_try_off_cleanup(&location);
         received = FALSE;
     }

@@ -110,6 +110,32 @@ test('exact v1.3 sites retain switch reports, but their policy check and acknowl
   assert.deepEqual(f.posts(),[0,1].map(()=>({device_id:device,enabled:true,changed:false})));
 });
 
+test('same-version v1.0 texts require separate consent proofs, policy checks and switch acknowledgements',async()=>{
+  const f=await fixture();
+  f.admit();
+  await waitFor(()=>Object.values(f.session.data).some(x=>x?.enabled===true));
+  const before=await f.controller.diagnosticAuthority({forSwitch:true});
+  const signal=new AbortController().signal;
+  assert.equal((await before.send(null,signal)).status,200);
+  const saved=f.local.data[f.cache];
+  saved.document={version:'v1.0',hash:'30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'};
+  assert.equal(await f.controller.diagnosticAuthority({forSwitch:true}),null);
+  saved.offlineProof=await digest(JSON.stringify([await digest(key),deviceCredential,null,saved.document.hash]));
+  const after=await f.controller.diagnosticAuthority({forSwitch:true});
+  assert.notEqual(after.binding,before.binding);
+  assert.equal(await before.sendSwitch(false,true,signal),false);
+  assert.equal(await after.sendSwitch(false,true,signal),false,'prior policy checks cannot carry over');
+  f.set(AGREEMENT_VIEW_KEY,accepted);
+  await waitFor(()=>f.posts().length===2);
+  f.set(LEARNING_ENABLED_KEY,false);
+  await waitFor(()=>f.posts().length===3);
+  assert.deepEqual(f.posts(),[
+    {device_id:device,enabled:true,changed:false},
+    {device_id:device,enabled:true,changed:false},
+    {device_id:device,enabled:false,changed:true}
+  ]);
+});
+
 test('server denial, withdrawn identity and old notices do not send switch observations',async()=>{
   const f=await fixture();
   f.settings.enabled=false;

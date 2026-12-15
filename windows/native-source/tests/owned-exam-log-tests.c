@@ -129,6 +129,9 @@ static void test(const CX_OWNED_RUN_GRANT *g,const CX_OWNED_EXAM_READY *a,int mo
 }
 
 #include "owned-exam-consent-fixtures.h"
+#ifndef CX_EXAM_RECEIPT_BASELINE
+#include "owned-script-ready-tests.inc"
+#endif
 
 int wmain(void) {
     CX_OWNED_RUN_GRANT g, invalid;
@@ -170,6 +173,7 @@ int wmain(void) {
     test(&g,&a,EMPTY_ACK,FALSE,2,2,"empty success never acknowledges a durable event");
 #ifndef CX_EXAM_RECEIPT_BASELINE
     xf_run(&g,&a);
+    script_ready_tests(&g);
 #endif
     SecureZeroMemory(&g,sizeof(g)); SecureZeroMemory(&invalid,sizeof(invalid));
     puts(failures ? "NATIVE EXAM RECEIPT FAIL" : "NATIVE EXAM RECEIPT PASS");

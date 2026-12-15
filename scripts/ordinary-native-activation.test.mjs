@@ -38,7 +38,12 @@ test('startup checks the exact prior receipt and first use goes through explicit
   assert.match(wiring.slice(cold, register), /home_ordinary_owner_current/)
   assert.doesNotMatch(wiring.slice(cold, register), /home->operation == HOME_ORDINARY_ADMIT/)
   assert.match(wiring.slice(register), /home_ordinary_candidate, home/)
-  assert.match(wiring, /return home_agreement_admit_for\(home, device, &home->pendingOwner\)/)
+  const candidate = wiring.match(/static BOOL home_ordinary_candidate\([^]*?\n\}/)?.[0]
+  assert.match(candidate, /if \(!home_agreement_admit_for\(home, device, &home->pendingOwner\)\) return FALSE;/)
+  const signed = candidate.indexOf('home_agreement_admit_for(')
+  const authorized = candidate.indexOf('home_ordinary_consent_decision(')
+  assert.ok(signed < authorized && authorized < candidate.indexOf('return TRUE;'))
+  assert.match(candidate, /home->pendingOwner\.deviceOnly &&\s*home_ordinary_consent_decision\(&home->pendingOwner, NULL\) != HOME_NATIVE_CURRENT\) \{[^}]*return FALSE;/)
 })
 
 test('a separate browser keeps the main host registration scope even before first admission', () => {

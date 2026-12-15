@@ -7,13 +7,16 @@ export const AGREEMENT_PENDING_CONSENT_KEY = 'agreement.pending-consent.v1';
 // for the new notice supersedes it, without rewriting the previous setting.
 export const DIAGNOSTICS_OPT_OUT = 'extension.diagnostics.enabled.v2';
 const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
-  ['v1.3-extension', '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'],
-  ['v1.0', '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2']
+  ['v1.3-extension', new Set(['2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'])],
+  ['v1.0', new Set([
+    '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
+    '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'
+  ])]
 ]);
-// Existing sites can still publish the original v1.0 and use the local
-// diagnostics preference. Its version-only receipt cannot authorize the new text.
+// The original v1.0 still uses the local preference. Later v1.0 notices
+// each require proof bound to their exact body, even across restarts.
 const ORIGINAL_V1_HASH = 'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed';
-const currentV1 = (version, hash) => version === 'v1.0' && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version) === hash;
+const isAutomaticV1 = (version, hash) => version === 'v1.0' && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version).has(hash);
 export const AGREEMENT_WITHDRAWAL_HOLD_KEY = 'agreement.withdrawal-hold.v1';
 export const DIAGNOSTICS_WITHDRAWAL_FENCE = 'agreement.diagnostics-withdrawal-fence.v1';
 const BASE = 'common.settings.tiku-adapter.baseurl';
@@ -303,8 +306,9 @@ export function createAgreementController({
         device: cfg.sharedDevice || crypto.randomUUID(), rotated: false, stopped: false, ...(useD04 ? { d04: true } : {}) };
       // Only bind the extension's own confirmed installation at an existing
       // business admission. Checking the switch never creates a device slot.
-      const noticeHash = AUTOMATIC_DIAGNOSTICS_NOTICES.get(view.document?.version);
-      const bindSwitch = cfg.base.startsWith('https://') && noticeHash && view.document.hash === noticeHash;
+      const noticeHash = view.document?.hash;
+      const bindSwitch = cfg.base.startsWith('https://')
+        && AUTOMATIC_DIAGNOSTICS_NOTICES.get(view.document?.version)?.has(noticeHash);
       const saved = useD04 || bindSwitch ? await readDiagnosticScope(cfg) : null;
       if (bindSwitch && saved?.automaticHash !== noticeHash) return null;
       const grant = useD04 ? await liveD04Grant(cfg, saved, proposed.device) : null;
@@ -477,9 +481,9 @@ export function createAgreementController({
       || confirmation.offlineProof !== await offlineProof(cfg, saved.deviceCredential, fence,
         confirmation.acceptedVersion, confirmation.document.hash)) return null;
     const original = confirmation.acceptedVersion === 'v1.0' && confirmation.document.hash === ORIGINAL_V1_HASH;
-    const automaticHash = original ? undefined : AUTOMATIC_DIAGNOSTICS_NOTICES.get(confirmation.acceptedVersion);
-    if (automaticHash ? confirmation.document.hash !== automaticHash
-      : values[DIAGNOSTICS_OPT_OUT] === false) return null;
+    const notices = original ? undefined : AUTOMATIC_DIAGNOSTICS_NOTICES.get(confirmation.acceptedVersion);
+    if (notices ? !notices.has(confirmation.document.hash) : values[DIAGNOSTICS_OPT_OUT] === false) return null;
+    const automaticHash = notices ? confirmation.document.hash : undefined;
     const admission = values[CONFIRMED_ADMISSION];
     const d04Grant = !values[PENDING_ADMISSION] && admission?.base === cfg.base
       && admission.keyHash === cfg.keyHash && admission.deviceId === cfg.sharedDevice
@@ -652,8 +656,7 @@ export function createAgreementController({
   }
   function offlineProof(cfg, secret, fence, version, hash) {
     const parts = [cfg.keyHash, secret, fence ?? null];
-    // Keep old receipts readable but bind the new v1.0 to its exact body.
-    if (currentV1(version, hash)) parts.push(hash);
+    if (isAutomaticV1(version, hash)) parts.push(hash);
     return digest(JSON.stringify(parts));
   }
   async function retainsLocalPanel(cfg, data) {
@@ -666,7 +669,7 @@ export function createAgreementController({
     if (data.offlineProof === undefined) {
       // Old caches did not record the key proof. Only an already confirmed
       // ordinary admission can tie one to the current settings without the network.
-      return !currentV1(data.document.version, data.document.hash)
+      return !isAutomaticV1(data.document.version, data.document.hash)
         && fence === undefined && Boolean(recordedDevice(cfg, cfg.keyHash));
     }
     return data.offlineProof === await offlineProof(cfg, saved.deviceCredential, fence, data.document.version, data.document.hash);
@@ -942,7 +945,7 @@ export function createAgreementController({
     try {
       state = await api(cfg, 'decisions', { headers: credential.headers });
     } catch (error) {
-      if (allowLegacy && error?.status === 404 && !currentV1(doc.version, doc.hash)) {
+      if (allowLegacy && error?.status === 404 && !isAutomaticV1(doc.version, doc.hash)) {
         return { deviceId: credential.deviceId, legacy: true };
       }
       throw error;

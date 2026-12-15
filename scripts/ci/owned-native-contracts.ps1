@@ -120,7 +120,7 @@ try {
         'device-quota.c', 'adapter-account.c', 'script-lease.c')
     foreach ($fixture in @(
         @{ Name = 'ordinary-ready-retry'; Entry = 'HomeReadyUnknownTestMain' }
-        @{ Name = 'exam-diagnostic-opt-in'; Entry = 'HomeExamDiagnosticTestMain' }
+        @{ Name = 'exam-diagnostic-script'; Entry = 'HomeExamDiagnosticTestMain' }
     )) {
         Build-OwnedFixture $fixture.Name $diagnosticHomeSources @(
             '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', ('/ENTRY:' + $fixture.Entry), 'kernel32.lib', 'shell32.lib',

@@ -88,7 +88,7 @@ function runHome(dpi, visible = false) {
     'injecting the device id preserves every other key in the config file',
     'the complete home page exits after asynchronous cleanup',
     'script activation uses a fresh 32 byte cryptographic hexadecimal identity',
-    'a live lease alone does not trigger an exam diagnostic',
+    'the confirmed first-party exchange automatically checks script diagnostics policy',
     'non-token credentials cannot authorize script inspection',
     'ordinary home initially omits the exam button',
     'five title clicks reveal only the button',

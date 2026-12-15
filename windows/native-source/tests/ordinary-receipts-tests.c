@@ -267,6 +267,7 @@ static BOOL test_run(const WCHAR *dir, BOOL capture) {
 }
 static const WCHAR testConsent4[] = L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:4";
 static const WCHAR testConsent6[] = L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:6";
+static WCHAR testRequired[82];
 
 static BOOL test_consent_queue(const WCHAR *dir, const WCHAR *consent, BOOL capture) {
     return cx_ordinary_receipts_pump_scoped(dir, TEST_BASE, TEST_KEY, TEST_PROOF, TEST_DEVICE, consent,
@@ -452,12 +453,95 @@ static BOOL test_no_event(void *context) {
     (void)context;
     return testWitness;
 }
-static BOOL test_d04(const WCHAR *dir, BOOL capture, BOOL bound, BOOL witness) {
+static BOOL test_generation(const WCHAR *dir, const WCHAR *generation, BOOL capture, BOOL bound,
+    BOOL witness, BOOL *deferred) {
     FILETIME observed;
     if (capture) test_system_time(&observed);
-    return cx_ordinary_receipts_pump_d04(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, testConsent4,
+    return cx_ordinary_receipts_pump_d04_until(dir, testBase, TEST_KEY, TEST_PROOF, TEST_D04_DEVICE, generation,
         capture ? TEST_BROWSER : NULL, capture ? TEST_VERSION : NULL, capture ? &observed : NULL, test_keep, NULL, bound, test_actor,
-        witness ? test_no_event : NULL);
+        witness ? test_no_event : NULL, NULL, deferred);
+}
+static BOOL test_d04(const WCHAR *dir, BOOL capture, BOOL bound, BOOL witness) {
+    return test_generation(dir, testConsent4, capture, bound, witness, NULL);
+}
+
+static void test_required_notice(const WCHAR *dir) {
+    static const WCHAR *badEpoch[] = {L"", L"0", L"01", L"-1", L"+1", L"1x", L"4:1",
+        L"9007199254740992", L"10000000000000000"};
+    static const TEST_RESULT blocked[] = {TEST_DISABLED, TEST_DENIED, TEST_POLICY_FORBIDDEN,
+        TEST_UNKNOWN, TEST_BAD_POLICY, TEST_THROTTLED, TEST_UNAVAILABLE};
+    WCHAR marker[MAX_PATH], generation[96];
+    HANDLE readOnly;
+    DWORD i;
+    BOOL deferred;
+    int gets = testGets, posts = testPosts, statuses = testStatuses, uuids = testUUID;
+    testBase = CX_D04_PROVIDER_ORIGIN;
+    testOriginal[0] = 0;
+    testPolicy = TEST_MATCH; testReceipt = TEST_MATCH; testActor = testWitness = TRUE;
+    InterlockedExchange(&testKeep, 1);
+    CHECK(!test_read(dir) && cx_ordinary_receipts_enabled_for_generation(dir, testConsent4));
+    CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, NULL));
+    for (i = 0; i < ARRAYSIZE(badEpoch); ++i) {
+        wsprintfW(generation, L"%S:%s", CX_AUTO_DIAGNOSTIC_HASH, badEpoch[i]);
+        CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, generation));
+        CHECK(!test_generation(dir, generation, TRUE, TRUE, FALSE, NULL));
+    }
+    wsprintfW(marker, L"%s\\%s", dir, CX_OR_OPT_OUT);
+    CHECK(CreateDirectoryW(marker, NULL));
+    CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, testRequired));
+    CHECK(!test_generation(dir, testRequired, TRUE, TRUE, FALSE, NULL));
+    CHECK(RemoveDirectoryW(marker));
+    CHECK(cx_ordinary_receipts_set_local_enabled(dir, FALSE));
+    /* Keep this exact empty legacy marker locked against writes, replacement and deletion. */
+    readOnly = CreateFileW(marker, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(readOnly != INVALID_HANDLE_VALUE && !cx_ordinary_receipts_local_enabled(dir));
+    CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, testConsent4) && !test_d04(dir, TRUE, TRUE, TRUE));
+    CHECK(cx_ordinary_receipts_enabled_for_generation(dir, testRequired));
+    wsprintfW(generation, L"%S:9007199254740991", CX_AUTO_DIAGNOSTIC_HASH);
+    CHECK(cx_ordinary_receipts_enabled_for_generation(dir, generation));
+    generation[63] = generation[63] == L'0' ? L'1' : L'0';
+    CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, generation));
+    CHECK(!test_generation(dir, generation, TRUE, TRUE, FALSE, NULL));
+    CHECK(!test_consent_queue(dir, testRequired, TRUE)); /* no live consent guard */
+    InterlockedExchange(&testKeep, 0);
+    CHECK(!test_generation(dir, testRequired, TRUE, TRUE, TRUE, NULL));
+    CHECK(testGets == gets && testPosts == posts && testStatuses == statuses && !test_read(dir));
+    InterlockedExchange(&testKeep, 1);
+    for (i = 0; i < ARRAYSIZE(blocked); ++i) {
+        testPolicy = blocked[i];
+        CHECK(!test_generation(dir, testRequired, TRUE, TRUE, TRUE, &deferred) && testGets == ++gets);
+        CHECK(deferred == (i >= 3) && testUUID == uuids && testPosts == posts && testStatuses == statuses && !test_read(dir));
+    }
+    testPolicy = TEST_MATCH;
+    CHECK(test_generation(dir, testRequired, TRUE, FALSE, FALSE, NULL) && testStatuses == statuses);
+    CHECK(!test_generation(dir, testRequired, FALSE, FALSE, TRUE, NULL) && testStatuses == statuses);
+    CHECK(!test_generation(dir, testRequired, FALSE, TRUE, TRUE, NULL) && testStatuses == ++statuses);
+    testReceipt = TEST_LOST;
+    CHECK(!test_generation(dir, testRequired, TRUE, TRUE, FALSE, NULL) && testStatuses == ++statuses);
+    lstrcpyA(testOriginal, testLast);
+    test_pending(dir);
+    CHECK(!test_contains(testDisk, CX_AUTO_DIAGNOSTIC_HASH));
+    posts = testPosts;
+    testPolicy = TEST_UNAVAILABLE;
+    CHECK(!test_generation(dir, testRequired, FALSE, TRUE, FALSE, NULL) && testPosts == posts);
+    test_pending(dir);
+    test_cold_process(dir, L"--required-restart");
+    testOriginal[0] = 0;
+    testPolicy = TEST_MATCH;
+    CHECK(!test_generation(dir, testRequired, TRUE, FALSE, FALSE, NULL) && test_read(dir));
+    wsprintfW(generation, L"%S:6", CX_AUTO_DIAGNOSTIC_HASH);
+    gets = testGets;
+    CHECK(!test_generation(dir, generation, FALSE, TRUE, TRUE, NULL) && !test_read(dir));
+    CHECK(testGets == gets && testStatuses == statuses);
+    CHECK(!test_generation(dir, testRequired, TRUE, FALSE, FALSE, NULL) && test_read(dir));
+    InterlockedExchange(&testKeep, 0);
+    CHECK(!test_generation(dir, testRequired, FALSE, TRUE, TRUE, NULL) && !test_read(dir));
+    InterlockedExchange(&testKeep, 1);
+    CHECK(CloseHandle(readOnly) && !cx_ordinary_receipts_local_enabled(dir));
+    CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, testConsent4));
+    CHECK(cx_ordinary_receipts_set_local_enabled(dir, TRUE));
+    testBase = TEST_BASE;
+    test_text("mandatory receipts: exact notice, live consent, legacy marker, server policy, scoped retry and D04 checks passed\r\n");
 }
 
 /* The host has only one eligible event per real launch, one batch per durable
@@ -657,6 +741,7 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
     BOOL readyClockOnly, policyHTTPOnly;
     static const TEST_RESULT mismatched[] = {TEST_OTHER_SCOPE, TEST_COUNT_ONLY, TEST_EXTRA_ID, TEST_WRONG_BATCH, TEST_WRONG_EVENT};
 
+    CHECK(wsprintfW(testRequired, L"%S:4", CX_AUTO_DIAGNOSTIC_HASH) == 66);
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     CHECK(argv);
 #ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
@@ -669,6 +754,14 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
         test_cold(argv[2]);
         LocalFree(argv);
         ExitProcess(0);
+    }
+    if (argc == 3 && !lstrcmpW(argv[1], L"--required-restart")) {
+        testBase = CX_D04_PROVIDER_ORIGIN; testReceipt = TEST_MATCH;
+        CHECK(!cx_ordinary_receipts_local_enabled(argv[2]) && test_read(argv[2]));
+        CHECK(test_generation(argv[2], testRequired, FALSE, TRUE, FALSE, NULL));
+        CHECK(!test_read(argv[2]) && test_contains(testDisk, testLast) && !testStatuses && testPosts == 1 && !testUUID);
+        CHECK(!cx_ordinary_receipts_local_enabled(argv[2]));
+        LocalFree(argv); ExitProcess(0);
     }
     if (argc == 3 && !lstrcmpW(argv[1], L"--d04-restart")) {
         testBase = CX_D04_PROVIDER_ORIGIN; testReceipt = TEST_MATCH;
@@ -812,6 +905,7 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
     }
     test_cold_process(dir, L"--new-consent");
     test_d04_status(dir);
+    test_required_notice(dir);
     test_ready_clock(dir);
     test_policy_http(dir);
     CHECK(RemoveDirectoryW(dir));

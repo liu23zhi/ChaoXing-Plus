@@ -419,8 +419,10 @@ async function main() {
     const oldPreference = withdrawal && (
       (pending.document?.version === 'v1.3-extension' &&
         pending.document.hash === '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94') ||
-      (pending.document?.version === 'v1.0' &&
-        pending.document.hash === '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2')
+      (pending.document?.version === 'v1.0' && [
+        '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
+        '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'
+      ].includes(pending.document.hash))
     );
     if (oldPreference) {
       await second.reader.evaluate(key => chrome.storage.local.set({[key]: false}), diagnosticsEnabledSetting);

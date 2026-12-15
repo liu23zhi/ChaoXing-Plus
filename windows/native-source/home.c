@@ -13,7 +13,7 @@
 #include "json.h"
 #include "resource.h"
 #include "script-lease.h"
-#include "owned-exam-consent.h"
+#include "diagnostic-notice.h"
 #include "ordinary-channel.h"
 #include "ordinary-receipts.inc"
 
@@ -50,7 +50,6 @@
 #define HOME_TITLE_CLICKS 5
 #define HOME_TITLE_INTERVAL 3000
 #define HOME_SCRIPT_RESOLVE 1426
-#define HOME_EXAM_DIAGNOSTICS 1427
 #define HOME_FIXED_STYLE (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
 #define HOME_REFLOW_STYLE (WS_THICKFRAME | WS_VSCROLL | WS_CLIPCHILDREN)
 #define HOME_ORDINARY_EXTENSION_ID L"lcmeenlnjihhjcjoakekikoaldigonac"
@@ -167,9 +166,6 @@ typedef struct HOME_STATE {
     WCHAR pendingBrowser[16];
     WCHAR pendingScriptUrl[CX_HOME_ADAPTER_URL_CAP];
     WCHAR resolvedScriptUrl[CX_HOME_ADAPTER_URL_CAP];
-    WCHAR examDiagnosticOrigin[CX_HOME_ADAPTER_URL_CAP]; /* established before accepting any script response */
-    WCHAR examDiagnosticOffered[CX_HOME_SCRIPT_IDENTITY_CAP]; /* one optional dialog per live grant */
-    BOOL examDiagnosticBusy;
     BOOL scriptCheckInvalidated;
     BOOL scriptInspectionShown;
     BOOL examPage;
@@ -394,6 +390,38 @@ typedef struct HOME_SCRIPT_ACTIVATION_WORK {
     WCHAR heartbeatUrl[CX_OPTIONS_PATH_CAP];
 } HOME_SCRIPT_ACTIVATION_WORK;
 
+/* A successful first-party script exchange is the only producer.
+   It does not sign an agreement or invoke the legacy consent dialog.
+   The service must confirm the exact notice on this script before POST. */
+static BOOL home_script_receipt_current(void *unused, const CX_OWNED_RUN_GRANT *grant) {
+    (void)unused;
+    return cx_script_lease_current_grant(grant);
+}
+
+static DWORD WINAPI home_script_receipt_work(LPVOID data) {
+    CX_OWNED_RUN_GRANT *grant = (CX_OWNED_RUN_GRANT *)data;
+    if (home_script_receipt_current(NULL, grant))
+        (void)cx_adapter_report_script_ready(grant, home_script_receipt_current, NULL);
+    SecureZeroMemory(grant, sizeof(*grant));
+    HeapFree(GetProcessHeap(), 0, grant);
+    return 0;
+}
+
+static void home_report_script_ready(const CX_OWNED_RUN_GRANT *grant) {
+    CX_OWNED_RUN_GRANT *copy;
+    if (!grant || CompareStringOrdinal(grant->service, 8, L"https://", 8, TRUE) != CSTR_EQUAL
+        || !home_script_receipt_current(NULL, grant)) return;
+    /* User interface, short-lived issuer credentials and the lease worker
+       have independent lifetimes. Never block startup on a diagnostic. */
+    copy = HeapAlloc(GetProcessHeap(), 0, sizeof(*copy));
+    if (!copy) return;
+    CopyMemory(copy, grant, sizeof(*copy));
+    if (!QueueUserWorkItem(home_script_receipt_work, copy, WT_EXECUTEDEFAULT)) {
+        SecureZeroMemory(copy, sizeof(*copy));
+        HeapFree(GetProcessHeap(), 0, copy);
+    }
+}
+
 static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activationToken,
                                  const WCHAR *sessionUrl, BOOL *activationDenied,
                                  WCHAR *error, DWORD errorCap) {
@@ -470,6 +498,7 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
     }
     home_copy(config->apiKey, CX_HOME_API_KEY_CAP, sessionToken);
     home_copy(config->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, identity);
+    home_report_script_ready(&config->verifiedExam);
     ok = TRUE;
 done:
     cx_adapter_reply_free(&reply);
@@ -1099,7 +1128,9 @@ BOOL cx_home_config_resolve_script(CX_HOME_CONFIG *config, const WCHAR *input,
     home_copy(candidate->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, identity);
     if (!cx_grant_capture(&candidate->verifiedExam, origin, token, identity, expiry)
         || !cx_script_lease_start(origin, heartbeat, token, identity, expiry, error, errorCap)) goto done;
-    CopyMemory(config, candidate, sizeof(*config)); ok = TRUE;
+    CopyMemory(config, candidate, sizeof(*config));
+    home_report_script_ready(&config->verifiedExam);
+    ok = TRUE;
 done:
     if (!ok && error && errorCap && !error[0]) home_copy(error, errorCap, L"脚本授权响应无效，未启动客户端。");
     cx_adapter_reply_free(&reply);
@@ -1309,9 +1340,24 @@ static void home_device_release_stop(HOME_DEVICE_JOB *job) {
     }
 }
 
+static BOOL home_mandatory_notice(const HA_NATIVE_OWNER *owner) {
+    return !lstrcmpA(owner->version, "v1.0") && !lstrcmpA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH);
+}
+
+/* Keep the legacy local setting intact. Only the matching, confirmed notice
+   replaces that choice, and only for its own receipt generation. */
+static BOOL home_receipts_enabled(const HOME_STATE *state, const HA_NATIVE_OWNER *owner) {
+    WCHAR generation[82];
+    if (lstrcmpA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH))
+        return cx_ordinary_receipts_local_enabled(state->options->dataDir);
+    if (!home_mandatory_notice(owner)) return FALSE;
+    wsprintfW(generation, L"%S:%S", owner->hash, owner->epoch);
+    return cx_ordinary_receipts_enabled_for_generation(state->options->dataDir, generation);
+}
+
 static BOOL home_ready_retry_enabled(HOME_STATE *state) {
     return state->ordinaryLayout && !state->examPage && !state->closing
-        && !home_agreement_withdrawal_held(state) && cx_ordinary_receipts_local_enabled(state->options->dataDir);
+        && !home_agreement_withdrawal_held(state) && home_receipts_enabled(state, &state->admittedOwner);
 }
 
 /* UI-thread only. The worker never took the outbox lock or appended this
@@ -1401,8 +1447,7 @@ static DWORD WINAPI home_device_work(LPVOID context) {
     HOME_STATE *state = (HOME_STATE *)context;
     HOME_DEVICE_JOB *job = state ? state->deviceJob : NULL;
     if (!state || !job) { if (state) PostMessageW(state->window, HOME_DEVICE_DONE, 0, 0); return 0; }
-    /* Authorize the background job independently of the optional log switch.
-       In particular an old quota response must not authorize another report. */
+    /* An old quota response must not authorize another report. */
     if ((job->operation & (HOME_DEVICE_FETCH | HOME_DEVICE_REPORT)) &&
         !home_agreement_withdrawal_held(state) &&
         home_ordinary_consent_decision(&job->owner, job->diagnosticGuard.stop) == HOME_NATIVE_CURRENT) {
@@ -1417,7 +1462,7 @@ static DWORD WINAPI home_device_work(LPVOID context) {
     }
     if ((job->operation & HOME_DEVICE_RECEIPTS) && !cx_or_stopped(job->diagnosticGuard.stop)
         && home_diagnostic_current(&job->diagnosticGuard)
-        && cx_ordinary_receipts_local_enabled(state->options->dataDir)) {
+        && home_receipts_enabled(state, &job->owner)) {
         HOME_NATIVE_DECISION decision;
         HANDLE stop = job->diagnosticGuard.stop;
         if (job->diagnosticGuard.observing) {
@@ -1942,7 +1987,7 @@ static BOOL home_ready_enqueue(HOME_STATE *state, const HOME_SESSION_SLOT *slot)
     if (state->closing || !slot->native || !slot->instance[0]
         || InterlockedCompareExchange(&slot->native->revoked, 0, 0)
         || !home_ready_same_scope(&slot->native->owner, &state->admittedOwner)
-        || !cx_ordinary_receipts_local_enabled(state->options->dataDir)) return FALSE;
+        || home_agreement_withdrawal_held(state) || !home_receipts_enabled(state, &state->admittedOwner)) return FALSE;
     state->diagnosticReadyCount = home_ready_compact(state->diagnosticReady, state->diagnosticReadyCount, epoch, scope);
     if (state->diagnosticReadyCount == ARRAYSIZE(state->diagnosticReady)) return FALSE;
     ready = &state->diagnosticReady[state->diagnosticReadyCount++];
@@ -2103,10 +2148,42 @@ done:
     PostMessageW(state->window, HOME_OPERATION_DONE, 0, 0); return 0;
 }
 
+static BOOL home_has_notice(const HOME_STATE *state, const HA_NATIVE_OWNER *owner) {
+    return (state->agreementOwner.deviceOnly || state->deviceInitialized)
+        && ha_device(owner->logicalDevice) && ha_proof(owner->proof)
+        && ha_version(owner->version) && ha_digest(owner->hash)
+        && ha_valid_epoch(owner->epoch) && owner->epoch[0] != '0';
+}
+
+static BOOL home_manual_receipts(HOME_STATE *state) {
+    const HA_NATIVE_OWNER *owner = home_agreement_subject(state);
+    return state->ordinaryLayout && !state->examPage && !state->closing && !ha_memory_only(state)
+        && !home_agreement_withdrawal_held(state) && home_has_notice(state, owner)
+        && !home_mandatory_notice(owner);
+}
+
+static void home_receipt_control(HOME_STATE *state, BOOL enabled) {
+    HWND box = GetDlgItem(state->window, HOME_NATIVE_DIAGNOSTICS);
+    const HA_NATIVE_OWNER *owner;
+    BOOL held, signedHere, mandatory, checked;
+    if (!box) return;
+    owner = home_agreement_subject(state);
+    held = home_agreement_withdrawal_held(state);
+    signedHere = !held && home_has_notice(state, owner);
+    mandatory = signedHere && home_mandatory_notice(owner);
+    checked = signedHere && (mandatory || cx_ordinary_receipts_local_enabled(state->options->dataDir));
+    SetWindowTextW(box, held ? L"Windows 诊断回传（已停止）"
+        : !signedHere ? L"Windows 诊断回传（未签署或未核验）"
+        : mandatory ? L"Windows 诊断回传（随协议开启）" : L"Windows 诊断回传（旧版协议）");
+    CheckDlgButton(state->window, HOME_NATIVE_DIAGNOSTICS, checked ? BST_CHECKED : BST_UNCHECKED);
+    EnableWindow(box, enabled && home_manual_receipts(state));
+}
+
 static void home_buttons(HOME_STATE *state, BOOL enabled) {
-    static const int ids[] = { HOME_EDGE, HOME_CHROME, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE, HOME_SCRIPT_URL, HOME_SCRIPT_CHECK, HOME_EXAM_START, HOME_EXAM_BACK, HOME_EXAM_DIAGNOSTICS };
+    static const int ids[] = { HOME_EDGE, HOME_CHROME, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE, HOME_SCRIPT_URL, HOME_SCRIPT_CHECK, HOME_EXAM_START, HOME_EXAM_BACK };
     DWORD i;
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) EnableWindow(GetDlgItem(state->window, ids[i]), enabled);
+    home_receipt_control(state, enabled);
     EnableWindow(GetDlgItem(state->window, HOME_AGREEMENT_REVIEW),
         enabled && state->ordinaryLayout && !state->examPage && !state->closing);
     EnableWindow(GetDlgItem(state->window, HOME_UPDATE), enabled && !state->examPage
@@ -2628,33 +2705,6 @@ static BOOL home_settings_dialog(HOME_STATE *home, BOOL persist, const WCHAR *br
     return accepted;
 }
 
-static BOOL home_exam_diagnostic_current(void *context, const CX_OWNED_RUN_GRANT *grant) {
-    const HOME_STATE *state=(const HOME_STATE *)context;
-    return state && grant && state->examPage && state->examDiagnosticBusy && !state->closing
-        && !lstrcmpW(state->config->verifiedExam.service,grant->service)
-        && !lstrcmpW(state->config->verifiedExam.token,grant->token)
-        && !lstrcmpW(state->config->verifiedExam.identity,grant->identity)
-        && cx_script_lease_current_grant(grant);
-}
-
-static void home_offer_exam_diagnostics(HOME_STATE *state) {
-    WCHAR platform[CX_HOME_ADAPTER_URL_CAP];
-    const CX_OWNED_RUN_GRANT *grant=&state->config->verifiedExam;
-    if (!state->examPage || state->examDiagnosticBusy || state->options->quiet || state->options->silentScenario
-        || IsDlgButtonChecked(state->window,HOME_EXAM_DIAGNOSTICS)!=BST_CHECKED) return;
-    CheckDlgButton(state->window,HOME_EXAM_DIAGNOSTICS,BST_UNCHECKED);
-    /* Use the app's own provider or the independently authenticated inspect
-       origin. Pasted addresses and launch-response settings do not set this. */
-    if (!cx_adapter_agreement_base(state->examDiagnosticOrigin[0] ? state->examDiagnosticOrigin : home_default_url,
-            platform,ARRAYSIZE(platform)) || lstrcmpW(platform,grant->service)
-        || !cx_script_lease_current_grant(grant)
-        || !lstrcmpW(state->examDiagnosticOffered,grant->identity)) return;
-    home_copy(state->examDiagnosticOffered,ARRAYSIZE(state->examDiagnosticOffered),grant->identity);
-    state->examDiagnosticBusy=TRUE;
-    (void)cx_owned_exam_diagnostic_dialog(state->window,platform,grant,home_exam_diagnostic_current,state);
-    state->examDiagnosticBusy=FALSE;
-}
-
 static void home_authorized_exam(void *context) {
     HOME_STATE *state=(HOME_STATE *)context;
     CX_OPTIONS *options; char *settings; DWORD length = 0;
@@ -2672,7 +2722,6 @@ static void home_authorized_exam(void *context) {
         if (!home_apply_typed_settings(options, settings, length,
             state->error, 512)) { home_status(state, state->error); goto done; }
     }
-    home_offer_exam_diagnostics(state);
     if (state->closing || !cx_script_lease_valid()) goto done;
     ShowWindow(state->window, SW_HIDE);
     state->examRun(options, state->error, 512);
@@ -2821,10 +2870,6 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
                 return 0;
             }
             if (state->operationOK && !state->closing) {
-                state->examDiagnosticOrigin[0] = 0;
-                if (!state->config->autoStartExam
-                    && !cx_adapter_agreement_base(state->config->adapterBaseUrl, state->examDiagnosticOrigin,
-                        ARRAYSIZE(state->examDiagnosticOrigin))) state->examDiagnosticOrigin[0] = 0;
                 CopyMemory(state->config, &state->pendingConfig, sizeof(*state->config));
                 home_copy(state->resolvedScriptUrl, CX_HOME_ADAPTER_URL_CAP, state->pendingScriptUrl);
             }
@@ -2937,8 +2982,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
     }
     if (message == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) {
         CX_HOME_CONFIG *separate; WCHAR browser[16];
-        if (state->examDiagnosticBusy && LOWORD(wParam) != HOME_EXIT) return 0;
-        if (state->worker && LOWORD(wParam) != HOME_EXIT && LOWORD(wParam) != HOME_NATIVE_DIAGNOSTICS) return 0;
+        if (state->worker && LOWORD(wParam) != HOME_EXIT) return 0;
         if (LOWORD(wParam) != HOME_D04_INSPECT) InterlockedIncrement(&state->readyGeneration);
         switch (LOWORD(wParam)) {
         case HOME_SCRIPT_CHECK:
@@ -2984,7 +3028,10 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             home_begin(state, HOME_NATIVE_WITHDRAW, NULL, state->config); return 0;
         case HOME_NATIVE_DIAGNOSTICS: {
             BOOL enabled;
-            if (!state->examRun || state->examPage || state->options->noDiskWrite || state->closing) return 0;
+            if (!home_manual_receipts(state) || !lParam || (HWND)lParam != GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS)) {
+                home_receipt_control(state, TRUE);
+                return 0;
+            }
             enabled = IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_CHECKED;
             if (!cx_ordinary_receipts_set_local_enabled(state->options->dataDir, enabled)) {
                 CheckDlgButton(window, HOME_NATIVE_DIAGNOSTICS,
@@ -3110,10 +3157,8 @@ static void home_show_exam(HOME_STATE *state) {
         : L"请填写已签收协议的脚本指令，取得短期访问令牌后方可启动。", WS_CHILD | WS_VISIBLE, 24, 142, 780, 72, state->window, HOME_EXAM_STATUS);
     home_control(0, L"BUTTON", L"启动考试客户端", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 24, 230, 160, 34, state->window, HOME_EXAM_START);
     home_control(0, L"BUTTON", L"返回多浏览器", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 200, 230, 140, 34, state->window, HOME_EXAM_BACK);
-    if (state->examRun && !state->options->quiet && !state->options->silentScenario)
-        home_control(0, L"BUTTON", L"启动前查看考试诊断回传（可跳过）",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 24, 278, 390, 32,
-            state->window, HOME_EXAM_DIAGNOSTICS);
+    home_control(0, L"STATIC", L"诊断回传按创建脚本时签收的协议和管理员策略自动执行，不包含题目、答案或页面内容。",
+        WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 24, 278, 780, 50, state->window, 0);
     SetDlgItemTextW(state->window, HOME_SCRIPT_URL, state->config->diagnosticScriptInput[0]
         ? state->config->diagnosticScriptInput : state->resolvedScriptUrl);
     SecureZeroMemory(state->config->diagnosticScriptInput, sizeof(state->config->diagnosticScriptInput));
@@ -3208,11 +3253,9 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     if (!options->noDiskWrite && !config->examTestPage && options->dataDir[0]
         && GetFileAttributesW(options->dataDir) == INVALID_FILE_ATTRIBUTES)
         (void)CreateDirectoryW(options->dataDir, NULL);
-    home_control(0, L"BUTTON", L"普通 Windows 诊断回传", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+    if (state->ordinaryLayout) home_control(0, L"BUTTON", L"Windows 诊断回传",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED | BS_AUTOCHECKBOX,
         360, 435, 250, 30, window, HOME_NATIVE_DIAGNOSTICS);
-    CheckDlgButton(window, HOME_NATIVE_DIAGNOSTICS,
-        !options->noDiskWrite && cx_ordinary_receipts_local_enabled(options->dataDir) ? BST_CHECKED : BST_UNCHECKED);
-    EnableWindow(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS), !options->noDiskWrite);
     if (state->ordinaryLayout && CX_D04_PROVIDER_ORIGIN[0]) home_control(0, L"BUTTON", L"检查本宿主诊断状态",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_D04_INSPECT);
     if (state->ordinaryLayout) home_control(0, L"BUTTON", L"查看用户协议",
