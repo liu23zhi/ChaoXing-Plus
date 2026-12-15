@@ -97,7 +97,6 @@ static void home_guide_render(HOME_STATE *home, const WCHAR *notice) {
     SetDlgItemTextW(hwnd, HOME_GUIDE_REVIEW, signedHere ? L"查看用户协议" : L"查看并签署用户协议");
     SetDlgItemTextW(hwnd, HOME_GUIDE_NEXT, step == 3 ? L"完成" : step == 2 && !ready ? L"稍后设置" : L"下一步");
     guide_action(hwnd, HOME_GUIDE_REVIEW, step == 1, !busy);
-    guide_action(hwnd, HOME_GUIDE_SOURCE, step == 1, !busy && !home->devicePending);
     guide_action(hwnd, HOME_GUIDE_TOKEN, step == 2, !busy && signedHere && !home->devicePending);
     guide_action(hwnd, HOME_GUIDE_THINKING, step == 3, !busy && signedHere && home->guidePreferencesReady);
     guide_action(hwnd, HOME_GUIDE_CACHE, step == 3, !busy && signedHere && home->guidePreferencesReady);
@@ -177,8 +176,8 @@ static LRESULT CALLBACK home_guide_proc(HWND hwnd, UINT message, WPARAM wParam, 
             home_begin(home, HOME_AGREEMENT_REVIEW, NULL, home->config);
             return 0;
         }
-        if (id == HOME_GUIDE_SOURCE || id == HOME_GUIDE_TOKEN) {
-            if (id == HOME_GUIDE_TOKEN && !home_signed_here(home)) return 0;
+        if (id == HOME_GUIDE_TOKEN && home->guideStep == 2) {
+            if (!home_signed_here(home)) return 0;
             if (home_edit_source(home, TRUE) && home->guide && !home->worker) {
                 if (home_ordinary_ready(home)) home->guideStep = 3;
                 home_guide_render(home, NULL);
@@ -258,7 +257,6 @@ static void home_guide_open(HOME_STATE *home) {
         !guide_control(home, GUIDE_HEADING, L"", 0, 24, 68, 502, 34, FALSE) ||
         !guide_control(home, HOME_GUIDE_TEXT, L"", 0, 24, 110, 502, 52, FALSE) ||
         !guide_control(home, HOME_GUIDE_REVIEW, L"", BS_PUSHBUTTON, 24, 170, 200, 36, TRUE) ||
-        !guide_control(home, HOME_GUIDE_SOURCE, L"服务地址", BS_PUSHBUTTON, 234, 170, 120, 36, TRUE) ||
         !guide_control(home, HOME_GUIDE_TOKEN, L"设置访问令牌", BS_PUSHBUTTON, 24, 170, 200, 36, TRUE) ||
         !guide_control(home, HOME_GUIDE_THINKING, L"开启深度思考", BS_AUTOCHECKBOX, 24, 170, 200, 36, TRUE) ||
         !guide_control(home, HOME_GUIDE_CACHE, L"启用本地题目缓存", BS_AUTOCHECKBOX, 234, 170, 240, 36, TRUE) ||

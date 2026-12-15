@@ -2474,11 +2474,12 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
         HA_NATIVE_OWNER *owner = &state->agreementOwner;
         DWORD requests = networkCalls, opened = browserStarts;
         check(guide && ordinary_window_fits(guide, "guide-at-launch") && !IsWindowEnabled(window)
-            && state->guideStep == 1 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_SOURCE))
+            && state->guideStep == 1 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_REVIEW))
+            && !GetDlgItem(guide, 1436) && !FindWindowExW(guide, NULL, L"BUTTON", L"服务地址")
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_NEXT))
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN))
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_THINKING)),
-            "guide starts with an explicit agreement action and address-only setup");
+            "guide starts with the agreement action and no service address button");
         SendMessageW(guide, WM_COMMAND, MAKEWPARAM(HOME_GUIDE_NEXT, BN_CLICKED),
             (LPARAM)GetDlgItem(guide, HOME_GUIDE_NEXT));
         check(state->guideStep == 1 && !state->worker, "disabled Next cannot skip the signature");
