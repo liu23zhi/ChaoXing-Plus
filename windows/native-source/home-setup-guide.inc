@@ -100,9 +100,7 @@ static void home_guide_render(HOME_STATE *home, const WCHAR *notice) {
     if (step == 1) {
         heading = signedHere ? L"本机已签署用户协议"
             : home->agreementNeedsCheck ? L"核对本机用户协议" : L"先阅读并签署用户协议";
-        text = CompareStringOrdinal(home->config->adapterBaseUrl, 7, L"http://", 7, TRUE) == CSTR_EQUAL
-            ? L"协议按本机设备 ID 签署，无需访问令牌。本机 HTTP 测试不回传诊断日志，你可以随时在主页撤回同意。"
-            : L"协议按本机设备 ID 签署，无需访问令牌。签署后会按协议自动回传必要的诊断日志，你可以随时在主页撤回同意。";
+        text = L"协议按本机设备 ID 签署，无需访问令牌。签署后会按协议自动回传必要的诊断日志，你可以随时在主页撤回同意。";
         note = signedHere ? L"可再次查看协议，或继续设置访问令牌。"
             : home->agreementNeedsCheck ? L"本机记录尚未确认，点击「查看用户协议」联网核对签收状态。"
             : L"未签署前，访问令牌、答题设置和联网功能暂不可用。";

@@ -179,3 +179,13 @@ test('an extension-owned resource retry checks consent again without leaking dev
   assert.equal(checks, 2);
   assert.deepEqual(f.requests, [undefined]);
 }));
+
+test('a live agreement rejection forces a new worker observation and never retries the refused operation', () => owned(async f => {
+  f.reply = m => m.operation === 'admit-device' ? {deviceId: accepted,clientInstance} : {allowed:true};
+  f.answer = () => Response.json({code:'agreement_required',clientKind:'extension'}, {status:403});
+  await assert.rejects(request(url, {headers:authorization, timeoutMs:2000}), /阅读并同意/);
+  assert.equal(f.requests.length,1);
+  assert.equal(f.requests[0]['X-Client-Mode'],'extension');
+  assert.equal(f.requests[0]['X-Agreement-Device'],undefined);
+  assert.deepEqual(f.messages.at(-1),{kind:'chaoxing-plus:agreement',operation:'agreement-required'});
+}));

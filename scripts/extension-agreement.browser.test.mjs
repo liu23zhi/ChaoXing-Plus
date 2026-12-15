@@ -152,7 +152,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       return;
     }
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance, Idempotency-Key');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Client-Mode, X-Agreement-Device, X-Device-Id, X-Device-Instance, Idempotency-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     if (unavailable && path.startsWith('/api/agreements/')) {

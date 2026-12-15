@@ -160,6 +160,25 @@ static void ordinary_device_agreements(void) {
             && opened == 1 && sent == 1 && !issues && r.status == 200, "ordinary HTTPS accept and withdraw use the device proof alone");
         cx_adapter_reply_free(&r);
     }
+    {
+        static const WCHAR *hosts[]={L"http://10.0.0.1",L"http://172.16.0.1:8060",L"http://172.31.255.254",
+            L"http://192.168.0.1",L"http://127.0.0.1"};
+        static const WCHAR *blocked[]={L"http://172.15.255.255",L"http://172.32.0.1",L"http://192.169.1.1",
+            L"http://010.0.0.1",L"http://10.0.0.1.evil.invalid",L"http://10.0.0.1@127.0.0.1",L"http://10.0.0.1:65536"};
+        for (i=0;i<ARRAYSIZE(hosts);++i) {
+            check(cx_test_network(hosts[i])==(i==4?CX_LOOPBACK:CX_LAN),"only literal IPv4 private ranges qualify");
+            cx_adapter_approve_lan(hosts[i]);
+            check(cx_adapter_private_http(hosts[i]) && !cx_adapter_private_http(L"http://10.0.0.1:9999"),
+                "confirmation is restricted to an exact endpoint");
+        }
+        cx_adapter_approve_lan(NULL);
+        check(!cx_adapter_private_http(hosts[0]),"forgetting the site removes LAN approval");
+        for (i=0;i<ARRAYSIZE(blocked);++i) {
+            cx_adapter_approve_lan(blocked[i]);
+            check(!cx_adapter_private_http(blocked[i]) && cx_test_network(blocked[i])==CX_PUBLIC,
+                "a malformed or public authority cannot be approved");
+        }
+    }
     /* Use real WinHttpCrackUrl, but no actual port 80/65535 or non-local connection. */
     for (i = 0; i < 2; ++i) {
         const WCHAR *base = i ? L"http://127.0.0.1:65535" : L"http://127.0.0.1";

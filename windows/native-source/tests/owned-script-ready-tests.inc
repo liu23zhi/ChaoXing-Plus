@@ -4,7 +4,7 @@ enum {
     SR_OK, SR_CLOSED, SR_CHANGED, SR_STOP_AFTER_POLICY, SR_STOP_AFTER_POST,
     SR_OFF, SR_OLD_HASH, SR_EXTRA, SR_DUPLICATE, SR_WRONG_TYPE, SR_UNSIGNED,
     SR_REDIRECT, SR_POLICY_BUSY, SR_POST_BUSY, SR_LOST, SR_REVOKED, SR_STILL_BUSY,
-    SR_REFUSED, SR_BODY, SR_WRONG_CODE, SR_PREVIOUS, SR_REPUBLISHED
+    SR_REFUSED, SR_BODY, SR_WRONG_CODE, SR_PREVIOUS, SR_REPUBLISHED, SR_CURRENT_EXAM
 };
 static int srChecks;
 
@@ -21,7 +21,7 @@ static HINTERNET WINAPI sr_request(HINTERNET conn, LPCWSTR method, LPCWSTR path,
     LPCWSTR ref, LPCWSTR *types, DWORD flags) {
     (void)conn;
     ++requestCount;
-    if (flags != WINHTTP_FLAG_SECURE || ver || ref || types || wcscmp(path, L"/api/extension-logs/script-ready")
+    if (flags != (localReceiptHost ? 0 : WINHTTP_FLAG_SECURE) || ver || ref || types || wcscmp(path, L"/api/extension-logs/script-ready")
         || srChecks != requestCount) ++unexpected;
     policy = !wcscmp(method, L"GET");
     if (policy) ++policyCount;
@@ -43,6 +43,7 @@ static BOOL WINAPI sr_headers(HINTERNET request, LPCWSTR h, DWORD len, DWORD fla
 }
 static BOOL WINAPI sr_send(HINTERNET request, LPCWSTR headers, DWORD hLen, LPVOID body, DWORD len,
     DWORD total, DWORD_PTR context) {
+    static const char scopedPacket[] = "{\"version\":\"6.3.0\",\"content_hash\":\"" CX_EXAM_NOTICE_HASH "\"}";
     static const char oldPacket[] = "{\"version\":\"6.3.0\",\"content_hash\":\"" CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH "\"}";
     static const char packet[] = "{\"version\":\"6.3.0\",\"content_hash\":\"" CX_AUTO_DIAGNOSTIC_HASH "\"}";
     static const char allowed[] = "{\"enabled\":true,\"content_hash\":\"" CX_AUTO_DIAGNOSTIC_HASH "\"}";
@@ -62,11 +63,12 @@ static BOOL WINAPI sr_send(HINTERNET request, LPCWSTR headers, DWORD hLen, LPVOI
         if (scenario == SR_EXTRA) reply = "{\"enabled\":true,\"content_hash\":\"" CX_AUTO_DIAGNOSTIC_HASH "\",\"extra\":1}";
         if (scenario == SR_DUPLICATE) reply = "{\"enabled\":true,\"enabled\":false,\"content_hash\":\"" CX_AUTO_DIAGNOSTIC_HASH "\"}";
         if (scenario == SR_WRONG_TYPE) reply = "{\"enabled\":\"true\",\"content_hash\":\"" CX_AUTO_DIAGNOSTIC_HASH "\"}";
+        if (scenario == SR_CURRENT_EXAM) reply = "{\"enabled\":true,\"content_hash\":\"" CX_EXAM_NOTICE_HASH "\"}";
         if (scenario == SR_UNSIGNED) status = 403;
         if (scenario == SR_REDIRECT) status = 302;
         if (scenario == SR_POLICY_BUSY && policyCount == 1) status = 503;
     } else {
-        if (!body || len != sizeof(packet) - 1 || memcmp(body, scenario == SR_PREVIOUS ? oldPacket : packet, len)) ++unexpected;
+        if (!body || len != sizeof(packet) - 1 || memcmp(body, scenario == SR_PREVIOUS ? oldPacket : scenario == SR_CURRENT_EXAM ? scopedPacket : packet, len)) ++unexpected;
         status = 204;
         reply = "";
         if (scenario == SR_WRONG_CODE) status = 200;
@@ -84,13 +86,14 @@ static void script_ready_tests(const CX_OWNED_RUN_GRANT *grant) {
         L"https://Owned.Fixture.Test", L"https://owned.fixture.test:443"
     };
     static const WCHAR *invalid[] = {
-        L"http://127.0.0.1", L"https://owned.fixture.test//", L"https://owned.fixture.test/api",
+        L"http://203.0.113.1", L"http://10.22.33.44", L"https://owned.fixture.test//", L"https://owned.fixture.test/api",
         L"https://owned.fixture.test/adapter-service/", L"https://owned.fixture.test:443/api/",
         L"https://owned.fixture.test:", L"https://owned.fixture.test:0", L"https://owned.fixture.test:443:443",
         L"https://owned.fixture.test/tenant", L"https://owned.fixture.test:65979", L"https://owned.fixture.test?x=1",
         L"https://user@owned.fixture.test", L"https://owned%2efixture.test", L"https://owned.fixture.test/#fragment"
     };
     static const struct { int scenario, gets, posts; BOOL accepted; const char *name; } cases[] = {
+        {SR_CURRENT_EXAM, 1, 1, TRUE, "only the current exam consent authorizes the script receipt"},
         {SR_OK, 1, 1, TRUE, "fixed metadata and empty 204 receipt, no device proof"},
         {SR_CLOSED, 0, 0, FALSE, "inactive grant cannot query script policy"},
         {SR_CHANGED, 1, 0, FALSE, "a different identity cannot reuse script policy"},
@@ -140,6 +143,20 @@ static void script_ready_tests(const CX_OWNED_RUN_GRANT *grant) {
         check(cx_adapter_report_script_ready(&copy, sr_current, &copy) && !wcscmp(copy.service, equivalent[i])
             && requestCount == 2 && !unexpected, "equivalent activation origin sends fixed routes without rewriting the grant");
     }
+    copy = *grant; lstrcpyW(copy.service, L"http://127.0.0.1:8060");
+    reset(SR_CURRENT_EXAM); srChecks = 0; localReceiptHost = L"127.0.0.1";
+    check(cx_adapter_report_script_ready(&copy, sr_current, &copy) && policyCount == 1 && batchCount == 1 && !unexpected,
+        "loopback script receipts use the current exam notice over HTTP");
+    lstrcpyW(copy.service, L"http://192.168.1.20:8060");
+    reset(SR_CURRENT_EXAM); srChecks = 0; localReceiptHost = L"192.168.1.20";
+    cx_adapter_approve_lan(L"http://192.168.1.20:8061");
+    check(!cx_adapter_report_script_ready(&copy, sr_current, &copy) && !requestCount,
+        "a different LAN port has no approval to receive the script credential");
+    cx_adapter_approve_lan(copy.service);
+    reset(SR_CURRENT_EXAM); srChecks = 0;
+    check(cx_adapter_report_script_ready(&copy, sr_current, &copy) && policyCount == 1 && batchCount == 1 && !unexpected,
+        "an explicitly approved private origin can receive a signed script receipt");
+    cx_adapter_approve_lan(NULL); localReceiptHost = NULL;
     for (i = 0; i < ARRAYSIZE(cases); ++i) {
         BOOL accepted;
         copy = *grant; reset(cases[i].scenario); srChecks = 0;

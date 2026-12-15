@@ -51,9 +51,11 @@ static HINTERNET WINAPI fake_open(LPCWSTR agent, DWORD access, LPCWSTR proxy, LP
     if (access != WINHTTP_ACCESS_TYPE_NO_PROXY) ++unexpected;
     return (HINTERNET)1;
 }
+static const WCHAR *localReceiptHost;
 static HINTERNET WINAPI fake_connect(HINTERNET session, LPCWSTR host, INTERNET_PORT port, DWORD reserved) {
     (void)session; (void)reserved;
-    if (lstrcmpW(host,L"owned.fixture.test") || port != 443) ++unexpected;
+    if (lstrcmpW(host, localReceiptHost ? localReceiptHost : L"owned.fixture.test")
+        || port != (localReceiptHost ? 8060 : 443)) ++unexpected;
     return (HINTERNET)2;
 }
 static HINTERNET WINAPI fake_request(HINTERNET conn, LPCWSTR method, LPCWSTR path, LPCWSTR ver,

@@ -13,11 +13,13 @@ test('manifest declares storage permission for shared tiku config sync', async (
   const source = await readFile(manifestPath, 'utf8');
   const manifest = JSON.parse(source);
 
-  assert.deepEqual(manifest.permissions, ['storage', 'alarms']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'nativeMessaging']);
 });
 
-test('ordinary manifest adds only a background scheduling permission, with unchanged host scope', async () => {
+test('one manifest serves both browser and Windows sessions with unchanged host scope', async () => {
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.equal(manifest.version_name, undefined, 'normal installation cannot start in host mode');
+  assert.ok(manifest.content_scripts[0].js.includes('ordinary-provider.js'));
   assert.deepEqual(manifest.background, { service_worker: 'extension-worker.js', type: 'module' });
   assert.equal(await readFile(resolve('dist/extension-worker.js'),'utf8'), await readFile(resolve('src/extension-worker.js'),'utf8'));
   for (const name of ['extension-diagnostic-receipt.js', 'extension-switch-state.js', 'runtime/diagnostic-outbox.js']) {
@@ -25,7 +27,7 @@ test('ordinary manifest adds only a background scheduling permission, with uncha
   }
   await assert.rejects(readFile(resolve('dist/extension-diagnostics.js')), { code: 'ENOENT' });
   assert.match(await readFile(resolve('dist/extension-worker.js'), 'utf8'), /import '\.\/extension-tab-pause\.js'/);
-  assert.deepEqual(manifest.permissions, ['storage', 'alarms']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'nativeMessaging']);
   assert.equal(await readFile(resolve('dist/extension-tab-pause.js'), 'utf8'),
     await readFile(resolve('src/extension-tab-pause.js'), 'utf8'));
 });

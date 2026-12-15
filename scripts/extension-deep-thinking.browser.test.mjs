@@ -40,7 +40,7 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   let consents = 0, searchCalls = 0;
   const service = createServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance, Idempotency-Key');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Client-Mode, X-Agreement-Device, X-Device-Id, X-Device-Instance, Idempotency-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     const pathname = new URL(req.url, 'https://localhost').pathname;

@@ -104,8 +104,9 @@ static BOOL test_browser_start(const CX_BROWSER_OPTIONS *options, CX_BROWSER_SES
     (void)options; (void)error; (void)errorCap; ++browserStarts; *session = NULL; return FALSE;
 }
 static BOOL test_extension_fetch_cached(const WCHAR *base, const WCHAR *source, const WCHAR *cacheDir,
-    BOOL noDiskWrite, BOOL forceRefresh, BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap,
-    WCHAR *error, DWORD errorCap) {
+    BOOL noDiskWrite, BOOL forceRefresh, const WCHAR *expectedID, CX_EXTENSION_VERIFIER verify, CX_EXTENSION_TEST *test,
+    BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap, WCHAR *error, DWORD errorCap) {
+    if (test) ZeroMemory(test,sizeof(*test));
     ++cachedFetches; if (forceRefresh) ++forcedFetches;
     lastCacheNoDiskWrite = noDiskWrite;
     lastCachePathMatched = cacheDir && !lstrcmpiW(cacheDir, L".data\\chaoxing\\extension-cache");
@@ -114,7 +115,7 @@ static BOOL test_extension_fetch_cached(const WCHAR *base, const WCHAR *source, 
         if (!*data) return FALSE;
         **data = 0x43;
         if (version && versionCap) lstrcpynW(version, L"2.0.0", (int)versionCap);
-        return TRUE;
+        return verify && verify(*data,*size,expectedID,error,errorCap);
     }
     return test_extension_fetch(base, source, data, size, version, versionCap, error, errorCap);
 }
@@ -193,7 +194,7 @@ static BOOL test_script_ready(const CX_OWNED_RUN_GRANT *grant,
 /* 设备槽位的替身先声明、后定义（定义放在 #include "../home.c" 之后，
    这样可以复用 device-quota.h 的类型而不依赖 home.c 内部的静态辅助函数）。 */
 static BOOL test_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
-    DWORD timeoutMs, CX_DEVICE_QUOTA *quota);
+    const WCHAR *deviceId, CX_DEVICE_PROBE probe, CX_DEVICE_QUOTA *quota);
 static BOOL test_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
     const WCHAR *deviceId, int count, DWORD timeoutMs, WCHAR *error, DWORD errorCap);
 static BOOL test_extension_verify(const BYTE *data, DWORD size, const WCHAR *id, WCHAR *error, DWORD cap) {
@@ -254,6 +255,9 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop);
 #define CreateThread test_create_thread
 #define cx_adapter_ordinary_device_probe test_ready_device_probe
+#define cx_adapter_client_decision(base,auth,proof,device,reply,stop) \
+    ((stop) ? test_diagnostic_agreement_request(base,L"GET",L"api/agreements/decisions",auth,proof,NULL,16384,reply,stop) \
+            : CX_HOME_AGREEMENT_REQUEST(base,L"GET",L"api/agreements/decisions",auth,proof,NULL,16384,reply))
 #define cx_adapter_agreement_request test_ready_agreement_request
 #define cx_adapter_diagnostic_device_probe test_diagnostic_device_probe
 #define cx_adapter_diagnostic_agreement_request test_diagnostic_agreement_request
@@ -264,6 +268,7 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
 #undef cx_adapter_diagnostic_device_probe
 #undef cx_adapter_agreement_request
 #undef cx_adapter_ordinary_device_probe
+#undef cx_adapter_client_decision
 #undef CreateThread
 #undef MessageBoxW
 #undef GetMonitorInfoW
@@ -540,8 +545,8 @@ static int quotaLimit, quotaUsed, quotaAvailable;
 static WCHAR quotaLimitSource[32];
 
 static BOOL test_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
-    DWORD timeoutMs, CX_DEVICE_QUOTA *quota) {
-    (void)baseUrl; (void)apiKey; (void)timeoutMs;
+    const WCHAR *deviceId, CX_DEVICE_PROBE probe, CX_DEVICE_QUOTA *quota) {
+    (void)baseUrl; (void)apiKey; (void)deviceId; (void)probe;
     ++quotaCalls;
     if (!quota) return FALSE;
     ZeroMemory(quota, sizeof(*quota));
@@ -918,6 +923,13 @@ static void worker_tests(void) {
         }
         check(forcedFetches == beforeForced && !state->operationOK, "unsigned manual update cannot reach the provider");
         mock_authorized_update(state);
+        home_begin(state, HOME_UPDATE, NULL, &shared); start = GetTickCount();
+        while (state->worker && GetTickCount() - start < 5000) {
+            clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+        }
+        check(!state->operationOK && verifyCalls==1 && forcedFetches==beforeForced+1,
+            "a package that fails the ordinary channel check cannot pass a manual update");
+        beforeForced=forcedFetches;
         rejectFirstVerify = FALSE;
         home_begin(state, HOME_UPDATE, NULL, &shared); start = GetTickCount();
         while (state->worker && GetTickCount() - start < 5000) {
@@ -1335,6 +1347,41 @@ static void device_report_tests(void) {
 }
 
 /* C5-1：状态栏文案（limit=0 显示「不限」，Z = max(1, 会话数)）。 */
+static void notice_scope_tests(void) {
+    HA_STATUS status = {0};
+    HA_RECORD *record = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*record));
+    HOME_STATE *home = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*home));
+    HOME_NATIVE_SCOPE *scope = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*scope));
+    CX_OPTIONS *options = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*options));
+    if (!record || !home || !scope || !options) ExitProcess(2);
+    lstrcpyA(record->version, "v1.0"); lstrcpyA(status.version, record->version);
+    lstrcpyA(record->hash, CX_AUTO_DIAGNOSTIC_HASH);
+    lstrcpyA(status.hash, CX_BROWSER_NOTICE_HASH);
+    check(ha_same_version_conflict(&status, record), "an old signature cannot silently switch to a scoped v1.0");
+    status.pending = TRUE;
+    check(!ha_same_version_conflict(&status, record) && !ha_same(&status, record),
+        "the pending multi-browser preset requires a fresh v1.0 review");
+    lstrcpyA(status.hash, CX_EXAM_NOTICE_HASH);
+    check(ha_same_version_conflict(&status, record), "a different client preset cannot replace this v1.0");
+    status.hash[0] = 'a';
+    check(ha_same_version_conflict(&status, record), "an unknown replacement of the same version is rejected");
+    home->ordinaryLayout = TRUE; home->options = options;
+    scope->home = home; scope->cacheAllowed = 1;
+    lstrcpyW(scope->owner.base, L"https://fixture.invalid");
+    lstrcpyW(scope->owner.key, L"local-fixture");
+    check(home_cache_access(scope), "an active verified channel can use its local cache");
+    home_expire_notice(home, 0);
+    check(home_notice_changed(home) && !home_ordinary_verify_channel(scope) && !home_cache_access(scope),
+        "a newly published notice stops other channels and their cache access");
+    InterlockedIncrement(&home->diagnosticScope);
+    home_expire_notice(home, 0);
+    check(!home_notice_changed(home), "a late result for an old publication cannot invalidate a renewed scope");
+    ha_free_record(record);
+    HeapFree(GetProcessHeap(), 0, options);
+    HeapFree(GetProcessHeap(), 0, scope);
+    HeapFree(GetProcessHeap(), 0, home);
+}
+
 static void device_status_tests(void) {
     CX_DEVICE_QUOTA quota;
     WCHAR text[512];
@@ -1535,6 +1582,38 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     check(!examCalled && state->examPage && GetDlgItem(home, HOME_SCRIPT_URL)
         && GetDlgItem(home, HOME_EXAM_START), "entering the exam page exposes its script input without launching");
     check(!cx_script_lease_active(), "local exam test starts without manufacturing a script lease");
+    {
+        HWND heading=GetDlgItem(home,HOME_SCRIPT_HEADING);
+        DWORD before=networkCalls;
+        WCHAR result[160];
+        CX_ADAPTER_REPLY sample={0};
+        SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_SCRIPT_HEADING,STN_CLICKED),0);
+        check(heading && !state->titleClicks,"a menu command cannot select local practice");
+        for (i=0;i<HOME_TITLE_CLICKS;++i) {
+            check(!state->localExam, "local practice remains hidden before the fifth click");
+            SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_SCRIPT_HEADING,STN_CLICKED),(LPARAM)heading);
+        }
+        check(state->localExam && !IsWindowEnabled(GetDlgItem(home,HOME_SAMPLE_QUERY)) &&
+            !(GetWindowLongW(GetDlgItem(home,HOME_EXAM_START),GWL_STYLE)&WS_VISIBLE),
+            "practice uses no script and refuses public or unsigned test searches");
+        SendDlgItemMessageW(home,HOME_SAMPLE_FIRST+1,BM_CLICK,0,0);
+        SendDlgItemMessageW(home,HOME_SAMPLE_CHECK,BM_CLICK,0,0);
+        GetWindowTextW(state->status,result,ARRAYSIZE(result));
+        check(!lstrcmpW(result,L"答对了！可以继续下一题。"),"the local sample can be graded offline");
+        SendDlgItemMessageW(home,HOME_SAMPLE_NEXT,BM_CLICK,0,0);
+        SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_EXAM_START,BN_CLICKED),(LPARAM)GetDlgItem(home,HOME_EXAM_START));
+        SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_SAMPLE_QUERY,BN_CLICKED),(LPARAM)GetDlgItem(home,HOME_SAMPLE_QUERY));
+        check(state->sampleIndex==1 && !state->worker && networkCalls==before && !examCalled,
+            "hidden controls cannot start an exam or contact the configured service");
+        sample.status=200; sample.body="{\"answer\":{\"bestAnswer\":[\"60\"]}}";sample.length=lstrlenA(sample.body);
+        check(home_sample_result(&sample,result,ARRAYSIZE(result))&&!lstrcmpW(result,L"题库返回的答案为 60"),
+            "practice shows only the structured answer");
+        sample.status=403;
+        check(!home_sample_result(&sample,result,ARRAYSIZE(result)),"a rejected answer is never displayed");
+        SendDlgItemMessageW(home,HOME_SAMPLE_LEAVE,BM_CLICK,0,0);
+        check(!state->localExam&&!GetDlgItem(home,HOME_SAMPLE_CLIENT)&&!cx_script_lease_active(),
+            "leaving practice restores the original authorization page without a grant");
+    }
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
     check(!examCalled, "empty script URL without a verified session does not authorize the exam callback");
     examCalled = FALSE;
@@ -2265,7 +2344,7 @@ void HomeTestMain(void) {
     if (!home_register_class()) ExitProcess(4);
     settings_tests(); dialog_tests(); browser_selection_tests(); worker_tests();
     device_key_tests(); device_injection_tests(); device_report_tests();
-    device_status_tests(); device_over_limit_tests(); device_cancel_tests(); device_config_path_tests(); device_id_tests();
+    notice_scope_tests(); device_status_tests(); device_over_limit_tests(); device_cancel_tests(); device_config_path_tests(); device_id_tests();
     script_denial_notice_tests();
     script_session_tests();
     no_window_script_resolve_tests();
@@ -2544,7 +2623,7 @@ static void ordinary_list_view_tests(HWND window) {
 
 static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
     static const int ids[] = { HOME_EMPTY, HOME_PHASE, HOME_STATUS, HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
-        HOME_SETTINGS, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_GUIDE, HOME_AGREEMENT_REVIEW };
+        HOME_SETTINGS, HOME_CACHE, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_GUIDE, HOME_AGREEMENT_REVIEW };
     HWND window = owned_window(HOME_CLASS);
     RECT client;
     int width = MulDiv(320, ordinary_layout_dpi, 96), height = MulDiv(300, ordinary_layout_dpi, 96);
@@ -2993,12 +3072,14 @@ static void ready_owner_unknown_tests(void) {
         lstrcpyA(state->admittedOwner.version, "v1.other");
         check(!home_receipts_enabled(state, &state->admittedOwner), "the digest cannot replace an unrelated agreement");
         lstrcpyA(state->admittedOwner.version, "v1.0");
-        lstrcpyW(state->admittedOwner.base, L"http://127.0.0.1:8060");
+        lstrcpyW(state->admittedOwner.base, L"http://203.0.113.4:8060");
         native->owner = state->admittedOwner;
         home_device_kick(state, HOME_DEVICE_INSPECT | HOME_DEVICE_RECEIPTS, 0);
         check(!home_ready_enqueue(state, &slot) && !home_ready_retry_enabled(state)
             && !state->diagnosticReadyCount && !state->devicePending && !state->deviceOperation,
-            "a signed local HTTP test session cannot inspect, enqueue or send diagnostics");
+            "a public HTTP service cannot inspect, enqueue or send diagnostics");
+        lstrcpyW(state->admittedOwner.base, L"http://127.0.0.1:8060");
+        check(home_receipts_enabled(state, &state->admittedOwner), "local signed diagnostics may use HTTP");
         lstrcpyW(state->admittedOwner.base, L"https://fixture.invalid");
         native->owner = state->admittedOwner;
         check(home_ready_enqueue(state, &slot) && state->diagnosticReadyCount == 1,

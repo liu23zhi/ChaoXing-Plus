@@ -19,8 +19,11 @@ test('native transport guards precisely the two ordinary D04 routes with the bui
   const regular = body(adapter, '\nBOOL cx_adapter_agreement_request(');
   const diagnostic = body(adapter, '\nBOOL cx_adapter_diagnostic_agreement_request(');
   const winhttp = body(adapter, 'static BOOL cx_http_url_internal(');
-  // Both paths use the strict HTTPS lane for D04. The HTTP exception is
-  // confined to ordinary agreements and is unavailable to diagnostics.
+  // D04 stays pinned to HTTPS. Local receipt routes are checked separately.
+  const local = body(adapter, 'static BOOL cx_local_receipt_request(');
+  assert.match(diagnostic, /cx_adapter_private_http\(base\)/);
+  assert.match(local, /CX_HTTP_DIAGNOSTIC/);
+  assert.doesNotMatch(local, /extension-logs\/status|cx_d04|script-ready/);
   assert.match(regular, /return cx_adapter_agreement_request_internal\(base, method, path, authorization, proof, json, limit, reply, NULL\);/);
   assert.match(diagnostic, /return cx_adapter_agreement_request_internal\(base, method, path, authorization, proof, json, limit, reply, stop\);/);
   assert.match(shared, /if \(!cx_device_agreement_route\(method, path, json\)\s*&& !cx_d04_transport_allowed\(base, method, path, json\)/);

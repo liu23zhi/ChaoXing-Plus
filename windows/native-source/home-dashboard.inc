@@ -15,7 +15,7 @@ static void home_stage(HOME_STATE *state, BOOL enabled, BOOL signedHere, BOOL re
     if (!state->ordinaryLayout || state->examPage || !GetDlgItem(window, HOME_PHASE)) return;
     label = !enabled ? L"处理中" : home_agreement_withdrawal_held(state)
         ? (home_agreement_subject(state)->epoch[0] ? L"本机已停用" : L"已撤回")
-        : !signedHere ? (state->agreementNeedsCheck ? L"待核实" : L"待签署")
+        : !signedHere ? (state->agreementNeedsCheck && !home_notice_changed(state) ? L"待核实" : L"待签署")
         : over ? L"名额超限" : ready ? L"已就绪" : !state->config->apiKey[0] ? L"未设令牌" : L"待验证";
     SetDlgItemTextW(window, HOME_PHASE, label);
     InvalidateRect(GetDlgItem(window, HOME_PHASE), NULL, FALSE);
@@ -36,6 +36,7 @@ static void home_style_main(HOME_STATE *state) {
     cx_ui_button(GetDlgItem(window, HOME_SEPARATE), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_CLOSE_SESSION), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_SETTINGS), CX_UI_SECONDARY);
+    cx_ui_button(GetDlgItem(window, HOME_CACHE), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_UPDATE), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_D04_INSPECT), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_NATIVE_WITHDRAW), CX_UI_DANGER);
@@ -106,7 +107,7 @@ static void home_layout_main(HOME_STATE *state) {
         HOME_BUTTON(HOME_EDGE), HOME_BUTTON(HOME_SEPARATE), HOME_BUTTON(HOME_CLOSE_SESSION)
     };
     static const HOME_CELL tools[] = {
-        HOME_BUTTON(HOME_ACCOUNT), HOME_BUTTON(HOME_SETTINGS), HOME_BUTTON(HOME_UPDATE)
+        HOME_BUTTON(HOME_ACCOUNT), HOME_BUTTON(HOME_SETTINGS), HOME_BUTTON(HOME_CACHE), HOME_BUTTON(HOME_UPDATE)
     };
     static const HOME_CELL policy[] = {
         HOME_BUTTON(HOME_AGREEMENT_REVIEW), HOME_BUTTON(HOME_NATIVE_WITHDRAW)
@@ -160,7 +161,7 @@ static void home_layout_main(HOME_STATE *state) {
     home_place(window, view, HOME_EMPTY, margin, y, width, listHeight);
     y += listHeight + home_px(19);
     home_place(window, view, HOME_TOOLS_HEADING, margin, y, width, home_px(26));
-    y = home_view_grid(window, view, margin, y + home_px(34), width, cols, home_px(38),
+    y = home_view_grid(window, view, margin, y + home_px(34), width, width >= home_px(570) ? 4 : min(2, cols), home_px(38),
         tools, ARRAYSIZE(tools));
     if (extras) {
         HOME_CELL other[2] = { HOME_BUTTON(HOME_D04_INSPECT), HOME_BUTTON(HOME_EXAM) };

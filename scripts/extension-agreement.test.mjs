@@ -29,7 +29,7 @@ function fixture({ decisions = false } = {}) {
       redirect: init.redirect, credentials: init.credentials });
     if (disconnected) throw Error('offline');
     if (endpoint === 'devices') return new Response(JSON.stringify({ deviceId, deviceCredential: secret }), { status: 201 });
-    if (endpoint === 'current' && !u.search && Object.keys(init.headers).length === 0) {
+    if (endpoint === 'current' && !u.search && Object.keys(init.headers).every(name => name === 'X-Client-Mode')) {
       return Response.json({ type: 'user_agreement', version: published, summary: 'test-only',
         body: bodyMode === 'bad-hash' ? 'Replacement' : body(published), content_hash: hash(body(published)),
         publishedAt: '2026-01-01T00:00:00Z', needsAcceptance: null });
@@ -158,7 +158,9 @@ test('new install remains incomplete until current content staged and a delibera
   assert.equal(view.document.body, 'Fixture only <script>not markup</script> v1');
   assert.deepEqual(f.reads.map(x => x.endpoint), ['devices', 'status', 'current']);
   assert.equal(f.reads[0].method, 'POST');
-  assert.deepEqual(f.reads[0].headers, {});
+  assert.deepEqual(f.reads[0].headers, { 'X-Client-Mode':'extension' });
+  assert.ok(f.reads.every(row => row.headers['X-Client-Mode'] === 'extension'));
+  assert.equal(f.reads[1].headers['X-Device-Id'], 'fixture-browser');
   assert.equal(f.reads[2].url, base + '/api/agreements/current?version=v1');
   assert.ok(f.reads.every(x => x.redirect === 'error' && x.credentials === 'omit'));
   assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
@@ -202,7 +204,7 @@ test('a rejected device or token does not prevent a public, read-only agreement 
   assert.equal(view.canWithdraw, false);
   assert.equal(view.acceptedVersion, null);
   assert.deepEqual(f.reads.at(-1), { endpoint: 'current', url: base + '/api/agreements/current',
-    headers: {}, method: 'GET', body: undefined, redirect: 'error', credentials: 'omit' });
+    headers: { 'X-Client-Mode':'extension' }, method: 'GET', body: undefined, redirect: 'error', credentials: 'omit' });
   assert.deepEqual((await f.run('refresh')).document, view.document, 'background refresh during backoff preserves read-only text');
   assert.equal((await f.run('prepare', grip(view))).canSign, false);
   f.advance(5000);

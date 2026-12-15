@@ -65,6 +65,9 @@ test('the ordinary native bridge validates the literal host input before exposin
     return bridge;
   }
   for (const [raw, canonical] of [
+    ['http://10.10.4.7:8680', 'http://10.10.4.7:8680'],
+    ['http://172.16.0.1:8680', 'http://172.16.0.1:8680'],
+    ['http://192.168.1.10:8680/api/', 'http://192.168.1.10:8680'],
     [base, base], [base + '/adapter-service/', base], ['HTTP://127.0.0.1:80/API', 'http://127.0.0.1'],
     ['HTTPS://FIXTURE.invalid:443/api/', 'https://fixture.invalid']
   ]) {
@@ -72,7 +75,8 @@ test('the ordinary native bridge validates the literal host input before exposin
     assert.equal(bridge.get(provider), canonical);
     assert.equal(bridge.get(credential), token);
   }
-  for (const raw of ['http://fixture.invalid', 'http://127.1:8060', 'http://127.0.0.1:0080',
+  for (const raw of ['http://192.168.001.1', 'http://172.32.0.1', 'http://10.0.0.1:080',
+    'http://[::ffff:127.0.0.1]', 'http://private.lan', 'http://fixture.invalid', 'http://127.1:8060', 'http://127.0.0.1:0080',
     'http://127.0.0.1:65536', 'http://user@127.0.0.1', base + '/other', base + '?']) {
     assert.equal(boot(raw).get(credential), undefined);
   }
@@ -202,7 +206,9 @@ for (const mode of ['extension', 'ordinary native', 'ordinary native loopback'])
       sent.push(path);
       assert.equal(init.headers.Authorization, 'Bearer ' + key);
       assert.equal(init.headers['X-Device-Id'], identity.deviceId);
-      if (native) assert.equal(init.redirect, 'error');
+      assert.equal(init.headers['X-Client-Mode'], native ? 'native_browser' : 'extension');
+      assert.equal(init.headers['X-Agreement-Device'], undefined);
+      assert.equal(init.redirect, 'error');
       if (path === revokeAt) allowed = false;
       if (path === '/api/search/health') return Response.json({ success: true, status: 'succeeded', taskId: 'probe',
         statusUrl: baseurl + '/api/search/status?taskId=probe' });

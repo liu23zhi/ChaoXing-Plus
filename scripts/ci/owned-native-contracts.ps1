@@ -58,7 +58,7 @@ try {
     Build-OwnedFixture 'owned-cold-host-lifecycle' @(
         'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
         'tests/owned-cold-host-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedColdHostLifecycleMain', 'kernel32.lib', 'shell32.lib',
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedColdHostLifecycleMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
         'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl', '/DCX_OWNED_COLD_HOST_LIFECYCLE')
     $coldHost = Join-Path $scratch.FullName 'owned-cold-host-lifecycle.exe'
     $coldProfile = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'owned-cold-host')
@@ -161,7 +161,7 @@ try {
     Build-OwnedFixture 'ordinary-home-layout' @(
         'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
         'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib',
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
         'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl')
     $previousHomeDpi = $env:CXPLUS_NATIVE_UI_DPI
     try {
@@ -190,7 +190,7 @@ try {
         $oldCwd = [Environment]::CurrentDirectory
         try {
             [Environment]::CurrentDirectory = $repo
-            Invoke-Checked 'build the distinct signed-package input variant' $node @('build.mjs', '--ordinary-native')
+            Invoke-Checked 'build the shared browser extension for the signed package fixture' $node @('build.mjs')
         } finally {
             [Environment]::CurrentDirectory = $oldCwd
             Pop-Location

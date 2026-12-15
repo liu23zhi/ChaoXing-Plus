@@ -46,7 +46,8 @@ function fixture(initial = {}) {
           assert.equal(init.redirect, 'error');
           assert.equal(init.credentials, 'omit');
           assert.equal(init.headers.Authorization, 'Bearer ' + memory[access]);
-          assert.equal(init.headers['X-Agreement-Device'], undefined);
+          assert.equal(init.headers['X-Client-Mode'], 'extension');
+          assert.equal(agreements.get(init.headers['X-Agreement-Device'])?.owner, init.headers.Authorization);
           return admissionReply(JSON.parse(init.body));
         }
         if (endpoint === 'agreements/devices') {
@@ -340,4 +341,20 @@ test('source changes in flight and native sessions cannot confirm or stage an or
   assert.equal(await host.admit(), null);
   assert.equal(host.count('user/device-admission'), 0);
   assert.equal(host.memory[pending], undefined);
+});
+
+test('signed status-only access before first registration binds the same local ID without creating a slot', async () => {
+  const f = fixture();
+  assert.equal(await f.admit({readOnly:true}),null);
+  assert.equal(f.memory[privateId],undefined,'a read does not initialize an agreement profile');
+  await f.sign();
+  const identity = await f.admit({readOnly:true});
+  assert.equal(identity.deviceId,f.memory[privateId].id);
+  assert.equal((await f.authorize()).allowed,true);
+  assert.equal(f.calls.at(-1).headers['X-Device-Id'],identity.deviceId);
+  assert.equal(f.calls.at(-1).headers['X-Client-Mode'],'extension');
+  assert.deepEqual(Object.keys(identity).sort(),['clientInstance','deviceId']);
+  assert.equal(f.memory[shared],undefined);
+  assert.equal(f.memory[admitted],undefined);
+  assert.equal(f.count('user/device-admission'),0);
 });

@@ -26,9 +26,9 @@ async function entries(dir, prefix = '') {
 }
 
 try {
-  const source = signer(), variant = await entries('dist-native-ordinary');
+  const source = signer(), variant = await entries('dist');
   const manifest = JSON.parse(variant.find(e => e.name === 'manifest.json').bytes);
-  assert.deepEqual(manifest.permissions, ['storage', 'nativeMessaging']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'nativeMessaging']);
   // Local extension-only route: load the real worker and bridge, but no background UI probes.
   variant.find(e => e.name === 'extension-agreement.html').bytes = '<!doctype html><title>Owned native message contract</title>';
   const native = path.join(root, 'native.crx'), old = path.join(root, 'old.crx');

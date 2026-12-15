@@ -72,7 +72,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
       res.writeHead(code, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'}).end(JSON.stringify(contents));
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device, X-Client-Mode, X-Device-Id');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     const at = new URL(req.url, 'https://127.0.0.1');
     const knownRoute = at.pathname.startsWith('/api/agreements/') ? 'agreement' : at.pathname.startsWith('/api/extension-logs/') ? 'diagnostics' : 'other';

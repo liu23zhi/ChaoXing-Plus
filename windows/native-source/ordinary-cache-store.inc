@@ -1,11 +1,12 @@
-/* Windows multi-browser question cache. The extension worker owns the
-   authenticated encryption and entry schema. The host owns the path, binding,
-   cross-process serialization and compare-and-swap. No bearer is persisted. */
+/* Windows multi-browser question cache. The extension worker owns writes and
+   entry formatting. The native viewer can read an authenticated snapshot.
+   No bearer or plaintext is persisted. */
 static BOOL home_cache_access(HOME_NATIVE_SCOPE *scope) {
     HOME_STATE *home = scope->home;
     return home && home->ordinaryLayout && !home->examPage && !home->closing && !ha_memory_only(home)
         && scope->owner.base[0] && scope->owner.key[0] && !ha_cancelled(home)
-        && !home_agreement_withdrawal_held(home) && !InterlockedCompareExchange(&scope->revoked, 0, 0)
+        && !home_agreement_withdrawal_held(home) && !home_notice_changed(home)
+        && !InterlockedCompareExchange(&scope->revoked, 0, 0)
         && InterlockedCompareExchange(&scope->cacheAllowed, 0, 0);
 }
 
@@ -41,21 +42,23 @@ static BOOL home_cache_replace(HOME_NATIVE_SCOPE *scope, const WCHAR *path, cons
     return ok;
 }
 
+static BOOL home_cache_binding(const HA_NATIVE_OWNER *owner, WCHAR *suffix, WCHAR *name) {
+    const WCHAR *parts[] = { L"question-cache-v1", owner->base, owner->key };
+    char binding[65];
+    if (!cx_or_hash(parts, ARRAYSIZE(parts), binding)) return FALSE;
+    if (name) wsprintfW(name, L"Local\\CXQuestionCache-%S", binding);
+    wsprintfW(suffix, CX_HOST_DATA_SUBDIR L"\\question-cache\\%S.v1", binding);
+    return TRUE;
+}
+
 static BOOL home_question_cache(void *context, const CX_QUESTION_CACHE *request, CX_QUESTION_CACHE *reply) {
     HOME_NATIVE_SCOPE *scope = (HOME_NATIVE_SCOPE *)context;
     WCHAR path[CX_OPTIONS_PATH_CAP], suffix[128], name[112];
-    const WCHAR *parts[3];
-    char binding[65];
     DWORD wait;
     HANDLE mutex;
     BOOL ok = FALSE;
     if (!scope || !home_cache_access(scope) || !cx_qc_valid(request) || !reply) return FALSE;
-    parts[0] = L"question-cache-v1";
-    parts[1] = scope->owner.base;
-    parts[2] = scope->owner.key;
-    if (!cx_or_hash(parts, ARRAYSIZE(parts), binding)) return FALSE;
-    wsprintfW(name, L"Local\\CXQuestionCache-%S", binding);
-    wsprintfW(suffix, CX_HOST_DATA_SUBDIR L"\\question-cache\\%S.v1", binding);
+    if (!home_cache_binding(&scope->owner, suffix, name)) return FALSE;
     mutex = CreateMutexW(NULL, FALSE, name);
     if (!mutex) return FALSE;
     wait = WaitForSingleObject(mutex, 1000);

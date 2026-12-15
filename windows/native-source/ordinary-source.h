@@ -3,22 +3,22 @@
 
 #include "home.h"
 #include "adapter-account.h"
+#include "ordinary-network.h"
 
-/* Personal tokens use HTTPS except for a literal IPv4 loopback test
-   origin. Only the ordinary client uses this normalizer. */
+/* HTTP is accepted only on a literal loopback or RFC 1918 service.
+   LAN transport also requires a separate, process-local user confirmation. */
 static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) {
-    static const WCHAR loopback[] = L"http://127.0.0.1";
     DWORD i, start, n, port = 0;
     BOOL local;
     if (!input || !base || !(n = (DWORD)lstrlenW(input)) || n >= CX_HOME_ADAPTER_URL_CAP || n >= cap)
         return FALSE;
-    local = n >= ARRAYSIZE(loopback) - 1 &&
-        CompareStringOrdinal(input, ARRAYSIZE(loopback) - 1, loopback, ARRAYSIZE(loopback) - 1, TRUE) == CSTR_EQUAL;
-    start = local ? ARRAYSIZE(loopback) - 1 : 8;
+    local = n > 7 && CompareStringOrdinal(input, 7, L"http://", 7, TRUE) == CSTR_EQUAL;
     if (local) {
-        if (input[start] && input[start] != L'/' && input[start] != L':') return FALSE;
-    } else if (n <= start || CompareStringOrdinal(input, 8, L"https://", 8, TRUE) != CSTR_EQUAL) {
-        return FALSE;
+        if (cx_test_network(input) == CX_PUBLIC) return FALSE;
+        for (start = 7; input[start] && input[start] != L':' && input[start] != L'/'; ++start) { }
+    } else {
+        start = 8;
+        if (n <= start || CompareStringOrdinal(input, 8, L"https://", 8, TRUE) != CSTR_EQUAL) return FALSE;
     }
     for (i = start; i < n; ++i) {
         WCHAR ch = input[i];
@@ -47,13 +47,8 @@ static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) 
     }
     if (input[i] && input[i] != L'/') return FALSE;
     if (!local) return cx_adapter_agreement_base(input, base, cap);
-    while (n && input[n - 1] == L'/') --n;
-    if (n > i) {
-        const WCHAR *suffix = input + i;
-        if (!((n - i == 4 && CompareStringOrdinal(suffix, 4, L"/api", 4, TRUE) == CSTR_EQUAL) ||
-              (n - i == 16 && CompareStringOrdinal(suffix, 16, L"/adapter-service", 16, TRUE) == CSTR_EQUAL))) return FALSE;
-    }
-    lstrcpyW(base, loopback);
+    lstrcpyW(base, L"http://");
+    lstrcpynW(base + 7, input + 7, (int)start - 7 + 1);
     if (port && port != 80) wsprintfW(base + start, L":%u", port);
     return TRUE;
 }
@@ -106,7 +101,7 @@ static BOOL cx_ordinary_source_apply(CX_HOME_CONFIG *config, const WCHAR *addres
     if (!config || config->examTestPage || config->autoStartExam || config->scriptIdentity[0]) return FALSE;
     if (error && errorCap) error[0] = 0;
     if (!cx_ordinary_source_base(address, next, ARRAYSIZE(next))) {
-        problem = L"请使用有效的 HTTPS 服务地址。本机测试可使用 http://127.0.0.1 加端口。";
+        problem = L"请使用 HTTPS，或填写回环、局域网私有 IPv4 测试地址。";
     } else if (token && !cx_ordinary_personal_token(token)) {
         problem = L"请填写有效的个人访问令牌。";
     }

@@ -27,12 +27,12 @@ static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER
     if (cx_or_stopped(stop) || !owner || !owner->key[0] || !ha_device(owner->logicalDevice)
         || !ha_proof(owner->proof) || !ha_version(owner->version) || !ha_digest(owner->hash)) return HOME_NATIVE_UNKNOWN;
     lstrcpyW(bearer, L"Bearer "); lstrcatW(bearer, owner->key);
-    ok = ha_status_request(NULL, NULL, owner->base, bearer, owner->proof, owner->logicalDevice, &status, &httpStatus, stop);
+    ok = ha_status_request(NULL, NULL, owner->base, bearer, owner->proof, owner->logicalDevice, &status, &httpStatus, stop, owner->device);
     SecureZeroMemory(bearer, sizeof(bearer));
     if (httpStatus == 401 || httpStatus == 403) return HOME_NATIVE_DENIED;
     if (!ok || cx_or_stopped(stop)) return HOME_NATIVE_UNKNOWN;
     return !status.pending && !lstrcmpA(status.version, owner->version) && !lstrcmpA(status.hash, owner->hash)
-        && (!owner->epoch[0] || !lstrcmpA(status.epoch, owner->epoch)) ? HOME_NATIVE_CURRENT : HOME_NATIVE_DENIED;
+        && (!owner->epoch[0] || !lstrcmpA(status.epoch, owner->epoch)) ? HOME_NATIVE_CURRENT : HOME_NATIVE_STALE;
 }
 
 /* Capacity can recover on the next heartbeat. Only recognize this
@@ -92,8 +92,13 @@ static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *
     return home_ordinary_owner_check(owner, stop, NULL);
 }
 
-static BOOL home_ordinary_owner_current(const HA_NATIVE_OWNER *owner) {
-    return home_ordinary_owner_decision(owner, NULL) == HOME_NATIVE_CURRENT;
+static BOOL home_ordinary_owner_current(HOME_STATE *home) {
+    LONG generation = home_diagnostic_scope(home);
+    HOME_NATIVE_DECISION result;
+    if (home_notice_changed(home)) return FALSE;
+    result=home_ordinary_owner_decision(&home->admittedOwner,NULL);
+    if (result==HOME_NATIVE_STALE) home_expire_notice(home,generation);
+    return result==HOME_NATIVE_CURRENT && !home_notice_changed(home);
 }
 
 /* The explicit "still open" choice applies to a local window only. The
@@ -102,6 +107,8 @@ static BOOL home_ordinary_window_ready(HOME_STATE *home, const HA_NATIVE_OWNER *
     CX_DEVICE_QUOTA capacity = {0};
     HOME_NATIVE_DECISION access = home_ordinary_owner_check(owner, NULL, &capacity);
     if (access == HOME_NATIVE_CURRENT) return TRUE;
+    if (access==HOME_NATIVE_STALE && home_ordinary_same_owner(&home->admittedOwner,owner))
+        home_expire_notice(home,home_diagnostic_scope(home));
     if (access != HOME_NATIVE_CAPACITY) return FALSE;
     if (home->quotaAcknowledged && (home->operation == HOME_EDGE || home->operation == HOME_CHROME)
         && home->deviceInitialized && home_ordinary_same_owner(&home->admittedOwner, owner)
@@ -196,15 +203,16 @@ static BOOL home_ordinary_verify_channel(void *context) {
     HOME_NATIVE_SCOPE *scope = (HOME_NATIVE_SCOPE *)context;
     HOME_NATIVE_DECISION decision;
     if (InterlockedCompareExchange(&scope->revoked, 0, 0) || ha_cancelled(scope->home)
-        || home_agreement_withdrawal_held(scope->home)) return FALSE;
+        || home_agreement_withdrawal_held(scope->home) || home_notice_changed(scope->home)) return FALSE;
     decision = home_ordinary_owner_decision(&scope->owner, NULL);
-    if (decision == HOME_NATIVE_DENIED) {
+    if (decision==HOME_NATIVE_STALE) home_expire_notice(scope->home,scope->generation);
+    if (decision == HOME_NATIVE_DENIED || decision == HOME_NATIVE_STALE) {
         if (!InterlockedExchange(&scope->revoked, 1)) home_diagnostic_revoke(scope->home);
     }
     {
         BOOL allowed = decision == HOME_NATIVE_CURRENT
             && !InterlockedCompareExchange(&scope->revoked, 0, 0) && !ha_cancelled(scope->home)
-            && !home_agreement_withdrawal_held(scope->home);
+            && !home_agreement_withdrawal_held(scope->home) && !home_notice_changed(scope->home);
         InterlockedExchange(&scope->cacheAllowed, allowed);
         return allowed;
     }

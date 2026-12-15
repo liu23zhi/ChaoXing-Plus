@@ -8,6 +8,10 @@
 
 #define CX_ADAPTER_TOKEN_CAP 4096
 
+/* LAN HTTP requires a user decision for the exact origin, held only in memory. */
+void cx_adapter_approve_lan(const WCHAR *base);
+BOOL cx_adapter_private_http(const WCHAR *base);
+
 // API 路径前缀（2026-11-14 后端改名 /adapter-service → /api）。
 //
 // 用户填的 base URL 可能带也可能不带前缀，两种历史形态都要能正确拼接：
@@ -41,6 +45,10 @@ BOOL cx_adapter_agreement_base(const WCHAR *input, WCHAR *out, DWORD cap);
 /* Same input rule for the native editors, startup and HTTP transport. */
 BOOL cx_ordinary_personal_token(const WCHAR *token);
 /* Ordinary quota and health also accept a personal token on literal 127.0.0.1. */
+BOOL cx_adapter_client_decision(const WCHAR *base, const WCHAR *authorization, const WCHAR *proof,
+    const WCHAR *device, CX_ADAPTER_REPLY *reply, HANDLE stop);
+BOOL cx_adapter_practice_question(const WCHAR *base, const WCHAR *token, const WCHAR *device,
+    const char *question, CX_ADAPTER_REPLY *reply);
 BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
     BOOL quota, CX_ADAPTER_REPLY *reply);
 /* Only this ordinary agreement API accepts NULL authorization. Enrollment
@@ -111,17 +119,18 @@ BOOL cx_adapter_extension_fetch(const WCHAR *baseUrl, const WCHAR *source,
     BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap,
     WCHAR *error, DWORD errorCap);
 
-/*
-   Fetches a verified extension package and optionally reuses a local cache.
-   cacheDir is a host-owned directory; no files are read or written when
-   noDiskWrite is TRUE. forceRefresh bypasses a valid cache and replaces it
-   with the newly verified online package. Cache failures are treated as
-   misses/write diagnostics: a verified online package is still returned.
-   The consumer must still verify the CRX signature and expected extension ID,
-   including cache hits; on failure it may retry once with forceRefresh.
-*/
+typedef BOOL (*CX_EXTENSION_VERIFIER)(const BYTE *package, DWORD size,
+    const WCHAR *expectedID, WCHAR *error, DWORD cap);
+typedef struct CX_EXTENSION_TEST {
+    WCHAR id[33];
+    WCHAR sha256[65];
+} CX_EXTENSION_TEST;
+
+/* A test package is obtained afresh only from an eligible private origin.
+   The cache contains only packages checked by the store verifier. */
 BOOL cx_adapter_extension_fetch_cached(const WCHAR *baseUrl, const WCHAR *source,
     const WCHAR *cacheDir, BOOL noDiskWrite, BOOL forceRefresh,
+    const WCHAR *expectedID, CX_EXTENSION_VERIFIER verify, CX_EXTENSION_TEST *test,
     BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap,
     WCHAR *error, DWORD errorCap);
 

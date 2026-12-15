@@ -1,3 +1,13 @@
+import '../ordinary-provider.js';
+
+const transport = (globalThis as typeof globalThis & {
+  __CXPLUS_PROVIDER_TRANSPORT__: (url: string) => '' | 'https' | 'loopback' | 'lan';
+}).__CXPLUS_PROVIDER_TRANSPORT__;
+
+export function allowedProviderURL(url: string): boolean {
+  return Boolean(transport(url));
+}
+
 /** The ordinary browser bundle runs only as an isolated MV3 content script. */
 declare const __CXPLUS_BROWSER_AGREEMENT_GATE__: boolean;
 declare const __CXPLUS_ORDINARY_NATIVE__: boolean;
@@ -22,10 +32,36 @@ export function usesBrowserAgreementGate(): boolean {
 function usesOrdinaryNativeGate(): boolean {
   return typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
 }
-// Native consent authorizes only the configured endpoint. A 307 could
-// otherwise forward a request body and device headers to another service.
-export function nativeProviderRequestOptions(): Pick<RequestInit, 'redirect'> {
-  return usesOrdinaryNativeGate() ? { redirect: 'error' } : {};
+// All modes bind credentials to the selected provider. Decline redirects
+// before a server can send a POST body or a token to a different origin.
+export async function fetchProvider(url: string, init: RequestInit): Promise<Response> {
+  if (!allowedProviderURL(url)) throw new Error('题库服务需要 HTTPS。本机回环和局域网私有 IPv4 地址可用 HTTP。');
+  const browser = usesBrowserAgreementGate();
+  const native = usesOrdinaryNativeGate();
+  const mode = native ? 'native_browser' : 'extension';
+  const headers = { ...(init.headers as Record<string, string> | undefined) };
+  for (const field of Object.keys(headers)) {
+    if (field.toLowerCase() === 'x-agreement-device') throw new AgreementRequiredError();
+    if (field.toLowerCase() === 'x-client-mode') delete headers[field];
+  }
+  if (browser) headers['X-Client-Mode'] = mode;
+  const revision = privateState()?.revision?.();
+  const response = await fetch(url, { ...init, headers, redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer' });
+  if (browser && response.status === 403 && typeof response.clone === 'function') {
+    const hint = await response.clone().json().catch(() => null);
+    if (hint?.code === 'agreement_required' && hint.clientKind === mode) {
+      if (privateState()?.revision?.() === revision && !browserSettingsLocked()) {
+        if (native) privateState()?.nativeAuthorization?.(false, revision);
+        else {
+          try {
+            await browserExtensionRuntime()?.sendMessage?.({ kind: 'chaoxing-plus:agreement', operation: 'agreement-required' });
+          } catch { /* The request stays rejected when the worker is unavailable. */ }
+        }
+      }
+      throw new AgreementRequiredError();
+    }
+  }
+  return response;
 }
 export function browserExtensionRuntime(): ExtensionRuntime | undefined {
   const runtime = (globalThis as { chrome?: { runtime?: ExtensionRuntime } }).chrome?.runtime;
@@ -66,6 +102,7 @@ export function onBrowserSettingsLockChanged(listener: () => void) {
 }
 
 export async function hasTikuAgreement(base: string, key: string, mayDispatch?: () => boolean): Promise<boolean> {
+  if (!allowedProviderURL(base)) return false;
   if (!usesBrowserAgreementGate()) return true;
   const runtime = browserExtensionRuntime();
   if (!runtime || !navigator.onLine) return false;

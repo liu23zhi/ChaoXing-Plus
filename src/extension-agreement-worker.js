@@ -83,6 +83,9 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
       } else if (op === 'panel-view' && Object.keys(message).length === 2) {
         result = controller.run(op);
       }
+    } else if (op === 'agreement-required') {
+      if (!isOrdinaryDeviceContent(sender) || Object.keys(message).length !== 2) return false;
+      result = controller.run(op).then(() => ({ allowed: false }));
     } else if (op === 'admit-device') {
       if (!(internal || isOrdinaryDeviceContent(sender)) || typeof message.base !== 'string' || message.base.length > 2048
         || typeof message.keyHash !== 'string' || !/^[a-f0-9]{64}$/.test(message.keyHash)
@@ -109,9 +112,11 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
       if (Object.keys(message).length !== 2) return false;
       result = controller.run(op);
     } else if (settings && op === 'configure-source') {
-      if (Object.keys(message).length !== 4 || typeof message.base !== 'string' || message.base.length > 2048
+      if ((message.allowLAN !== undefined && message.allowLAN !== true)
+        || Object.keys(message).some(key => !['kind', 'operation', 'base', 'key', 'allowLAN'].includes(key))
+        || typeof message.base !== 'string' || message.base.length > 2048
         || typeof message.key !== 'string' || message.key.length > 1024) return false;
-      result = controller.run(op, { base: message.base, key: message.key }).then(value =>
+      result = controller.run(op, { base: message.base, key: message.key, allowLAN: message.allowLAN }).then(value =>
         value?.sourceSaved ? { serviceBase: value.serviceBase, sourceSaved: true }
           : { sourceError: value?.sourceError, ...(value?.locked && {locked:true}) });
     } else if (internal || topContent) {

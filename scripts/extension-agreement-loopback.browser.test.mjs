@@ -11,7 +11,7 @@ import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 const token = 'owned-loopback-fixture';
 const deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 const deviceCredential = 'agd_' + 'a'.repeat(43);
-const version = 'v1.0';
+const version = 'v-local-fixture';
 const publishedAt = '2026-12-01T00:00:00Z';
 const body = '本机用户协议演练；仅限合成测试。\n'.repeat(150);
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -26,18 +26,21 @@ async function waitText(page, name, text) {
     .querySelector('.' + cls)?.textContent.includes(expected), wait, name, text);
 }
 
-test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP diagnostics stay closed',
+test('built MV3: private HTTP requires deliberate source confirmation before consent, diagnostics or device admission',
   { timeout: 60000 }, async t => {
     const root = createTestDirectory('loopback-agreement');
     const extension = join(root, 'extension');
     let browser, base, accepted = false, epoch = 0, observedDecisionAt, writtenDecisionAt;
-    const paths = [], rejectedProxyPaths = [], errors = [];
+    const paths = [], privateCalls = [], rejectedProxyPaths = [], errors = [];
     const state = () => ({ version, content_hash, deviceId, epoch, accepted });
     const status = () => ({ version, content_hash, deviceId, needsAcceptance: !accepted });
     const server = createServer(async (req, res) => {
       // Chromium uses this fixture as a non-loopback forward proxy, too;
       // a broken validator cannot contact real external or LAN addresses.
       if (!req.url.startsWith('/')) {
+        if (req.url.startsWith('http://192.168.42.42:')) {
+          privateCalls.push({ path: new URL(req.url).pathname, credential: !!req.headers.authorization || !!req.headers['x-agreement-device'] });
+        }
         if (/^http:\/\/(?:denied\.fixture\.invalid|192\.0\.2\.17):/.test(req.url)) rejectedProxyPaths.push(req.url);
         res.writeHead(403).end();
         return;
@@ -47,18 +50,20 @@ test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP
       paths.push(req.method + ' ' + path);
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Client-Mode, X-Agreement-Device, X-Device-Id, X-Device-Instance');
       if (req.method === 'OPTIONS') return res.writeHead(204).end();
       const reply = (value, code = 200) => res.writeHead(code, {
         'Content-Type': 'application/json', 'Cache-Control': 'no-store'
       }).end(JSON.stringify(value));
       try {
+        assert.equal(req.headers['x-client-mode'], 'extension');
         if (path === '/api/agreements/devices' && req.method === 'POST') {
           assert.equal(req.headers.authorization, undefined);
           return reply({ deviceId, deviceCredential }, 201);
         }
         assert.equal(req.headers.authorization, 'Bearer ' + token);
         if (path === '/api/user/device-admission' && req.method === 'POST') {
+          assert.equal(req.headers['x-agreement-device'], deviceCredential);
           assert.ok(accepted, 'ordinary admission requires current consent');
           let raw = '';
           for await (const part of req) raw += part;
@@ -67,9 +72,14 @@ test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP
           return reply({ admitted: true, deviceId: input.deviceId });
         }
         if (path === '/api/search/health' && req.method === 'GET') {
+          assert.equal(req.headers['x-agreement-device'], undefined);
           return reply({ success: true, status: 'succeeded', taskId: 'owned-probe', statusUrl: '/api/search/status' });
         }
         assert.equal(req.headers['x-agreement-device'], deviceCredential);
+        if (path === '/api/extension-logs/receipt-policy' && req.method === 'GET') {
+          assert.ok(accepted);
+          return reply({enabled:true,transport:'receipt-v1'});
+        }
         if (path === '/api/agreements/status' && req.method === 'GET') return reply(status());
         if (path === '/api/agreements/current' && req.method === 'GET') {
           assert.equal(url.searchParams.get('version'), version);
@@ -153,6 +163,13 @@ test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP
       assert.deepEqual(paths, []);
       assert.deepEqual(rejectedProxyPaths, [], 'a denied URL must not receive even a network preflight');
     }
+    const lan = 'http://192.168.42.42:' + port;
+    await save(lan, 'tk_private_synthetic');
+    await waitText(settings,'source-status','HTTP 不加密');
+    assert.deepEqual(privateCalls,[]);
+    assert.equal(await settings.$eval('.source-save', button => button.textContent),'确认风险并保存');
+    await settings.click('.source-cancel');
+    assert.deepEqual(privateCalls,[]);
     await save(base, token);
     await waitText(settings, 'source-status', '题库地址已确认');
     await page.bringToFront();
@@ -189,8 +206,17 @@ test('built MV3: explicit local HTTP consent works; unconfirmed sources and HTTP
     await popup.goto(new URL('popup.html', readerURL).href);
     assert.equal((await popup.evaluate(() => chrome.runtime.sendMessage({
       kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'
-    }))).state, 'unconfigured', 'HTTP source never acquires a diagnostic sender');
-    assert.deepEqual(paths.filter(path => path.includes('/api/extension-logs/')), []);
+    }))).state, 'enabled', 'a signed private source can read the diagnostic policy');
+    assert.ok(paths.includes('GET /api/extension-logs/receipt-policy'));
+    assert.ok(!paths.some(path => path.includes('/api/extension-logs/status')), 'the production D04 pin is unchanged');
+    await settings.bringToFront();
+    await save(lan, 'tk_private_synthetic');
+    await waitText(settings,'source-status','HTTP 不加密');
+    assert.deepEqual(privateCalls, []);
+    await settings.click('.source-save');
+    await waitText(settings,'source-status','题库地址已确认');
+    assert.ok(privateCalls.length > 0 && privateCalls.every(call => call.path === '/api/agreements/devices' && !call.credential),
+      'only explicit confirmation lets a new, unrelated provider enroll an anonymous installation');
     assert.deepEqual(rejectedProxyPaths, []);
     assert.deepEqual(errors, []);
   });

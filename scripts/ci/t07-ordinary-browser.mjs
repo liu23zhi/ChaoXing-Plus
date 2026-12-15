@@ -94,14 +94,14 @@ async function scratchExtension(root, origin) {
   const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
   requireFixture(manifest.manifest_version === 3 && manifest.background?.service_worker === 'extension-worker.js' &&
     !manifest.version_name?.includes('普通 Windows 原生通道') &&
-    ![...(manifest.permissions ?? []), ...(manifest.optional_permissions ?? [])].includes('nativeMessaging'),
+    manifest.permissions?.includes('nativeMessaging'),
     'ordinary-bundle-manifest');
   const configFile = join(extension, 'extension-agreement-config.js');
   await plainFile(configFile, 'bundle-config-file', 16384);
   const sourceConfig = await readFile(configFile, 'utf8');
   const defaultBase = /^export const defaultBase = "(?:[^"\\]|\\.)*";$/gm;
   requireFixture([...sourceConfig.matchAll(defaultBase)].length === 1 &&
-    /^export const ordinaryNative = false;$/m.test(sourceConfig) &&
+    /^export const ordinaryNative = globalThis\.chrome.*getManifest.*version_name === '普通 Windows 原生通道 v1';$/m.test(sourceConfig) &&
     /^export const d04ProviderOrigin = "";$/m.test(sourceConfig), 'ordinary-bundle-config');
   await writeFile(configFile, sourceConfig.replace(defaultBase, () => 'export const defaultBase = ' + JSON.stringify(origin) + ';'));
   return extension;
@@ -420,6 +420,7 @@ async function main() {
       (pending.document?.version === 'v1.3-extension' &&
         pending.document.hash === '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94') ||
       (pending.document?.version === 'v1.0' && [
+        '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016',
         '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
         '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
         '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'

@@ -4,6 +4,7 @@
 #include "options.h"
 #include "json.h"
 #include <limits.h>
+#include "ordinary-network.h"
 
 /*
    设备槽位客户端实现（141 §5/§6/§8）。
@@ -442,7 +443,7 @@ static BOOL cx_admission_base_allowed(const WCHAR *base) {
         ++tail;
     } else {
         for (tail = host; tail < authorityEnd && *tail != L':'; ++tail) { }
-        if (tls ? !cx_admission_dns_name(host, tail) : !cx_admission_span_equal(host, tail, L"127.0.0.1"))
+        if (tls ? !cx_admission_dns_name(host, tail) : cx_numeric_network(host, tail) == CX_PUBLIC)
             return FALSE;
     }
     if (tail < authorityEnd) {
@@ -963,7 +964,7 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     if (!verifyConsent)
         return cx_admission_fail(error, errorCap, L"无法复核当前设备的协议确认");
     if (!cx_admission_base_allowed(baseUrl))
-        return cx_admission_fail(error, errorCap, L"普通设备登记仅支持 HTTPS 或数字回环 HTTP");
+        return cx_admission_fail(error, errorCap, L"普通设备登记仅支持 HTTPS 或内网测试地址");
     if (!cx_admission_scope(baseUrl, ordinaryApiKey, scope))
         return cx_admission_fail(error, errorCap, L"普通设备登记地址或凭据不可用");
     timeoutMs = timeoutMs ? timeoutMs : 8000;
@@ -1044,10 +1045,9 @@ done:
 }
 
 BOOL cx_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
-                           DWORD timeoutMs, CX_DEVICE_QUOTA *quota) {
+                           const WCHAR *deviceId, CX_DEVICE_PROBE probe, CX_DEVICE_QUOTA *quota) {
     CX_ADAPTER_REPLY reply;
     WCHAR *auth;
-    WCHAR error[256];
     BOOL ok;
     if (!quota) return FALSE;
     quota->known = FALSE;
@@ -1066,15 +1066,13 @@ BOOL cx_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
         lstrcpynW(quota->error, L"访问令牌为空或过长", 256);
         return FALSE;
     }
-    error[0] = 0;
     ZeroMemory(&reply, sizeof(reply));
-    /* GET 也是一次「登记」：服务端据此把宿主这个槽位记进绑定表（R5）。 */
-    ok = cx_adapter_request(baseUrl, L"GET", L"/api/user/device-quota", auth, NULL,
-        timeoutMs ? timeoutMs : 8000, 65536, &reply, error, 256);
+    /* The probe only reads the quota of the proven device. */
+    ok = probe && probe(baseUrl, auth, deviceId, TRUE, &reply);
     SecureZeroMemory(auth, (CX_ADAPTER_TOKEN_CAP + 8) * sizeof(WCHAR));
     HeapFree(GetProcessHeap(), 0, auth);
     if (!ok) {
-        lstrcpynW(quota->error, error[0] ? error : L"设备配额请求失败", 256);
+        lstrcpynW(quota->error, L"设备配额请求失败", 256);
         cx_adapter_reply_free(&reply);
         return FALSE;
     }

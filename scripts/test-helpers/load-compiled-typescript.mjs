@@ -29,6 +29,8 @@ function collectRelativeImports(source) {
   for (const match of source.matchAll(STATEMENT)) {
     specifiers.add(match[3]);
   }
+  const SIDE_EFFECT = /(?:^|[\n;])\s*import\s*['"](\.[^'"]*\.js)['"]/gu;
+  for (const match of source.matchAll(SIDE_EFFECT)) specifiers.add(match[1]);
   const DYNAMIC = /\bimport\s*\(\s*['"](\.[^'"]*\.js)['"]\s*\)/gu;
   for (const match of source.matchAll(DYNAMIC)) {
     specifiers.add(match[1]);
@@ -76,9 +78,7 @@ async function transpileOne(sourcePath, seen) {
   // 先转译依赖，再写自己 —— 保证 import 目标落盘时已存在。
   for (const specifier of collectRelativeImports(source)) {
     const dependency = await resolveDependencySource(absolute, specifier);
-    if (dependency && dependency.endsWith('.ts')) {
-      await transpileOne(dependency, seen);
-    }
+    if (dependency) await transpileOne(dependency, seen);
   }
 
   const output = ts.transpileModule(source, {

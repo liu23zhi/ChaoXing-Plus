@@ -21,7 +21,7 @@ import {
   type ServiceStatusSnapshot
 } from './status-panel.js';
 import { authorizedReadHeaders } from '../runtime/device-identity.js';
-import { AgreementRequiredError } from '../runtime/agreement-gate.js';
+import { AgreementRequiredError, fetchProvider } from '../runtime/agreement-gate.js';
 
 /**
  * 请求通道签名：给一个绝对 URL，返回已解析的 JSON。
@@ -338,7 +338,7 @@ export const fetchServiceStatusRequester: ServiceStatusRequester = async (url, i
     }
   };
   if (!mayDispatch()) throw new Error('service configuration changed or request canceled');
-  const response = await fetch(url, requestInit);
+  const response = await fetchProvider(url, requestInit);
   if (!response.ok) {
     const error = new Error(`service-status HTTP ${response.status}`) as Error & {
       status?: number;

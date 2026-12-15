@@ -1,5 +1,6 @@
 /* Ordinary host, receipt-v1; only the host's own ready event can enter this outbox. */
 #include "ordinary-receipts.h"
+#include "ordinary-network.h"
 #include "diagnostic-notice.h"
 #include "native-d04.h"
 #include "adapter-account.h"
@@ -15,7 +16,7 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
 #endif
 static BOOL cx_or_request(const WCHAR *base, const WCHAR *method, const WCHAR *path, const WCHAR *auth,
     const WCHAR *proof, const char *body, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
-    return stop ? CX_ORDINARY_DIAGNOSTIC_REQUEST(base, method, path, auth, proof, body, limit, reply, stop)
+    return (stop || cx_test_network(base) != CX_PUBLIC) ? CX_ORDINARY_DIAGNOSTIC_REQUEST(base, method, path, auth, proof, body, limit, reply, stop)
         : cx_adapter_agreement_request(base, method, path, auth, proof, body, limit, reply);
 }
 static BOOL cx_or_stopped(HANDLE stop) {
@@ -408,11 +409,12 @@ static CX_OR_MODE cx_or_local_mode(const CX_OR_LOCATION *location) {
    Match exact ASCII code units and the host's positive safe-integer range. */
 static BOOL cx_or_bind_generation(CX_OR_LOCATION *location, const WCHAR *generation) {
     DWORD i;
-    BOOL current = TRUE, previous = TRUE;
+    BOOL browser = TRUE, current = TRUE, previous = TRUE;
     if (!generation) return FALSE;
     for (i = 0; i < 64; ++i) {
         WCHAR c = generation[i];
         if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return FALSE;
+        if (c != (WCHAR)CX_BROWSER_NOTICE_HASH[i]) browser = FALSE;
         if (c != (WCHAR)CX_AUTO_DIAGNOSTIC_HASH[i]) current = FALSE;
         if (c != (WCHAR)CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH[i]) previous = FALSE;
     }
@@ -422,7 +424,7 @@ static BOOL cx_or_bind_generation(CX_OR_LOCATION *location, const WCHAR *generat
         if (i >= 16 || generation[i] < L'0' || generation[i] > L'9') return FALSE;
     if (i == 16 && CompareStringOrdinal(generation, 16, L"9007199254740991", 16, FALSE) == CSTR_GREATER_THAN)
         return FALSE;
-    location->mandatory = current || previous;
+    location->mandatory = browser || current || previous;
     return TRUE;
 }
 
@@ -537,7 +539,8 @@ BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, co
     if (deferReady) *deferReady = FALSE;
     if (readyAt) observed = *readyAt;
     if (!base || lstrlenW(base) < 9 || lstrlenW(base) >= CX_ADAPTER_TOKEN_CAP
-        || CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL || !cx_or_key(ordinaryKey, agreementProof)
+        || (CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL && cx_test_network(base) == CX_PUBLIC)
+        || !cx_or_key(ordinaryKey, agreementProof)
         || !cx_or_ascii(device, deviceId, sizeof(deviceId)) || !cx_or_identifier(deviceId)
         || (recordReady && (!cx_or_ascii(browser, browserId, sizeof(browserId)) || !cx_or_identifier(browserId)
             || !cx_or_ascii(version, release, sizeof(release)) || !cx_or_version(release)))) return FALSE;

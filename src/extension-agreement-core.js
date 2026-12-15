@@ -1,3 +1,11 @@
+import './ordinary-provider.js';
+
+const providerTransport = globalThis.__CXPLUS_PROVIDER_TRANSPORT__;
+const extensionMode = { 'X-Client-Mode': 'extension' };
+export const needsLANConfirmation = value => providerTransport(value) === 'lan';
+const lanApproved = (cfg, choice) => !needsLANConfirmation(cfg.base)
+  || (choice?.allowLAN === true && choice.base === cfg.base && choice.rawBase === cfg.rawBase && choice.key === cfg.key);
+
 export const AGREEMENT_KIND = 'chaoxing-plus:agreement';
 export const AGREEMENT_VIEW_KEY = 'agreement.view.v1';
 export const AGREEMENT_INSTALL_KEY = 'agreement.install.v1';
@@ -6,9 +14,18 @@ export const AGREEMENT_PENDING_CONSENT_KEY = 'agreement.pending-consent.v1';
 // Keep the old preference for earlier notices. Only a confirmed decision
 // for the new notice supersedes it, without rewriting the previous setting.
 export const DIAGNOSTICS_OPT_OUT = 'extension.diagnostics.enabled.v2';
+const EXTENSION_V1_HASH = '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016';
+// These documents are signed in their own clients. They cannot replace
+// the browser notice even if a provider returns the same version string.
+const OTHER_CLIENT_NOTICES = new Set([
+  'd92f689502726f75984f057de15bb130fcee4e1296543585dad853afca5bc799',
+  'b09a5964931fc6b8086e8c3f67d5af778bdea668130782f4b74501e642b0bac0',
+  '6a855f29b3c3fcbf05f517d721493baeff46d5251a840de76a1014ab382aa4d3'
+]);
 const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
   ['v1.3-extension', new Set(['2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'])],
   ['v1.0', new Set([
+    EXTENSION_V1_HASH,
     '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
     '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
     '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
@@ -18,6 +35,11 @@ const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
 // each require proof bound to their exact body, even across restarts.
 const ORIGINAL_V1_HASH = 'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed';
 const isAutomaticV1 = (version, hash) => version === 'v1.0' && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version).has(hash);
+// The split from a shared site to the extension release is one way.
+// All other published version identifiers remain immutable.
+const splitNotice = (previous, version, hash) => previous?.version === 'v1.0' && version === 'v1.0'
+  && previous.hash !== hash && hash === EXTENSION_V1_HASH
+  && (isAutomaticV1('v1.0', previous.hash) || previous.hash === ORIGINAL_V1_HASH);
 export const AGREEMENT_WITHDRAWAL_HOLD_KEY = 'agreement.withdrawal-hold.v1';
 // Explicit re-signing can resume receipt synchronization before the provider
 // confirms it. Keep settings closed across that interval and worker restarts.
@@ -81,11 +103,7 @@ export function normalizeAgreementBase(raw) {
   try {
     const input = text(raw);
     const url = new URL(input);
-    // Only the literal IPv4 loopback is safe to use over HTTP. Do not use DNS
-    // aliases or let URL's IPv4 canonicalization broaden the exception.
-    const localHTTP = url.protocol === 'http:' && url.hostname === '127.0.0.1'
-      && /^http:\/\/127\.0\.0\.1(?::\d+)?(?:\/|$)/i.test(input);
-    if (!(url.protocol === 'https:' || localHTTP) || !url.hostname || url.username || url.password || url.search || url.hash) return '';
+    if (!providerTransport(input) || /[?#]/.test(input)) return '';
     return url.origin + url.pathname.replace(/\/+$/, '');
   } catch { return ''; }
 }
@@ -110,7 +128,7 @@ export async function readAgreementJSON(response, max) {
 }
 
 function validDocument(doc) {
-  return Boolean(doc && versionOK(doc.version) && hashOK(doc.hash)
+  return Boolean(doc && !OTHER_CLIENT_NOTICES.has(doc.hash) && versionOK(doc.version) && hashOK(doc.hash)
     && typeof doc.summary === 'string' && doc.summary.trim() && bytes(doc.summary).length <= 8192
     && typeof doc.body === 'string' && doc.body.trim() && bytes(doc.body).length <= MAX_BODY
     && dateOK(doc.publishedAt));
@@ -237,6 +255,12 @@ export function createAgreementController({
     return actual;
   }
   async function api(cfg, endpoint, { method = 'GET', headers = {}, body, max = 16384, signal: cancel } = {}) {
+    // The installation proof stays in this worker. An accepted current
+    // device can re-establish its business association after an upgrade.
+    headers = { ...headers, ...extensionMode };
+    if (headers.Authorization && (endpoint === 'decisions' || endpoint === 'status') && businessDeviceOK(cfg.device)) {
+      headers['X-Device-Id'] = cfg.device;
+    }
     const timeout = AbortSignal.timeout(8500);
     const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout;
     let response;
@@ -270,16 +294,16 @@ export function createAgreementController({
   }
   function recordedDevice(cfg, keyHash) {
     const value = cfg.confirmed;
-    return !cfg.pending && cfg.approved?.base === cfg.base && cfg.approved.rawBase === cfg.rawBase
+    return !cfg.pending && lanApproved(cfg, cfg.approved) && cfg.approved?.base === cfg.base && cfg.approved.rawBase === cfg.rawBase
       && cfg.approved.key === cfg.key && value?.base === cfg.base && value.keyHash === keyHash
       && businessDeviceOK(value.deviceId) && value.deviceId === cfg.sharedDevice
       ? { deviceId: value.deviceId, clientInstance: admissionInstance } : null;
   }
-  async function postAdmission(cfg, device, proof) {
+  async function postAdmission(cfg, device, proof, d04 = false) {
     if (!(await ensureCurrent(cfg)).learningEnabled) throw new Error('learning-disabled');
-    return request(cfg.base + (proof && !proof.automaticHash ? D04_ADMISSION : '/api/user/device-admission'), {
+    return request(cfg.base + (d04 ? D04_ADMISSION : '/api/user/device-admission'), {
       method: 'POST', headers: { Authorization: 'Bearer ' + cfg.key, 'Content-Type': 'application/json',
-        ...(proof ? { 'X-Agreement-Device': proof.deviceCredential } : {}) },
+        ...(d04 ? {} : extensionMode), 'X-Agreement-Device': proof.deviceCredential },
       body: JSON.stringify({deviceId: device, clientInstance: admissionInstance}),
       signal: AbortSignal.timeout(8000), redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
     });
@@ -289,7 +313,20 @@ export function createAgreementController({
     let cfg = data.readOnly === true ? await configuration() : await context();
     if (!(await admissionSourceMatches(cfg, data))) return null;
     const recorded = recordedDevice(cfg, data.keyHash);
-    if (data.readOnly === true) return recorded;
+    if (data.readOnly === true) {
+      if (recorded) return recorded;
+      // A status-only request before the first registration uses the same
+      // local UUID as the live status proof. It neither creates a slot nor
+      // publishes a shared device. The caller must still authorize online.
+      if (cfg.pending || !cfg.scopeDevice || !businessDeviceOK(cfg.device)
+        || !lanApproved(cfg, cfg.approved) || cfg.approved?.base !== cfg.base
+        || cfg.approved.rawBase !== cfg.rawBase || cfg.approved.key !== cfg.key) return null;
+      const current = { ...cfg, keyHash: data.keyHash, revision: configRevision,
+        scope: await digest(JSON.stringify([cfg.base, cfg.scopeDevice])) };
+      if (!await retainsLocalPanel(current, await cache(current))) return null;
+      await ensureCurrent(current);
+      return { deviceId: cfg.device, clientInstance: admissionInstance };
+    }
     // A status renewal is not business conflict recovery. Only the matching
     // rejected business ID enters the ordinary registration path below.
     if (recorded && !data.rejectedId && cfg.confirmed.d04RenewEpoch) {
@@ -322,8 +359,7 @@ export function createAgreementController({
       // Only bind the extension's own confirmed installation at an existing
       // business admission. Checking the switch never creates a device slot.
       const noticeHash = view.document?.hash;
-      const bindSwitch = cfg.base.startsWith('https://')
-        && AUTOMATIC_DIAGNOSTICS_NOTICES.get(view.document?.version)?.has(noticeHash);
+      const bindSwitch = AUTOMATIC_DIAGNOSTICS_NOTICES.get(view.document?.version)?.has(noticeHash);
       const saved = useD04 || bindSwitch ? await readDiagnosticScope(cfg) : null;
       if (bindSwitch && saved?.automaticHash !== noticeHash) return null;
       const grant = useD04 ? await liveD04Grant(cfg, saved, proposed.device) : null;
@@ -338,7 +374,14 @@ export function createAgreementController({
           || (saved && (offline() || !sameDiagnosticProof(saved, await readDiagnosticScope(cfg))))) throw new Error('configuration');
       };
       await current();
-      const reply = await postAdmission(cfg, stage.device, saved);
+      const proof = saved ?? await confirmedInstallation(cfg);
+      if (!proof) return null;
+      const reply = await postAdmission(cfg, stage.device, proof, useD04);
+      if (reply.status === 403) {
+        const error = await readAgreementJSON(reply, 4096).catch(() => null);
+        if (error?.code === 'agreement_required' && error.clientKind === 'extension') await refresh(cfg, true);
+        return null;
+      }
       if (reply.status !== 200 && reply.status !== 409) {
         void reply.body?.cancel().catch(() => {});
         return null;
@@ -394,7 +437,7 @@ export function createAgreementController({
     const bound = name && stored[name];
     const choice = stored[APPROVED_SOURCE];
     if (bound && bound !== cfg.base) throw new Error('configuration');
-    const confirmed = choice?.rawBase === cfg.rawBase && choice?.key === cfg.key && choice?.base === cfg.base;
+    const confirmed = lanApproved(cfg, choice) && choice?.rawBase === cfg.rawBase && choice?.key === cfg.key && choice?.base === cfg.base;
     // Require an explicit local choice even with no key or a build default.
     if (!confirmed && (localHTTP || cfg.base !== normalizeAgreementBase(defaultBase))) throw new Error('source-unconfirmed');
     if (!cfg.key) return;
@@ -420,7 +463,7 @@ export function createAgreementController({
       const started = now();
       const response = await request(cfg.base + '/api/search/health', {
         method: 'GET', headers: {
-          Authorization: 'Bearer ' + cfg.key, 'X-Device-Id': cfg.device, 'X-Device-Instance': diagnosticInstance
+          ...extensionMode, Authorization: 'Bearer ' + cfg.key, 'X-Device-Id': cfg.device, 'X-Device-Instance': diagnosticInstance
         }, signal: AbortSignal.timeout(3000), redirect: 'error', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer'
       }).catch(() => null);
       await ensureCurrent(cfg);
@@ -432,6 +475,10 @@ export function createAgreementController({
       await ensureCurrent(cfg);
       const count = n => Number.isSafeInteger(n) && n >= 0;
       if (response.status === 403) {
+        if (value?.code === 'agreement_required' && value.clientKind === 'extension') {
+          await refresh(cfg, true);
+          return {state:'agreement-required'};
+        }
         if (value?.code !== 'DEVICE_LIMIT_EXCEEDED' || (value.reason !== 'limit-exceeded' && !(value.reason === undefined
           && count(value.limit) && value.limit > 0 && count(value.used) && value.used >= value.limit))) return { state: 'invalid-key' };
         return { state: 'device-limit-exceeded', deviceLimit: count(value.limit) ? value.limit : undefined,
@@ -471,6 +518,20 @@ export function createAgreementController({
       ...(cfg.key ? { Authorization: 'Bearer ' + cfg.key } : {})
     } };
   }
+  // Legacy notices may have diagnostics disabled. A registration still
+  // needs the exact signed proof, without granting any diagnostic capability.
+  async function confirmedInstallation(cfg) {
+    const { credentialsKey, cacheKey } = names(cfg);
+    const snapshot = await read([...CONFIG_SNAPSHOT, ...SETTINGS_LOCK_KEYS, credentialsKey, cacheKey, DIAGNOSTICS_WITHDRAWAL_FENCE]);
+    const current = await ensureCurrent(cfg, snapshot);
+    const proof = snapshot[credentialsKey], state = snapshot[cacheKey];
+    if (settingsLocked(snapshot) || !lanApproved(cfg, current.approved) || !current.learningEnabled
+      || !proof || proof.deviceId !== state?.deviceId || !state?.document || state.acceptedVersion !== state.document.version
+      || !/^agd_[A-Za-z0-9_-]{43}$/.test(proof.deviceCredential)
+      || state.offlineProof !== await offlineProof(cfg, proof.deviceCredential, snapshot[DIAGNOSTICS_WITHDRAWAL_FENCE],
+        state.acceptedVersion, state.document.hash)) return null;
+    return proof;
+  }
   async function readDiagnosticScope(cfg, requireAdmission = false) {
     const { credentialsKey, cacheKey } = names(cfg);
     const bound = 'agreement.key-base.' + cfg.keyHash;
@@ -483,7 +544,7 @@ export function createAgreementController({
     } catch { return null; }
     if (localWithdrawal || values[AGREEMENT_WITHDRAWAL_HOLD_KEY] !== undefined) return null;
     const saved = values[credentialsKey], choice = values[APPROVED_SOURCE], fence = values[DIAGNOSTICS_WITHDRAWAL_FENCE];
-    if (values[bound] !== cfg.base
+    if (!lanApproved(cfg, choice) || values[bound] !== cfg.base
       || choice?.base !== cfg.base || choice?.rawBase !== cfg.rawBase || choice?.key !== cfg.key
       || !uuidOK(saved?.deviceId) || !/^agd_[A-Za-z0-9_-]{43}$/.test(text(saved?.deviceCredential))
       || (fence !== undefined && !uuidOK(fence))) return null;
@@ -491,7 +552,7 @@ export function createAgreementController({
     // until a confirmation matches this credential and withdrawal generation.
     // The server must still authorize every policy read and receipt write.
     const confirmation = values[cacheKey];
-    if (confirmation?.deviceId !== saved.deviceId || !versionOK(confirmation.acceptedVersion)
+    if (confirmation?.deviceId !== saved.deviceId || OTHER_CLIENT_NOTICES.has(confirmation.document?.hash) || !versionOK(confirmation.acceptedVersion)
       || confirmation.document?.version !== confirmation.acceptedVersion
       || confirmation.offlineProof !== await offlineProof(cfg, saved.deviceCredential, fence,
         confirmation.acceptedVersion, confirmation.document.hash)) return null;
@@ -544,7 +605,7 @@ export function createAgreementController({
       return !offline() && sameDiagnosticProof(proof, latest) && sameGrant(proof.d04Grant, latest.d04Grant);
     };
     if (!await current()) return;
-    const res = await postAdmission(cfg, cfg.sharedDevice, proof);
+    const res = await postAdmission(cfg, cfg.sharedDevice, proof, true);
     if (res.status !== 200) { void res.body?.cancel().catch(() => {}); return; }
     if (!matchedAdmission(await readAgreementJSON(res, 4096), cfg.sharedDevice) || !await current()) return;
     await write({[CONFIRMED_ADMISSION]: {base: cfg.base, keyHash: cfg.keyHash, deviceId: cfg.sharedDevice, d04Grant: grant}});
@@ -557,7 +618,7 @@ export function createAgreementController({
     if (hold) return { state: hold };
     const cfg = await configuration();
     if (cfg.mode !== 'extension') return { state: 'host-unavailable' };
-    if (!cfg.base.startsWith('https://') || !cfg.key || !/^[!-~]{1,1024}$/.test(cfg.key) || cfg.key.startsWith('sr_')) return { state: 'unconfigured' };
+    if (!cfg.base || !lanApproved(cfg, cfg.approved) || !cfg.key || !/^[!-~]{1,1024}$/.test(cfg.key) || cfg.key.startsWith('sr_')) return { state: 'unconfigured' };
     if (!cfg.scopeDevice) return { state: 'waiting-agreement' };
     cfg.revision = configRevision;
     cfg.keyHash = await digest(cfg.key);
@@ -616,7 +677,7 @@ export function createAgreementController({
       if (!sameDiagnosticProof(current, saved) || localWithdrawal || signal.aborted || offline() || !policyReady()) return false;
       policyAt = undefined;
       const response = await request(cfg.base + '/api/extension-logs/switch-state', {
-        method: 'POST', headers: {Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': saved.deviceCredential,
+        method: 'POST', headers: {...extensionMode, Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': saved.deviceCredential,
           'Content-Type': 'application/json'},
         body: JSON.stringify({device_id: cfg.sharedDevice, enabled, changed}),
         signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
@@ -633,7 +694,7 @@ export function createAgreementController({
       if (!canDispatch()) return {status: 410};
       const response = await request(cfg.base + '/api/extension-logs/' + (packet === null ? 'receipt-policy?mode=extension' : 'batches'), {
         method: packet === null ? 'GET' : 'POST',
-        headers: {Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': saved.deviceCredential,
+        headers: {...extensionMode, Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': saved.deviceCredential,
           ...(packet === null ? {} : {'Content-Type': 'application/json'})},
         ...(packet === null ? {} : {body: JSON.stringify(packet)}), credentials: 'omit', redirect: 'error',
         cache: 'no-store', referrerPolicy: 'no-referrer', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)])
@@ -722,7 +783,7 @@ export function createAgreementController({
     const doc = { version: value?.version, hash: value?.content_hash, summary: value?.summary,
       body: value?.body, publishedAt: value?.publishedAt };
     if (value?.type !== 'user_agreement' || !validDocument(doc) || await digest(doc.body) !== doc.hash
-      || (previous?.version === doc.version && previous.hash !== doc.hash)) return null;
+      || (previous?.version === doc.version && previous.hash !== doc.hash && !splitNotice(previous, doc.version, doc.hash))) return null;
     return doc;
   }
   async function readPendingConsent(cfg) {
@@ -763,7 +824,7 @@ export function createAgreementController({
   }
   async function readStatus(cfg, credential) {
     const status = await api(cfg, 'status', { headers: { ...credential.headers, Accept: AGREEMENT_STATUS_ACCEPT } });
-    if (!versionOK(status?.version) || !hashOK(status.content_hash) || status.deviceId !== credential.deviceId
+    if (!versionOK(status?.version) || OTHER_CLIENT_NOTICES.has(status.content_hash) || !hashOK(status.content_hash) || status.deviceId !== credential.deviceId
       || typeof status.needsAcceptance !== 'boolean') throw new Error('contract');
     return status;
   }
@@ -831,7 +892,9 @@ export function createAgreementController({
       await ensureCurrent(cfg);
       const status = await readStatus(cfg, credential);
       let doc = local.document;
-      if (doc?.version !== status.version) doc = await currentDocument(cfg, credential, status);
+      if (doc?.version !== status.version || splitNotice(doc, status.version, status.content_hash)) {
+        doc = await currentDocument(cfg, credential, status);
+      }
       if (doc.hash !== status.content_hash || await digest(doc.body) !== doc.hash) throw new Error('contract');
       await ensureCurrent(cfg);
       const preview = { ...local, phase: 'pending', canSign: true, pendingVersion: doc.version, document: doc, reconsent: true };
@@ -874,7 +937,11 @@ export function createAgreementController({
       let committed;
       if (pending) ({ status, pending, committed } = await syncPendingConsent(cfg, credential, status, pending, online));
       if (previous.document?.version === status.version && previous.document.hash !== status.content_hash) {
-        throw new Error('contract'); // Published version identifiers are immutable.
+        // The first extension-specific release follows the former shared
+        // notice. No cached consent, reader or queued batch crosses that split.
+        if (!splitNotice(previous.document, status.version, status.content_hash)) throw new Error('contract');
+        readers.clear();
+        previous = await invalidateOffline(cfg, previous);
       }
       if (status.needsAcceptance || (previous.document && (previous.document.version !== status.version || previous.deviceId !== credential.deviceId))) {
         // Record the negative before reading a new body. A failed download or
@@ -1066,7 +1133,7 @@ export function createAgreementController({
       const editable = cfg.mode === 'extension';
       const provider = cfg.approved;
       const trusted = (cfg.base.startsWith('https://') && cfg.base === normalizeAgreementBase(defaultBase))
-        || (provider?.base === cfg.base && provider.rawBase === cfg.rawBase && provider.key === cfg.key);
+        || (lanApproved(cfg, provider) && provider?.base === cfg.base && provider.rawBase === cfg.rawBase && provider.key === cfg.key);
       // Expose neither the credential nor any API path in the navigation target.
       return { serviceBase: cfg.base || cfg.rawBase.trim(), editable, hasToken: editable && !!cfg.key,
         website: editable && cfg.base && trusted ? new URL(cfg.base).origin + '/' : '' };
@@ -1116,8 +1183,8 @@ export function createAgreementController({
       const latest = await configuration();
       if (latest.rawBase !== cfg.rawBase || latest.mode !== cfg.mode || latest.key !== cfg.key || latest.sharedDevice !== cfg.sharedDevice || latest.scopeDevice !== cfg.scopeDevice) return { cleared: false };
       const approved = latest.approved;
-      const confirmedBase = latest.base && approved?.base === latest.base && approved?.rawBase === latest.rawBase;
-      await write({ [KEY]: '', [APPROVED_SOURCE]: confirmedBase ? { base: latest.base, rawBase: latest.rawBase, key: '' } : null });
+      const confirmedBase = latest.base && lanApproved(latest, approved) && approved?.base === latest.base && approved?.rawBase === latest.rawBase;
+      await write({ [KEY]: '', [APPROVED_SOURCE]: confirmedBase ? { base: latest.base, rawBase: latest.rawBase, key: '', ...(approved.allowLAN && {allowLAN:true}) } : null });
       changed();
       return { cleared: true }; // The worker storage listener refreshes without the removed key.
     }
@@ -1125,8 +1192,10 @@ export function createAgreementController({
       if (cfg.mode !== 'extension') return display(null, null, 'configuration');
       const newBase = normalizeAgreementBase(data.base);
       if (!newBase || (operation === 'confirm-source' && newBase !== cfg.base)) {
-        return { ...lastView, sourceError: '请填写有效的题库地址：远程使用 HTTPS，本机 127.0.0.1 可用 HTTP。' };
+        return { ...lastView, sourceError: '请填写 HTTPS 服务地址。仅 127.0.0.1 和局域网私有 IPv4 地址可用 HTTP。' };
       }
+      const lan = needsLANConfirmation(newBase);
+      if (lan && data.allowLAN !== true) return { sourceError: '请先确认局域网 HTTP 明文传输风险。' };
       const newKey = text(data.key) || (newBase === cfg.base ? cfg.key : '');
       if (newKey && !/^[\x21-\x7e]{1,1024}$/.test(newKey)) return { ...lastView, sourceError: '访问令牌格式无效。' };
       const boundKey = newKey ? 'agreement.key-base.' + await digest(newKey) : '';
@@ -1137,13 +1206,19 @@ export function createAgreementController({
         || original.sharedDevice !== cfg.sharedDevice || original.scopeDevice !== cfg.scopeDevice) {
         return { ...lastView, sourceError: '题库配置已变更，请核对后重试。' };
       }
-      await write({ [BASE]: newBase, [KEY]: newKey, [APPROVED_SOURCE]: { base: newBase, rawBase: newBase, key: newKey },
+      await write({ [BASE]: newBase, [KEY]: newKey, [APPROVED_SOURCE]: { base: newBase, rawBase: newBase, key: newKey, ...(lan && {allowLAN:true}) },
         ...(boundKey ? { [boundKey]: newBase } : {}) });
       changed();
       const configured = await context();
       if (configured.scope) await remove([names(configured).retryKey]).catch(() => {});
       const view = await refresh(configured).catch(() => null);
       return { ...view, serviceBase: newBase, sourceSaved: true };
+    }
+    if (operation === 'agreement-required') {
+      if (!cfg.scope || !cfg.learningEnabled || locked) return null;
+      await invalidateOffline(cfg, await cache(cfg));
+      readers.clear();
+      return refresh(cfg, true);
     }
     if (operation === 'authorize') {
       if (!cfg.scope || !cfg.key || normalizeAgreementBase(data.base) !== cfg.base || data.keyHash !== cfg.keyHash) return { allowed: false };

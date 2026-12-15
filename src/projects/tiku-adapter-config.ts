@@ -1,6 +1,6 @@
 /// <reference path="../types.d.ts" />
 import md5 from 'md5';
-import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, nativeProviderRequestOptions, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
+import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, allowedProviderURL, fetchProvider, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { type SearchInformation, type QuestionEvidence } from '../core/index.js';
 import type { AnswererWrapper } from '../core/answer-wrapper/interface.js';
 import { pollTikuAdapterSearchTask, pollTikuAdapterTask, type TikuAdapterTaskEnvelope } from '../core/answer-wrapper/task-poller.js';
@@ -118,12 +118,7 @@ export function isValidTikuAdapterBaseUrl(raw: string): boolean {
     return false;
   }
 
-  try {
-    const url = new URL(normalized);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return !/[?#]/.test(normalized) && allowedProviderURL(normalized);
 }
 
 export function resolveTikuAdapterBaseUrl(raw: string, fallback = DEFAULT_TIKU_BASE_URL): string {
@@ -168,8 +163,7 @@ export async function testTikuAdapterConfig(
   try {
     const deviceHeaders = await authorizedReadHeaders({ baseurl, key }, () => !controller.signal.aborted);
     if (controller.signal.aborted) throw controller.signal.reason;
-    const response = await fetch(createTikuAdapterSearchHealthUrl(baseurl), {
-      ...nativeProviderRequestOptions(),
+    const response = await fetchProvider(createTikuAdapterSearchHealthUrl(baseurl), {
       method: 'GET',
       headers: {
         ...deviceHeaders,
@@ -284,8 +278,7 @@ export async function requestTikuAdapterAnswerEvidence(
     const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { mayDispatch });
     if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
     if (controller.signal.aborted) throw controller.signal.reason;
-    const response = await fetch(createTikuAdapterEvidenceUrl(baseurl), {
-      ...nativeProviderRequestOptions(),
+    const response = await fetchProvider(createTikuAdapterEvidenceUrl(baseurl), {
       method: 'POST',
       headers: {
         // 141 §7 入口 3：上传答题证据。设备头放在最前，业务头覆盖它。
@@ -875,7 +868,8 @@ async function requestTikuAdapterJSON<T>(
   });
   const scriptIdentity = String(options.scriptIdentity ?? '').trim();
   const identity = { ...requestIdentity, baseurl: options.balanceScopeBaseurl ?? requestIdentity.baseurl };
-  if (usesBrowserAgreementGate() && requestIdentity.baseurl !== identity.baseurl) throw new Error('题库响应地址与已确认配置不一致。');
+  if (!allowedProviderURL(url) || ((usesBrowserAgreementGate() || (globalThis as {__CX_WIN_HOST__?: unknown}).__CX_WIN_HOST__)
+    && requestIdentity.baseurl !== identity.baseurl)) throw new Error('题库响应地址与已确认配置不一致。');
   // Polling an existing task only delivers its original result; it creates no new fee.
   const existingTaskDelivery = options.method === 'GET' && options.deferBalanceBlockUntilPollingCompletes === true;
   if (!scriptIdentity && !existingTaskDelivery && isTikuAdapterBalanceBlocked(identity.baseurl, identity.key)) {
@@ -906,9 +900,8 @@ async function requestTikuAdapterJSON<T>(
         throw new AgreementRequiredError();
       }
       if (controller.signal.aborted) throw controller.signal.reason;
-      const response = await fetch(url, {
-        ...nativeProviderRequestOptions(),
-        method: options.method,
+      const response = await fetchProvider(url, {
+          method: options.method,
         headers: {
           // 141 §7 入口 4：配置探测 / 搜索任务 / 轮询共用的 JSON 通道。
           // 设备头放最前，Authorization 等业务头随后覆盖同名键。

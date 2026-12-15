@@ -32,7 +32,7 @@ $flags = @('/nologo', '/TC', '/utf-8', '/DUNICODE', '/D_UNICODE', '/O1', '/Gy', 
     '/GS-', '/Gs9999999', '/Zl', '/Fe:owned-script-inspect-wire.exe')
 $link = @('/link', '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeScriptInspectMatrixTestMain',
     '/MACHINE:X86', '/INCREMENTAL:NO', '/OPT:REF', 'kernel32.lib', 'user32.lib', 'gdi32.lib',
-    'shell32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib')
+    'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib')
 Push-Location -LiteralPath $out.FullName
 try {
     & $cl @flags @files @link | Out-Host

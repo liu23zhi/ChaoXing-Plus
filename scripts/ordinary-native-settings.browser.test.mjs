@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { appendFile, cp, readFile } from 'node:fs/promises';
+import { appendFile, cp, readFile, writeFile } from 'node:fs/promises';
 import { createServer as createHTTPServer } from 'node:http';
 import { createServer } from 'node:https';
 import { join, resolve } from 'node:path';
@@ -17,7 +17,7 @@ import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs'
 for (const address of ['HTTPS', 'literal loopback HTTP']) test(
   'ordinary Windows extension uses only host settings and rechecks each status read over ' + address, { timeout: 60000 }, async t => {
   const local = address === 'literal loopback HTTP';
-  const dir = createTestDirectory('native-settings'), ext = join(dir, 'dist-native-ordinary');
+  const dir = createTestDirectory('native-settings'), ext = join(dir, 'dist');
   for (const file of ['src', 'icon', 'scripts/build', 'build.mjs', 'package.json', 'tsconfig.json']) {
     await cp(resolve(file), join(dir, file), { recursive: true });
   }
@@ -39,7 +39,13 @@ for (const address of ['HTTPS', 'literal loopback HTTP']) test(
       document.title = 'owned-health-' + result.state;
     });
   `);
-  execFileSync(process.execPath, ['build.mjs', '--ordinary-native'], { cwd: dir, windowsHide: true });
+  execFileSync(process.execPath, ['build.mjs'], { cwd: dir, windowsHide: true });
+  // Match the Win32 preparation of its private, previously verified copy.
+  const manifestFile = join(ext, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestFile));
+  assert.equal(manifest.version_name, undefined);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'nativeMessaging']);
+  await writeFile(manifestFile, JSON.stringify({ ...manifest, version_name: '普通 Windows 原生通道 v1' }));
   await appendFile(join(ext, 'extension-worker.js'), `
     globalThis.granted = true;
     globalThis.queries = 0;
@@ -84,11 +90,11 @@ for (const address of ['HTTPS', 'literal loopback HTTP']) test(
     if (!req.socket.encrypted) {
       res.setHeader('Access-Control-Allow-Origin', pageBase);
       res.setHeader('Access-Control-Allow-Methods', 'GET');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, X-Device-Id, X-Device-Instance');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, X-Client-Mode, X-Device-Id, X-Device-Instance');
       if (req.method === 'OPTIONS') return res.writeHead(204).end();
     }
     if (!req.url.startsWith('/api/')) return res.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>Owned</title><main></main>');
-    calls.push({ path: req.url.split('?')[0], token: req.headers.authorization === 'Bearer ' + token,
+    calls.push({ path: req.url.split('?')[0], token: req.headers.authorization === 'Bearer ' + token && req.headers['x-client-mode'] === 'native_browser',
       device: req.headers['x-device-id'] === device, instance: req.headers['x-device-instance'] === instance });
     if (redirectProbe && req.url === '/api/search/health') return res.writeHead(307, { Location: pageBase + '/api/redirected' }).end();
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(req.url === '/api/search/health'

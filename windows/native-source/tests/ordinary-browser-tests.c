@@ -87,7 +87,7 @@ int wmain(int argc, WCHAR **argv) {
     lstrcpynW(directory, channel->directory, ARRAYSIZE(directory));
     opts.browserPath = argv[1]; opts.ordinary = &cfg; opts.expectedExtensionId = argv[4]; opts.headless = TRUE;
     opts.crxPath = argv[3]; opts.initialUrl = L"about:blank";
-    if (cx_browser_start(&opts, &legacy, error, 1024) || !wcsstr(error, L"不支持普通 Windows 授权通道")) goto done;
+    if (cx_browser_start(&opts, &legacy, error, 1024) || !wcsstr(error, L"不支持多浏览器模式")) goto done;
     printf("legacy signed package rejected before attaching a browser job\n");
 
     opts.crxPath = argv[2];

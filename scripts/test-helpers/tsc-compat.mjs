@@ -6,6 +6,7 @@ const result = spawnSync(process.execPath, [
   compiler,
   ...process.argv.slice(2),
   '--ignoreConfig',
+  '--allowJs',
   '--types', 'node',
   '--ignoreDeprecations', '6.0'
 ], { stdio: 'inherit' });

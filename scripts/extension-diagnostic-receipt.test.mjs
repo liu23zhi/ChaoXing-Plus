@@ -414,7 +414,21 @@ test('a new explicit automatic-diagnostics agreement supersedes only the legacy 
   const signedWindows = {...signed,document:previousWindows,offlineProof:await digest(JSON.stringify([keyHash,secret,null,previousWindows.hash]))};
   const latest = {version:'v1.0',hash:'3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'};
   const signedLatest = {...signed,document:latest,offlineProof:await digest(JSON.stringify([keyHash,secret,null,latest.hash]))};
+  const scoped = {version:'v1.0',hash:'0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016'};
+  const signedScoped = {...signed,document:scoped,offlineProof:await digest(JSON.stringify([keyHash,secret,null,scoped.hash]))};
+  for (const hash of [
+    'd92f689502726f75984f057de15bb130fcee4e1296543585dad853afca5bc799',
+    'b09a5964931fc6b8086e8c3f67d5af778bdea668130782f4b74501e642b0bac0',
+    '6a855f29b3c3fcbf05f517d721493baeff46d5251a840de76a1014ab382aa4d3'
+  ]) {
+    const wrong = {...signed,document:{...scoped,hash},offlineProof:await digest(JSON.stringify([keyHash,secret,null,hash]))};
+    await storage.set({[oldSetting]:true,[cache]:wrong});
+    assert.deepEqual(await controller.diagnosticAuthority(),{state:'waiting-agreement'});
+    assert.equal(await controller.diagnosticAuthority({forSwitch:true}),null);
+  }
   for (const receipt of [
+    {...signedLatest,document:scoped},
+    {...signedScoped,document:latest},
     {...signedWindows,document:latest},
     {...signedLatest,document:previousWindows},
     {...signed,document:latest},

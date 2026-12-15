@@ -220,10 +220,11 @@ static BOOL ha_enroll(const WCHAR *base, HA_RECORD *out) {
     ha_release(&r); return ok;
 }
 static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
-    const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus, HANDLE stop) {
+    const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus, HANDLE stop, const WCHAR *businessDevice) {
     CX_ADAPTER_REPLY reply = {0}; JT t[64]; WCHAR device[37]; HA_STATUS status = {0};
     BOOL ok, accepted = FALSE, legacy = FALSE;
-    ok = ha_get(home, budget, base, L"api/agreements/decisions", auth, proof, HA_SMALL_LIMIT, &reply, stop);
+    ok = businessDevice ? cx_adapter_client_decision(base,auth,proof,businessDevice,&reply,stop)
+        : ha_get(home, budget, base, L"api/agreements/decisions", auth, proof, HA_SMALL_LIMIT, &reply, stop);
     if (ok && reply.status == 404) {
         /* Older servers may still prove existing acceptance. Never fall back
          * from an invalid response or from any write, nor sign on legacy. */
@@ -246,12 +247,12 @@ static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base
 }
 static BOOL ha_status_subject(const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
     const WCHAR *logicalDevice, HA_STATUS *out, DWORD *httpStatus) {
-    return ha_status_request(NULL, NULL, base, auth, proof, logicalDevice, out, httpStatus, NULL);
+    return ha_status_request(NULL, NULL, base, auth, proof, logicalDevice, out, httpStatus, NULL, NULL);
 }
 static BOOL ha_status(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth,
     const HA_RECORD *r, HA_STATUS *out, BOOL *unauthorized) {
     DWORD status = 0;
-    BOOL ok = ha_status_request(home, budget, base, auth, r->proof, r->device, out, &status, NULL);
+    BOOL ok = ha_status_request(home, budget, base, auth, r->proof, r->device, out, &status, NULL, NULL);
     if (unauthorized) *unauthorized = status == 401;
     return ok;
 }
@@ -766,6 +767,14 @@ static BOOL home_public_notice(HOME_STATE *home) {
 static BOOL ha_same(const HA_STATUS *s, const HA_RECORD *r) {
     return !lstrcmpA(s->hash, r->hash) && !lstrcmpA(s->version, r->version);
 }
+/* A split deployment deliberately reuses v1.0. Only its exact new
+   multi-browser notice can replace a previous, immutable v1.0 body.
+   The caller still fetches, hashes and explicitly asks for fresh consent. */
+static BOOL ha_same_version_conflict(const HA_STATUS *status, const HA_RECORD *record) {
+    if (lstrcmpA(status->version,record->version) || !lstrcmpA(status->hash,record->hash)) return FALSE;
+    return lstrcmpA(status->version,"v1.0") || lstrcmpA(status->hash,CX_BROWSER_NOTICE_HASH)
+        || !status->pending;
+}
 typedef struct HA_WORK {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP], input[CX_HOME_ADAPTER_URL_CAP + CX_DEVICE_ID_CAP + 2];
     WCHAR auth[CX_HOME_API_KEY_CAP + 8], scope[65], guardName[96], anchor[HA_PATH_CAP], account[HA_PATH_CAP];
@@ -987,7 +996,7 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
     if (!deviceOnly && status.pending && !(cx_d04_provider_matches(work->base)
         && !lstrcmpA(status.version, CX_D04_VERSION) && !lstrcmpA(status.hash, CX_D04_HASH))) {
         HA_STATUS fresh = {0};
-        if (!lstrcmpA(status.version, r->version) && lstrcmpA(status.hash, r->hash)) goto done;
+        if (ha_same_version_conflict(&status,r)) goto done;
         SecureZeroMemory(r, sizeof(*r));
         deviceOnly = TRUE;
         auth = NULL;
@@ -1011,7 +1020,7 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
     current = r;
     if (!ha_same(&status, r) || !ha_cached_body(r)) {
         /* A published version is immutable; neither altered bytes nor a partial fetch replace the cache. */
-        if (!lstrcmpA(status.version, r->version) && lstrcmpA(status.hash, r->hash)) goto done;
+        if (ha_same_version_conflict(&status,r)) goto done;
         CopyMemory(stage, r, sizeof(*stage));
         if (!ha_current(home, &readRetries, work->base, auth, stage, &status, &reviewed)) goto done;
         d04Notice = reviewed ? 1 : 0;

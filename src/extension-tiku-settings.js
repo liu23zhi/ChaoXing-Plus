@@ -1,4 +1,4 @@
-import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
+import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
 
 (() => {
   const form = document.querySelector('form');
@@ -15,6 +15,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
   const sourceKeys = ['common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key',
     'common.settings.extension-enabled', 'common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
   let configuredBase = '', loaded = false, editable = false, busy = false, version = 0;
+  let awaitingLAN = '';
   let confirmClear = false, hasToken = false, website = '', actionRevision = 0;
 
   function send(operation, params) {
@@ -24,6 +25,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
   }
   function paint() {
     for (const control of [sourceBase, sourceKey, sourceSave, sourceCancel, sourceProbe]) control.disabled = busy || !editable;
+    sourceSave.textContent = awaitingLAN ? '确认风险并保存' : '保存';
     sourceClear.disabled = busy || !editable || !hasToken;
     sourceClear.textContent = confirmClear ? '确认删除令牌' : '删除已保存的令牌';
     sourceWebsite.disabled = busy || !editable || !website;
@@ -34,6 +36,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
     // Do not let it restore an old draft, confirmation or navigation target.
     ++version;
     ++actionRevision;
+    awaitingLAN = '';
     loaded = editable = busy = confirmClear = hasToken = false;
     sourceKey.value = sourceBase.value = configuredBase = website = '';
     message.textContent = '题库设置已锁定。重新签署用户协议并经服务器确认后即可使用。';
@@ -80,14 +83,22 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
     event.preventDefault();
     if (!event.isTrusted || sourceSave.disabled) return;
     confirmClear = false;
-    const revision = ++actionRevision;
     const base = sourceBase.value.trim(), key = sourceKey.value.trim();
+    const lan = needsLANConfirmation(base);
+    if (lan && awaitingLAN !== base) {
+      awaitingLAN = base;
+      message.textContent = '局域网 HTTP 不加密。访问令牌、设备凭据、题目和诊断日志可能被截获或篡改。请仅在可信网络中测试，确认后再保存。';
+      paint();
+      return;
+    }
+    awaitingLAN = '';
+    const revision = ++actionRevision;
     sourceKey.value = '';
     busy = true;
     paint();
     message.textContent = '正在保存题库配置…';
     try {
-      const result = await send('configure-source', { base, key });
+      const result = await send('configure-source', { base, key, ...(lan && {allowLAN:true}) });
       if (stale(revision, result)) return;
       if (result?.sourceSaved === true && typeof result.serviceBase === 'string') {
         configuredBase = result.serviceBase;
@@ -102,6 +113,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
   }
   function cancel(event) {
     if (!event.isTrusted || sourceCancel.disabled) return;
+    awaitingLAN = '';
     confirmClear = false;
     sourceKey.value = '';
     sourceBase.value = configuredBase;
@@ -110,6 +122,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
   }
   async function openWebsite(event) {
     if (!event.isTrusted || sourceWebsite.disabled) return;
+    awaitingLAN = '';
     confirmClear = false;
     paint();
     if (unsaved()) {
@@ -141,6 +154,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
       paint();
       return;
     }
+    awaitingLAN = '';
     confirmClear = false;
     if (!clear && unsaved()) {
       message.textContent = '请先确认并保存当前输入，再测试连接。';
@@ -168,7 +182,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
       const used = Number.isSafeInteger(result?.deviceUsed) && Number.isSafeInteger(result?.deviceLimit)
         ? `（已用 ${result.deviceUsed}/${result.deviceLimit} 台）` : '';
       const messages = { ok: '连接正常，访问令牌有效' + used + '。', 'missing-key': '请先配置访问令牌。',
-        'invalid-config': '已保存的题库地址无效：远程使用 HTTPS，本机 127.0.0.1 可用 HTTP。',
+        'invalid-config': '已保存的题库地址无效。请使用 HTTPS，或在本机和局域网中使用私有 IPv4 地址。',
         'agreement-required': '请先联网确认并同意当前用户协议，再测试连接。',
         'device-unavailable': '无法读取本地协议设备状态。请重新加载扩展后重试。',
         'mode-unavailable': '当前模式不能在此测试题库连接。',
@@ -191,6 +205,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
   sourceClear.addEventListener('click', act);
   form.addEventListener('input', () => {
     if (!editable) return;
+    awaitingLAN = '';
     confirmClear = false;
     message.textContent = '';
     paint();
@@ -199,6 +214,7 @@ import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
     if (area !== 'local') return;
     if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) { freeze(); return; }
     if ([...sourceKeys, ...SETTINGS_LOCK_KEYS].some(key => Object.hasOwn(changes, key))) {
+      awaitingLAN = '';
       confirmClear = false;
       paint();
       void refresh();

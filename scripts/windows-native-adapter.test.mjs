@@ -39,6 +39,12 @@ test('native adapter keeps device consent separate from protected transport and 
     ['GET', '/api/search/health', '', 200],
     ['GET', '/api/search/health', '', 307]
   ];
+  const local = [
+    ['GET', '/api/agreements/decisions', ''],
+    ['GET', '/api/extension-logs/receipt-policy?mode=native_browser', ''],
+    ['POST', '/api/extension-logs/batches', '{}'],
+    ['POST', '/api/search?use=local', '{"question":"owned"}']
+  ];
   const personal = 'Bearer tk_owned_local_fixture';
   let scenario = '', requests = [], connections = 0, handlerError;
   const server = http.createServer(async (req, res) => {
@@ -48,6 +54,16 @@ test('native adapter keeps device consent separate from protected transport and 
       assert.equal(req.headers['x-script-identity'], undefined);
       assert.equal(req.headers['x-script-token'], undefined);
       assert.equal(req.headers['x-script-launcher'], undefined);
+      if (scenario === 'local-test') {
+        assert.deepEqual([req.method, req.url, body], local[requests.length - 1]);
+        assert.equal(req.headers.authorization, personal);
+        assert.equal(req.headers.cookie, undefined);
+        assert.equal(req.headers['x-client-mode'], 'native_browser');
+        assert.equal(req.headers['x-device-id'], [1, 4].includes(requests.length) ? '12345678-1234-4234-8234-123456789abc' : undefined);
+        assert.equal(req.headers['x-agreement-device'], requests.length === 4 ? undefined : 'agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end('{}');
+      }
       const deviceProbe = scenario === 'ordinary-token' && ['/api/user/device-quota', '/api/search/health'].includes(req.url);
       assert.equal(req.headers['x-device-id'], deviceProbe ? '12345678-1234-4234-8234-123456789abc' : undefined);
       assert.equal(req.headers.cookie, undefined, 'native requests must not reuse web cookies');
@@ -101,10 +117,10 @@ test('native adapter keeps device consent separate from protected transport and 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    for (scenario of ['script-address', 'bearer', 'unauthorized', 'agreement', 'ordinary-token', 'insecure', 'extension', 'hash', 'size', 'version', 'source', 'url', 'redirect']) {
+    for (scenario of ['script-address', 'bearer', 'unauthorized', 'agreement', 'ordinary-token', 'local-test', 'insecure', 'extension', 'hash', 'size', 'version', 'source', 'url', 'redirect']) {
       requests = []; connections = 0; handlerError = undefined;
       const result = await run(process.env.CX_NATIVE_ADAPTER_EXE, {
-        CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}${['script-address', 'agreement', 'ordinary-token', 'insecure'].includes(scenario) ? '' : '/adapter-service'}`,
+        CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}${['script-address', 'agreement', 'ordinary-token', 'local-test', 'insecure'].includes(scenario) ? '' : '/adapter-service'}`,
         CX_ADAPTER_TEST_SCENARIO: scenario
       });
       if (handlerError) throw handlerError;
@@ -115,6 +131,7 @@ test('native adapter keeps device consent separate from protected transport and 
       }
       if (scenario === 'agreement') assert.deepEqual(requests, agreement.map(([, url]) => url));
       if (scenario === 'ordinary-token') assert.deepEqual(requests, ordinary.map(([, url]) => url));
+      if (scenario === 'local-test') assert.deepEqual(requests, local.map(([, url]) => url));
       if (scenario === 'insecure') {
         assert.deepEqual(requests, [], 'invalid credentials, unsupported routes and diagnostics must not be sent');
         assert.equal(connections, 0, 'rejected requests must not open a connection');

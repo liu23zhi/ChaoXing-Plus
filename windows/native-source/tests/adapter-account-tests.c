@@ -76,20 +76,21 @@ static void denied_loopback_requests(const WCHAR *base) {
         "a personal token does not replace the installation proof");
     check(!cx_adapter_ordinary_device_probe(base, personal, L"wrong-device", TRUE, &reply),
         "the ordinary probe still requires a valid device");
-    check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/extension-logs/receipt-policy?mode=native_browser",
-        personal, proof, NULL, 1024, &reply, NULL), "receipt policy requires HTTPS even with a personal token");
-    check(!cx_adapter_diagnostic_agreement_request(base, L"POST", L"api/extension-logs/batches",
-        personal, proof, "{}", 1024, &reply, NULL), "receipt upload requires HTTPS");
     check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/agreements/status", NULL, proof,
-        NULL, 1024, &reply, NULL), "a null stop event does not authorize anonymous diagnostics");
-    check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/agreements/status", personal, proof,
-        NULL, 1024, &reply, NULL) && !cx_adapter_diagnostic_device_probe(base, personal, device, TRUE, &reply, NULL)
-        && !cx_adapter_diagnostic_device_probe(base, personal, device, FALSE, &reply, NULL),
-        "diagnostic rechecks cannot select the ordinary HTTP exception");
+        NULL, 1024, &reply, NULL), "anonymous credentials cannot authorize diagnostics");
+    check(!cx_adapter_diagnostic_agreement_request(base,L"POST",L"api/agreements/decisions",personal,proof,
+        "{}",1024,&reply,NULL), "background revalidation cannot mutate consent");
+    check(!cx_adapter_diagnostic_agreement_request(base,L"POST",L"api/extension-logs/status/admission?mode=native_browser",
+        personal,proof,"{}",1024,&reply,NULL), "D04 cannot use a local exception");
     stop = CreateEventW(NULL, TRUE, FALSE, NULL);
-    check(stop && !cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/agreements/decisions",
-        personal, proof, NULL, 1024, &reply, stop) && !cx_adapter_diagnostic_device_probe(base, personal, device, TRUE, &reply, stop),
-        "cancellable diagnostic rechecks still require HTTPS");
+    for(i=0;i<2;++i) {
+        const WCHAR *remote=i ? L"http://203.0.113.8" : L"http://192.168.20.1";
+        check(stop && !cx_adapter_diagnostic_agreement_request(remote, L"GET", L"api/agreements/decisions",
+            personal, proof, NULL, 1024, &reply, stop) && !cx_adapter_diagnostic_device_probe(remote, personal, device, TRUE, &reply, stop)
+            && !cx_adapter_diagnostic_agreement_request(remote,L"POST",L"api/extension-logs/batches",personal,proof,"{}",1024,&reply,NULL)
+            && !cx_adapter_practice_question(remote,personal+7,device,"{}",&reply),
+            "public and unconfirmed LAN HTTP cannot carry credentials");
+    }
     CloseHandle(stop);
 }
 void WinMainCRTStartup(void) {
@@ -146,6 +147,20 @@ void WinMainCRTStartup(void) {
         cx_adapter_reply_free(&reply);
         check(cx_adapter_ordinary_device_probe(base, personal, device, FALSE, &reply) && reply.status == 307,
             "ordinary loopback health does not follow redirects");
+        cx_adapter_reply_free(&reply);
+    } else if (!lstrcmpW(scenario, L"local-test")) {
+        CX_ADAPTER_REPLY reply;
+        check(cx_adapter_client_decision(base,personal,proof,device,&reply,NULL) && reply.status==200,
+            "associate the current decision with the exact device before business use");
+        cx_adapter_reply_free(&reply);
+        check(cx_adapter_diagnostic_agreement_request(base,L"GET",L"api/extension-logs/receipt-policy?mode=native_browser",
+            personal,proof,NULL,1024,&reply,NULL) && reply.status==200, "private diagnostic policy");
+        cx_adapter_reply_free(&reply);
+        check(cx_adapter_diagnostic_agreement_request(base,L"POST",L"api/extension-logs/batches",
+            personal,proof,"{}",1024,&reply,NULL) && reply.status==200, "private diagnostic upload");
+        cx_adapter_reply_free(&reply);
+        check(cx_adapter_practice_question(base,personal+7,device,"{\"question\":\"owned\"}",&reply)
+            && reply.status==200, "personal local practice has a fixed route and cannot request an exam lease");
         cx_adapter_reply_free(&reply);
     } else if (!lstrcmpW(scenario, L"insecure")) {
         check(!cx_adapter_agreement_base(base, version, ARRAYSIZE(version)), "secure service origin still requires HTTPS");

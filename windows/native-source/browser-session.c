@@ -343,16 +343,18 @@ done:
 
 static BOOL bs_prepare(CX_BROWSER_SESSION *s, const CX_BROWSER_OPTIONS *options, WCHAR *error, DWORD cap) {
     WCHAR temp[MAX_PATH], unique[MAX_PATH]; DWORD n;
+    const WCHAR *expected = options->expectedExtensionId && options->expectedExtensionId[0]
+        ? options->expectedExtensionId : L"lcmeenlnjihhjcjoakekikoaldigonac";
     if (!GetTempPathW(MAX_PATH, temp) || !GetTempFileNameW(temp, L"cxB", 0, unique) || !DeleteFileW(unique) || !CreateDirectoryW(unique, NULL)) { bs_error(error, cap, L"无法创建浏览器临时会话目录。"); return FALSE; }
     lstrcpyW(s->root, unique); n = (DWORD)lstrlenW(unique); if (n + 16 >= BS_PATH_CAP) return FALSE;
     lstrcpyW(s->profile, unique); lstrcatW(s->profile, L"\\profile"); lstrcpyW(s->extension, unique); lstrcatW(s->extension, L"\\extension");
     if (!CreateDirectoryW(s->profile, NULL) || !CreateDirectoryW(s->extension, NULL)) return FALSE;
     if (options->crxData && options->crxSize) {
-        if (!cx_browser_extension_extract(options->crxData, options->crxSize, s->extension, s->extensionId, 64, error, cap)) return FALSE;
-    } else if (!cx_browser_extension_extract_file(options->crxPath, s->extension, s->extensionId, 64, error, cap)) return FALSE;
-    if (lstrcmpW(s->extensionId, options->expectedExtensionId && options->expectedExtensionId[0] ? options->expectedExtensionId : L"lcmeenlnjihhjcjoakekikoaldigonac") != 0) { bs_error(error, cap, L"扩展包身份与所选商店扩展不一致。"); return FALSE; }
+        if (!cx_browser_extension_extract(options->crxData, options->crxSize, s->extension, options->ordinary ? expected : NULL, s->extensionId, 64, error, cap)) return FALSE;
+    } else if (!cx_browser_extension_extract_file(options->crxPath, s->extension, options->ordinary ? expected : NULL, s->extensionId, 64, error, cap)) return FALSE;
+    if (lstrcmpW(s->extensionId, expected) != 0) { bs_error(error, cap, L"扩展包身份与所选商店扩展不一致。"); return FALSE; }
     if (options->ordinary && !bs_native_manifest(s)) {
-        bs_error(error, cap, L"已签名的扩展包不支持普通 Windows 授权通道，未启动浏览器。");
+        bs_error(error, cap, CX_EXTENSION_INCOMPATIBLE);
         return FALSE;
     }
     return TRUE;

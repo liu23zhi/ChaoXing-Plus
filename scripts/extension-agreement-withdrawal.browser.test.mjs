@@ -64,7 +64,7 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
     const reply=(obj, code=200)=>res.writeHead(code,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify(obj));
     res.setHeader('Access-Control-Allow-Origin','*');
     res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance');
+    res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, X-Client-Mode, X-Agreement-Device, X-Device-Id, X-Device-Instance');
     if(req.url.startsWith('/api/')) apiRequests.push(req.method + ' ' + req.url);
     if(req.method==='OPTIONS') return res.writeHead(204).end();
     try {

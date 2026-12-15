@@ -72,7 +72,7 @@ function fixture(storage = {}, buildBase = defaultBase, fetchFails = false) {
         deviceAccess: { allowed: true, reason: 'already-registered', limit: 2, used: 3 } });
       if (operation === 'devices') return Response.json({ deviceId: proofId, deviceCredential: 'agd_' + 'x'.repeat(43) }, { status: 201 });
       if (operation === 'status' && storage.rejectStatus) return new Response('', { status: 401 });
-      if (operation === 'current' && !u.search && Object.keys(init.headers).length !== 0) throw Error('unwanted proof');
+      if (operation === 'current' && !u.search && Object.keys(init.headers).some(name => name !== 'X-Client-Mode')) throw Error('unwanted proof');
       if (operation === 'decisions') return new Response('', { status: 404 });
       if (operation === 'consents') storage.accepted = true;
       const status = { version: 'v1', deviceId: proofId, needsAcceptance: !storage.accepted, content_hash: hash(body) };
@@ -127,7 +127,7 @@ test('legacy custom destination never receives a token before explicit extension
   assert.ok(f.requests.filter(r => r.origin === defaultBase).every(r => !r.auth));
 });
 
-test('the ordinary loopback HTTP source needs explicit confirmation and live consent, with no HTTP diagnostics', async () => {
+test('loopback HTTP requires explicit provider confirmation and live consent before credentials or diagnostics', async () => {
   const loopback = 'http://127.0.0.1:8060';
   const baseKey = 'common.settings.tiku-adapter.baseurl';
   for (const token of [key, '']) {
@@ -150,14 +150,16 @@ test('the ordinary loopback HTTP source needs explicit confirmation and live con
     f.tick(1);
     assert.equal((await f.run('accept', ref)).phase, 'accepted');
     assert.deepEqual(await f.run('authorize', subject), { allowed: Boolean(token) });
-    assert.deepEqual(await f.diagnosticAuthority(), { state: 'unconfigured' });
+    const authority = await f.diagnosticAuthority();
+    if (token) assert.equal(typeof authority.send, 'function');
+    else assert.deepEqual(authority, { state: 'unconfigured' });
     assert.ok(f.requests.every(r => r.origin === loopback));
   }
 });
 
 test('the loopback exception rejects other HTTP authorities and does not move a pinned HTTPS token', async () => {
   const baseKey = 'common.settings.tiku-adapter.baseurl';
-  for (const url of ['http://remote.fixture.invalid', 'http://192.168.1.2:8060', 'http://127.1:8060',
+  for (const url of ['http://remote.fixture.invalid', 'http://192.0.2.1:8060', 'http://192.168.1.01:8060', 'http://10.1', 'http://172.32.0.1', 'http://127.1:8060',
     'http://localhost:8060', 'http://127.0.0.1.remote.fixture.invalid', 'http://127.0.0.1:8060?x=1']) {
     const f = fixture({ [baseKey]: url });
     assert.equal((await f.run('refresh')).phase, 'configuration');
@@ -282,4 +284,26 @@ test('clearing an old local token from invalid configuration still performs no r
   assert.equal((await f.run('clear-source-key')).cleared, true);
   assert.equal(f.storage['common.settings.tiku-adapter.key'], '');
   assert.deepEqual(f.requests, []);
+});
+
+
+test('LAN HTTP requires a fresh explicit risk confirmation for the selected base and key', async()=>{
+  const raw='http://192.168.5.6:8060';
+  const f=fixture({'common.settings.tiku-adapter.baseurl':raw,
+    'agreement.approved-provider.v1':{rawBase:raw,base:raw,key}},raw);
+  assert.equal((await f.run('refresh')).phase,'source-unconfirmed');
+  assert.equal((await f.run('diagnose')).state,'source-unconfirmed');
+  assert.match((await f.run('configure-source',{base:raw,key})).sourceError,/明文传输/);
+  assert.deepEqual(f.requests,[],'no installation or bearer before the risk choice');
+  const view=await f.run('configure-source',{base:raw,key,allowLAN:true});
+  assert.equal(view.phase,'pending');
+  assert.equal(f.requests[0].auth,false);
+  assert.equal(f.requests[1].auth,true);
+  const seen=f.requests.length;
+  const other='http://10.12.4.2:8060';
+  assert.match((await f.run('configure-source',{base:other,key:'tk_test_other'})).sourceError,/明文传输/);
+  assert.equal(f.requests.length,seen);
+  assert.equal((await f.run('clear-source-key')).cleared,true);
+  assert.equal((await f.run('refresh')).phase,'pending');
+  assert.equal(f.requests.at(-1).auth,false);
 });

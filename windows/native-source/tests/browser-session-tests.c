@@ -60,7 +60,7 @@ void BrowserSessionTestMain(void) {
     options.browserPath = args[1]; options.crxPath = args[2]; options.initialUrl = L"about:blank"; options.headless = TRUE;
     options.settingsJsonUTF8 = "{\"common.settings.probe\":1,\"cx.new.work.answer-retry\":2}";
     if (count > 3 && lstrcmpW(args[3], L"--extract") == 0) {
-        WCHAR id[64]; BOOL extracted = cx_browser_extension_extract_file(args[2], args[1], id, 64, error, 1024);
+        WCHAR id[64]; BOOL extracted = cx_browser_extension_extract_file(args[2], args[1], NULL, id, 64, error, 1024);
         output(extracted ? L"EXTRACTED " : L"REJECTED "); output(extracted ? id : error); output(L"\n"); LocalFree(args); ExitProcess(extracted ? 0 : 1);
     }
     if (count > 3 && lstrcmpW(args[3], L"--verify") == 0) {

@@ -63,6 +63,8 @@ static BOOL qc_test_bytes(const WCHAR *path, const char *expected) {
     return ok;
 }
 
+#include "owned-cache-view.inc"
+
 static void owned_question_cache_tests(void) {
     QC_TEST_HOST *first = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*first));
     QC_TEST_HOST *other = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*other));
@@ -161,7 +163,9 @@ static void owned_question_cache_tests(void) {
     check(qc_test_denied(first, pair, CX_QC_EMPTY) && qc_test_bytes(path, "broken"),
         "corrupt storage is neither returned nor silently replaced");
     lstrcpyW(folder, dir); lstrcatW(folder, L"\\" CX_HOST_DATA_SUBDIR L"\\question-cache");
-    ok = DeleteFileW(path) && RemoveDirectoryW(folder);
+    if (!DeleteFileW(path)) ExitProcess(36);
+    owned_cache_view_tests(dir,path,pair);
+    ok = RemoveDirectoryW(folder);
     lstrcpyW(folder, dir); lstrcatW(folder, L"\\" CX_HOST_DATA_SUBDIR);
     check(ok && RemoveDirectoryW(folder) && RemoveDirectoryW(dir) && RemoveDirectoryW(root),
         "only hashed cache paths were created and no temporary files remain");

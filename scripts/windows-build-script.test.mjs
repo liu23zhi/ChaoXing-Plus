@@ -246,7 +246,9 @@ test('Windows 专用文件归入三目录，插件构建继续使用原位共享
   }
   const browserBuild = await readFile(path.join(root, 'build.mjs'), 'utf8');
   assert.match(browserBuild, /src\/index\.ts/u);
-  assert.match(browserBuild, /const outDir\s*=\s*ordinaryNative\s*\?\s*'dist-native-ordinary'\s*:\s*'dist'/u);
+  assert.match(browserBuild, /const outDir\s*=\s*'dist'/u);
+  assert.doesNotMatch(browserBuild, /--ordinary-native|dist-native-ordinary/u);
+  assert.match(browserBuild, /extensionArchive\(output\(''\)\)/u);
   assert.doesNotMatch(browserBuild, /windows\/(?:node-source|native-source|share-file)/u);
   assert.equal((await readFile(path.join(root, 'src/index.ts'))).length > 0, true);
   const packageJson = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));

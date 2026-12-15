@@ -1,4 +1,6 @@
 #include "adapter-account.h"
+#include "browser-extension.h"
+#include "ordinary-network.h"
 #include "diagnostic-notice.h"
 #include "native-d04.h"
 #include "json.h"
@@ -387,7 +389,30 @@ done:
     return ok;
 }
 
-typedef enum { CX_HTTP_SERVICE, CX_HTTP_HTTPS_ONLY, CX_HTTP_DEVICE_AGREEMENT, CX_HTTP_ORDINARY } CX_HTTP_POLICY;
+static SRWLOCK cx_lan_lock = SRWLOCK_INIT;
+static WCHAR cx_approved_lan[64];
+
+void cx_adapter_approve_lan(const WCHAR *base) {
+    AcquireSRWLockExclusive(&cx_lan_lock);
+    cx_approved_lan[0] = 0;
+    if (cx_test_network(base) == CX_LAN && lstrlenW(base) < (int)ARRAYSIZE(cx_approved_lan)
+        && CompareStringOrdinal(base,7,L"http://",7,TRUE) == CSTR_EQUAL)
+        lstrcpyW(cx_approved_lan, base);
+    ReleaseSRWLockExclusive(&cx_lan_lock);
+}
+
+BOOL cx_adapter_private_http(const WCHAR *base) {
+    CX_NETWORK network = cx_test_network(base);
+    BOOL approved;
+    if (network == CX_PUBLIC || CompareStringOrdinal(base,7,L"http://",7,TRUE) != CSTR_EQUAL) return FALSE;
+    if (network == CX_LOOPBACK) return TRUE;
+    AcquireSRWLockShared(&cx_lan_lock);
+    approved = CompareStringOrdinal(cx_approved_lan,-1,base,-1,TRUE) == CSTR_EQUAL;
+    ReleaseSRWLockShared(&cx_lan_lock);
+    return approved;
+}
+
+typedef enum { CX_HTTP_SERVICE, CX_HTTP_HTTPS_ONLY, CX_HTTP_DEVICE_AGREEMENT, CX_HTTP_ORDINARY, CX_HTTP_DIAGNOSTIC, CX_HTTP_SCRIPT_RECEIPT } CX_HTTP_POLICY;
 
 static BOOL cx_exact(const WCHAR *left, const WCHAR *right) {
     return CompareStringOrdinal(left, -1, right, -1, FALSE) == CSTR_EQUAL;
@@ -396,7 +421,7 @@ static BOOL cx_exact(const WCHAR *left, const WCHAR *right) {
 /* The installation proof is only sent to the configured service. Match the
    literal authority against what WinHTTP actually parsed, including a port
    that WinHttpCrackUrl could otherwise narrow to WORD. Plain HTTP is limited
-   to one literal IPv4 address and the exact route supplied by the caller. */
+   to a literal local IPv4 address and the exact route supplied by the caller. */
 static BOOL cx_ordinary_target(const WCHAR *base, const WCHAR *path, const URL_COMPONENTS *parts) {
     BOOL local = parts->nScheme == INTERNET_SCHEME_HTTP;
     DWORD start = local ? 7 : 8, n = cx_wlen(base), port = local ? 80 : 443;
@@ -404,7 +429,7 @@ static BOOL cx_ordinary_target(const WCHAR *base, const WCHAR *path, const URL_C
     const WCHAR *object = parts->lpszUrlPath;
     if (i > n || CompareStringOrdinal(base, start, local ? L"http://" : L"https://", start, TRUE) != CSTR_EQUAL ||
         !cx_mem_equal(base + start, parts->lpszHostName, parts->dwHostNameLength * sizeof(WCHAR)) ||
-        (local && !cx_exact(parts->lpszHostName, L"127.0.0.1"))) return FALSE;
+        (local && !cx_adapter_private_http(base))) return FALSE;
     for (j = start; j < n; ++j) {
         WCHAR c = base[j];
         if (c <= 32 || c == 127 || c == L'?' || c == L'#' || c == L'@' || c == L'\\' || c == L'%') return FALSE;
@@ -473,13 +498,18 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
         cx_error(error, errorCap, L"脚本地址必须使用 HTTPS，本机回环地址可使用 HTTP。"); goto done;
     }
     if (policy == CX_HTTP_HTTPS_ONLY && parts.nScheme != INTERNET_SCHEME_HTTPS) goto done;
-    if (policy == CX_HTTP_ORDINARY && parts.nScheme == INTERNET_SCHEME_HTTP &&
-        (runIdentity || diagnosticStop || !cx_ordinary_local_bearer(auth)
+    if (parts.nScheme == INTERNET_SCHEME_HTTP && !scriptAddressProbe) {
+        /* Shared transport must never forward credentials to a public HTTP
+           origin, even through a less specific wrapper. */
+        if (!cx_adapter_private_http(base)) goto done;
+        if (policy == CX_HTTP_ORDINARY && (runIdentity || diagnosticStop || !cx_ordinary_local_bearer(auth)
             || !cx_ordinary_target(base, path, &parts))) goto done;
+        if (policy == CX_HTTP_DIAGNOSTIC && (runIdentity || !cx_ordinary_local_bearer(auth)
+            || !cx_ordinary_target(base, path, &parts))) goto done;
+        if (policy == CX_HTTP_SCRIPT_RECEIPT && (!runIdentity || !auth)) goto done;
+    }
     if (policy == CX_HTTP_DEVICE_AGREEMENT && (auth || runIdentity || ordinaryDevice || diagnosticStop
         || !cx_ordinary_target(base, path, &parts))) goto done;
-    if (runIdentity && parts.nScheme != INTERNET_SCHEME_HTTPS && lstrcmpiW(host,L"localhost")
-        && lstrcmpW(host,L"127.0.0.1") && lstrcmpW(host,L"[::1]") && lstrcmpW(host,L"::1")) goto done;
     session = g_http.open(L"超星学习助手/0.1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
         diagnosticStop ? WINHTTP_FLAG_ASYNC : 0);
     conn = session ? g_http.connect(session, host, parts.nPort, 0) : NULL;
@@ -497,6 +527,8 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
     used = 0; if (auth && *auth) { if (!cx_append_w(authHeader, 4300, &used, L"Authorization: ") || !cx_append_w(authHeader, 4300, &used, auth) || !cx_append_w(authHeader, 4300, &used, L"\r\n")) { cx_error(error, errorCap, L"鉴权信息过长。"); goto done; } }
     used = 0; headers[0] = 0; if (!cx_append_w(headers, 4608, &used, L"Accept: application/json\r\n") || !cx_append_w(headers, 4608, &used, L"Content-Type: application/json; charset=utf-8\r\n") || (auth && *auth && !cx_append_w(headers, 4608, &used, authHeader))) { cx_error(error, errorCap, L"请求头过长。"); goto done; }
     if (runIdentity && *runIdentity && (!cx_append_w(headers, 4608, &used, L"X-Script-Identity: ") || !cx_append_w(headers, 4608, &used, runIdentity) || !cx_append_w(headers, 4608, &used, L"\r\n"))) { cx_error(error, errorCap, L"脚本身份请求头过长。"); goto done; }
+    if (!scriptAddressProbe && !runIdentity && policy != CX_HTTP_SCRIPT_RECEIPT
+        && !cx_append_w(headers, 4608, &used, L"X-Client-Mode: native_browser\r\n")) goto done;
     if (agreementProof && (!cx_append_w(headers, 4608, &used, L"X-Agreement-Device: ")
         || !cx_append_w(headers, 4608, &used, agreementProof) || !cx_append_w(headers, 4608, &used, L"\r\n"))) goto done;
     if (ordinaryDevice && (!cx_append_w(headers, 4608, &used, L"X-Device-Id: ")
@@ -627,6 +659,20 @@ static BOOL cx_adapter_agreement_request_internal(const WCHAR *base, const WCHAR
     return cx_http_url_internal(base, path, method, authorization, NULL, json, 8500, limit, reply, NULL, 0,
         FALSE, CX_HTTP_HTTPS_ONLY, proof, NULL, stop);
 }
+/* This list excludes D04 and every script endpoint. The normal agreement
+   API may only update consent on its own, non-background path. */
+static BOOL cx_local_receipt_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
+    const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    if (reply) ZeroMemory(reply, sizeof(*reply));
+    if (!method || !path || !reply || !limit || limit > 2UL * 1024UL * 1024UL
+        || !cx_agreement_proof_valid(proof) || cx_alen(json) > 65536) return FALSE;
+    if (!(cx_exact(method, L"GET") && !json && (cx_device_agreement_route(method,path,NULL)
+            || cx_exact(path,L"api/extension-logs/receipt-policy?mode=native_browser")))
+        && !(cx_exact(method,L"POST") && json && json[0] && cx_exact(path,L"api/extension-logs/batches"))) return FALSE;
+    return cx_http_url_internal(base, path, method, authorization, NULL, json, 8500, limit, reply, NULL, 0,
+        FALSE, CX_HTTP_DIAGNOSTIC, proof, NULL, stop);
+}
+
 BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply) {
     /* Only this entry point may use the installation proof on its own.
@@ -643,7 +689,7 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
             FALSE, CX_HTTP_DEVICE_AGREEMENT, proof, NULL, NULL);
     }
     /* An HTTP personal token can accompany the proof only on the fixed
-       ordinary agreement routes. Diagnostics always use the HTTPS lane. */
+       ordinary agreement routes. Diagnostic writes have a separate allowlist. */
     if (base && cx_wlen(base) >= 7 && CompareStringOrdinal(base, 7, L"http://", 7, TRUE) == CSTR_EQUAL) {
         if (reply) ZeroMemory(reply, sizeof(*reply));
         if (!method || !path || !reply || !limit || limit > 2UL * 1024UL * 1024UL
@@ -656,13 +702,13 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
 }
 BOOL cx_adapter_diagnostic_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    if (cx_adapter_private_http(base))
+        return cx_local_receipt_request(base,method,path,authorization,proof,json,limit,reply,stop);
     return cx_adapter_agreement_request_internal(base, method, path, authorization, proof, json, limit, reply, stop);
 }
 /* The native authorization check is read-only: never use admission POST as a probe. */
-static BOOL cx_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
-    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop, CX_HTTP_POLICY policy) {
+static BOOL cx_device_headers(const WCHAR *base, const WCHAR *authorization, const WCHAR *device) {
     DWORD i;
-    if (reply) ZeroMemory(reply, sizeof(*reply));
     if (!base || !authorization || !device || cx_wlen(device) != 36) return FALSE;
     for (i = 0; device[i]; ++i) {
         WCHAR c = device[i];
@@ -670,12 +716,45 @@ static BOOL cx_device_probe(const WCHAR *base, const WCHAR *authorization, const
         else if (!((c >= L'a' && c <= L'f') || (c >= L'0' && c <= L'9'))) return FALSE;
     }
     for (i = 0; authorization[i]; ++i) if (authorization[i] < 32 || authorization[i] > 126) return FALSE;
+    return TRUE;
+}
+
+/* Link the current installation proof to the specific business device on
+   the signed-in check only. The proof never goes to page content. */
+BOOL cx_adapter_client_decision(const WCHAR *base, const WCHAR *authorization, const WCHAR *proof,
+    const WCHAR *device, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    if (reply) ZeroMemory(reply, sizeof(*reply));
+    if (!reply || !cx_device_headers(base, authorization, device) || !cx_agreement_proof_valid(proof)) return FALSE;
+    return cx_http_url_internal(base, L"api/agreements/decisions", L"GET", authorization, NULL,
+        NULL, 8500, 16384, reply, NULL, 0, FALSE, stop ? CX_HTTP_DIAGNOSTIC : CX_HTTP_ORDINARY, proof, device, stop);
+}
+
+static BOOL cx_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop, CX_HTTP_POLICY policy) {
+    if (reply) ZeroMemory(reply, sizeof(*reply));
+    if (!cx_device_headers(base, authorization, device)) return FALSE;
     return cx_http_url_internal(base, quota ? L"api/user/device-quota" : L"api/search/health", L"GET",
         authorization, NULL, NULL, 2500, 131072, reply, NULL, 0, FALSE, policy, NULL, device, stop);
 }
 BOOL cx_adapter_diagnostic_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
     BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop) {
-    return cx_device_probe(base, authorization, device, quota, reply, stop, CX_HTTP_HTTPS_ONLY);
+    return cx_device_probe(base, authorization, device, quota, reply, stop,
+        cx_adapter_private_http(base) ? CX_HTTP_DIAGNOSTIC : CX_HTTP_HTTPS_ONLY);
+}
+BOOL cx_adapter_practice_question(const WCHAR *base, const WCHAR *token, const WCHAR *device,
+    const char *question, CX_ADAPTER_REPLY *reply) {
+    WCHAR auth[CX_ADAPTER_TOKEN_CAP+8];
+    BOOL ok;
+    if (!reply) return FALSE;
+    ZeroMemory(reply,sizeof(*reply));
+    if (cx_test_network(base)==CX_PUBLIC || !cx_ordinary_personal_token(token) || !question ||
+        !question[0] || cx_alen(question)>2048) return FALSE;
+    lstrcpyW(auth,L"Bearer "); lstrcatW(auth,token);
+    ok = cx_device_headers(base,auth,device) &&
+        cx_http_url_internal(base,L"api/search?use=local",L"POST",auth,NULL,question,12000,131072,reply,NULL,0,
+            FALSE,CX_HTTP_ORDINARY,NULL,device,NULL);
+    SecureZeroMemory(auth,sizeof(auth));
+    return ok;
 }
 BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
     BOOL quota, CX_ADAPTER_REPLY *reply) {
@@ -925,17 +1004,37 @@ static void cx_extension_cache_write(const WCHAR *cacheDir, const WCHAR *source,
 done: if (file != INVALID_HANDLE_VALUE) CloseHandle(file); if (!ok && temp) DeleteFileW(temp); if (path) HeapFree(GetProcessHeap(), 0, path);
 }
 
-static BOOL cx_adapter_extension_fetch_online(const WCHAR *baseUrl, const WCHAR *source, BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap, char *extensionIdOut, DWORD extensionIdCap, WCHAR *error, DWORD errorCap) {
-    WCHAR *wide = NULL, *latestPath, *downloadPath, *expectedPath, *advertisedVersion, *advertisedSource; const WCHAR *canonicalSource; char advertisedHash[80], downloadUrl[2048], extensionId[128]; CX_ADAPTER_REPLY latest = {0}, package = {0}; JT *tokens = NULL; int count, v, sizeToken; DWORD advertisedSize, pathUsed, i; BYTE digest[32]; char actualHash[65]; BOOL ok = FALSE;
-    if (data) *data = NULL; if (size) *size = 0; if (version && versionCap) version[0] = 0;
-    if (!data || !size || !baseUrl || !source || (!cx_ascii_equal(source, L"edge") && !cx_ascii_equal(source, L"chrome"))) { cx_error(error, errorCap, L"扩展来源必须是 edge 或 chrome。"); return FALSE; }
+static BOOL cx_adapter_extension_fetch_online(const WCHAR *baseUrl, const WCHAR *source, BYTE **data, DWORD *size,
+    WCHAR *version, DWORD versionCap, char *extensionIdOut, DWORD extensionIdCap,
+    const WCHAR *expectedID, CX_EXTENSION_TEST *test, WCHAR *error, DWORD errorCap) {
+    WCHAR *wide = NULL, *latestPath, *downloadPath, *expectedPath, *advertisedVersion, *advertisedSource;
+    const WCHAR *canonicalSource, *prefix;
+    char advertisedHash[80], downloadUrl[2048], extensionId[128], actualHash[65];
+    CX_ADAPTER_REPLY latest = {0}, package = {0};
+    JT *tokens = NULL; int count, v, sizeToken, capability;
+    DWORD advertisedSize, i; BYTE digest[32]; BOOL ok = FALSE;
+    if (data) *data = NULL;
+    if (size) *size = 0;
+    if (version && versionCap) version[0] = 0;
+    if (!data || !size || !baseUrl || !source || (!cx_ascii_equal(source, L"edge") && !cx_ascii_equal(source, L"chrome"))) {
+        cx_error(error, errorCap, L"扩展来源必须是 edge 或 chrome。"); return FALSE;
+    }
+    if (test && cx_test_network(baseUrl) == CX_PUBLIC) return FALSE;
     wide = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (256 + 2048 + 256 + 128 + 16) * sizeof(WCHAR));
     if (!wide) { cx_error(error, errorCap, L"内存不足。"); return FALSE; }
-    latestPath = wide; downloadPath = latestPath + 256; expectedPath = downloadPath + 2048; advertisedVersion = expectedPath + 256; advertisedSource = advertisedVersion + 128;
-    canonicalSource = cx_ascii_equal(source, L"edge") ? L"edge" : L"chrome";
-    pathUsed = 0; latestPath[0] = 0; cx_append_w(latestPath, 256, &pathUsed, L"/api/extensions/"); cx_append_w(latestPath, 256, &pathUsed, canonicalSource); cx_append_w(latestPath, 256, &pathUsed, L"/latest");
+    latestPath = wide; downloadPath = latestPath + 256; expectedPath = downloadPath + 2048;
+    advertisedVersion = expectedPath + 256; advertisedSource = advertisedVersion + 128;
+    canonicalSource = test ? L"test" : cx_ascii_equal(source, L"edge") ? L"edge" : L"chrome";
+    prefix = test ? L"/api/extension-test" : cx_ascii_equal(source, L"edge") ? L"/api/extensions/edge" : L"/api/extensions/chrome";
+    wsprintfW(latestPath, L"%s/latest", prefix);
     if (!cx_adapter_request(baseUrl, L"GET", latestPath, NULL, NULL, 15000, 65536, &latest, error, errorCap)) goto done;
-    if (latest.status < 200 || latest.status >= 300) {
+    /* Only an absent/disabled test channel selects the normal store path.
+       An invalid advertised package can never become an ordinary cache hit. */
+    if (test && (latest.status == 404 || latest.status == 403)) {
+        if (error && errorCap) error[0] = 0;
+        ok = TRUE; goto done;
+    }
+    if (latest.status != 200) {
         cx_error(error, errorCap, latest.status == 503 ? L"服务端尚无已验证扩展，请在管理后台检查扩展更新。"
             : latest.status == 404 ? L"题库服务尚未配置扩展更新，请联系管理员。"
             : L"扩展服务暂时不可用，请稍后重试。");
@@ -949,9 +1048,24 @@ static BOOL cx_adapter_extension_fetch_online(const WCHAR *baseUrl, const WCHAR 
     for (i = 0; i < 32; i++) if (extensionId[i] < 'a' || extensionId[i] > 'p') { cx_error(error, errorCap, L"扩展标识无效。"); goto done; }
     for (i = 0; i < 64; i++) { char c = advertisedHash[i]; if (c >= 'A' && c <= 'F') c += 'a' - 'A'; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { cx_error(error, errorCap, L"扩展 SHA-256 格式无效。"); goto done; } advertisedHash[i] = c; }
     { int wchars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, downloadUrl, -1, downloadPath, 2048); if (wchars <= 0) { cx_error(error, errorCap, L"扩展下载路径编码无效。"); goto done; } }
-    pathUsed = 0; expectedPath[0] = 0; cx_append_w(expectedPath, 256, &pathUsed, L"/api/extensions/"); cx_append_w(expectedPath, 256, &pathUsed, canonicalSource); cx_append_w(expectedPath, 256, &pathUsed, L"/download?sha256="); for (i = 0; i < 64; i++) expectedPath[pathUsed++] = (WCHAR)advertisedHash[i]; expectedPath[pathUsed] = 0;
+    if (expectedID) {
+        for (i=0;i<32;++i) if ((WCHAR)extensionId[i]!=expectedID[i]) {
+            cx_error(error,errorCap,L"当前题库下发的扩展 ID 与商店扩展不一致。"); goto done;
+        }
+    }
+    capability = jkey(latest.body, tokens, 0, "ordinaryNative");
+    if (test && (advertisedSize > 32UL*1024*1024 || capability < 0)) goto done;
+    if ((test || expectedID) && capability >= 0 &&
+        (tokens[capability].type != 'p' || !jeq(latest.body,tokens,capability,"true"))) {
+        cx_error(error,errorCap,CX_EXTENSION_INCOMPATIBLE); goto done;
+    }
+    wsprintfW(expectedPath, L"%s/download?sha256=%S", prefix, advertisedHash);
     if (lstrcmpW(expectedPath, downloadPath)) { cx_error(error, errorCap, L"扩展下载路径不属于当前服务或版本。"); goto done; }
     if (!cx_adapter_request(baseUrl, L"GET", downloadPath, NULL, NULL, 60000, 64UL * 1024UL * 1024UL, &package, error, errorCap) || package.status < 200 || package.status >= 300 || package.length != advertisedSize || !cx_sha256((BYTE *)package.body, package.length, digest) || !cx_hex_digest(digest, actualHash) || !cx_hex_equal(actualHash, advertisedHash)) { cx_error(error, errorCap, L"扩展下载包大小或 SHA-256 校验失败。"); goto done; }
+    if (test) {
+        for (i=0;i<32;++i) test->id[i]=(WCHAR)extensionId[i];
+        for (i=0;i<64;++i) test->sha256[i]=(WCHAR)actualHash[i];
+    }
     *data = (BYTE *)package.body; *size = package.length; package.body = NULL; package.length = 0; if (version && versionCap) lstrcpynW(version, advertisedVersion, (int)versionCap); if (extensionIdOut && extensionIdCap) lstrcpynA(extensionIdOut, extensionId, extensionIdCap); ok = TRUE;
 done: if (tokens) HeapFree(GetProcessHeap(), 0, tokens); if (wide) HeapFree(GetProcessHeap(), 0, wide); cx_adapter_reply_free(&latest); cx_adapter_reply_free(&package); return ok;
 }
@@ -959,24 +1073,49 @@ done: if (tokens) HeapFree(GetProcessHeap(), 0, tokens); if (wide) HeapFree(GetP
 BOOL cx_adapter_extension_fetch(const WCHAR *baseUrl, const WCHAR *source, BYTE **data, DWORD *size,
     WCHAR *version, DWORD versionCap, WCHAR *error, DWORD errorCap) {
     return cx_adapter_extension_fetch_online(baseUrl, source, data, size, version, versionCap,
-        NULL, 0, error, errorCap);
+        NULL, 0, NULL, NULL, error, errorCap);
+}
+
+static void cx_extension_drop(BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap) {
+    if (*data) HeapFree(GetProcessHeap(),0,*data);
+    *data=NULL; *size=0;
+    if (version && versionCap) version[0]=0;
 }
 
 BOOL cx_adapter_extension_fetch_cached(const WCHAR *baseUrl, const WCHAR *source,
-    const WCHAR *cacheDir, BOOL noDiskWrite, BOOL forceRefresh, BYTE **data, DWORD *size,
-    WCHAR *version, DWORD versionCap, WCHAR *error, DWORD errorCap) {
-    char extensionId[128], actualHash[65]; BYTE digest[32], serviceIdentity[32]; BOOL ok, cacheIdentityReady = FALSE;
-    if (data) *data = NULL; if (size) *size = 0; if (version && versionCap) version[0] = 0;
+    const WCHAR *cacheDir, BOOL noDiskWrite, BOOL forceRefresh,
+    const WCHAR *expectedID, CX_EXTENSION_VERIFIER verify, CX_EXTENSION_TEST *test,
+    BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap, WCHAR *error, DWORD errorCap) {
+    char extensionId[128], actualHash[65]; BYTE digest[32], serviceIdentity[32];
+    BOOL cacheReady = FALSE;
+    if (!data || !size || !verify || cx_wlen(expectedID) != 32) return FALSE;
+    *data = NULL; *size = 0;
+    if (version && versionCap) version[0] = 0;
+    if (test) ZeroMemory(test,sizeof(*test));
+    if (test && cx_test_network(baseUrl) != CX_PUBLIC) {
+        if (!cx_adapter_extension_fetch_online(baseUrl, source, data, size, version, versionCap,
+                NULL, 0, NULL, test, error, errorCap)) return FALSE;
+        if (*data) {
+            if (verify(*data,*size,test->id,error,errorCap)) return TRUE;
+            cx_extension_drop(data,size,version,versionCap);
+            ZeroMemory(test,sizeof(*test));
+            return FALSE;
+        }
+    }
     if (!noDiskWrite && cacheDir && *cacheDir)
-        cacheIdentityReady = cx_extension_service_identity(baseUrl, serviceIdentity);
-    if (cacheIdentityReady && !forceRefresh
-        && cx_extension_cache_read(cacheDir, source, serviceIdentity, data, size, version, versionCap)) return TRUE;
-    ok = cx_adapter_extension_fetch_online(baseUrl, source, data, size, version, versionCap,
-        extensionId, sizeof(extensionId), error, errorCap);
-    if (!ok) return FALSE;
-    if (cacheIdentityReady && *data && *size && cx_sha256(*data, *size, digest)
-        && cx_hex_digest(digest, actualHash)) cx_extension_cache_write(cacheDir, source, *data, *size,
-            version, extensionId, actualHash, serviceIdentity);
+        cacheReady = cx_extension_service_identity(baseUrl, serviceIdentity);
+    if (cacheReady && !forceRefresh && cx_extension_cache_read(cacheDir, source, serviceIdentity, data, size, version, versionCap)) {
+        if (verify(*data,*size,expectedID,error,errorCap)) return TRUE;
+        cx_extension_drop(data,size,version,versionCap);
+    }
+    if (!cx_adapter_extension_fetch_online(baseUrl, source, data, size, version, versionCap,
+            extensionId, sizeof(extensionId), expectedID, NULL, error, errorCap)) return FALSE;
+    if (!verify(*data,*size,expectedID,error,errorCap)) {
+        cx_extension_drop(data,size,version,versionCap);
+        return FALSE;
+    }
+    if (cacheReady && cx_sha256(*data,*size,digest) && cx_hex_digest(digest,actualHash))
+        cx_extension_cache_write(cacheDir,source,*data,*size,version,extensionId,actualHash,serviceIdentity);
     return TRUE;
 }
 
@@ -1146,6 +1285,14 @@ static const char cx_exam_version[] = "6.3.0";
    which normal service URL handling would otherwise silently strip). */
 static BOOL cx_script_ready_origin(const WCHAR *service, WCHAR *origin, DWORD cap) {
     DWORD end, i = 8, port = 0;
+    if (cx_adapter_private_http(service)) {
+        end = cx_wlen(service);
+        if (end && service[end-1] == L'/') --end;
+        for (i = 7; i < end; ++i) if (service[i] == L'/') return FALSE;
+        if (end >= cap) return FALSE;
+        lstrcpynW(origin,service,(int)end+1);
+        return TRUE;
+    }
     if (!cx_adapter_agreement_base(service, origin, cap) || !cx_exam_origin_only(origin)) return FALSE;
     end = cx_wlen(service);
     if (service[end - 1] == L'/') --end;
@@ -1203,10 +1350,12 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
         timeout = cx_script_ready_timeout(grant, snapshot, current, context);
         if (!timeout) break;
         received = cx_http_url_internal(origin, path, L"GET", auth, snapshot->identity, NULL, timeout, 512,
-            &reply, NULL, 0, FALSE, CX_HTTP_HTTPS_ONLY, NULL, NULL, NULL);
+            &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
         policyHash = NULL;
         if (received) {
-            if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH))
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH))
+                policyHash = CX_EXAM_NOTICE_HASH;
+            else if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH))
                 policyHash = CX_AUTO_DIAGNOSTIC_HASH;
             else if (cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))
                 policyHash = CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH;
@@ -1220,7 +1369,7 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
             timeout = cx_script_ready_timeout(grant, snapshot, current, context);
             if (!timeout) break;
             received = cx_http_url_internal(origin, path, L"POST", auth, snapshot->identity, packet, timeout, 512,
-                &reply, NULL, 0, FALSE, CX_HTTP_HTTPS_ONLY, NULL, NULL, NULL);
+                &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
             if (received && reply.status == 204 && !reply.length) {
                 confirmed = cx_script_ready_timeout(grant, snapshot, current, context) != 0;
                 break;

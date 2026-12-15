@@ -47,7 +47,7 @@ async function measurePopup(page, scenario) {
 
 test('ordinary packaged popup rendering distinguishes pending, saved, unavailable and permission states', { timeout: 55_000 }, async t => {
   const assets = {};
-  for (const name of ['popup.html', 'popup.js', 'extension-agreement-core.js']) {
+  for (const name of ['popup.html', 'popup.js', 'extension-agreement-core.js', 'ordinary-provider.js']) {
     assets['/' + name] = await readFile(join(dist, name));
   }
   // The compiled popup is served verbatim; only its browser APIs are simulated.

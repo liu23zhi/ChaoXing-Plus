@@ -123,10 +123,13 @@ int cx_device_sessions_clamp(int count);
 /* 解析 GET /api/user/device-quota 的响应体。成功时 quota->known = TRUE。 */
 BOOL cx_device_quota_parse(const char *body, DWORD length, CX_DEVICE_QUOTA *quota);
 
+typedef BOOL (*CX_DEVICE_PROBE)(const WCHAR *base, const WCHAR *auth, const WCHAR *device,
+    BOOL quota, struct CX_ADAPTER_REPLY *reply);
+
 /* GET /api/user/device-quota（Bearer <adapter key>）。
    FALSE 时 quota->error 给出可显示的原因；调用方必须 fail-open。 */
 BOOL cx_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
-    DWORD timeoutMs, CX_DEVICE_QUOTA *quota);
+    const WCHAR *deviceId, CX_DEVICE_PROBE probe, CX_DEVICE_QUOTA *quota);
 
 /* POST /api/user/device-sessions { deviceId, count }。失败不阻断本地操作。 */
 BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,

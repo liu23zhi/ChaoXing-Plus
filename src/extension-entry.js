@@ -175,6 +175,9 @@
   const manifest = isolated ? chrome.runtime.getManifest?.() : undefined;
   const native = manifest?.version_name === '普通 Windows 原生通道 v1' && Array.isArray(manifest.permissions)
     && manifest.permissions.includes('nativeMessaging');
+  // The runtime flag lives only in the extension's isolated world. It
+  // selects the host adapter and never grants permission by itself.
+  if (isolated) globalThis.__CXPLUS_ORDINARY_HOST__ = native;
   const privateKeys = new Set([baseKey, keyKey, deviceKey, bindingKey, debugLogPanelKey, instanceKey, ...scriptKeys]);
   const cacheKey = 'common.apps.question-caches';
   const cacheEnabled = 'cx.new.study.enableLocalQuestionCache';
@@ -250,6 +253,7 @@
         if (settingsLocked) return undefined;
         if (native) return nativeConfigured ? privateValues[key] : undefined;
         const binding = privateValues[bindingKey];
+        if (globalThis.__CXPLUS_PROVIDER_TRANSPORT__?.(binding?.base) === 'lan' && binding.allowLAN !== true) return undefined;
         return binding && binding.rawBase === (privateValues[baseKey] ?? '') && binding.key === privateValues[keyKey] ? binding.key : undefined;
       },
       set(key, value) {
