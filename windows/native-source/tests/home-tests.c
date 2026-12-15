@@ -2622,7 +2622,8 @@ static void ordinary_list_view_tests(HWND window) {
 }
 
 static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
-    static const int ids[] = { HOME_EMPTY, HOME_PHASE, HOME_STATUS, HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
+    static const int ids[] = { HOME_EMPTY, HOME_PHASE, HOME_STATUS, HOME_RUNTIME_HEADING, HOME_RUNTIME,
+        HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
         HOME_SETTINGS, HOME_CACHE, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_GUIDE, HOME_AGREEMENT_REVIEW };
     HWND window = owned_window(HOME_CLASS);
     RECT client;
@@ -2671,6 +2672,15 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
             && !IsWindowEnabled(GetDlgItem(window, HOME_EDGE)) && !IsWindowEnabled(GetDlgItem(window, HOME_SEPARATE))
             && !IsWindowEnabled(GetDlgItem(window, HOME_SETTINGS)) && !IsWindowEnabled(GetDlgItem(window, HOME_UPDATE)),
             "unsigned home keeps address and agreement while protected commands are frozen");
+        {
+            RECT empty = home_child_rect(window, GetDlgItem(window, HOME_EMPTY));
+            RECT runtime = home_child_rect(window, GetDlgItem(window, HOME_RUNTIME));
+            WCHAR summary[192];
+            GetDlgItemTextW(window, HOME_RUNTIME, summary, ARRAYSIZE(summary));
+            check(runtime.top > empty.bottom && !IsWindowVisible(GetDlgItem(window, HOME_BRAND))
+                && script_text_contains(summary, L"用户协议：待签署") && script_text_contains(summary, L"题库服务：未连接")
+                && script_text_contains(summary, L"最近心跳：未启动"), "narrow unsigned home stacks the inactive status safely");
+        }
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EDGE, BN_CLICKED), 0);
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_CHROME, BN_CLICKED), 0);
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
@@ -3428,6 +3438,31 @@ static void CALLBACK ordinary_notice_tick(HWND timerWindow, UINT message, UINT_P
     state->quota.known = TRUE; state->quota.limit = 3; state->quota.used = 1;
     state->deviceJob = (HOME_DEVICE_JOB *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(HOME_DEVICE_JOB));
     if (!state->deviceJob) ExitProcess(7);
+    {
+        WCHAR summary[192];
+        RECT empty, runtime;
+        HOME_DEVICE_JOB *job = state->deviceJob;
+        ordinary_resize(window, home_px(786), home_px(528));
+        empty = home_child_rect(window, GetDlgItem(window, HOME_EMPTY));
+        runtime = home_child_rect(window, GetDlgItem(window, HOME_RUNTIME));
+        check(runtime.left > empty.right && runtime.top == empty.top && runtime.bottom == empty.bottom,
+            "wide status card stays next to the session area");
+        job->operation = HOME_DEVICE_FETCH; job->quotaOk = TRUE; job->quota = state->quota;
+        home_device_settle(state);
+        GetDlgItemTextW(window, HOME_RUNTIME, summary, ARRAYSIZE(summary));
+        check(!state->heartbeatReceipt[0] && script_text_contains(summary, L"最近心跳：等待上报")
+            && !script_text_contains(summary, state->admittedOwner.key)
+            && !script_text_contains(summary, state->admittedOwner.proof),
+            "neither a dispatched poll nor a quota result is a heartbeat receipt");
+        job->operation = HOME_DEVICE_HEARTBEAT | HOME_DEVICE_REPORT;
+        job->reportOk = TRUE;
+        home_device_settle(state);
+        GetDlgItemTextW(window, HOME_RUNTIME, summary, ARRAYSIZE(summary));
+        check(lstrlenW(state->heartbeatReceipt) == 8 && script_text_contains(summary, state->heartbeatReceipt),
+            "an acknowledged heartbeat updates only the current provider's local display");
+        home_clear_ordinary_device_notices(state);
+        check(!state->heartbeatReceipt[0], "discarding a provider clears its heartbeat timestamp");
+    }
     for (i = 0; i < ARRAYSIZE(cases); ++i) {
         HOME_DEVICE_JOB *job = state->deviceJob;
         WCHAR text[512];

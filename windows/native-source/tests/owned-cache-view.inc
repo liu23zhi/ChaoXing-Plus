@@ -11,7 +11,8 @@ static const char qc_view_cleared[] =
     "fJTfBp7q5IGP7e4FUK8XFRIctPpaZRig";
 
 static BOOL qc_view_bounds(QC_VIEW *view) {
-    static const int controls[] = {QC_VIEW_HEADING, QC_VIEW_NOTE, QC_VIEW_LIST, QC_VIEW_DETAIL, IDCANCEL};
+    static const int controls[] = {QC_VIEW_HEADING, QC_VIEW_NOTE, QC_VIEW_SEARCH_LABEL, QC_VIEW_SEARCH,
+                                  QC_VIEW_CLEAR, QC_VIEW_LIST, QC_VIEW_DETAIL, IDCANCEL};
     RECT client, rects[ARRAYSIZE(controls)], overlap;
     DWORD i, j;
     if (!GetClientRect(view->window, &client)) return FALSE;
@@ -129,6 +130,26 @@ static void owned_cache_view_tests(const WCHAR *dir, const WCHAR *path, CX_QUEST
         check(script_text_contains(text, L"样例二") && script_text_contains(text, L"第二条答案") &&
                   script_text_contains(text, L"苹果") && script_text_contains(text, L"橙子"),
               "selecting a row updates the answer without another request");
+        SetWindowTextW(v->search, L"第二条答案");
+        GetWindowTextW(v->detail, text, ARRAYSIZE(text));
+        check(SendMessageW(v->list, LB_GETCOUNT, 0, 0) == 1 && qc_view_selected(v) == 1 &&
+                  script_text_contains(text, L"样例二") && IsWindowEnabled(v->clear),
+              "filtering by answer preserves source row rather than the visible list position");
+        SetWindowTextW(v->search, L"橙子");
+        check(qc_view_selected(v) == 1, "local filtering includes options");
+        SendMessageW(v->clear, BM_CLICK, 0, 0);
+        check(!GetWindowTextLengthW(v->search) && !SendMessageW(v->search, EM_CANUNDO, 0, 0) &&
+                  !IsWindowEnabled(v->clear) && SendMessageW(v->list, LB_GETCOUNT, 0, 0) == 2 &&
+                  qc_view_selected(v) == 1,
+              "clearing a filter restores the selected item without retaining search history");
+        SetWindowTextW(v->search, L"no such cached question");
+        GetWindowTextW(v->detail, text, ARRAYSIZE(text));
+        check(SendMessageW(v->list, LB_GETCOUNT, 0, 0) == 0 && script_text_contains(text, L"没有匹配") &&
+                  !script_text_contains(text, L"第二条答案"), "empty results never display the previous answer");
+        SetWindowTextW(v->search, L"中文缓存");
+        GetWindowTextW(v->detail, text, ARRAYSIZE(text));
+        check(qc_view_selected(v) == 0 && script_text_contains(text, L"第一行"),
+              "editing a search after no matches restores only the matching question");
         if (i == 0) {
             WCHAR *longText = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 70001 * sizeof(WCHAR));
             int j;

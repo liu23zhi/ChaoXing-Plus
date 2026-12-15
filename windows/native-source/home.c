@@ -55,6 +55,9 @@
 #define HOME_SCRIPT_LABEL 1450
 #define HOME_SCRIPT_NOTICE 1451
 #define HOME_CACHE 1452
+#define HOME_BRAND 1453
+#define HOME_RUNTIME_HEADING 1454
+#define HOME_RUNTIME 1455
 #define HOME_GUIDE 1429
 #define HOME_GUIDE_TOKEN 1430
 #define HOME_GUIDE_THINKING 1431
@@ -238,6 +241,7 @@ typedef struct HOME_STATE {
     int deviceReportCount;
     struct HOME_DEVICE_JOB *deviceJob;
     BOOL devicePending;         /* TRUE = 有设备操作在飞，UI 线程不再派新的 */
+    WCHAR heartbeatReceipt[12]; /* UI only; updated on an acknowledged heartbeat, never on dispatch. */
     DWORD heartbeatAt;          /* 上次心跳的 GetTickCount，0 = 还没跑过 */
 } HOME_STATE;
 
@@ -1495,6 +1499,7 @@ static void home_device_notice(HOME_STATE *state, const WCHAR *notice) {
 static void home_clear_ordinary_device_notices(HOME_STATE *state) {
     if (!state->ordinaryLayout) return;
     state->deviceQuotaFailed = state->deviceReportFailed = FALSE;
+    state->heartbeatReceipt[0] = 0;
     state->deviceNotice[0] = 0;
 }
 
@@ -1716,7 +1721,15 @@ static void home_device_settle(HOME_STATE *state) {
             state->deviceQuotaFailed = !job->quotaOk;
             if (job->quotaOk) state->quota = job->quota;
         }
-        if (operation & HOME_DEVICE_REPORT) state->deviceReportFailed = !job->reportOk;
+        if (operation & HOME_DEVICE_REPORT) {
+            state->deviceReportFailed = !job->reportOk;
+            if (job->reportOk && (operation & HOME_DEVICE_HEARTBEAT) && !home_notice_changed(state)) {
+                SYSTEMTIME local;
+                GetLocalTime(&local);
+                wsprintfW(state->heartbeatReceipt, L"%02u:%02u:%02u",
+                    (UINT)local.wHour, (UINT)local.wMinute, (UINT)local.wSecond);
+            }
+        }
         if (operation & (HOME_DEVICE_FETCH | HOME_DEVICE_REPORT)) state->deviceNotice[0] = 0;
         home_refresh_status(state);
     } else {
@@ -1954,7 +1967,7 @@ static void home_refresh_list(HOME_STATE *state) {
             home_session_label(&state->sessions[i], line, ARRAYSIZE(line));
             if (dc) {
                 SIZE size;
-                if (GetTextExtentPoint32W(dc, line, lstrlenW(line), &size)) extent = max(extent, size.cx + home_px(8));
+                if (GetTextExtentPoint32W(dc, line, lstrlenW(line), &size)) extent = max(extent, size.cx + home_px(24));
             }
             selected = SendMessageW(state->list, LB_ADDSTRING, 0, (LPARAM)line);
             if (selected != LB_ERR) {
@@ -3101,7 +3114,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             : state->operation == HOME_AGREEMENT_REVIEW ? L"本机已签署当前用户协议。"
             : state->operation == HOME_ORDINARY_ADMIT ? L"访问令牌和设备已验证，可以新建会话。"
             : state->testPackage.id[0] ? L"已用内网测试扩展启动临时会话。"
-            : L"临时会话已启动，关闭浏览器窗口后资料会自动清理。");
+            : L"会话已启动，关闭窗口后将清理临时资料。");
         home_refresh_status(state);
         if (state->guide) home_guide_after_work(state, TRUE);
         if (state->closing) home_begin(state, HOME_EXIT, NULL, NULL);
@@ -3433,6 +3446,7 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     }
     home_control(0, L"STATIC", L"超星学习助手", WS_CHILD | WS_VISIBLE | SS_NOTIFY | SS_CENTERIMAGE, 24, 20, 300, 34, window, HOME_TITLE);
     if (state->ordinaryLayout) {
+        home_control(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW, 0, 0, 0, 0, window, HOME_BRAND);
         home_control(0, L"STATIC", L"待签署", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, window, HOME_PHASE);
         home_control(0, L"BUTTON", L"打开设置向导", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, window, HOME_GUIDE);
         home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_EDITCONTROL, 0, 0, 0, 0, window, HOME_DEVICE);
@@ -3445,8 +3459,11 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     home_control(0, L"BUTTON", L"自定义会话", WS_CHILD | WS_VISIBLE, 182, 395, 120, 32, window, HOME_SEPARATE);
     home_control(0, L"BUTTON", L"关闭选中会话", WS_CHILD | WS_VISIBLE, 310, 395, 120, 32, window, HOME_CLOSE_SESSION);
     state->list = home_control(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | LBS_NOTIFY | WS_VSCROLL |
-        (state->ordinaryLayout ? WS_HSCROLL : WS_VISIBLE), 24, 88, 780, 230, window, HOME_SESSION_LIST);
+        (state->ordinaryLayout ? WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS : WS_VISIBLE), 24, 88, 780, 230, window, HOME_SESSION_LIST);
     if (state->ordinaryLayout) {
+        SendMessageW(state->list, LB_SETITEMHEIGHT, 0, home_px(29));
+        home_control(0, L"STATIC", L"运行状态", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, window, HOME_RUNTIME_HEADING);
+        home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, window, HOME_RUNTIME);
         home_control(0, L"STATIC", L"暂无会话", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, window, HOME_EMPTY);
         home_control(0, L"STATIC", L"设置与工具", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, window, HOME_TOOLS_HEADING);
     }

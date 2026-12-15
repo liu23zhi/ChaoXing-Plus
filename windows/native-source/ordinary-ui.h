@@ -5,14 +5,14 @@
 
 /* Native controls keep their normal names, focus, default action, keyboard
    navigation and accessibility. Only the presentation of push buttons changes. */
-#define CX_UI_TEXT      RGB(37, 30, 44)
-#define CX_UI_MUTED     RGB(99, 90, 109)
-#define CX_UI_ACCENT    RGB(182, 23, 87)
+#define CX_UI_TEXT      RGB(38, 49, 58)
+#define CX_UI_MUTED     RGB(85, 105, 116)
+#define CX_UI_ACCENT    RGB(171, 61, 119)
 #define CX_UI_ERROR     RGB(175, 34, 50)
-#define CX_UI_LINE      RGB(223, 219, 229)
-#define CX_UI_SOFT      RGB(248, 247, 250)
-#define CX_UI_TINT      RGB(255, 240, 246)
-#define CX_UI_SUCCESS   RGB(18, 116, 88)
+#define CX_UI_LINE      RGB(212, 224, 229)
+#define CX_UI_SOFT      RGB(247, 250, 251)
+#define CX_UI_TINT      RGB(255, 242, 248)
+#define CX_UI_SUCCESS   RGB(20, 113, 93)
 
 enum { CX_UI_PRIMARY = 1, CX_UI_SECONDARY, CX_UI_DANGER, CX_UI_QUIET, CX_UI_SELECTED };
 
@@ -70,20 +70,20 @@ static void cx_ui_paint_button(HWND hwnd, HDC dc) {
     GetClientRect(hwnd, &rect);
     radius = max(3, rect.bottom / 6);
     if (!IsWindowEnabled(hwnd)) {
-        text = RGB(139, 133, 148); fill = RGB(245, 244, 247); border = fill;
+        text = RGB(119, 132, 142); fill = RGB(243, 246, 247); border = fill;
     } else if (role == CX_UI_PRIMARY) {
         text = RGB(255, 255, 255);
-        fill = down ? RGB(135, 13, 64) : hot ? RGB(157, 17, 74) : CX_UI_ACCENT;
+        fill = down ? RGB(132, 42, 86) : hot ? RGB(150, 51, 102) : CX_UI_ACCENT;
         border = fill;
     } else if (role == CX_UI_SELECTED) {
-        text = CX_UI_ACCENT; border = RGB(233, 157, 190); fill = CX_UI_TINT;
+        text = CX_UI_ACCENT; border = RGB(218, 158, 188); fill = CX_UI_TINT;
     } else {
         if (role == CX_UI_DANGER) text = CX_UI_ERROR;
         if (role == CX_UI_QUIET) text = CX_UI_MUTED;
         if (hot || down) {
-            fill = down ? RGB(252, 225, 236) : CX_UI_TINT;
+            fill = down ? RGB(250, 226, 239) : CX_UI_TINT;
             if (role != CX_UI_DANGER) text = CX_UI_ACCENT;
-            border = RGB(225, 154, 187);
+            border = RGB(217, 152, 188);
         }
         if (role == CX_UI_QUIET) border = fill;
     }
