@@ -14,7 +14,7 @@
 #define ACCOUNT_DELETE 1610
 #define ACCOUNT_SITE 1611
 
-static const WCHAR tokenHint[] = L"令牌只保存在当前进程的内存中。";
+static const WCHAR tokenHint[] = L"如需更新，请输入新令牌。";
 
 typedef struct ACCOUNT_WINDOW {
     HWND window, base, key, status;
@@ -92,7 +92,7 @@ static BOOL aw_controls(ACCOUNT_WINDOW *state) {
     if (!state->key) return FALSE;
     SendMessageW(state->base, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP, 0);
     SendMessageW(state->key, EM_SETLIMITTEXT, CX_HOME_API_KEY_CAP, 0);
-    if (!aw_control(state, L"STATIC", L"令牌留空可只改地址。换服务不沿用旧令牌。",
+    if (!aw_control(state, L"STATIC", L"留空则继续使用原令牌。",
         SS_NOPREFIX, 24, 146, 488, 24, 0)) return FALSE;
     state->status = aw_control(state, L"STATIC", tokenHint, SS_NOPREFIX,
         24, 172, 488, 54, ACCOUNT_STATUS);

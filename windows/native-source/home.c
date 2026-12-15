@@ -2676,7 +2676,7 @@ static BOOL home_settings_dialog(HOME_STATE *home, BOOL persist, const WCHAR *br
     SendMessageW(state->panelWidth, EM_SETLIMITTEXT, 3, 0); SendMessageW(state->answerThreads, EM_SETLIMITTEXT, 1, 0);
     SendMessageW(state->answerCountdown, EM_SETLIMITTEXT, 4, 0); SendMessageW(state->answerRetry, EM_SETLIMITTEXT, 2, 0);
     state->status = home_control(0, L"STATIC", persist
-        ? L"令牌留空时，同一服务保留原令牌，更换服务后清除原令牌。新令牌只保存在当前进程的内存中。"
+        ? L"留空则继续使用原令牌。如需更新，请输入新令牌。"
         : L"单独会话只改变此会话的浏览器和非鉴权偏好；服务地址与令牌沿用宿主公共设置。",
         WS_CHILD | WS_VISIBLE | (home->ordinaryLayout ? SS_NOPREFIX | SS_EDITCONTROL : 0), 24, 410, 886, 42, state->window, SETTINGS_STATUS);
     home_control(0, L"BUTTON", persist ? L"保存" : L"启动此会话", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 670, 470, 110, 30, state->window, SETTINGS_SAVE);

@@ -79,7 +79,7 @@ static BOOL cx_ordinary_source_apply(CX_HOME_CONFIG *config, const WCHAR *addres
     if (!cx_ordinary_source_base(address, next, ARRAYSIZE(next))) {
         problem = L"请使用有效的 HTTPS 服务地址。本机测试可使用 http://127.0.0.1 加端口。";
     } else if (token && !cx_ordinary_personal_token(token)) {
-        problem = L"请填写有效的个人访问令牌，或留空只保存地址。";
+        problem = L"请填写有效的个人访问令牌。";
     } else if (token && CompareStringOrdinal(next, 8, L"https://", 8, TRUE) != CSTR_EQUAL) {
         problem = L"本机 HTTP 可以查看和签署用户协议。使用访问令牌需要 HTTPS。";
     }
@@ -87,7 +87,7 @@ static BOOL cx_ordinary_source_apply(CX_HOME_CONFIG *config, const WCHAR *addres
         same = cx_ordinary_source_base(config->adapterBaseUrl, previous, ARRAYSIZE(previous))
             && CompareStringOrdinal(previous, -1, next, -1, FALSE) == CSTR_EQUAL;
         if (!same && token && CompareStringOrdinal(token, -1, config->apiKey, -1, FALSE) == CSTR_EQUAL) {
-            problem = L"请使用新服务签发的访问令牌，或留空只保存地址。";
+            problem = L"请使用当前服务签发的访问令牌。";
         } else {
             if (!same || token) {
                 SecureZeroMemory(config->apiKey, sizeof(config->apiKey));

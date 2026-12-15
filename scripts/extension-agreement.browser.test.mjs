@@ -791,6 +791,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   };
   await settings.waitForSelector('.source-save:enabled');
   assert.equal(await settings.$eval('.source-key', input => input.value), '', 'stored token is never pre-filled');
+  assert.equal(await settings.$eval('#token-hint', hint => hint.textContent), '留空则继续使用原令牌。如需更新，请输入新令牌。');
   await settings.type('.source-key', 'unsubmitted-draft');
   await byText(first, '结果');
   await byText(first, '题库配置');

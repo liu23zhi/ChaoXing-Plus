@@ -1110,7 +1110,7 @@ export function createAgreementController({
       if (newKey && !/^[\x21-\x7e]{1,1024}$/.test(newKey)) return { ...lastView, sourceError: '访问令牌格式无效。' };
       const boundKey = newKey ? 'agreement.key-base.' + await digest(newKey) : '';
       const existing = boundKey ? (await read([boundKey]))[boundKey] : undefined;
-      if (existing && existing !== newBase) return { ...lastView, sourceError: '该访问令牌已关联另一题库地址；请使用新地址签发的令牌。' };
+      if (existing && existing !== newBase) return { ...lastView, sourceError: '请使用当前服务签发的访问令牌。' };
       const original = await configuration();
       if (original.rawBase !== cfg.rawBase || original.key !== cfg.key || original.mode !== cfg.mode
         || original.sharedDevice !== cfg.sharedDevice || original.scopeDevice !== cfg.scopeDevice) {

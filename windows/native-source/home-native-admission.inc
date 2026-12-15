@@ -278,7 +278,7 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
     if (lstrcmpW(cfg->adapterBaseUrl, home->config->adapterBaseUrl)
         || lstrcmpW(cfg->apiKey, home->config->apiKey)
         || (home->admittedOwner.key[0] && !home_ordinary_config_matches(&home->admittedOwner, cfg))) {
-        home_copy(home->error, ARRAYSIZE(home->error), L"请先关闭会话，再在「服务与令牌」中修改服务地址或访问令牌。");
+        home_copy(home->error, ARRAYSIZE(home->error), L"请先关闭会话，再到「服务与令牌」中核对设置。");
         return FALSE;
     }
     error[0] = id[0] = 0;

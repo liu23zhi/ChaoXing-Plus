@@ -168,7 +168,7 @@ test('the loopback exception rejects other HTTP authorities and does not move a 
   assert.equal((await pinned.run('refresh')).phase, 'pending');
   const calls = pinned.requests.length;
   const result = await pinned.run('configure-source', { base: 'http://127.0.0.1:8060', key });
-  assert.match(result.sourceError, /已关联另一题库地址/);
+  assert.equal(result.sourceError, '请使用当前服务签发的访问令牌。');
   assert.equal(pinned.requests.length, calls);
 });
 

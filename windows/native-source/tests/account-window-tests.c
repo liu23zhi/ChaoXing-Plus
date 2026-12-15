@@ -108,9 +108,9 @@ static void check_layout(HWND window) {
     check(edits == 2 && buttons == 4 && count == 10, "only two editors and four actions");
     check(FindWindowExW(window, NULL, L"STATIC", L"服务地址") &&
         FindWindowExW(window, NULL, L"STATIC", L"访问令牌") &&
-        FindWindowExW(window, NULL, L"STATIC", L"令牌留空可只改地址。换服务不沿用旧令牌。") &&
-        FindWindowExW(window, NULL, L"STATIC", L"令牌只保存在当前进程的内存中。"),
-        "field names and process-only token scope are explicit");
+        FindWindowExW(window, NULL, L"STATIC", L"留空则继续使用原令牌。") &&
+        FindWindowExW(window, NULL, L"STATIC", L"如需更新，请输入新令牌。"),
+        "token hints explain keeping or replacing the token");
 }
 static void reject(HWND button) {
     HWND status = GetDlgItem(found, 1609);
@@ -198,6 +198,8 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         SetWindowTextW(base, L""); reject(save);
         SetWindowTextW(base, L"https://name@invalid.test"); reject(save);
         SetWindowTextW(base, local); reject(save);
+        lstrcpyW(text, local); lstrcatW(text, L"/tenant/service/api/");
+        SetWindowTextW(key, L""); SetWindowTextW(base, text); reject(save);
         SetWindowTextW(base, other); SetWindowTextW(key, previous); reject(save);
         lstrcpyW(text, other);
         for (i = (DWORD)lstrlenW(text); i < CX_HOME_ADAPTER_URL_CAP; ++i) text[i] = L'a';
@@ -260,7 +262,7 @@ void WinMainCRTStartup(void) {
     if (is_case(L"website") || is_case(L"website-local")) {
         if (is_case(L"website-local")) lstrcpyW(original, local);
         lstrcpyW(expectedSite, original); lstrcatW(expectedSite, L"/");
-        lstrcatW(original, L"/tenant/service/api/");
+        lstrcatW(original, is_case(L"website-local") ? L"/api/" : L"/tenant/service/api/");
     } else if (is_case(L"website-invalid")) {
         lstrcpyW(original, L"https://name@invalid.test/app?token=sentinel");
     }

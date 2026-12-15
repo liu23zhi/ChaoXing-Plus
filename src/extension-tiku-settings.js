@@ -23,7 +23,7 @@
     sourceClear.disabled = busy || !editable || !hasToken;
     sourceClear.textContent = confirmClear ? '确认删除令牌' : '删除已保存的令牌';
     sourceWebsite.disabled = busy || !editable || !website;
-    sourceKey.placeholder = hasToken ? '已保存，输入新令牌可替换' : '可留空';
+    sourceKey.placeholder = hasToken ? '已保存' : '可留空';
   }
   async function refresh() {
     const request = ++version;
