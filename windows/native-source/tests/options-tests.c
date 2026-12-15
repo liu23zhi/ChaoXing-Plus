@@ -160,6 +160,36 @@ static void test_startup_provider_layers(void) {
         "a token without a lower provider cannot follow a new startup address");
 }
 
+static void test_ordinary_answer_mode(void) {
+    static const char previous[] = "{\"common.settings.windows-answer-mode\":\"manual\","
+        "\"common.settings.windows-answer-key\":\"Alt+F8\","
+        "\"cx.new.study.enableAnswer\":false,\"cx.new.study.enableExamAutoSubmit\":false}";
+    static const char custom[] = "{\"common.settings.windows-answer-\\u006dode\":\"manual\","
+        "\"common.settings.windows-answer-\\u006bey\":\"Ctrl+Shift+S\","
+        "\"common.settings.windows-auto-submit\":false,\"common.settings.windows-answer-threads\":3}";
+    DWORD length = 0;
+    reset();
+    check(apply("{\"answerMode\":\"manual\",\"answerKey\":\"Ctrl+F8\",\"settings\":{\"common.settings.extension-enabled\":false}}")
+        && cx_options_finalize(&baseOptions, errorText, 512), "legacy manual host settings still load");
+    check(cx_options_merge_ordinary_browser_settings(&baseOptions, previous, sizeof(previous) - 1,
+        custom, sizeof(custom) - 1, settingsJson, sizeof(settingsJson), &length, errorText, 512)
+        && count_occurrences(settingsJson, "\"common.settings.windows-answer-mode\"") == 1
+        && text_contains(settingsJson, "\"common.settings.windows-answer-mode\":\"auto\"")
+        && !text_contains(settingsJson, "windows-answer-key")
+        && !text_contains(settingsJson, "Alt+F8") && !text_contains(settingsJson, "Ctrl+Shift+S"),
+        "ordinary sessions override even escaped legacy manual settings without forwarding a shortcut");
+    check(text_contains(settingsJson, "\"common.settings.extension-enabled\":false")
+        && text_contains(settingsJson, "\"cx.new.study.enableAnswer\":false")
+        && text_contains(settingsJson, "\"cx.new.study.enableExamAutoSubmit\":false")
+        && text_contains(settingsJson, "\"common.settings.windows-auto-submit\":false")
+        && text_contains(settingsJson, "\"common.settings.windows-answer-threads\":3"),
+        "automatic mode preserves disabled learning, disabled submissions and unrelated session choices");
+    check(cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-answer-mode\":\"manual\"")
+        && text_contains(settingsJson, "\"common.settings.windows-answer-key\":\"Ctrl+F8\""),
+        "ordinary session projection leaves the exam host mode and shortcut intact");
+}
+
 static void test_diagnostic_switches(void) {
     WCHAR *disable[] = { L"--diagnose", L"--no-diagnose" };
     WCHAR *enable[] = { L"--no-diagnose", L"--diagnose" };
@@ -596,6 +626,7 @@ static void test_silent_script_settings_override_defaults(void) {
 void WINAPI WinMainCRTStartup(void) {
     test_layer_priority(); test_strings_and_no_disk_write(); test_shared_settings(); test_diagnostic_switches(); test_bounded_shared_merges(); test_shortcuts();
     test_startup_provider_layers();
+    test_ordinary_answer_mode();
     test_invalid_inputs(); test_nested_unsupported_options(); test_selection_conflicts(); test_scan_aliases(); test_selection_layer_priority();
     test_elevation_options();
     test_dpi_options();

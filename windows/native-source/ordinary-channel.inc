@@ -34,6 +34,7 @@ struct CX_ORDINARY_CHANNEL {
     BOOL registeredValue, manifestOwned, directoryOwned;
     BY_HANDLE_FILE_INFORMATION manifestId;
     CX_ORDINARY_RESULT verify;
+    CX_ORDINARY_CACHE cache;
     void *context;
 };
 
@@ -172,6 +173,8 @@ static HANDLE cx_oc_job_peer(CX_ORDINARY_CHANNEL *channel) {
     return peer;
 }
 
+#include "ordinary-cache-wire.inc"
+
 static DWORD WINAPI cx_oc_serve(void *opaque) {
     CX_ORDINARY_CHANNEL *channel = (CX_ORDINARY_CHANNEL *)opaque;
     HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -184,6 +187,14 @@ static DWORD WINAPI cx_oc_serve(void *opaque) {
             CX_OC_REQUEST request;
             BYTE answer = 0, received;
             BOOL valid = cx_oc_transfer(channel->pipe, channel->stop, FALSE, &request, sizeof(request), CX_OC_IO_MS);
+            if (valid && request.version == 2) {
+                CX_OC_REQUEST expected = channel->expected;
+                expected.version = 2;
+                if (channel->cache && cx_oc_shape(&request, &expected))
+                    cx_qc_serve(channel, peer);
+                /* This frame is independent of the one-bit authorization reply. */
+                valid = FALSE;
+            }
             if (valid && cx_oc_shape(&request, &channel->expected) &&
                 WaitForSingleObject(peer, 0) == WAIT_TIMEOUT &&
                 WaitForSingleObject(channel->stop, 0) == WAIT_TIMEOUT) {
@@ -345,7 +356,7 @@ static BOOL cx_oc_register(CX_ORDINARY_CHANNEL *channel, const WCHAR *base) {
 }
 
 BOOL cx_ordinary_channel_open(const WCHAR *instance, const WCHAR *extensionId, const WCHAR *browserKind,
-                              CX_ORDINARY_RESULT verify, void *context, CX_ORDINARY_CHANNEL **out) {
+                              CX_ORDINARY_RESULT verify, CX_ORDINARY_CACHE cache, void *context, CX_ORDINARY_CHANNEL **out) {
     const WCHAR *base;
     CX_ORDINARY_CHANNEL *channel;
     if (!out) return FALSE;
@@ -356,6 +367,8 @@ BOOL cx_ordinary_channel_open(const WCHAR *instance, const WCHAR *extensionId, c
     else return FALSE;
     channel = cx_oc_start(instance, extensionId, verify, context);
     if (!channel) return FALSE;
+    /* Published before the owned job is attached. */
+    channel->cache = cache;
     if (!cx_oc_manifest(channel, instance) || !cx_oc_register(channel, base)) {
         cx_ordinary_channel_close(channel);
         return FALSE;
@@ -546,6 +559,8 @@ static BOOL cx_oc_write_native(HANDLE output, BOOL allowed) {
            written == sizeof(DWORD) + length;
 }
 
+#include "ordinary-cache-broker.inc"
+
 static BOOL cx_oc_window(const WCHAR *arg) {
     int digits = 0;
     if (!cx_oc_prefix(arg, cx_oc_window_prefix, FALSE)) return FALSE;
@@ -575,16 +590,22 @@ BOOL cx_ordinary_channel_broker(int *exitCode) {
                 cx_oc_extension(argv[1] + ARRAYSIZE(cx_oc_origin_prefix) - 1, CX_OC_EXTENSION) &&
                 argv[1][ARRAYSIZE(cx_oc_origin_prefix) - 1 + CX_OC_EXTENSION] == L'/' && cx_oc_window(argv[2])) {
                 DWORD length = 0;
-                char request[CX_OC_MESSAGE];
+                char *request;
                 WCHAR instance[CX_OC_UUID + 1];
+                const WCHAR *extension = argv[1] + ARRAYSIZE(cx_oc_origin_prefix) - 1;
                 ULONGLONG deadline = GetTickCount64() + CX_OC_IO_MS;
-                if (cx_oc_read_native(input, &length, sizeof(length), deadline) &&
-                    length && length <= sizeof(request) && cx_oc_read_native(input, request, length, deadline) &&
-                    cx_oc_parse(request, length, instance)) {
-                    allowed = cx_oc_ask(instance, argv[1] + ARRAYSIZE(cx_oc_origin_prefix) - 1);
+                if (cx_oc_read_native(input, &length, sizeof(length), deadline)
+                    && length && length <= CX_QC_PACKET_MAX
+                    && (request = HeapAlloc(GetProcessHeap(), 0, length)) != NULL) {
+                    if (cx_oc_read_native(input, request, length, deadline)) {
+                        if (length <= CX_OC_MESSAGE && cx_oc_parse(request, length, instance))
+                            allowed = cx_oc_ask(instance, extension);
+                        else written = cx_qc_broker(output, request, length, extension);
+                    }
+                    HeapFree(GetProcessHeap(), 0, request);
                 }
             }
-            written = cx_oc_write_native(output, allowed);
+            if (!written) written = cx_oc_write_native(output, allowed);
         }
         if (exitCode) *exitCode = written ? 0 : 1;
     }

@@ -1,3 +1,4 @@
+import { createOrdinaryQuestionCache } from '../runtime/ordinary-question-cache.js';
 import {
   browserExtensionRuntime, browserSettingsLocked, isBrowserAnswerSetting, onBrowserSettingsLockChanged, usesBrowserAgreementGate
 } from '../runtime/agreement-gate.js';
@@ -152,6 +153,7 @@ const WORK_OPTIONS_KEY = 'common.settings.work-options';
 const WORK_RESULTS_KEY = 'common.work-results.results';
 const WORK_RESULTS_VIEW_KEY = 'common.work-results.type';
 const QUESTION_CACHE_KEY = 'common.apps.question-caches';
+const nativeCacheMode = typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
 const WINDOWS_NO_DISK_WRITE_KEY = 'common.settings.windows-no-disk-write';
 const SHARED_STUDY_SETTINGS_PREFIX = 'cx.new.study.';
 
@@ -751,7 +753,7 @@ const state = {
     ui: resolveInitialWorkResultsPanelUiState()
   },
   apps: {
-    localQuestionCaches: isWindowsNoDiskWrite() ? [] : runtimeStore.get(QUESTION_CACHE_KEY, [] as QuestionCache[])
+    localQuestionCaches: nativeCacheMode || isWindowsNoDiskWrite() ? [] : runtimeStore.get(QUESTION_CACHE_KEY, [] as QuestionCache[])
   }
 };
 
@@ -1338,8 +1340,21 @@ function toggleWorkResultsPanelVisibility() {
   syncWorkResultsPanelVisibility();
 }
 
+let nativeCacheError = false;
+const nativeQuestions = nativeCacheMode ? createOrdinaryQuestionCache<QuestionCache>(
+  () => isLocalQuestionCacheEnabled() && !runtimeStore.get<boolean>(WINDOWS_NO_DISK_WRITE_KEY, false),
+  (rows, error) => {
+    nativeCacheError = error;
+    if (applyQuestionCaches(rows)) renderWorkResultsPanel();
+  }
+) : null;
+
 function saveQuestionCaches() {
   if (isWindowsNoDiskWrite()) {
+    return;
+  }
+  if (typeof nativeQuestions !== 'undefined' && nativeQuestions) {
+    void nativeQuestions.clear();
     return;
   }
   runtimeStore.set(QUESTION_CACHE_KEY, state.apps.localQuestionCaches);
@@ -1414,6 +1429,10 @@ function answerCacheKey(
 }
 
 function addQuestionCaches(...items: QuestionCache[]) {
+  if (typeof nativeQuestions !== 'undefined' && nativeQuestions) {
+    nativeQuestions.append(items.filter(item => item.title.trim() && item.answer.trim()));
+    return;
+  }
   for (const item of items) {
     if (!item.title.trim() || !item.answer.trim()) {
       continue;
@@ -1480,7 +1499,8 @@ function resultToQuestionCaches(
   return results.flatMap((result) =>
     result.searchInfos.flatMap((info) =>
       info.results
-        .filter((entry) => String(entry[1] ?? '').trim())
+        .filter((entry) => String(entry[1] ?? '').trim() &&
+          !(typeof nativeQuestions !== 'undefined' && nativeQuestions && (entry[2] as { cache?: boolean })?.cache))
         .map((entry) => ({
           title: result.question || entry[0],
           answer: entry[1],
@@ -3283,14 +3303,22 @@ function createWorkResultsPanel() {
   const cacheTitle = createElement('div', { text: `题库缓存 · ${state.apps.localQuestionCaches.length}` });
   applySectionTitleStyle(cacheTitle, 'section');
 
-  const cacheDesc = createElement('div', { text: '答题成功后会自动写入本地缓存，方便后续题目直接命中。' });
+  const isShared = typeof nativeQuestions !== 'undefined' && !!nativeQuestions;
+  const cacheDesc = createElement('div', { text: isShared
+    ? locked ? '请先在 Windows 客户端完成验证。'
+      : !isLocalQuestionCacheEnabled() ? '本地题目缓存已关闭。'
+      : nativeCacheError ? '本机共享缓存暂不可用。请确认客户端与扩展均已更新。'
+      : '同一服务和访问令牌下的浏览器会话共享本机缓存，重启后仍可使用。清空会同步到这些会话。'
+    : '答题成功后会自动写入本地缓存，方便后续题目直接命中。' });
   applyHintTextStyle(cacheDesc);
 
   cacheTitleWrap.append(cacheTitle, cacheDesc);
 
   const clearCacheButton = createElement('button', { text: '清空缓存' });
   applyActionButtonStyle(clearCacheButton, 'default');
-  clearCacheButton.onclick = () => {
+  if (isShared) clearCacheButton.disabled = locked || !isLocalQuestionCacheEnabled();
+  clearCacheButton.onclick = (event) => {
+    if (isShared && (!event.isTrusted || !clearCacheButton.isConnected)) return;
     state.apps.localQuestionCaches = [];
     answerCache.clear();
     saveQuestionCaches();
@@ -3447,6 +3475,7 @@ function createWorkResultsPanel() {
       activeTab,
       (tab) => {
         if (restrictedTab(tab) && !controlsAvailable()) return;
+        if (tab === 'cache' && isShared) void nativeQuestions?.refresh();
         if (tab === state.workResults.ui.activeTab) return;
         state.workResults.ui.activeTab = tab;
         // 切页签等于换了一屏内容：沿用旧 scrollTop 会让新页签停在中间，
@@ -3659,7 +3688,8 @@ function createAppsPanel() {
   clearButton.style.background = panelPinkTheme.surfaceStrong;
   clearButton.style.color = panelPinkTheme.text;
   clearButton.style.cursor = 'pointer';
-  clearButton.onclick = () => {
+  clearButton.onclick = (event) => {
+    if (nativeQuestions && (!event.isTrusted || !clearButton.isConnected)) return;
     state.apps.localQuestionCaches = [];
     answerCache.clear();
     saveQuestionCaches();
@@ -3815,7 +3845,7 @@ window.addEventListener('storage', (event) => {
     return;
   }
 
-  if (event.key === QUESTION_CACHE_KEY) {
+  if (!nativeCacheMode && event.key === QUESTION_CACHE_KEY) {
     if (applyQuestionCaches(parseStoredValue(event.newValue, [] as QuestionCache[]))) {
       renderWorkResultsPanel();
     }
@@ -3826,8 +3856,29 @@ if (usesBrowserAgreementGate()) {
   onBrowserDeepThinkingChanged(renderWorkResultsPanel);
   onBrowserSettingsLockChanged(() => {
     invalidateServiceStatusSnapshot();
+    if (nativeQuestions) {
+      nativeQuestions.reset();
+      if (!browserSettingsLocked()) void nativeQuestions.refresh();
+    }
     if (browserSettingsLocked()) state.workResults.ui.pendingTabScrollReset = true;
     renderWorkResultsPanel();
+  });
+}
+
+if (nativeQuestions) {
+  const globals = globalThis as { __CXPLUS_EXTENSION_BOOT__?: Promise<boolean>; __CXPLUS_CACHE_PREFERENCE__?: EventTarget };
+  void globals.__CXPLUS_EXTENSION_BOOT__?.then(active => {
+    if (!active) return;
+    globals.__CXPLUS_CACHE_PREFERENCE__?.addEventListener('change', () => {
+      nativeQuestions.reset();
+      void nativeQuestions.refresh();
+    });
+    if (window.top === window) void nativeQuestions.refresh();
+  });
+  window.addEventListener('focus', event => { if (event.isTrusted && window.top === window) void nativeQuestions.refresh(); });
+  window.addEventListener('pageshow', event => { if (event.isTrusted && event.persisted) void nativeQuestions.refresh(); });
+  document.addEventListener('visibilitychange', event => {
+    if (event.isTrusted && window.top === window && document.visibilityState === 'visible') void nativeQuestions.refresh();
   });
 }
 
@@ -3845,7 +3896,7 @@ document.addEventListener('chaoxing-plus:shared-store-hydrate', (event) => {
     shouldRefreshWorkResultsPanel = true;
   }
 
-  if (applyQuestionCaches(sharedQuestionCaches)) {
+  if (!nativeCacheMode && applyQuestionCaches(sharedQuestionCaches)) {
     shouldRefreshWorkResultsPanel = true;
   }
 
@@ -4076,7 +4127,7 @@ export const CommonProject = Project.create({
       namespace: 'common.apps',
       methods() {
         return {
-          searchAnswerInCaches<T>(
+          async searchAnswerInCaches<T>(
             title: string,
             provider: () => Promise<T>,
             mode: SearchCacheMode = 'normal',
@@ -4094,6 +4145,7 @@ export const CommonProject = Project.create({
               });
             }
 
+            if (typeof nativeQuestions !== 'undefined' && nativeQuestions) await nativeQuestions.refresh();
             if (answerCache.has(cacheKey)) {
               const cachedResults = answerCache.get(cacheKey);
               if (cachedResults && shouldCacheSearchInfos(cachedResults)) {

@@ -15,8 +15,6 @@
 #define SETTINGS_PANEL_RIGHT 1513
 #define SETTINGS_PANEL_WIDTH 1514
 #define SETTINGS_PANEL_THEME 1515
-#define SETTINGS_ANSWER_MODE 1516
-#define SETTINGS_ANSWER_KEY 1517
 #define SETTINGS_ANSWER_THREADS 1518
 #define SETTINGS_ANSWER_DIALOG 1519
 #define SETTINGS_ANSWER_COUNTDOWN 1520
@@ -142,8 +140,8 @@ static const WCHAR *test_browser_id(const CX_BROWSER_SESSION *session) {
 }
 static const WCHAR *test_browser_version(const CX_BROWSER_SESSION *session) { (void)session; return L"2.0.0"; }
 static BOOL test_channel_open(const WCHAR *instance, const WCHAR *id, const WCHAR *kind,
-    CX_ORDINARY_RESULT verify, void *context, CX_ORDINARY_CHANNEL **out) {
-    (void)instance; (void)id; (void)kind; (void)verify; (void)context; *out = NULL; return TRUE;
+    CX_ORDINARY_RESULT verify, CX_ORDINARY_CACHE cache, void *context, CX_ORDINARY_CHANNEL **out) {
+    (void)instance; (void)id; (void)kind; (void)verify; (void)cache; (void)context; *out = NULL; return TRUE;
 }
 static BOOL test_channel_attach(CX_ORDINARY_CHANNEL *channel, HANDLE job) { (void)channel; (void)job; return FALSE; }
 static void test_channel_close(CX_ORDINARY_CHANNEL *channel) { (void)channel; }
@@ -625,7 +623,7 @@ static BOOL test_home_exam_noop(CX_OPTIONS *value, WCHAR *error, DWORD cap) {
 }
 static HOME_STATE *make_home(void) {
     HOME_STATE *state = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
-    if (!state) ExitProcess(3);
+    if (!state || !home_reserve_slot(state, 0) || !home_reserve_ready(state)) ExitProcess(3);
     state->options = &testOptions; state->config = &shared;
     state->examRun = test_home_exam_noop; /* this fixture represents the full home, not HEAD-only diagnostics */
     state->window = CreateWindowExW(0, HOME_CLASS, L"Home test", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
@@ -642,7 +640,7 @@ static void free_home(HOME_STATE *state) {
         CloseHandle(state->worker); state->worker = NULL;
     }
     if (IsWindow(state->window)) DestroyWindow(state->window);
-    clear_messages(); SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
+    clear_messages(); home_free_tables(state); SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
 }
 
 static void script_denial_notice_tests(void) {
@@ -753,11 +751,13 @@ static void CALLBACK dialog_tick(HWND window, UINT message, UINT_PTR timer, DWOR
         && GetDlgItem(dialog, SETTINGS_PANEL_TOP) && GetDlgItem(dialog, SETTINGS_PANEL_RIGHT)
         && GetDlgItem(dialog, SETTINGS_PANEL_WIDTH) && GetDlgItem(dialog, SETTINGS_PANEL_THEME),
         "settings dialog exposes panel visibility, collapse, position, width, and theme controls");
-    check(GetDlgItem(dialog, SETTINGS_ANSWER_MODE) && GetDlgItem(dialog, SETTINGS_ANSWER_KEY)
-        && GetDlgItem(dialog, SETTINGS_ANSWER_THREADS) && GetDlgItem(dialog, SETTINGS_ANSWER_DIALOG)
+    check(!GetDlgItem(dialog, 1516) && !GetDlgItem(dialog, 1517)
+        && !GetDlgItem(dialog, 1542) && !GetDlgItem(dialog, 1553),
+        "shared and custom session dialogs have no manual trigger or shortcut fields");
+    check(GetDlgItem(dialog, SETTINGS_ANSWER_THREADS) && GetDlgItem(dialog, SETTINGS_ANSWER_DIALOG)
         && GetDlgItem(dialog, SETTINGS_ANSWER_COUNTDOWN) && GetDlgItem(dialog, SETTINGS_ANSWER_RETRY)
         && GetDlgItem(dialog, SETTINGS_AUTO_SUBMIT) && GetDlgItem(dialog, SETTINGS_LOG_ENABLED),
-        "settings dialog exposes answer mode, shortcut, threads, dialog, countdown, retry, submit, and log controls");
+        "settings dialog exposes threads, dialog, countdown, retry, submit, and log controls");
     check(GetDlgItem(dialog, SETTINGS_EXTENSION_ENABLED) && GetDlgItem(dialog, SETTINGS_ENABLE_ANSWER)
         && GetDlgItem(dialog, SETTINGS_AI_FALLBACK) && GetDlgItem(dialog, SETTINGS_ASYNC_SEARCH)
         && GetDlgItem(dialog, SETTINGS_DEEP_THINKING) && GetDlgItem(dialog, SETTINGS_AI_FAILURE)
@@ -770,8 +770,6 @@ static void CALLBACK dialog_tick(HWND window, UINT message, UINT_PTR timer, DWOR
     SetWindowTextW(GetDlgItem(dialog, SETTINGS_PANEL_RIGHT), L"40");
     SetWindowTextW(GetDlgItem(dialog, SETTINGS_PANEL_WIDTH), L"520");
     SendMessageW(GetDlgItem(dialog, SETTINGS_PANEL_THEME), CB_SETCURSEL, 2, 0);
-    SendMessageW(GetDlgItem(dialog, SETTINGS_ANSWER_MODE), CB_SETCURSEL, 1, 0);
-    SetWindowTextW(GetDlgItem(dialog, SETTINGS_ANSWER_KEY), L"Ctrl+Alt+Shift+S");
     SetWindowTextW(GetDlgItem(dialog, SETTINGS_ANSWER_THREADS), L"2");
     SendMessageW(GetDlgItem(dialog, SETTINGS_ANSWER_DIALOG), BM_SETCHECK, BST_UNCHECKED, 0);
     SetWindowTextW(GetDlgItem(dialog, SETTINGS_ANSWER_COUNTDOWN), L"7");
@@ -788,12 +786,26 @@ static void CALLBACK dialog_tick(HWND window, UINT message, UINT_PTR timer, DWOR
     SendMessageW(GetDlgItem(dialog, SETTINGS_LOCAL_CACHE), BM_SETCHECK, BST_UNCHECKED, 0);
     SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(SETTINGS_SAVE, BN_CLICKED), 0);
 }
+static BOOL ordinary_automatic_settings(HOME_STATE *state, const CX_HOME_CONFIG *config, DWORD *length) {
+    BOOL ok;
+    if (!home_device_begin_injection(state, L"11111111-1111-4111-8111-111111111111")) return FALSE;
+    ok = home_build_settings(state, config, settingsOutput, sizeof(settingsOutput), length, errorText, 512)
+        && contains(settingsOutput, "\"common.settings.windows-answer-mode\":\"auto\"")
+        && !contains(settingsOutput, "windows-answer-key")
+        && contains(settingsOutput, "\"common.settings.extension-enabled\":false")
+        && contains(settingsOutput, "\"cx.new.study.enableAnswer\":false")
+        && contains(settingsOutput, "\"common.settings.windows-auto-submit\":false");
+    home_device_end_injection(state);
+    return ok;
+}
+
 static void dialog_tests(void) {
     HOME_STATE *state = make_home(); BOOL accepted; DWORD outputLength = 0;
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"tk_shared");
     if (!SetTimer(NULL, 0, 20, dialog_tick)) ExitProcess(5);
     accepted = home_settings_dialog(state, FALSE, L"edge", &separate, browserKind, 16);
-    if (accepted) home_build_settings(state, &separate, settingsOutput, sizeof(settingsOutput), &outputLength, errorText, 512);
+    check(accepted && ordinary_automatic_settings(state, &separate, &outputLength),
+        "custom browser session has fixed automatic mode and preserves disabled controls");
     check(accepted && !lstrcmpW(separate.apiKey, L"tk_shared") && !lstrcmpW(browserKind, L"chrome"),
         "separate settings retain the shared owner without a second credential form");
     check(contains(settingsOutput, "\"common.settings.windows-panel-enabled\":false")
@@ -803,9 +815,7 @@ static void dialog_tests(void) {
         && contains(settingsOutput, "\"common.settings.windows-panel-width\":520")
         && contains(settingsOutput, "\"common.settings.windows-panel-theme\":\"green\""),
         "native form emits panel settings as valid shared settings");
-    check(contains(settingsOutput, "\"common.settings.windows-answer-mode\":\"manual\"")
-        && contains(settingsOutput, "\"common.settings.windows-answer-key\":\"Ctrl+Alt+Shift+S\"")
-        && contains(settingsOutput, "\"common.settings.windows-answer-threads\":2")
+    check(contains(settingsOutput, "\"common.settings.windows-answer-threads\":2")
         && contains(settingsOutput, "\"common.settings.windows-show-answer-dialog\":false")
         && contains(settingsOutput, "\"common.settings.windows-answer-countdown\":7")
         && contains(settingsOutput, "\"common.settings.windows-answer-retry\":5")
@@ -827,6 +837,8 @@ static void dialog_tests(void) {
     check(home_settings_dialog(state, TRUE, L"edge", NULL, NULL, 0)
         && !lstrcmpW(shared.apiKey, L"tk_shared") && lstrcmpW(shared.settingsJson, L"{}"),
         "saving common preferences preserves the service credential");
+    check(ordinary_automatic_settings(state, &shared, &outputLength),
+        "shared browser session has fixed automatic mode and preserves disabled controls");
     check(dialogInspections == 2, "all real settings dialogs complete their message loops");
     free_home(state);
 }
@@ -979,39 +991,23 @@ static void device_key_tests(void) {
 }
 
 /* 链接是 /NODEFAULTLIB（无 CRT），wcsstr 不可用；这里手写一个窄宽的宽字串查找。 */
-static BOOL wide_contains(const WCHAR *text, const WCHAR *needle) {
-    DWORD i, k;
-    if (!text || !needle || !needle[0]) return FALSE;
-    for (i = 0; text[i]; ++i) {
-        for (k = 0; needle[k] && text[i + k] == needle[k]; ++k) { }
-        if (!needle[k]) return TRUE;
-    }
-    return FALSE;
-}
-
-/* C4-1 的位置判据（141 §5.1 要求 windows/data/config.json）。 */
 static void device_config_path_tests(void) {
-    static const WCHAR tail[] = L"\\windows\\data\\config.json";
-    WCHAR path[CX_HOME_EXTENSION_PATH_CAP];
-    DWORD length;
-
-    /* --config 显式路径最高优先。 */
-    check(cx_device_config_path(L"D:\\custom\\my.json", L".data", path, CX_HOME_EXTENSION_PATH_CAP)
+    WCHAR path[CX_HOME_EXTENSION_PATH_CAP], expected[CX_HOME_EXTENSION_PATH_CAP];
+    DWORD n;
+    check(cx_device_config_path(L"D:\\custom\\my.json", L".data", path, ARRAYSIZE(path))
         && !lstrcmpW(path, L"D:\\custom\\my.json"),
         "an explicit --config path wins for the device id location");
-
-    /* 没有 --config 时，标准仓库布局 windows\data\config.json 必须优先于 dataDir(.data) ——
-       device_id 是 141 §5.1 指定的配置文件内容，不是宿主的 .data 数据目录。 */
-    path[0] = 0;
-    check(cx_device_config_path(NULL, L".data", path, CX_HOME_EXTENSION_PATH_CAP),
-        "a config path is always derivable without --config");
-    length = (DWORD)lstrlenW(path);
-    check(length >= 27 && !lstrcmpiW(path + length - (lstrlenW(tail)), tail),
-        "device id defaults to <cwd>\\windows\\data\\config.json, not the .data data directory");
-    check(!wide_contains(path, L"\\.data\\") && !wide_contains(path, L"/.data/"),
-        "the .data data directory never receives the device id file");
+    n = GetFullPathNameW(L".data\\chaoxing\\config.json", ARRAYSIZE(expected), expected, NULL);
+    check(n && n < ARRAYSIZE(expected) && cx_device_config_path(NULL, NULL, path, ARRAYSIZE(path))
+        && !lstrcmpiW(path, expected), "ordinary device state defaults to the host data directory");
+    check(cx_device_config_path(NULL, L"custom data/", path, ARRAYSIZE(path))
+        && GetFullPathNameW(L"custom data\\chaoxing\\config.json", ARRAYSIZE(expected), expected, NULL)
+        && !lstrcmpiW(path, expected), "an explicit data directory also owns the device settings");
+    n = (DWORD)lstrlenW(expected);
+    check(!cx_device_config_path(NULL, L"custom data", path, n) && !path[0]
+        && cx_device_config_path(NULL, L"custom data", path, n + 1) && !lstrcmpiW(path, expected),
+        "device config path reserves exactly one trailing NUL");
 }
-
 
 static BOOL read_text_file(const WCHAR *path, char **text, DWORD *length) {
     HANDLE file;
@@ -1187,6 +1183,7 @@ static void CALLBACK exit_receipt_tick(HWND timerWindow, UINT message, UINT_PTR 
     (void)timerWindow; (void)message; (void)time;
     KillTimer(NULL, timer);
     if (!state || !state->ordinaryLayout) { PostQuitMessage(1); return; }
+    if (!home_reserve_slot(state, 1)) ExitProcess(7);
     exitReceiptTickSeen = TRUE;
     test_attach_admitted_device(state);
     state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)10;
@@ -1335,20 +1332,20 @@ static void device_status_tests(void) {
     ZeroMemory(&quota, sizeof(quota));
     quota.known = TRUE; quota.limit = 3; quota.used = 2; quota.available = 1;
     check(cx_device_status_text(&quota, 0, text, 512)
-        && !lstrcmpW(text, L"可用设备：1 / 3　当前客户端占用：1 个（0 个浏览器会话）"),
-        "status shows available/limit and the host occupies one slot when no session is open");
+        && !lstrcmpW(text, L"设备已用：2 / 3　当前客户端占用：1 个"),
+        "status shows used/limit and the host occupies one slot when no session is open");
     check(cx_device_status_text(&quota, 3, text, 512)
-        && !lstrcmpW(text, L"可用设备：1 / 3　当前客户端占用：3 个（3 个浏览器会话）"),
+        && !lstrcmpW(text, L"设备已用：2 / 3　当前客户端占用：3 个"),
         "status shows three occupied slots for three browser sessions");
 
     quota.limit = 0; quota.used = 0; quota.available = -1;
     check(cx_device_status_text(&quota, 0, text, 512)
-        && !lstrcmpW(text, L"可用设备：不限　当前客户端占用：1 个（0 个浏览器会话）"),
+        && !lstrcmpW(text, L"设备已用：0 / 不限　当前客户端占用：1 个"),
         "status renders 不限 instead of numbers when the limit is unlimited");
 
     ZeroMemory(&quota, sizeof(quota));
     check(cx_device_status_text(&quota, 0, text, 512)
-        && !lstrcmpW(text, L"无法获取设备配额　当前客户端占用：1 个（0 个浏览器会话）"),
+        && !lstrcmpW(text, L"无法获取设备配额　当前客户端占用：1 个"),
         "status reports 无法获取设备配额 when the quota was never fetched");
 }
 
@@ -1437,6 +1434,8 @@ static BOOL test_exam(CX_OPTIONS *received, WCHAR *error, DWORD errorCap) {    c
     (void)error; (void)errorCap; examCalled = TRUE;
     check(received != &testOptions && contains(received->sharedSettingsJson, "common.settings.tiku-adapter.key"),
         "exam page receives a private options copy with the current shared settings");
+    check(!received->answerModeAuto && !lstrcmpW(received->answerKey, L"Ctrl+F8"),
+        "exam configuration retains its own manual trigger and shortcut after editing ordinary preferences");
     check(!received->panelEnabled && !received->answerModeAuto && received->answerThreads == 2
         && !received->showAnswerDialog && received->answerCountdown == 7 && received->answerRetry == 5
         && !received->autoSubmit && !received->logFileEnabled,
@@ -1523,6 +1522,11 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
         shared.scriptIdentity, L"2099-01-01T00:00:00Z"), "synthetic successful exchange captures a private exam grant");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
     check(!examCalled && state->options == &testOptions, "a cached token without a live script lease is denied");
+    {
+        static const char exam[] = "{\"answerMode\":\"manual\",\"answerKey\":\"Ctrl+F8\"}";
+        check(cx_options_apply_json_utf8(&testOptions, exam, sizeof(exam) - 1, errorText, ARRAYSIZE(errorText)),
+            "exam-only manual trigger is still configurable independently of the browser dialogs");
+    }
     home_copy(shared.settingsJson, CX_HOME_SETTINGS_CAP, separate.settingsJson);
     check(cx_script_lease_start(shared.adapterBaseUrl, L"/heartbeat", shared.apiKey, shared.scriptIdentity,
         L"2099-01-01T00:00:00Z", errorText, 512), "start the synthetic matching lease");
@@ -2229,7 +2233,7 @@ void HomeTestMain(void) {
     if (!fetchEntered || !fetchRelease) ExitProcess(2);
     cx_options_init(&testOptions); cx_home_config_init(&shared);
     /* 测试跑在仓库里，绝不能让 cx_home_run 的启动登记段真的写出
-       windows/data/config.json —— 那会在 git status 里留下未跟踪文件。
+       .data/chaoxing/config.json —— 那会在 git status 里留下未跟踪文件。
        noDiskWrite 同时保持了「设备 id 只在内存里」的语义，正好也是要验的一条。
        注意：worker_tests() 内部会把 testOptions.noDiskWrite 复位成 FALSE（它要验
        「缓存遵守磁盘写开关」的正反两态），所以这里必须在 cx_home_run 之前再置一次。 */
@@ -2359,8 +2363,8 @@ static void CALLBACK ordinary_settings_tick(HWND timerWindow, UINT message, UINT
         SETTINGS_DEEP_THINKING, SETTINGS_AI_FAILURE, SETTINGS_EXAM_AUTO_SUBMIT, SETTINGS_LOCAL_CACHE };
     static const int panel[] = { SETTINGS_PANEL_ENABLED, SETTINGS_PANEL_COLLAPSED,
         SETTINGS_PANEL_TOP, SETTINGS_PANEL_RIGHT, SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_THEME };
-    static const int clientIds[] = { SETTINGS_ANSWER_MODE, SETTINGS_ANSWER_KEY, SETTINGS_ANSWER_THREADS,
-        SETTINGS_ANSWER_DIALOG, SETTINGS_AUTO_SUBMIT, SETTINGS_ANSWER_COUNTDOWN, SETTINGS_ANSWER_RETRY,
+    static const int clientIds[] = { SETTINGS_ANSWER_THREADS, SETTINGS_ANSWER_COUNTDOWN, SETTINGS_ANSWER_RETRY,
+        SETTINGS_ANSWER_DIALOG, SETTINGS_AUTO_SUBMIT,
         SETTINGS_LOG_ENABLED, SETTINGS_STATUS, SETTINGS_SAVE, SETTINGS_CANCEL };
     HWND dialog = owned_window(SETTINGS_CLASS);
     RECT client;
@@ -2378,7 +2382,7 @@ static void CALLBACK ordinary_settings_tick(HWND timerWindow, UINT message, UINT
     check(GetNextDlgTabItem(dialog, GetDlgItem(dialog, SETTINGS_DEEP_THINKING), FALSE)
         == GetDlgItem(dialog, SETTINGS_EXAM_AUTO_SUBMIT), "Tab follows the displayed study rows");
     check(!IsWindowVisible(GetDlgItem(dialog, SETTINGS_PANEL_WIDTH))
-        && !IsWindowVisible(GetDlgItem(dialog, SETTINGS_ANSWER_MODE)),
+        && !IsWindowVisible(GetDlgItem(dialog, SETTINGS_ANSWER_THREADS)),
         "inactive setting pages stay out of the tab order");
     SendDlgItemMessageW(dialog, SETTINGS_TAB_PANEL, BM_CLICK, 0, 0);
     ordinary_check_controls("settings-control", dialog, panel, ARRAYSIZE(panel));
@@ -2399,8 +2403,10 @@ static void CALLBACK ordinary_settings_tick(HWND timerWindow, UINT message, UINT
     SetDlgItemTextW(dialog, SETTINGS_PANEL_WIDTH, L"520");
     SendDlgItemMessageW(dialog, SETTINGS_TAB_CLIENT, BM_CLICK, 0, 0);
     ordinary_check_controls("settings-control", dialog, clientIds, ARRAYSIZE(clientIds));
-    GetDlgItemTextW(dialog, SETTINGS_ANSWER_KEY, value, ARRAYSIZE(value));
-    check(!lstrcmpW(value, L"Alt+F8"), "prior-format shortcut populates the actual text control");
+    check(!GetDlgItem(dialog, 1516) && !GetDlgItem(dialog, 1517)
+        && !GetDlgItem(dialog, 1542) && !GetDlgItem(dialog, 1553)
+        && !ordinary_text_prefix(dialog, SETTINGS_STATUS, L"快捷键"),
+        "old shortcuts do not restore manual controls or a shortcut hint in ordinary preferences");
     SendMessageW(dialog, WM_VSCROLL, SB_BOTTOM, 0);
     check(ordinary_revealed(dialog, SETTINGS_STATUS, client, "settings-status-revealed"), "settings status remains reachable");
     check(ordinary_revealed(dialog, SETTINGS_SAVE, client, "settings-save-revealed"), "settings Save remains reachable");
@@ -2461,7 +2467,8 @@ static void ordinary_list_view_tests(HWND window) {
     int i, horizontal, top, selected; char log[112]; WCHAR row[512];
     if (!state || !list) { check(FALSE, "ordinary session-list fixture has a real list"); return; }
     /* Synthetic rows; polling, PID lookup and cleanup remain the existing test doubles. */
-    for (i = 0; i < HOME_MAX_SESSIONS - 1; ++i) {
+    for (i = 0; i < 11; ++i) {
+        if (!home_reserve_slot(state, (DWORD)i)) ExitProcess(7);
         state->sessions[i].session = (CX_BROWSER_SESSION *)(UINT_PTR)(i + 1);
         home_copy(state->sessions[i].browser, 16, L"edge");
         home_copy(state->sessions[i].version, 64, longVersion);
@@ -2488,12 +2495,14 @@ static void ordinary_list_view_tests(HWND window) {
             "unchanged ordinary refresh preserves horizontal position, top row and selection");
     }
     /* With identical labels and count, the represented slot ID still has to change. */
-    state->sessions[7] = state->sessions[1];
+    check(ordinary_text_prefix(window, HOME_SESSION_HEADING, L"本机会话  11")
+        && home_open_sessions(state) == 11, "the ninth and later local sessions are counted without a fixed denominator");
+    state->sessions[11] = state->sessions[1];
     state->sessions[1].session = NULL;
     SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
     selected = (int)SendMessageW(list, LB_GETCURSEL, 0, 0);
-    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 7 &&
-        SendMessageW(list, LB_GETITEMDATA, 1, 0) == 2 && SendMessageW(list, LB_GETITEMDATA, 6, 0) == 7 &&
+    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 11 &&
+        SendMessageW(list, LB_GETITEMDATA, 1, 0) == 2 && SendMessageW(list, LB_GETITEMDATA, 10, 0) == 11 &&
         SendMessageW(list, LB_GETITEMDATA, selected, 0) == 5,
         "changed slot IDs rebuild equal-looking rows and restore selection by slot");
     home_copy(state->sessions[5].version, 64, L"9.7.5");
@@ -2503,7 +2512,7 @@ static void ordinary_list_view_tests(HWND window) {
     if (SendMessageW(list, LB_GETTEXT, selected, (LPARAM)row) >= 5)
         check(!lstrcmpW(row + lstrlenW(row) - 5, L"9.7.5"), "changed version redraws the existing selected row");
     else check(FALSE, "changed version redraws the existing selected row");
-    ZeroMemory(state->sessions, sizeof(state->sessions));
+    ZeroMemory(state->sessions, state->sessionCapacity * sizeof(*state->sessions));
     SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
     check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 0 && !IsWindowVisible(list)
         && IsWindowVisible(GetDlgItem(window, HOME_EMPTY)), "clearing synthetic rows restores a genuinely empty ordinary list");
@@ -3170,6 +3179,7 @@ static void CALLBACK exit_diag_tick(HWND timerWindow, UINT message, UINT_PTR tim
     (void)timerWindow; (void)message; (void)time;
     if (!state || !state->ordinaryLayout || !state->examRun) ExitProcess(7);
     if (!exitDiagStarted) {
+        if (!home_reserve_slot(state, 0) || !home_reserve_ready(state)) ExitProcess(7);
         exitDiagStarted = TRUE;
         GetSystemTimeAsFileTime(&observed);
         ready_fixture_seed(state, observed);
@@ -3277,6 +3287,7 @@ static void CALLBACK ordinary_notice_tick(HWND timerWindow, UINT message, UINT_P
         else PostQuitMessage(1);
         return;
     }
+    if (!home_reserve_slot(state, 0)) ExitProcess(7);
     ordinaryNoticeRan = TRUE;
     if (state->guide) SendMessageW(state->guide, WM_CLOSE, 0, 0);
     test_attach_admitted_device(state);
@@ -3591,6 +3602,7 @@ static void CALLBACK cold_close_tick(HWND timerWindow, UINT message, UINT_PTR ti
         home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), coldKey);
         home_copy(state->admittedOwner.device, ARRAYSIZE(state->admittedOwner.device), coldExpected.host);
         home_copy(state->deviceId, ARRAYSIZE(state->deviceId), coldExpected.host);
+        if (!home_reserve_slot(state, ARRAYSIZE(instances) - 1)) ExitProcess(7);
         for (i = 0; i < ARRAYSIZE(instances); ++i) {
             if (!cold_browser_instance(state, instances[i]) || !lstrcmpW(instances[i], coldExpected.seedInstance)) {
                 coldFault = TRUE; break;
@@ -3649,11 +3661,12 @@ void HomeOwnedColdHostLifecycleMain(void) {
     WCHAR cwd[MAX_PATH];
     WCHAR **argv;
     DWORD length = GetCurrentDirectoryW(ARRAYSIZE(cwd), cwd), attr;
+    const DWORD profileLength = (DWORD)lstrlenW(coldProfileName);
     int argc;
     BOOL ok;
-    if (length <= lstrlenW(coldProfileName) || length >= ARRAYSIZE(cwd)
-        || cwd[length - lstrlenW(coldProfileName) - 1] != L'\\'
-        || lstrcmpW(cwd + length - lstrlenW(coldProfileName), coldProfileName)) ExitProcess(2);
+    if (length <= profileLength || length >= ARRAYSIZE(cwd)
+        || cwd[length - profileLength - 1] != L'\\'
+        || lstrcmpW(cwd + length - profileLength, coldProfileName)) ExitProcess(2);
     attr = GetFileAttributesW(cwd);
     if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)
         || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) ExitProcess(2);

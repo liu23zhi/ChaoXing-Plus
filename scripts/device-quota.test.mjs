@@ -29,12 +29,13 @@ test('quota cannot deny a session and the caller respects a cancelled reminder',
   const source = stripComments(await fs.readFile(HOME_SOURCE, 'utf8'));
   const begin = source.slice(source.indexOf('static void home_begin('));
   const body = begin.slice(0, begin.indexOf('\nstatic void '));
-  assert.doesNotMatch(body, /cx_device_over_limit\s*\(|state->quota/u);
+  assert.doesNotMatch(body, /cx_device_over_limit\s*\(|state->quota\b/u);
+  assert.match(body, /state->quotaAcknowledged = FALSE;[\s\S]*home_device_confirm_over_limit\(state\)/u);
   assert.match(body, /if\s*\(!home_device_confirm_over_limit\(state\)\)\s*\{[^{}]*return;\s*\}/u);
   assert.ok(body.indexOf('home_device_confirm_over_limit(') < body.indexOf('CreateThread('));
   const prompt = source.slice(source.indexOf('static BOOL home_device_confirm_over_limit('));
   assert.match(prompt.slice(0, prompt.indexOf('\n}')),
-    /\{\s*if \(!state \|\| !cx_device_over_limit\(&state->quota\)\) return TRUE;\s*return home_device_prompt_modal\(state\);\s*$/u);
+    /\{\s*if \(!state \|\| !cx_device_over_limit\(&state->quota\)\) return TRUE;\s*if \(state->deviceInitialized && !home_open_sessions\(state\)[^{};]+\) return TRUE;\s*return home_device_prompt_modal\(state\);\s*$/u);
 });
 
 test('over-limit never fires for unlimited accounts or before a quota is known', async () => {

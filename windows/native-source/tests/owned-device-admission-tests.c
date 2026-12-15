@@ -243,16 +243,18 @@ static int firstLaunchDirectory(void) {
     CHECK(cx_device_config_path(NULL, NULL, path, ARRAYSIZE(path)));
     CHECK(!cx_device_host_admit(path, resource, fixtureKey, CX_DEVICE_HOST_ORDINARY, TRUE,
         4000, ownedConsent, NULL, NO_D04_OPS out, ARRAYSIZE(out), error, ARRAYSIZE(error)));
-    CHECK(GetFileAttributesW(L"windows") == INVALID_FILE_ATTRIBUTES);
+    CHECK(GetFileAttributesW(L"windows") == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(L".data") == INVALID_FILE_ATTRIBUTES);
     CHECK(cx_device_host_agreement_id(path, id, ARRAYSIZE(id)));
-    CHECK(cx_device_host_agreement_id(L".\\windows\\data\\config.json", out, ARRAYSIZE(out)) && !lstrcmpW(id, out));
+    CHECK(cx_device_host_agreement_id(L".\\.data\\chaoxing\\config.json", out, ARRAYSIZE(out)) && !lstrcmpW(id, out));
     CHECK(!requests && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
-    CHECK(DeleteFileW(L"windows\\data\\config.json.device-agreement-id"));
-    CHECK(RemoveDirectoryW(L"windows\\data") && RemoveDirectoryW(L"windows"));
+    CHECK(DeleteFileW(L".data\\chaoxing\\config.json.device-agreement-id"));
+    CHECK(RemoveDirectoryW(L".data\\chaoxing") && RemoveDirectoryW(L".data"));
     CHECK(SetCurrentDirectoryW(L"..") && RemoveDirectoryW(L"owned-empty-host"));
     puts("fresh host: private identity before config exists, no directories in diskless mode");
     return 0;
 }
+
+#include "owned-device-storage-tests.inc"
 
 static int agreementCandidates(void) {
     HANDLE start = CreateEventW(NULL, TRUE, FALSE, NULL), threads[6], file;
@@ -525,6 +527,7 @@ static CX_D04_ROUTE testSelect(const WCHAR *id, const WCHAR *instance, void *ctx
 }
 static BOOL testPost(const WCHAR *id, const WCHAR *instance, const CX_DEVICE_D04_PIN *pin, const char *json,
     void *ctx, CX_ADAPTER_REPLY *reply) {
+    (void)ctx;
     ++d04Posts;
     if (!instance || !instance[0] || lstrcmpW(id,checkedCandidate) || lstrcmpW(pin->epoch,testEpoch)) return FALSE;
     return cx_adapter_request(resource,L"POST",L"/api/user/device-admission",L"Bearer fixture-key-only",
@@ -648,6 +651,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--d04")) return d04Admission();
     CHECK(argc == 1);
     CHECK(firstLaunchDirectory() == 0);
+    CHECK(deviceStorageMigration() == 0);
     CHECK(agreementCandidates() == 0);
     CHECK(d04Admission() == 0);
     CHECK(transportPolicy() == 0);

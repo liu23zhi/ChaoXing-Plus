@@ -1,17 +1,28 @@
 /* Ordinary home. Status and the highlighted action come from the same
    enablement decision as the command buttons, never from a cached token. */
+static int home_open_sessions(const HOME_STATE *state);
+
+static BOOL home_over_capacity(const HOME_STATE *state) {
+    return state->ordinaryLayout && state->quota.known && state->quota.limit > 0
+        && (state->quota.largeUsed[0] || state->quota.used > state->quota.limit)
+        && home_open_sessions(state) > 1;
+}
+
 static void home_stage(HOME_STATE *state, BOOL enabled, BOOL signedHere, BOOL ready) {
     HWND window = state->window;
     const WCHAR *label;
+    BOOL over = enabled && ready && home_over_capacity(state);
     if (!state->ordinaryLayout || state->examPage || !GetDlgItem(window, HOME_PHASE)) return;
     label = !enabled ? L"处理中" : home_agreement_withdrawal_held(state)
         ? (home_agreement_subject(state)->epoch[0] ? L"本机已停用" : L"已撤回")
-        : !signedHere ? L"待签署" : ready ? L"已就绪" : !state->config->apiKey[0] ? L"未设令牌" : L"待验证";
+        : !signedHere ? (state->agreementNeedsCheck ? L"待核实" : L"待签署")
+        : over ? L"名额超限" : ready ? L"已就绪" : !state->config->apiKey[0] ? L"未设令牌" : L"待验证";
     SetDlgItemTextW(window, HOME_PHASE, label);
     InvalidateRect(GetDlgItem(window, HOME_PHASE), NULL, FALSE);
     cx_ui_button(GetDlgItem(window, HOME_AGREEMENT_REVIEW), !signedHere ? CX_UI_PRIMARY : CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_ACCOUNT), signedHere && !ready ? CX_UI_PRIMARY : CX_UI_SECONDARY);
-    cx_ui_button(GetDlgItem(window, HOME_EDGE), ready ? CX_UI_PRIMARY : CX_UI_SECONDARY);
+    cx_ui_button(GetDlgItem(window, HOME_EDGE), ready && !over ? CX_UI_PRIMARY : CX_UI_SECONDARY);
+    cx_ui_button(GetDlgItem(window, HOME_CLOSE_SESSION), over ? CX_UI_PRIMARY : CX_UI_SECONDARY);
 }
 
 static void home_style_main(HOME_STATE *state) {
@@ -50,8 +61,9 @@ static BOOL home_draw_summary(HOME_STATE *state, DRAWITEMSTRUCT *item) {
     if (state->font) SelectObject(dc, state->font);
     if (item->CtlID == HOME_PHASE) {
         WCHAR label[32];
-        BOOL ready = IsWindowEnabled(GetDlgItem(state->window, HOME_EDGE));
+        BOOL ready;
         GetWindowTextW(item->hwndItem, label, ARRAYSIZE(label));
+        ready = lstrcmpW(label, L"已就绪") == 0;
         if (!contrast) {
             fill = ready ? RGB(231, 248, 240) : CX_UI_TINT;
             foreground = ready ? CX_UI_SUCCESS : CX_UI_ACCENT;
@@ -165,4 +177,7 @@ static void home_layout_main(HOME_STATE *state) {
     /* Status updates can add a line. Preserve a visible keyboard target
        without undoing manual scrolls away from that target. */
     if (keepFocus) home_reveal_control(window, view, focus);
+    /* A second quota line moves all controls below it. Discard the old
+       label pixels after a resize or a transition to/from excess usage. */
+    RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
 }

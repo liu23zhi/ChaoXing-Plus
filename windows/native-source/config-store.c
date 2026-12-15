@@ -12,7 +12,7 @@ typedef struct {
 } CONFIG_ENTRY;
 typedef struct { CONFIG_ENTRY *entries; DWORD count, capacity; } CONFIG_MAP;
 typedef struct { char *text; DWORD length, capacity; BOOL valid; } CONFIG_TEXT;
-typedef enum { MERGE_SETTINGS, MERGE_STARTUP_SETTINGS, SELECT_SETTINGS } CONFIG_TRANSFORM;
+typedef enum { MERGE_SETTINGS, MERGE_STARTUP_SETTINGS, MERGE_BROWSER_SESSION, SELECT_SETTINGS } CONFIG_TRANSFORM;
 
 static volatile LONG temporarySequence;
 
@@ -156,10 +156,18 @@ static void append_entry(CONFIG_TEXT *out, const CONFIG_ENTRY *entry) {
     if (value->type == 's') append(out, entry->document->text + value->start - 1, (DWORD)(value->end - value->start + 2));
     else append(out, entry->document->text + value->start, (DWORD)(value->end - value->start));
 }
-static void serialize_map(CONFIG_TEXT *out, const CONFIG_MAP *map, const CONFIG_MAP *mask) {
+static void serialize_map(CONFIG_TEXT *out, const CONFIG_MAP *map, const CONFIG_MAP *mask, BOOL browserSession) {
     DWORD i, written = 0;
     append(out, "{", 1);
+    if (browserSession) {
+        static const char automatic[] = "\"common.settings.windows-answer-mode\":\"auto\"";
+        append(out, automatic, sizeof(automatic) - 1);
+        ++written;
+    }
     for (i = 0; i < map->count; ++i) {
+        /* Match decoded names after resolving escaped and duplicate keys. */
+        if (browserSession && (equal_key(map->entries[i].name, L"common.settings.windows-answer-mode")
+            || equal_key(map->entries[i].name, L"common.settings.windows-answer-key"))) continue;
         if (mask && find_entry(mask, map->entries[i].name) < 0) continue;
         if (written++) append(out, ",", 1);
         append_entry(out, map->entries + i);
@@ -222,7 +230,7 @@ static BOOL transform(const char *base, DWORD baseLen, const char *patch, DWORD 
     result.text = (char *)HeapAlloc(GetProcessHeap(), 0, result.capacity);
     if (!result.text) { fail(error, errorCap, L"Unable to allocate configuration output."); goto done; }
     result.valid = TRUE; result.text[0] = 0;
-    serialize_map(&result, &values, mode == SELECT_SETTINGS ? &mask : NULL);
+    serialize_map(&result, &values, mode == SELECT_SETTINGS ? &mask : NULL, mode == MERGE_BROWSER_SESSION);
     if (!result.valid) { fail(error, errorCap, L"Merged configuration exceeds the output size limit."); goto done; }
     CopyMemory(out, result.text, result.length + 1); *outLen = result.length; ok = TRUE;
 done:
@@ -239,6 +247,11 @@ BOOL cx_config_merge_startup_settings(const char *base, DWORD baseLen,
     const char *patch, DWORD patchLen, char *out, DWORD outCap,
     DWORD *outLen, WCHAR *error, DWORD errorCap) {
     return transform(base, baseLen, patch, patchLen, out, outCap, outLen, MERGE_STARTUP_SETTINGS, error, errorCap);
+}
+BOOL cx_config_merge_browser_session(const char *base, DWORD baseLen,
+    const char *session, DWORD sessionLen, char *out, DWORD outCap,
+    DWORD *outLen, WCHAR *error, DWORD errorCap) {
+    return transform(base, baseLen, session, sessionLen, out, outCap, outLen, MERGE_BROWSER_SESSION, error, errorCap);
 }
 BOOL cx_config_select_settings(const char *values, DWORD valuesLen,
     const char *mask, DWORD maskLen, char *out, DWORD outCap,
@@ -383,7 +396,7 @@ static BOOL patch_file(const WCHAR *path, const char *settings,
         append_entry(&result, roots.entries + i);
     }
     if (written) append(&result, ",", 1);
-    append(&result, "\"settings\":", 11); serialize_map(&result, &merged, NULL);
+    append(&result, "\"settings\":", 11); serialize_map(&result, &merged, NULL, FALSE);
     if (admission) {
         static const char pendingKey[] = ",\"" CX_DEVICE_ADMISSION_PENDING_KEY "\":";
         const JT *value = patch.tokens + pending;

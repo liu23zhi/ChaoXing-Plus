@@ -17,8 +17,6 @@ static const HOME_CELL settings_panel[] = {
     HOME_COMBO(SETTINGS_PANEL_THEME, SETTINGS_THEME_LABEL, 84, 1)
 };
 static const HOME_CELL settings_client[] = {
-    HOME_COMBO(SETTINGS_ANSWER_MODE, SETTINGS_MODE_LABEL, 98, 1),
-    HOME_EDIT(SETTINGS_ANSWER_KEY, SETTINGS_SHORTCUT_LABEL, 98, 1),
     HOME_EDIT(SETTINGS_ANSWER_THREADS, SETTINGS_THREADS_LABEL, 98, 1),
     HOME_EDIT(SETTINGS_ANSWER_COUNTDOWN, SETTINGS_COUNTDOWN_LABEL, 98, 1),
     HOME_EDIT(SETTINGS_ANSWER_RETRY, SETTINGS_RETRY_LABEL, 98, 1),
@@ -37,7 +35,7 @@ static void settings_hint(SETTINGS_STATE *state) {
         ? L"开启深度思考可能增加等待时间和费用。"
         : state->page == SETTINGS_TAB_PANEL ? L"位置和宽度以像素为单位，面板宽度可设为 320 至 800。"
         : state->home->options->noDiskWrite ? L"当前运行模式不写入本地日志。"
-        : L"快捷键可组合 Ctrl、Alt、Shift 或 Win，例如 Ctrl+Shift+S。");
+        : L"线程数可设为 1 至 4，重试次数可设为 0 至 20。");
     if (changed) settings_layout(state);
 }
 
@@ -193,9 +191,6 @@ static BOOL settings_create_fields(SETTINGS_STATE *state) {
     state->panelTheme = settings_combo(w, SETTINGS_PANEL_THEME, SETTINGS_THEME_LABEL, L"主题",
         L"粉色", L"蓝色", L"绿色");
 
-    state->answerMode = settings_combo(w, SETTINGS_ANSWER_MODE, SETTINGS_MODE_LABEL, L"答题方式",
-        L"自动答题", L"快捷键答题", NULL);
-    state->answerKey = settings_edit(w, SETTINGS_ANSWER_KEY, SETTINGS_SHORTCUT_LABEL, L"答题快捷键", CX_OPTIONS_SHORT_CAP - 1);
     state->answerThreads = settings_edit(w, SETTINGS_ANSWER_THREADS, SETTINGS_THREADS_LABEL, L"线程数", 1);
     state->answerCountdown = settings_edit(w, SETTINGS_ANSWER_COUNTDOWN, SETTINGS_COUNTDOWN_LABEL, L"倒计时 / 秒", 4);
     state->answerRetry = settings_edit(w, SETTINGS_ANSWER_RETRY, SETTINGS_RETRY_LABEL, L"重试次数", 2);
@@ -206,7 +201,7 @@ static BOOL settings_create_fields(SETTINGS_STATE *state) {
     return state->extensionEnabled && state->enableAnswer && state->aiFallback && state->deepThinking
         && state->examAutoSubmit && state->localCache && state->asyncSearch && state->aiFailure
         && state->panelEnabled && state->panelCollapsed && state->panelTop && state->panelRight
-        && state->panelWidth && state->panelTheme && state->answerMode && state->answerKey
+        && state->panelWidth && state->panelTheme
         && state->answerThreads && state->answerCountdown && state->answerRetry && state->answerDialog
         && state->autoSubmit && state->logEnabled;
 }

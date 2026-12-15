@@ -1,7 +1,9 @@
 #include "device-quota.h"
 #include "adapter-account.h"
 #include "config-store.h"
+#include "options.h"
 #include "json.h"
+#include <limits.h>
 
 /*
    设备槽位客户端实现（141 §5/§6/§8）。
@@ -60,12 +62,25 @@ BOOL cx_device_uuid_v4(WCHAR *out, DWORD cap) {
 
 /* ---- JSON 取值 ----------------------------------------------------------- */
 
-static BOOL cx_json_int(const char *text, const JT *tokens, int object, const char *key,
-                        int *out, BOOL *found) {
-    int value = jkey(text, tokens, object, key);
-    if (found) *found = value >= 0;
-    if (value < 0) return FALSE;
-    if (out) *out = jint(text, tokens, value, 0);
+/* The total across several INT device rows can exceed INT_MAX. Retain
+   the original validated digits instead of wrapping or showing zero. */
+static BOOL cx_quota_used(const char *json, const JT *tokens, int index, CX_DEVICE_QUOTA *quota) {
+    static const char maximum[] = "9223372036854775807";
+    int i, n, cmp = 0;
+    if (index < 0 || tokens[index].type != 'p') return FALSE;
+    n = tokens[index].end - tokens[index].start;
+    if (n < 1 || n > 19) return FALSE;
+    quota->used = jint(json, tokens, index, -1);
+    if (quota->used >= 0) return TRUE;
+    for (i = 0; i < n; ++i) {
+        char digit = json[tokens[index].start + i];
+        if (digit < '0' || digit > '9') return FALSE;
+        if (!cmp) cmp = digit - maximum[i];
+        quota->largeUsed[i] = digit;
+    }
+    if (n == 19 && cmp > 0) return FALSE;
+    quota->largeUsed[n] = 0;
+    quota->used = INT_MAX;
     return TRUE;
 }
 
@@ -134,45 +149,23 @@ static BOOL cx_config_read_file(const WCHAR *path, char **text, DWORD *length, B
 
 /* ---- 路径 ----------------------------------------------------------------- */
 
-#define CX_DEVICE_CWD_CAP 1024
-
 BOOL cx_device_config_path(const WCHAR *explicitConfigPath, const WCHAR *dataDir,
                            WCHAR *out, DWORD cap) {
-    DWORD used, i;
+    static const WCHAR suffix[] = CX_HOST_DATA_SUBDIR L"\\config.json";
+    DWORD length;
     if (!out || cap < 2) return FALSE;
     out[0] = 0;
     if (explicitConfigPath && explicitConfigPath[0]) {
-        if ((DWORD)lstrlenW(explicitConfigPath) + 1 > cap) return FALSE;
-        lstrcpynW(out, explicitConfigPath, (int)cap);
+        if ((DWORD)lstrlenW(explicitConfigPath) >= cap) return FALSE;
+        lstrcpyW(out, explicitConfigPath);
         return TRUE;
     }
-    /* 标准布局优先：start-windows.cmd 先 cd 到仓库根，所以 cwd\windows\data\config.json
-       正是 141 §5.1 指定的那份宿主配置。
-       必须排在 dataDir 之前 —— dataDir 默认是 ".data"（宿主的**数据**目录），
-       把 device_id 写进 .data\config.json 会偏离设计文档指定的位置。 */
-    {
-        WCHAR cwd[CX_DEVICE_CWD_CAP];
-        DWORD cwdLength = GetCurrentDirectoryW(CX_DEVICE_CWD_CAP, cwd);
-        static const WCHAR suffix[] = L"\\windows\\data\\config.json";
-        DWORD suffixLength = (DWORD)(sizeof(suffix) / sizeof(suffix[0])) - 1;
-        if (cwdLength && cwdLength < CX_DEVICE_CWD_CAP && cwdLength + suffixLength + 1 <= cap) {
-            lstrcpynW(out, cwd, (int)cap);
-            if (out[cwdLength - 1] == L'\\' || out[cwdLength - 1] == L'/') out[cwdLength - 1] = 0;
-            lstrcatW(out, suffix);
-            return TRUE;
-        }
-    }
-    if (dataDir && dataDir[0]) {
-        used = (DWORD)lstrlenW(dataDir);
-        if (used + 12 > cap) return FALSE; /* "\config.json" 12 字符 + NUL */
-        lstrcpynW(out, dataDir, (int)cap);
-        i = used;
-        if (out[i - 1] != L'\\' && out[i - 1] != L'/') out[i++] = L'\\';
-        out[i] = 0;
-        lstrcatW(out, L"config.json");
-        return TRUE;
-    }
-    return FALSE;
+    length = GetFullPathNameW(dataDir && dataDir[0] ? dataDir : L".data", cap, out, NULL);
+    if (!length || length >= cap) { out[0] = 0; return FALSE; }
+    if (out[length - 1] != L'\\' && out[length - 1] != L'/') out[length++] = L'\\';
+    if (cap - length < ARRAYSIZE(suffix)) { out[0] = 0; return FALSE; }
+    CopyMemory(out + length, suffix, sizeof(suffix));
+    return TRUE;
 }
 
 /* ---- device_id ------------------------------------------------------------ */
@@ -239,7 +232,6 @@ BOOL cx_device_instance_new(WCHAR *out, DWORD cap) {
 
 int cx_device_sessions_clamp(int count) {
     if (count < 0) return 0;
-    if (count > CX_DEVICE_MAX_SESSIONS) return CX_DEVICE_MAX_SESSIONS;
     return count;
 }
 
@@ -253,6 +245,7 @@ BOOL cx_device_quota_parse(const char *body, DWORD length, CX_DEVICE_QUOTA *quot
     quota->known = FALSE;
     quota->limit = 0;
     quota->used = 0;
+    quota->largeUsed[0] = 0;
     quota->available = -1;
     quota->limitSource[0] = 0;
     quota->error[0] = 0;
@@ -267,19 +260,14 @@ BOOL cx_device_quota_parse(const char *body, DWORD length, CX_DEVICE_QUOTA *quot
     }
     count = jparse(body, (int)length, tokens, 4096);
     if (count > 0 && tokens[0].type == '{') {
-        BOOL haveLimit = cx_json_int(body, tokens, 0, "limit", &quota->limit, NULL);
-        BOOL haveUsed = cx_json_int(body, tokens, 0, "used", &quota->used, NULL);
-        BOOL haveAvailable = cx_json_int(body, tokens, 0, "available", &quota->available, NULL);
+        quota->limit = jint(body, tokens, jkey(body, tokens, 0, "limit"), -1);
         value = jkey(body, tokens, 0, "limitSource");
         if (value >= 0 && tokens[value].type == 's')
             (void)jwstr(body, tokens, value, quota->limitSource, CX_DEVICE_LIMIT_SOURCE_CAP);
-        if (haveLimit && haveUsed) {
+        if (quota->limit >= 0 && cx_quota_used(body, tokens, jkey(body, tokens, 0, "used"), quota)) {
+            int remaining = quota->limit == 0 ? -1 : max(0, quota->limit - quota->used);
+            quota->available = jint(body, tokens, jkey(body, tokens, 0, "available"), remaining);
             ok = TRUE;
-            /* 服务端可能省略 available：按 141 §6.1 的定义补齐，limit=0 记 -1（不限）。
-               必须在释放 tokens 之前判定「字段是否存在」，否则是 use-after-free。 */
-            if (!haveAvailable)
-                quota->available = quota->limit > 0
-                    ? (quota->limit > quota->used ? quota->limit - quota->used : 0) : -1;
         }
     }
     HeapFree(GetProcessHeap(), 0, tokens);
@@ -578,10 +566,9 @@ static BOOL cx_create_agreement_seed(const WCHAR *configPath, const WCHAR *path)
     return ok;
 }
 
-/* Both callers hold the admission lock. Opening the agreement with or without
-   a token must pick the same ID even if the first review is dismissed. Retain
-   the file during admission until a durable pending record exists. */
-static BOOL cx_agreement_seed_locked(const WCHAR *configPath, WCHAR *id, HANDLE *forAdmission) {
+/* Writers hold the admission lock. Startup only reads a fully published seed
+   and must not create a directory, lock file or new candidate. */
+static BOOL cx_agreement_seed(const WCHAR *configPath, WCHAR *id, HANDLE *forAdmission, BOOL create) {
     WCHAR *path = cx_admission_sidecar(configPath, L".device-agreement-id");
     HANDLE file;
     BY_HANDLE_FILE_INFORMATION info;
@@ -592,8 +579,13 @@ static BOOL cx_agreement_seed_locked(const WCHAR *configPath, WCHAR *id, HANDLE 
     for (attempt = 0; attempt < 2; ++attempt) {
         file = CreateFileW(path, GENERIC_READ | (forAdmission ? DELETE : 0), FILE_SHARE_READ, NULL,
             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-        if (file != INVALID_HANDLE_VALUE || attempt || GetLastError() != ERROR_FILE_NOT_FOUND ||
+        if (file != INVALID_HANDLE_VALUE || !create || attempt || GetLastError() != ERROR_FILE_NOT_FOUND ||
             !cx_create_agreement_seed(configPath, path)) break;
+    }
+    if (!create && file == INVALID_HANDLE_VALUE &&
+        (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) {
+        id[0] = 0;
+        ok = TRUE;
     }
     if (file != INVALID_HANDLE_VALUE) {
         if (GetFileInformationByHandle(file, &info) && !(info.dwFileAttributes &
@@ -727,6 +719,18 @@ done:
     return ok;
 }
 
+#include "device-storage.inc"
+
+BOOL cx_device_host_read_agreement_id(const WCHAR *configPath, WCHAR *out, DWORD cap) {
+    CX_ADMISSION_PENDING candidate = {0};
+    BOOL resume;
+    if (!configPath || !configPath[0] || !out || cap < CX_DEVICE_ID_CAP ||
+        !cx_admission_load(configPath, NULL, &candidate, &resume) || candidate.stopped ||
+        (!candidate.id[0] && !cx_agreement_seed(configPath, candidate.id, NULL, FALSE))) return FALSE;
+    lstrcpyW(out, candidate.id);
+    return TRUE;
+}
+
 BOOL cx_device_host_agreement_id(const WCHAR *configPath, WCHAR *out, DWORD cap) {
     CX_ADMISSION_PENDING candidate = {0};
     BOOL resume, ok;
@@ -735,7 +739,7 @@ BOOL cx_device_host_agreement_id(const WCHAR *configPath, WCHAR *out, DWORD cap)
     lock = cx_admission_lock(configPath, TRUE);
     if (lock == INVALID_HANDLE_VALUE) return FALSE;
     ok = cx_admission_load(configPath, NULL, &candidate, &resume) && !candidate.stopped &&
-        (candidate.id[0] || cx_agreement_seed_locked(configPath, candidate.id, NULL));
+        (candidate.id[0] || cx_agreement_seed(configPath, candidate.id, NULL, TRUE));
     if (ok) lstrcpyW(out, candidate.id);
     CloseHandle(lock);
     return ok;
@@ -951,7 +955,7 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     selectFresh = !resume && !pending.id[0];
     /* A local agreement seed is still a fresh, unregistered candidate.
        Do not reenter the lock or turn it into a pre-existing business ID. */
-    if (selectFresh && !cx_agreement_seed_locked(configPath, pending.id, &seed)) {
+    if (selectFresh && !cx_agreement_seed(configPath, pending.id, &seed, TRUE)) {
         cx_admission_fail(error, errorCap, L"无法读取本机协议设备标识");
         goto done;
     }
@@ -1023,6 +1027,7 @@ BOOL cx_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
     quota->known = FALSE;
     quota->limit = 0;
     quota->used = 0;
+    quota->largeUsed[0] = 0;
     quota->available = -1;
     quota->limitSource[0] = 0;
     quota->error[0] = 0;
@@ -1089,7 +1094,7 @@ BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
     json[at++] = ':';
     json[at++] = '"';
     for (i = 0; deviceId[i]; ++i) {
-        if (at + 8 >= (DWORD)sizeof(json)) {
+        if (at + 24 >= (DWORD)sizeof(json)) {
             if (error && errorCap) lstrcpynW(error, L"设备标识过长", (int)errorCap);
             return FALSE;
         }
@@ -1103,7 +1108,7 @@ BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
     json[at++] = '"';
     json[at++] = ':';
     {
-        char digits[8];
+        char digits[11];
         int n = 0, value = clamped;
         if (value == 0) digits[n++] = '0';
         while (value > 0 && n < (int)sizeof(digits)) { digits[n++] = (char)('0' + value % 10); value /= 10; }
@@ -1174,18 +1179,15 @@ BOOL cx_device_status_text(const CX_DEVICE_QUOTA *quota, int openSessions,
     if (!quota || !quota->known) {
         cx_device_append(out, cap, L"无法获取设备配额");
     } else {
-        cx_device_append(out, cap, L"可用设备：");
-        if (quota->limit <= 0) cx_device_append(out, cap, L"不限");
-        else {
-            cx_device_append_int(out, cap, quota->available > 0 ? quota->available : 0);
-            cx_device_append(out, cap, L" / ");
-            cx_device_append_int(out, cap, quota->limit);
-        }
+        cx_device_append(out, cap, L"设备已用：");
+        if (quota->largeUsed[0]) cx_device_append(out, cap, quota->largeUsed);
+        else cx_device_append_int(out, cap, quota->used);
+        cx_device_append(out, cap, L" / ");
+        if (!quota->limit) cx_device_append(out, cap, L"不限");
+        else cx_device_append_int(out, cap, quota->limit);
     }
     cx_device_append(out, cap, L"　当前客户端占用：");
     cx_device_append_int(out, cap, occupied);
-    cx_device_append(out, cap, L" 个（");
-    cx_device_append_int(out, cap, sessions);
-    cx_device_append(out, cap, L" 个浏览器会话）");
+    cx_device_append(out, cap, L" 个");
     return TRUE;
 }

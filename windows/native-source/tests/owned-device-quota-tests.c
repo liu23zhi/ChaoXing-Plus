@@ -10,7 +10,7 @@
 #endif
 
 static const WCHAR device[] = L"fixture-device";
-static int reports, counts[8];
+static int reports, counts[12];
 static BOOL responseReceived = TRUE;
 static DWORD responseStatus = 204;
 static const char *responseBody;
@@ -51,8 +51,8 @@ void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) { (void)reply; }
 int main(void) {
     const int sessions[] = {3, 0};
     const WCHAR *expected[] = {
-        L"当前客户端占用：3 个（3 个浏览器会话）",
-        L"当前客户端占用：1 个（0 个浏览器会话）"
+        L"当前客户端占用：3 个",
+        L"当前客户端占用：1 个"
     };
     const struct {
         const char *name;
@@ -93,6 +93,22 @@ int main(void) {
         printf("%s %s: acknowledged=%d expected=%d error=%d\n", matches ? "PASS" : "FAIL",
             replies[i].name, (int)acknowledged, (int)replies[i].acknowledged, !!error[0]);
         if (!matches) ++failures;
+    }
+    {
+        static const char normal[] = "{\"limit\":30,\"used\":15,\"available\":15}";
+        static const char large[] = "{\"limit\":0,\"used\":4294967298}";
+        static const char invalid[] = "{\"limit\":25,\"used\":9223372036854775808}";
+        int record = reports;
+        responseStatus = 204; responseReceived = TRUE; responseBody = NULL;
+        CHECK(cx_device_sessions_report(L"https://fixture.invalid", L"fixture-only", device, 11, 1000, NULL, 0));
+        CHECK(cx_device_sessions_report(L"https://fixture.invalid", L"fixture-only", device, 2147483647, 1000, NULL, 0));
+        CHECK(counts[record] == 11 && counts[record + 1] == 2147483647);
+        CHECK(cx_device_quota_parse(normal, sizeof(normal)-1, &quota));
+        CHECK(cx_device_status_text(&quota, 11, status, ARRAYSIZE(status)) && wcsstr(status, L"设备已用：15 / 30"));
+        CHECK(cx_device_quota_parse(large, sizeof(large)-1, &quota));
+        CHECK(cx_device_status_text(&quota, 0, status, ARRAYSIZE(status)) && wcsstr(status, L"4294967298 / 不限"));
+        CHECK(!cx_device_quota_parse(invalid, sizeof(invalid)-1, &quota) && !quota.known);
+        puts("PASS report more than eight sessions, preserve large totals and reject out-of-range counters");
     }
     return failures ? 1 : 0;
 }

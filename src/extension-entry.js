@@ -176,7 +176,15 @@
   const native = manifest?.version_name === '普通 Windows 原生通道 v1' && Array.isArray(manifest.permissions)
     && manifest.permissions.includes('nativeMessaging');
   const privateKeys = new Set([baseKey, keyKey, deviceKey, bindingKey, debugLogPanelKey, instanceKey, ...scriptKeys]);
-  if (native) privateKeys.add(legacyDeepThinkingKey);
+  const cacheKey = 'common.apps.question-caches';
+  const cacheEnabled = 'cx.new.study.enableLocalQuestionCache';
+  if (native) {
+    privateKeys.add(legacyDeepThinkingKey);
+    privateKeys.add(cacheKey);
+    globalThis.__CXPLUS_CACHE_PREFERENCE__ = new EventTarget();
+    privateKeys.add(cacheEnabled);
+    privateKeys.add('common.settings.windows-no-disk-write');
+  }
   const privateValues = {};
   let providerRevision = 0;
   const lockKeys = ['agreement.withdrawal-hold.v1', 'agreement.settings-locked.v1'];
@@ -249,7 +257,9 @@
         return binding && binding.rawBase === (privateValues[baseKey] ?? '') && binding.key === privateValues[keyKey] ? binding.key : undefined;
       },
       set(key, value) {
-        if (key === debugLogPanelKey && typeof value === 'boolean') {
+        if (native && key === cacheEnabled && !settingsLocked && typeof value === 'boolean') {
+          privateValues[key] = value;
+        } else if (key === debugLogPanelKey && typeof value === 'boolean') {
           applySharedStoreValues({ [key]: value });
         } else if (key === deviceKey && !native) {
           privateValues[key] = value;
@@ -269,6 +279,7 @@
     const shared = {};
     Object.entries(values ?? {}).forEach(([key, value]) => {
       if (isolated && privateKeys.has(key)) {
+        if (native && key === cacheKey) return;
         if (key === baseKey || key === keyKey || key === bindingKey) providerRevision++;
         privateValues[key] = value;
         // Notify mounted controls/window to re-read the isolated preference.
@@ -373,6 +384,8 @@
       });
 
       applySharedStoreValues(nextValues);
+      if (native && Object.hasOwn(changes, cacheEnabled))
+        globalThis.__CXPLUS_CACHE_PREFERENCE__?.dispatchEvent(new Event('change'));
       reloadForExtensionSwitch(changes?.[extensionEnabledKey]);
       // The first event can correctly be refused while this page is waiting
       // for consent or a device. Emit a fresh event after a trusted transition;

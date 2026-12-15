@@ -42,13 +42,13 @@ static BOOL cx_ordinary_source_unspecified(const CX_OPTIONS *options) {
     return unset;
 }
 
-static BOOL cx_ordinary_source_path(const CX_OPTIONS *options, CX_ORDINARY_SOURCE_FILE *record, BOOL create) {
-    static const WCHAR suffix[] = CX_HOST_DATA_SUBDIR L"\\ordinary-source.txt";
-    DWORD i, length, attributes;
-    WCHAR *path = record->path;
+static BOOL cx_ordinary_data_path(const CX_OPTIONS *options, WCHAR *path, DWORD cap,
+    const WCHAR *suffix, BOOL create) {
+    DWORD i, length, attributes, extra = (DWORD)lstrlenW(suffix);
+    if (extra + 2 >= cap) return FALSE;
     if (!options->dataDir[0]) return FALSE;
-    length = GetFullPathNameW(options->dataDir, ARRAYSIZE(record->path), path, NULL);
-    if (length < 3 || length > ARRAYSIZE(record->path) - ARRAYSIZE(suffix) - 1 ||
+    length = GetFullPathNameW(options->dataDir, cap, path, NULL);
+    if (length < 3 || length > cap - extra - 2 ||
         path[1] != L':' || path[2] != L'\\') return FALSE;
     if (path[length - 1] != L'\\') path[length++] = L'\\';
     lstrcpyW(path + length, suffix);
@@ -65,6 +65,11 @@ static BOOL cx_ordinary_source_path(const CX_OPTIONS *options, CX_ORDINARY_SOURC
             || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
     }
     return TRUE;
+}
+
+static BOOL cx_ordinary_source_path(const CX_OPTIONS *options, CX_ORDINARY_SOURCE_FILE *record, BOOL create) {
+    return cx_ordinary_data_path(options, record->path, ARRAYSIZE(record->path),
+        CX_HOST_DATA_SUBDIR L"\\ordinary-source.txt", create);
 }
 
 /* Return TRUE only if a valid saved address replaced the built-in default. */

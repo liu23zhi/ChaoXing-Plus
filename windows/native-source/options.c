@@ -1343,8 +1343,9 @@ BOOL cx_options_merge_ordinary_browser_settings(const CX_OPTIONS *o,
     cx_putc(&result, '}');
     if (!result.ok || !cx_config_merge_settings(base, baseLength, patch, result.n, out, capacity, &merged, error, errorCap))
         return FALSE;
-    // A user edit for this browser session has the final word.
-    return cx_config_merge_settings(out, merged, session, sessionLength, out, capacity, length, error, errorCap);
+    // Session preferences win, except for the exam-only manual trigger.
+    // Choosing the automatic mode does not enable answering or submission.
+    return cx_config_merge_browser_session(out, merged, session, sessionLength, out, capacity, length, error, errorCap);
 }
 
 BOOL cx_options_effective_settings_json_utf8(const CX_OPTIONS *o, char *out,

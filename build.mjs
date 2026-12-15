@@ -73,7 +73,7 @@ function copyStaticFiles() {
   }
   for (const file of [
     'extension-tab-pause.js', 'extension-worker.js', 'extension-agreement-core.js', 'extension-exam-preview.js',
-    'extension-agreement-worker.js', 'extension-switch-state.js', 'ordinary-native-authority.js', 'extension-agreement-view.js', 'extension-agreement-content.js',
+    'extension-agreement-worker.js', 'extension-switch-state.js', 'ordinary-native-authority.js', 'ordinary-question-cache.js', 'extension-agreement-view.js', 'extension-agreement-content.js',
     'extension-agreement.html', 'extension-course-metadata.js',
     'extension-deep-thinking.js', 'extension-deep-thinking-worker.js',
     'extension-deep-thinking-settings.html', 'extension-deep-thinking-settings.js'

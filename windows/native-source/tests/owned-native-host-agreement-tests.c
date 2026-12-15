@@ -8,7 +8,7 @@ static BOOL fixture_agreement_request(const WCHAR *, const WCHAR *, const WCHAR 
     const WCHAR *, const char *, DWORD, CX_ADAPTER_REPLY *);
 static BOOL fixture_agreement_reader(struct HOME_STATE *, const WCHAR *, const WCHAR *, BOOL, BOOL);
 static BOOL fixture_withdraw_confirm(struct HOME_STATE *);
-static BOOL matrixActive;
+static BOOL matrixActive, matrixFull;
 /* Discovery must find the two mock paths even on a pristine test machine.
    The existing test_browser_start never executes either path. */
 static DWORD WINAPI fixture_matrix_attributes(const WCHAR *path) {
@@ -35,6 +35,7 @@ typedef struct PROJECT_PROOF {
     int owner, accepted, epoch;
 } PROJECT_PROOF;
 static PROJECT_PROOF fixtureProofs[10];
+static unsigned int fixtureRequests;
 static int enrolls, submits, receipts, reads, prompts, readonlyViews, rebinds, version = 1;
 static BOOL approve, rebind, offline, badBody, badReceipt, rotateAfterReader;
 static int statusAttempts, bodyAttempts, transientStatus, transientBody;
@@ -56,6 +57,7 @@ static BOOL fixture_agreement_request(const WCHAR *base, const WCHAR *method, co
     const WCHAR *authorization, const WCHAR *credential, const char *data, DWORD limit, CX_ADAPTER_REPLY *reply) {
     char json[512], hash[65], id[37], proofAscii[48];
     PROJECT_PROOF *p; int i, owner = 0;
+    ++fixtureRequests;
     ZeroMemory(reply, sizeof(*reply));
     if (offline) return FALSE;
     if (authorization && (!lstrcmpW(authorization, L"Bearer owned-a")
@@ -190,6 +192,8 @@ static BOOL fixture_matrix_probe(const WCHAR *base, const WCHAR *auth, const WCH
     if (offline || lstrcmpW(base, L"https://127.0.0.1:1") || lstrcmpW(device, matrixDevice)
         || (lstrcmpW(auth,L"Bearer owned-a") && lstrcmpW(auth,L"Bearer owned-a-rotated"))) return FALSE;
     if (quota) ++matrixQuota; else ++matrixHealth;
+    if (!quota && matrixFull)
+        return ready_test_reply(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":10,\"used\":11}");
     return ready_test_reply(reply, 200, quota
         ? "{\"schemaReady\":true,\"devices\":[{\"deviceId\":\"11111111-2222-4333-8444-555555555555\"}]}" : NULL);
 }
@@ -365,6 +369,24 @@ void HomeOwnedAgreementMatrixMain(void) {
     ordinary(state, HOME_CHROME);
     check(enrolls == 1 && submits == 1 && receipts == 1 && browserStarts == 1,
         "same exact proof -> explicit receipt plus current status admits Chrome");
+    {
+        HOME_NATIVE_SCOPE *scope = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*scope));
+        int oldQuota = matrixQuota, oldHealth = matrixHealth;
+        if (!scope) ExitProcess(4);
+        scope->home = state; scope->owner = state->admittedOwner;
+        matrixFull = TRUE;
+        check(!home_ordinary_verify_channel(scope) && !scope->revoked && !scope->cacheAllowed,
+            "over-quota business access and cache are denied without revoking the session");
+        check(!home_ordinary_window_ready(state, &scope->owner), "opening an over-quota window needs explicit confirmation");
+        state->quotaAcknowledged = TRUE;
+        check(home_ordinary_window_ready(state, &scope->owner) && !home_ordinary_verify_channel(scope),
+            "opening a local window is separate from server permission");
+        state->quotaAcknowledged = matrixFull = FALSE;
+        check(home_ordinary_verify_channel(scope) && scope->cacheAllowed,
+            "a live verification recovers after the reported count drops");
+        check(matrixQuota == oldQuota + 5 && matrixHealth == oldHealth + 5, "each retry rechecks the service");
+        HeapFree(GetProcessHeap(), 0, scope);
+    }
     check(matrix_legacy_cache(state), "old account-bound consent and verified DPAPI cache installed");
     free_home(state);
     state = make_profile(); // new HOME_STATE, same host and disk
@@ -408,7 +430,7 @@ void HomeOwnedAgreementMatrixMain(void) {
     approve = TRUE; version = 1; rotateAfterReader = TRUE;
     ordinary(state, HOME_EDGE);
     check(enrolls == 4 && submits == 3 && browserStarts == 3, "release advances after reading: no stale submit or start");
-    check(matrixAdmissions == 3 && matrixQuota == 3 && matrixHealth == 3,
+    check(matrixAdmissions == 3 && matrixQuota == 8 && matrixHealth == 8,
         "only signed launches reach business admission, quota and health probes");
     {
         CX_ADAPTER_REPLY rejected = {0};
@@ -504,8 +526,8 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
         || !ha_path(state, scope, "device", path) || !ha_path(state, scope, NULL, anchor)) {
         check(FALSE, "owned device cache path"); goto done;
     }
-    /* No registration receipt exists. The first startup must present
-       the agreement before a browser, update, quota or admission request. */
+    /* A user-triggered verification without a registration receipt must
+       present the agreement before any other network feature. */
     {
         char seed[160];
         DWORD written = 0;
@@ -527,7 +549,7 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
         if (state->worker) ExitProcess(7);
         check(prompts == oldPrompts + 1 && submits == oldSubmits && !state->deviceInitialized
             && !state->operationOK && !cachedFetches && !quotaCalls && !reportCalls && !browserStarts,
-            "first startup without a confirmed registration prompts before any ordinary network feature");
+            "explicit verification without a confirmed registration prompts before any ordinary network feature");
         state->pendingConfig = shared;
         approve = TRUE;
     }
@@ -600,6 +622,9 @@ static void owned_device_consent_without_key(void) {
     state->agreementMemory = NULL;
     free_home(state);
 }
+
+#include "owned-agreement-restart-tests.inc"
+#include "owned-question-cache-tests.inc"
 
 void HomeOwnedAgreementBackoffMain(void) {
     static const WCHAR candidate[] = L"11111111-2222-4333-8444-555555555550";
@@ -762,5 +787,7 @@ void HomeOwnedAgreementBackoffMain(void) {
     state->agreementMemory = NULL;
     free_home(state);
     owned_device_consent_without_key();
+    owned_agreement_restart_tests();
+    owned_question_cache_tests();
     ExitProcess(failures ? 1 : 0);
 }

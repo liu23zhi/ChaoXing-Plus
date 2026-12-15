@@ -18,6 +18,20 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
   for (const file of ['src', 'icon', 'scripts/build', 'build.mjs', 'package.json', 'tsconfig.json']) {
     await cp(resolve(file), join(dir, file), { recursive: true });
   }
+  // A fixed synthetic result is produced inside the disposable isolated-world
+  // bundle. No web page or release bundle can provide a cache mutation.
+  await appendFile(join(dir, 'src/projects/common.ts'), `
+    document.addEventListener('owned-cache-write', () => {
+      const apps = CommonProject.scripts.apps.methods.call({});
+      apps.addQuestionCacheFromWorkResult([{ question: 'fixture-only-cache',
+        searchInfos: [{ name: 'fixture', results: [['fixture-only-cache', 'owned answer', {}]] }] }]);
+    });
+    document.addEventListener('owned-cache-lookup', async () => {
+      const apps = CommonProject.scripts.apps.methods.call({});
+      const hit = await apps.searchAnswerInCaches('fixture-only-cache', async () => []);
+      document.title = hit[0]?.results[0]?.answer === 'owned answer' ? 'owned-hit' : 'owned-miss';
+    });
+  `);
   execFileSync(process.execPath, ['build.mjs', '--ordinary-native'], { cwd: dir, windowsHide: true });
   await appendFile(join(ext, 'extension-worker.js'), `
     globalThis.granted = true;
@@ -26,7 +40,22 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
     chrome.runtime.onMessage.addListener(m => {
       if (m?.kind === 'chaoxing-plus:deep-thinking') globalThis.prompts++;
     });
-    chrome.runtime.sendNativeMessage = (name, input, respond) => {
+    globalThis.encryptedFile = '0'.repeat(64) + ':';
+    globalThis.cacheWrites = 0;
+    chrome.runtime.sendNativeMessage = async (name, input, respond) => {
+      if (input.questionCacheV1) {
+        const [id, revision, data] = input.questionCacheV1.split(':');
+        if (!globalThis.granted || name !== 'org.cxplus.ordinary_' + id.replaceAll('-', '')) return respond({allowed:false});
+        if (globalThis.encryptedFile.slice(0, 64) !== revision)
+          return respond({ questionCacheV1: globalThis.encryptedFile });
+        if (data) {
+          const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(data));
+          const next = [...new Uint8Array(hash)].map(x => x.toString(16).padStart(2, '0')).join('');
+          globalThis.encryptedFile = next + ':' + data;
+          globalThis.cacheWrites++;
+        }
+        return respond({ questionCacheV1: globalThis.encryptedFile.slice(0, 65) });
+      }
       globalThis.queries++;
       respond({allowed: globalThis.granted && input.op === 'authorize'
         && name === 'org.cxplus.ordinary_' + input.instance.replaceAll('-', '')});
@@ -81,6 +110,57 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
     'common.settings.tiku-adapter.key': 'tk_spoof', 'common.settings.tiku-adapter.baseurl': 'https://other.invalid',
     'common.settings.device-id': 'spoof', 'cx.new.study.deepThinking': false
   } })));
+  await t.test('cache survives a fresh profile and clearing retires earlier memory hits', {timeout: 35000}, async () => {
+    const cacheTab = '[data-cx-panel-tab="cache"]';
+    await page.click(cacheTab);
+    await page.evaluate(() => {
+      const fake = { 'common.apps.question-caches': [{title:'stale', answer:'wrong'}] };
+      for (const type of ['chaoxing-plus:shared-store-sync', 'chaoxing-plus:shared-store-hydrate'])
+        document.dispatchEvent(new CustomEvent(type, { detail: fake }));
+      document.dispatchEvent(new Event('owned-cache-write'));
+    });
+    await page.waitForFunction(() => document.body.innerText.includes('fixture-only-cache'), { timeout: 7000 });
+    await page.evaluate(() => document.dispatchEvent(new Event('owned-cache-lookup')));
+    await page.waitForFunction(() => document.title === 'owned-hit', { timeout: 5000 });
+    const file = await worker.evaluate(() => globalThis.encryptedFile);
+    assert.ok(file.length > 100 && !file.includes('owned answer') && !file.includes(token));
+    assert.equal(await page.evaluate(() => localStorage.getItem('common.apps.question-caches')), null);
+    assert.equal(await worker.evaluate(async () => Object.hasOwn(await chrome.storage.local.get(null), 'common.apps.question-caches')), false);
+    const other = await puppeteer.launch({ headless: true, pipe: true, enableExtensions: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
+      userDataDir: join(dir, 'other-profile'), args: [...diagnosticBrowserArgs.map(s => s.replace('MAP * ~NOTFOUND', 'MAP fixture.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND')),
+        '--load-extension=' + ext, '--ignore-certificate-errors-spki-list=' + pin] });
+    try {
+      const w = await (await other.waitForTarget(t => t.type() === 'service_worker' && t.url().endsWith('/extension-worker.js'))).worker();
+      // Only the encrypted native file crosses between profiles, never browser
+      // storage, cache rows, or the previous session's authorization reply.
+      await w.evaluate(async (base, token, device, file) => {
+        const instance = crypto.randomUUID();
+        globalThis.encryptedFile = file;
+        await chrome.storage.session.set({ 'cxplus.ordinary.native.v1': { instance, hostName: 'org.cxplus.ordinary_' + instance.replaceAll('-', '') } });
+        await chrome.storage.local.set({ 'common.settings.tiku-adapter.baseurl': base, 'common.settings.tiku-adapter.key': token,
+          'common.settings.device-id': device, 'common.settings.device-instance': instance });
+      }, base, token, device, file);
+      const second = await other.newPage();
+      await second.goto(base + '/owned');
+      await second.waitForSelector(cacheTab + ':enabled', {timeout:7000});
+      await second.click(cacheTab);
+      await second.waitForFunction(() => document.body.innerText.includes('fixture-only-cache'), { timeout: 7000 });
+      assert.equal(await second.evaluate(() => document.body.innerText.includes('wrong')), false);
+      await second.evaluate(() => document.dispatchEvent(new Event('owned-cache-lookup')));
+      await second.waitForFunction(() => document.title === 'owned-hit', { timeout: 5000 });
+      const button = await second.evaluateHandle(() => [...document.querySelectorAll('button')].find(b => b.innerText === '清空缓存' && b.offsetWidth));
+      await button.asElement().click();
+      await w.evaluate(async () => {
+        for (let i=0; !globalThis.cacheWrites && i<70; i++) await new Promise(r=>setTimeout(r,50));
+        if (!globalThis.cacheWrites) throw Error('cache clear was not committed');
+      });
+      await worker.evaluate(snapshot => { globalThis.encryptedFile = snapshot; }, await w.evaluate(() => globalThis.encryptedFile));
+      await page.evaluate(() => document.dispatchEvent(new Event('owned-cache-lookup')));
+      await page.waitForFunction(() => document.title === 'owned-miss', {timeout:5000});
+      assert.equal(await page.evaluate(() => document.body.innerText.includes('fixture-only-cache')), false);
+      assert.deepEqual(calls, [], 'local cache operations did not contact the provider');
+    } finally { await other.close(); }
+  });
   const initial = await worker.evaluate(() => globalThis.queries);
   await page.click(status);
   await page.waitForSelector('[data-cx-status-kind="empty"]', { timeout: 5500 });

@@ -98,9 +98,12 @@ static void home_guide_render(HOME_STATE *home, const WCHAR *notice) {
     step = home->guideStep;
     if (step != 2) home_guide_clear_token(hwnd);
     if (step == 1) {
-        heading = signedHere ? L"本机已签署用户协议" : L"先阅读并签署用户协议";
+        heading = signedHere ? L"本机已签署用户协议"
+            : home->agreementNeedsCheck ? L"核对本机用户协议" : L"先阅读并签署用户协议";
         text = L"协议按本机设备 ID 签署，无需访问令牌。签署后会按协议自动回传必要的诊断日志，你可以随时在主页撤回同意。";
-        note = signedHere ? L"可再次查看协议，或继续设置访问令牌。" : L"未签署前，访问令牌、答题设置和联网功能暂不可用。";
+        note = signedHere ? L"可再次查看协议，或继续设置访问令牌。"
+            : home->agreementNeedsCheck ? L"本机记录尚未确认，点击「查看用户协议」联网核对签收状态。"
+            : L"未签署前，访问令牌、答题设置和联网功能暂不可用。";
     } else if (step == 2) {
         heading = L"设置访问令牌";
         text = L"从题库网站的「我的令牌」复制个人访问令牌，粘贴到下方。";
@@ -127,7 +130,7 @@ static void home_guide_render(HOME_STATE *home, const WCHAR *notice) {
     SetDlgItemTextW(hwnd, GUIDE_NOTE, busy ? (home->operation == HOME_AGREEMENT_REVIEW
         ? L"正在核对本机协议，请在协议窗口中完成操作。" : L"正在验证访问令牌和设备…")
         : home->guideError ? notice : note);
-    SetDlgItemTextW(hwnd, HOME_GUIDE_REVIEW, signedHere ? L"查看用户协议" : L"查看并签署用户协议");
+    SetDlgItemTextW(hwnd, HOME_GUIDE_REVIEW, signedHere || home->agreementNeedsCheck ? L"查看用户协议" : L"查看并签署用户协议");
     SetDlgItemTextW(hwnd, HOME_GUIDE_NEXT, step == 3 ? L"完成" : step == 2 && !ready ? L"稍后设置" : L"下一步");
     cx_ui_button(GetDlgItem(hwnd, HOME_GUIDE_REVIEW), signedHere ? CX_UI_SECONDARY : CX_UI_PRIMARY);
     cx_ui_button(GetDlgItem(hwnd, HOME_GUIDE_NEXT), step == 2 && !ready ? CX_UI_SECONDARY : CX_UI_PRIMARY);
@@ -321,6 +324,13 @@ static BOOL guide_control(HOME_STATE *home, int id, const WCHAR *label, DWORD st
     if (!child) return FALSE;
     SendMessageW(child, WM_SETFONT, (WPARAM)(id == GUIDE_HEADING ? home->guideHeading : home->guideFont), FALSE);
     return TRUE;
+}
+
+/* The guide is a first-signature prompt. A missing business token alone is
+   not a reason to interrupt startup. Unknown decisions require a manual check. */
+static BOOL home_guide_on_start(HOME_STATE *home) {
+    return home->ordinaryLayout && !home->options->quiet && !home->options->silentScenario &&
+        !home->agreementNeedsCheck && !home_signed_here(home) && !home_agreement_subject(home)->epoch[0];
 }
 
 static void home_guide_open(HOME_STATE *home) {

@@ -35,6 +35,20 @@ static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER
         && (!owner->epoch[0] || !lstrcmpA(status.epoch, owner->epoch)) ? HOME_NATIVE_CURRENT : HOME_NATIVE_DENIED;
 }
 
+/* Capacity can recover on the next heartbeat. Only recognize this
+   particular health response after confirming the exact device binding.
+   A missing binding, revoked credential or blocked device stays denied. */
+static BOOL home_health_capacity(const CX_ADAPTER_REPLY *reply, JT *tokens) {
+    char code[48], reason[40];
+    CX_DEVICE_QUOTA quota;
+    return reply->status == 403 && ha_object(reply, tokens, 8192)
+        && ha_copy_s(reply, tokens, "code", code, ARRAYSIZE(code)) && !lstrcmpA(code, "DEVICE_LIMIT_EXCEEDED")
+        && ha_copy_s(reply, tokens, "reason", reason, ARRAYSIZE(reason)) && !lstrcmpA(reason, "limit-exceeded")
+        && ha_field(reply->body, tokens, "limit") > 0 && ha_field(reply->body, tokens, "used") > 0
+        && cx_device_quota_parse(reply->body, reply->length, &quota) && quota.limit > 0
+        && (quota.largeUsed[0] || quota.used > quota.limit);
+}
+
 static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
     WCHAR bearer[CX_HOME_API_KEY_CAP + 8];
     CX_ADAPTER_REPLY reply = {0};
@@ -61,10 +75,11 @@ static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *
     }
     if (matches != 1) { if (matches == 0) decision = HOME_NATIVE_DENIED; goto done; }
     ha_release(&reply);
-    if (cx_or_stopped(stop) || !home_ordinary_owner_probe(owner, bearer, FALSE, &reply, stop) || reply.status != 200) goto done;
-    decision = HOME_NATIVE_CURRENT;
+    if (cx_or_stopped(stop) || !home_ordinary_owner_probe(owner, bearer, FALSE, &reply, stop)) goto done;
+    if (reply.status == 200) decision = HOME_NATIVE_CURRENT;
+    else if (home_health_capacity(&reply, tokens)) decision = HOME_NATIVE_CAPACITY;
 done:
-    if (reply.status == 401 || reply.status == 403)
+    if (decision != HOME_NATIVE_CAPACITY && (reply.status == 401 || reply.status == 403))
         decision = HOME_NATIVE_DENIED;
     if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
     ha_release(&reply);
@@ -76,11 +91,24 @@ static BOOL home_ordinary_owner_current(const HA_NATIVE_OWNER *owner) {
     return home_ordinary_owner_decision(owner, NULL) == HOME_NATIVE_CURRENT;
 }
 
+/* The explicit "still open" choice applies to a local window only. The
+   result channel below always needs HOME_NATIVE_CURRENT for business use. */
+static BOOL home_ordinary_window_ready(HOME_STATE *home, const HA_NATIVE_OWNER *owner) {
+    HOME_NATIVE_DECISION access = home_ordinary_owner_decision(owner, NULL);
+    if (access == HOME_NATIVE_CURRENT) return TRUE;
+    if (access != HOME_NATIVE_CAPACITY) return FALSE;
+    if (home->quotaAcknowledged && (home->operation == HOME_EDGE || home->operation == HOME_CHROME)
+        && home->deviceInitialized && home_ordinary_same_owner(&home->admittedOwner, owner)
+        && !lstrcmpW(home->admittedOwner.device, owner->device)) return TRUE;
+    home_copy(home->error, ARRAYSIZE(home->error), L"设备名额已超限，请关闭多余的浏览器会话后重试。");
+    return FALSE;
+}
+
 static void home_ordinary_stop_after_withdrawal(HOME_STATE *home) {
     const HA_NATIVE_OWNER *owner = &home->admittedOwner;
     DWORD i;
     InterlockedExchange(&home->agreementWithdrawalHold, 1);
-    for (i = 0; i < HOME_MAX_SESSIONS; ++i) {
+    for (i = 0; i < home->sessionCapacity; ++i) {
         HOME_NATIVE_SCOPE *scope = home->sessions[i].native;
         if (scope && home_ordinary_same_owner(&scope->owner, owner)
             && !lstrcmpW(scope->owner.device, owner->device)
@@ -100,6 +128,7 @@ static BOOL home_ordinary_withdraw(HOME_STATE *home) {
     HA_STATUS seen = {0}, confirmed = {0};
     char epoch[17];
     BOOL success = FALSE;
+    home->withdrawalConfirmed = FALSE;
     home_copy(home->error, ARRAYSIZE(home->error), L"当前没有可在本机撤回的已确认协议同意。");
     if (home->examPage || ha_cancelled(home) || !ha_device(owner->device) || !ha_device(owner->logicalDevice)
         || !ha_proof(owner->proof) || !ha_version(owner->version) || !ha_digest(owner->hash)) return FALSE;
@@ -124,6 +153,7 @@ static BOOL home_ordinary_withdraw(HOME_STATE *home) {
     }
     if (seen.pending) {
         home_ordinary_stop_after_withdrawal(home);
+        home->withdrawalConfirmed = ha_mark_withdrawal(home, owner, HA_WITHDRAWN);
         home_copy(home->error, ARRAYSIZE(home->error), L"服务端已没有本机当前有效同意，无需再次提交撤回。");
         goto done;
     }
@@ -135,6 +165,10 @@ static BOOL home_ordinary_withdraw(HOME_STATE *home) {
     /* Stop current authorization and queued diagnostics before dispatch. Do
      * not resume because of a timeout or a stale/mismatched receipt. */
     home_ordinary_stop_after_withdrawal(home);
+    if (!ha_mark_withdrawal(home, owner, HA_WITHDRAWING)) {
+        home_copy(home->error, ARRAYSIZE(home->error), L"本机已停止联网功能，但无法保存撤回状态。请检查配置目录后重试。");
+        goto done;
+    }
     success = !ha_cancelled(home)
         && ha_submit_decision(owner->base, auth, owner->proof, owner->logicalDevice, &seen, FALSE, epoch)
         && !ha_cancelled(home)
@@ -143,6 +177,10 @@ static BOOL home_ordinary_withdraw(HOME_STATE *home) {
         && !lstrcmpA(confirmed.version, seen.version) && !lstrcmpA(confirmed.hash, seen.hash);
     if (!success) home_copy(home->error, ARRAYSIZE(home->error),
         L"本机已停止授权，但未确认服务端撤回。请重新联网核实；程序不会自动重试。");
+    else if (!ha_mark_withdrawal(home, owner, HA_WITHDRAWN)) {
+        success = FALSE;
+        home_copy(home->error, ARRAYSIZE(home->error), L"服务端已确认撤回，本机未能更新记录。请检查配置目录后核实。");
+    }
 done:
     SecureZeroMemory(bearer, sizeof(bearer));
     return success;
@@ -157,9 +195,13 @@ static BOOL home_ordinary_verify_channel(void *context) {
     if (decision == HOME_NATIVE_DENIED) {
         if (!InterlockedExchange(&scope->revoked, 1)) home_diagnostic_revoke(scope->home);
     }
-    return decision == HOME_NATIVE_CURRENT
-        && !InterlockedCompareExchange(&scope->revoked, 0, 0) && !ha_cancelled(scope->home)
-        && !home_agreement_withdrawal_held(scope->home);
+    {
+        BOOL allowed = decision == HOME_NATIVE_CURRENT
+            && !InterlockedCompareExchange(&scope->revoked, 0, 0) && !ha_cancelled(scope->home)
+            && !home_agreement_withdrawal_held(scope->home);
+        InterlockedExchange(&scope->cacheAllowed, allowed);
+        return allowed;
+    }
 }
 
 static BOOL home_ordinary_attach_channel(void *context, HANDLE job) {
@@ -288,7 +330,7 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
         /* A recorded device may have been revoked. Revalidate rather than POST
            on startup/launch: reopening the EXE must not restore a removed slot. */
         if (!home_agreement_admit_decision(home, id, &home->pendingOwner, &justAccepted)
-            || !home_ordinary_owner_current(&home->pendingOwner)) {
+            || !home_ordinary_window_ready(home, &home->pendingOwner)) {
             if (!home->error[0]) home_copy(home->error, ARRAYSIZE(home->error), L"当前设备没有有效绑定或授权。");
             /* Keep only a freshly verified device decision available for
                withdrawal if the independent access check failed. */

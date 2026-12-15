@@ -11,7 +11,10 @@ const inside = (start, end) => {
   return home.slice(off, stop)
 }
 
-test('ordinary startup schedules explicit T07 admission, never speculates a binding', () => {
+test('ordinary startup only restores local state and explicit use schedules T07 admission', () => {
+  const launch = inside('BOOL cx_home_run(CX_OPTIONS *options', 'message_loop:\n')
+  assert.match(launch, /ha_restore_local\(state\)/)
+  assert.doesNotMatch(launch, /home_initialize_device\(|home_begin\(|home_device_(report|kick)\(/)
   const init = inside('static void home_initialize_device(HOME_STATE *state) {', 'static void home_show_exam')
   assert.doesNotMatch(init, /cx_device_id_ensure|home_device_(report|kick)/)
   assert.match(init, /home_begin\(state,\s*HOME_ORDINARY_ADMIT/)
@@ -23,19 +26,27 @@ test('agreement precedes extension network access and signed package validation 
   const admitted = work.lastIndexOf('home_ordinary_device_admit(state)')
   const download = work.indexOf('cx_adapter_extension_fetch_cached')
   assert.ok(admitted >= 0 && admitted < download && download < checked)
-  assert.ok(work.indexOf('home_ordinary_owner_current(&state->pendingOwner)') > checked)
+  const confirmed = work.indexOf('home_ordinary_window_ready(state, &state->pendingOwner)')
+  assert.ok(confirmed > checked && confirmed < work.indexOf('cx_browser_start'))
   for (const next of ['home_device_begin_injection', 'cx_browser_start']) {
     assert.ok(work.indexOf(next) > checked, next)
   }
   assert.match(work, /HOME_ORDINARY_ADMIT[\s\S]*state->operationOK\s*=\s*TRUE;\s*goto done/)
 })
 
-test('startup checks the exact prior receipt and first use goes through explicit consent', () => {
+test('explicit use checks the exact prior receipt and first use goes through explicit consent', () => {
   const wiring = readFileSync(new URL('../windows/native-source/home-native-admission.inc', import.meta.url), 'utf8')
   const cold = wiring.indexOf('cx_device_host_confirmed')
   const register = wiring.indexOf('cx_device_host_admit(path')
   assert.ok(cold >= 0 && cold < register)
-  assert.match(wiring.slice(cold, register), /home_ordinary_owner_current/)
+  assert.match(wiring.slice(cold, register), /home_ordinary_window_ready\(home, &home->pendingOwner\)/)
+  const local = wiring.match(/static BOOL home_ordinary_window_ready\([^]*?\n\}/)?.[0]
+  assert.match(local, /home_ordinary_owner_decision\(owner, NULL\)/)
+  assert.match(local, /if \(access != HOME_NATIVE_CAPACITY\) return FALSE;/)
+  assert.match(local, /quotaAcknowledged[\s\S]*deviceInitialized[\s\S]*home_ordinary_same_owner/)
+  const business = wiring.match(/static BOOL home_ordinary_verify_channel\([^]*?\n\}/)?.[0]
+  assert.match(business, /allowed = decision == HOME_NATIVE_CURRENT\s+&&/)
+  assert.doesNotMatch(business, /quotaAcknowledged|HOME_NATIVE_CAPACITY|home_ordinary_window_ready/)
   assert.doesNotMatch(wiring.slice(cold, register), /home->operation == HOME_ORDINARY_ADMIT/)
   assert.match(wiring.slice(register), /home_ordinary_candidate, home/)
   const candidate = wiring.match(/static BOOL home_ordinary_candidate\([^]*?\n\}/)?.[0]

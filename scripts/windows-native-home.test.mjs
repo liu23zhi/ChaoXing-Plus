@@ -74,7 +74,7 @@ function runHome(dpi, visible = false) {
     'exiting with three open sessions reports count=0 (falls back to the host slot)',
     'a failed session-count report never blocks closing the browser',
     'the failed report was actually attempted',
-    'status shows available/limit and the host occupies one slot when no session is open',
+    'status shows used/limit and the host occupies one slot when no session is open',
     'status shows three occupied slots for three browser sessions',
     'status renders 不限 instead of numbers when the limit is unlimited',
     'status reports 无法获取设备配额 when the quota was never fetched',

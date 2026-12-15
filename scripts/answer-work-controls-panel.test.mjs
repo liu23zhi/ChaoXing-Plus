@@ -137,7 +137,7 @@ test('common hydrates question caches from another page and invalidates stale in
 
   assert.equal(source.includes('function applyQuestionCaches(value: unknown)'), true);
   assert.equal(source.includes("const sharedQuestionCaches = detail?.[QUESTION_CACHE_KEY];"), true);
-  assert.equal(source.includes('if (applyQuestionCaches(sharedQuestionCaches)) {'), true);
+  assert.equal(source.includes('if (!nativeCacheMode && applyQuestionCaches(sharedQuestionCaches)) {'), true);
   assert.equal(source.includes('state.apps.localQuestionCaches = value as QuestionCache[];'), true);
   assert.equal(source.includes('answerCache.clear();'), true);
   assert.equal(source.includes('renderAppsPanel();'), true);

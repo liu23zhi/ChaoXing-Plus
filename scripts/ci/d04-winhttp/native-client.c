@@ -186,7 +186,9 @@ static void work(BOOL ready, BOOL inspect) {
 /* Local-only assertion against the same queue producer used by probe().
  * No transport or diagnostic worker is started with this synthetic owner. */
 static void ready_probe(const WCHAR *dir) {
-    const HOME_NATIVE_READY *first = &ci_home.diagnosticReady[0], *second = &ci_home.diagnosticReady[1];
+    const HOME_NATIVE_READY *first, *second;
+    require(home_reserve_ready(&ci_home), "local ready storage");
+    first = &ci_home.diagnosticReady[0]; second = &ci_home.diagnosticReady[1];
     cx_options_init(&ci_options); prepare_dir(dir);
     ci_home.options = &ci_options;
     ci_home.diagnosticEpoch = 7; ci_home.diagnosticScope = 11;
@@ -207,6 +209,7 @@ static void ready_probe(const WCHAR *dir) {
         && lstrcmpW(first->instance, second->instance) != 0, "second owned ready kept a distinct browser instance");
     InterlockedExchange(&ci_scope.revoked, 1);
     require(!queue_ready() && ci_home.diagnosticReadyCount == 2, "revoked scope did not enqueue another owned ready");
+    home_free_tables(&ci_home);
     SecureZeroMemory(&ci_scope, sizeof(ci_scope)); SecureZeroMemory(&ci_home, sizeof(ci_home));
 }
 
@@ -218,6 +221,7 @@ static void probe(const WCHAR *dir) {
     home_copy(ci_config.adapterBaseUrl, ARRAYSIZE(ci_config.adapterBaseUrl), CI_ORIGIN);
     home_copy(ci_config.apiKey, ARRAYSIZE(ci_config.apiKey), CI_TOKEN);
     ci_home.options = &ci_options; ci_home.config = &ci_config;
+    require(home_reserve_slot(&ci_home, 0) && home_reserve_ready(&ci_home), "owned session and receipt storage");
     ci_home.ordinaryLayout = TRUE; ci_home.pendingConfig = ci_config; ci_home.operation = HOME_EDGE;
     home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     ci_action = CI_ACCEPT;
@@ -255,6 +259,7 @@ static void probe(const WCHAR *dir) {
     require(cx_or_absent(location.path) && cx_or_absent(location.temp), "post-withdraw ready and inspect produced no local packet");
     KillTimer(NULL, timer);
     if (ci_home.deviceJob) { SecureZeroMemory(ci_home.deviceJob, sizeof(*ci_home.deviceJob)); HeapFree(GetProcessHeap(), 0, ci_home.deviceJob); }
+    home_free_tables(&ci_home);
     SecureZeroMemory(&ci_config, sizeof(ci_config)); SecureZeroMemory(&ci_scope, sizeof(ci_scope)); SecureZeroMemory(&ci_home, sizeof(ci_home));
 }
 
