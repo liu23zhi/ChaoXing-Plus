@@ -28,11 +28,15 @@ static HFONT cx_ui_font(UINT dpi, int pixels, BOOL bold) {
         CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
 }
 
-static HBRUSH cx_ui_static(HDC dc, COLORREF color) {
+static HBRUSH cx_ui_window_text(HDC dc, COLORREF color, int backgroundMode) {
     SetTextColor(dc, cx_ui_contrast() ? GetSysColor(COLOR_WINDOWTEXT) : color);
     SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-    SetBkMode(dc, TRANSPARENT);
+    SetBkMode(dc, backgroundMode);
     return GetSysColorBrush(COLOR_WINDOW);
+}
+
+static HBRUSH cx_ui_static(HDC dc, COLORREF color) {
+    return cx_ui_window_text(dc, color, TRANSPARENT);
 }
 
 static void cx_ui_fill(HDC dc, const RECT *bounds, COLORREF color) {

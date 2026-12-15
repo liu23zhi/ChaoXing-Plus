@@ -1716,7 +1716,7 @@ static BOOL home_prompt_register(void) {
 static BOOL home_device_prompt_modal(HOME_STATE *state) {
     HOME_PROMPT_STATE prompt = {0};
     WCHAR heading[96];
-    MSG message;
+    MSG message = {0};
     RECT rect;
     HWND title, parent = state->window, previous = GetFocus();
     int got = 1, margin = home_px(20), action, gap = home_px(10);

@@ -2093,7 +2093,7 @@ static BOOL inspect_matrix_read(void) {
     }
     if (used == sizeof(wire)) return FALSE;
     for (row = 0; row + 1 < ARRAYSIZE(inspectMatrixCases); ++row) {
-        DWORD status = inspectMatrixCases[row].status;
+        int status = (int)inspectMatrixCases[row].status;
         DWORD start;
         if (used - off < 7 || wire[off] != '0' + status / 100 || wire[off + 1] != '0' + (status / 10) % 10
             || wire[off + 2] != '0' + status % 10 || wire[off + 3] != '\t' || wire[off + 4] != '{') return FALSE;
@@ -2988,6 +2988,8 @@ static void ready_owner_unknown_tests(void) {
         if (i == 2 && !cx_ordinary_receipts_set_local_enabled(path, TRUE)) ExitProcess(7);
     }
     check(cx_ordinary_receipts_discard(path) && RemoveDirectoryW(path), "owned temporary outbox directory cleaned");
+    check(browserStarts == browserBefore && networkCalls == networkBefore,
+        "diagnostic retry fixtures never start a browser or fetch an extension");
     home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), before);
 }
 

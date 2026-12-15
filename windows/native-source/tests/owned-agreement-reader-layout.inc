@@ -34,6 +34,24 @@ static BOOL owned_reader_key(HWND target, WPARAM key) {
     return target && PostMessageW(target, WM_KEYDOWN, key, 1) && PostMessageW(target, WM_KEYUP, key, 0xc0000001);
 }
 
+/* A read-only EDIT requests WM_CTLCOLORSTATIC, including when scrolling
+   into recycled pixels. Test the real reader's brush and DC settings. */
+static BOOL owned_reader_opaque(HWND edit) {
+    HDC dc;
+    HBRUSH brush;
+    BOOL ok;
+    if (!edit || !(GetWindowLongW(edit, GWL_STYLE) & ES_READONLY)) return FALSE;
+    dc = CreateCompatibleDC(NULL);
+    if (!dc) return FALSE;
+    SetBkMode(dc, TRANSPARENT);
+    SetBkColor(dc, GetSysColor(COLOR_WINDOW) ^ 0x00ffffff);
+    brush = (HBRUSH)SendMessageW(GetParent(edit), WM_CTLCOLORSTATIC, (WPARAM)dc, (LPARAM)edit);
+    ok = brush == GetSysColorBrush(COLOR_WINDOW) && GetBkMode(dc) == OPAQUE &&
+        GetBkColor(dc) == GetSysColor(COLOR_WINDOW);
+    DeleteDC(dc);
+    return ok;
+}
+
 static BOOL owned_reader_page_to_end(HWND body) {
     SCROLLINFO scroll = { sizeof(scroll), SIF_RANGE | SIF_PAGE | SIF_POS };
     DWORD start = GetTickCount();
@@ -59,6 +77,7 @@ static void owned_reader_keyboard(DWORD tid, HWND body, HWND accept) {
         && owned_reader_key(cancel, VK_TAB) && owned_reader_focus(tid, source)
         && owned_reader_key(source, VK_TAB) && owned_reader_focus(tid, body), "Tab leaves the body and skips disabled consent");
     check(owned_reader_page_to_end(body), "Page Down reaches the last visible line");
+    check(owned_reader_opaque(body), "scrolled agreement text repaints with an opaque window background");
     SendMessageW(readerWindow, WM_TIMER, 1, 0);
     GetDlgItemTextW(readerWindow, HA_READER_PROGRESS, first, ARRAYSIZE(first));
     Sleep(1100);
@@ -104,7 +123,7 @@ static void owned_agreement_reader_layout_tests(HOME_STATE *state) {
         }
         if (readerWindow) {
             MONITORINFO monitor = { sizeof(monitor) };
-            RECT frame, client, children[ARRAYSIZE(ids)], overlap;
+            RECT frame, client = {0}, children[ARRAYSIZE(ids)], overlap;
             WCHAR text[1280];
             HWND body = GetDlgItem(readerWindow, HA_BODY);
             HWND accept = GetDlgItem(readerWindow, HA_ACCEPT);
@@ -121,6 +140,8 @@ static void owned_agreement_reader_layout_tests(HOME_STATE *state) {
                 for (k = 0; k < j; ++k) if (IntersectRect(&overlap, rect, &children[k])) fits = FALSE;
             }
             check(fits, "agreement source, body, countdown and both actions fit without overlap");
+            check(owned_reader_opaque(body) && owned_reader_opaque(GetDlgItem(readerWindow, HA_READER_SOURCE)),
+                "both scrollable reader fields use opaque text and the system window brush");
             j = (DWORD)GetDlgItemTextW(readerWindow, HA_READER_SOURCE, text, ARRAYSIZE(text));
             check(j > 850 && !lstrcmpW(text + j - 11, L"/source-end"), "long agreement source remains intact");
             j = (DWORD)GetWindowTextW(body, text, ARRAYSIZE(text));

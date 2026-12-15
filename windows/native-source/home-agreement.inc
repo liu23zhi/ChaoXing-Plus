@@ -573,10 +573,20 @@ static LRESULT CALLBACK ha_reader_proc(HWND hwnd, UINT message, WPARAM wParam, L
         HWND control = (HWND)lParam;
         COLORREF color = control == r->source ? CX_UI_MUTED : control == r->label ?
             (r->consent && r->bottom ? CX_UI_ACCENT : CX_UI_MUTED) : CX_UI_TEXT;
-        return (LRESULT)cx_ui_static((HDC)wParam, color);
+        /* Read-only EDIT controls also send WM_CTLCOLORSTATIC. Scrolling
+           reuses the old pixels, so the body and long source must paint
+           their background even when the parent isn't being repainted. */
+        return (LRESULT)cx_ui_window_text((HDC)wParam, color, OPAQUE);
     }
-    if (r->active && ((message == WM_TIMER && wParam == 1) ||
-        (message == WM_COMMAND && HIWORD(wParam) == EN_VSCROLL && (HWND)lParam == r->edit))) {
+    if (r->active && message == WM_COMMAND && HIWORD(wParam) == EN_VSCROLL && lParam &&
+        ((HWND)lParam == r->edit || (HWND)lParam == r->source)) {
+        /* At fractional DPI the last visible row may be only a few pixels
+           tall. Let Windows coalesce scrolls and erase that partial row too. */
+        InvalidateRect((HWND)lParam, NULL, TRUE);
+        if ((HWND)lParam == r->edit) ha_reader_tick(hwnd, r);
+        return 0;
+    }
+    if (r->active && message == WM_TIMER && wParam == 1) {
         ha_reader_tick(hwnd, r);
         return 0;
     }
