@@ -8,8 +8,9 @@ const sender = { id: 'owned-extension', tab: { id: 7 }, frameId: 0, documentId: 
   documentLifecycle: 'active', url: 'https://www.chaoxing.com/owned', origin: 'https://www.chaoxing.com' };
 const request = { kind: 'chaoxing-plus:agreement', operation: 'authorize' };
 
-function owned({ marker = { hostName, instance }, replies = [], error, timeoutMs } = {}) {
-  const call = [], listeners = [];
+function owned({ marker = { hostName, instance }, replies = [], error, timeoutMs, beforeReply } = {}) {
+  const call = [], listeners = [], removed = [];
+  let changed;
   const hook = { addListener() {} };
   const runtime = {
     id: sender.id, getURL: path => 'chrome-extension://owned-extension/' + path,
@@ -17,6 +18,7 @@ function owned({ marker = { hostName, instance }, replies = [], error, timeoutMs
     sendNativeMessage(name, message, reply) {
       call.push({ name, message });
       if (!timeoutMs) {
+        beforeReply?.();
         runtime.lastError = error;
         try { reply(replies.shift()); } finally { delete runtime.lastError; }
       }
@@ -25,11 +27,13 @@ function owned({ marker = { hostName, instance }, replies = [], error, timeoutMs
   const browser = {
     runtime, tabs: { onRemoved: hook }, storage: {
       local: { async get() { throw new Error('native authority read mutable local storage'); } },
-      session: { get: async () => ({ 'cxplus.ordinary.native.v1': marker }) }, onChanged: hook
+      session: { get: async () => ({ 'cxplus.ordinary.native.v1': marker }),
+        remove: async key => { removed.push(key); marker = undefined; } },
+      onChanged: { addListener(fn) { changed = fn; } }
     }
   };
   registerAgreement(browser, 'https://fixture.invalid', { ordinaryNative: true, timeoutMs });
-  return { call, send: (data = request, source = sender) => new Promise(resolve => {
+  return { call, removed, change: updates => changed(updates, 'local'), send: (data = request, source = sender) => new Promise(resolve => {
     if (!listeners[0](data, source, resolve)) resolve(undefined);
   }) };
 }
@@ -42,6 +46,23 @@ test('native child gets exactly one current boolean, never forwards content fiel
   assert.deepEqual(call, [expected, expected]); // no cached allow after a denial
   assert.deepEqual(await send({ ...request, base: 'https://fixture.invalid', keyHash: '0'.repeat(64) }), { allowed: false });
   assert.deepEqual(call, [expected, expected]);
+});
+
+test('first host injection and preferences keep the session, while a provider edit retires even an in-flight grant', async () => {
+  const key = 'common.settings.tiku-adapter.baseurl';
+  const local = 'http://127.0.0.1:8060';
+  const profile = owned({ replies: [{ allowed: true }] });
+  profile.change({ [key]: { newValue: local }, 'common.settings.device-instance': { newValue: instance } });
+  profile.change({ 'cx.new.study.enableLocalQuestionCache': { oldValue: true, newValue: false } });
+  assert.deepEqual(await profile.send(), { allowed: true });
+  assert.deepEqual(profile.removed, []);
+  const pending = owned({ replies: [{ allowed: true }], beforeReply() {
+    pending.change({ [key]: { oldValue: local, newValue: 'http://127.0.0.1:8061' } });
+  } });
+  assert.deepEqual(await pending.send(), { allowed: false });
+  assert.deepEqual(pending.removed, ['cxplus.ordinary.native.v1']);
+  assert.deepEqual(await pending.send(), { allowed: false });
+  assert.equal(pending.call.length, 1);
 });
 
 test('untrusted document, absent marker, bad reply, port errors and timeouts fail closed', async () => {

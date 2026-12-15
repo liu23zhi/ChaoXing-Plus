@@ -5,6 +5,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { appendFile, cp, readFile } from 'node:fs/promises';
+import { createServer as createHTTPServer } from 'node:http';
 import { createServer } from 'node:https';
 import { join, resolve } from 'node:path';
 import puppeteer from 'puppeteer';
@@ -13,7 +14,9 @@ import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs'
 
 // Build in the disposable profile's parent without touching either release
 // directory. The real worker verifies the sender and private session locator.
-test('ordinary Windows extension uses only host settings and rechecks each status read', { timeout: 60000 }, async t => {
+for (const address of ['HTTPS', 'literal loopback HTTP']) test(
+  'ordinary Windows extension uses only host settings and rechecks each status read over ' + address, { timeout: 60000 }, async t => {
+  const local = address === 'literal loopback HTTP';
   const dir = createTestDirectory('native-settings'), ext = join(dir, 'dist-native-ordinary');
   for (const file of ['src', 'icon', 'scripts/build', 'build.mjs', 'package.json', 'tsconfig.json']) {
     await cp(resolve(file), join(dir, file), { recursive: true });
@@ -30,6 +33,10 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
       const apps = CommonProject.scripts.apps.methods.call({});
       const hit = await apps.searchAnswerInCaches('fixture-only-cache', async () => []);
       document.title = hit[0]?.results[0]?.answer === 'owned answer' ? 'owned-hit' : 'owned-miss';
+    });
+    document.addEventListener('owned-health-probe', async () => {
+      const result = await testTikuAdapterConfig(getStoredTikuAdapterConfig());
+      document.title = 'owned-health-' + result.state;
     });
   `);
   execFileSync(process.execPath, ['build.mjs', '--ordinary-native'], { cwd: dir, windowsHide: true });
@@ -72,16 +79,35 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
   const token = 'tk_ordinary-owned-fixture', device = 'owned-host-device';
   const instance = 'f5339111-988f-48ad-af50-a832bcdf1121';
   const calls = [];
-  const listener = createServer({ cert, key }, (req, res) => {
+  let redirectProbe = false;
+  const serve = (req, res) => {
+    if (!req.socket.encrypted) {
+      res.setHeader('Access-Control-Allow-Origin', pageBase);
+      res.setHeader('Access-Control-Allow-Methods', 'GET');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, X-Device-Id, X-Device-Instance');
+      if (req.method === 'OPTIONS') return res.writeHead(204).end();
+    }
     if (!req.url.startsWith('/api/')) return res.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>Owned</title><main></main>');
     calls.push({ path: req.url.split('?')[0], token: req.headers.authorization === 'Bearer ' + token,
       device: req.headers['x-device-id'] === device, instance: req.headers['x-device-instance'] === instance });
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ schemaVersion: 1, status: 'healthy', retained: 0 }));
-  });
+    if (redirectProbe && req.url === '/api/search/health') return res.writeHead(307, { Location: pageBase + '/api/redirected' }).end();
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(req.url === '/api/search/health'
+      ? { success:true, status:'succeeded', taskId:'fixture', statusUrl:'/api/search/status?taskId=fixture' }
+      : { schemaVersion: 1, status: 'healthy', retained: 0 }));
+  };
+  const listener = createServer({ cert, key }, serve);
   listener.listen(0, '127.0.0.1');
   await once(listener, 'listening');
   t.after(async () => { listener.closeAllConnections(); await new Promise(resolve => listener.close(resolve)); });
-  const base = 'https://fixture.chaoxing.com:' + listener.address().port;
+  const pageBase = 'https://fixture.chaoxing.com:' + listener.address().port;
+  let base = pageBase;
+  if (local) {
+    const api = createHTTPServer(serve);
+    api.listen(0, '127.0.0.1');
+    await once(api, 'listening');
+    t.after(async () => { api.closeAllConnections(); await new Promise(resolve => api.close(resolve)); });
+    base = 'http://127.0.0.1:' + api.address().port;
+  }
   const browser = await puppeteer.launch({ headless: true, pipe: true, enableExtensions: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
     userDataDir: join(dir, 'profile'), args: [...diagnosticBrowserArgs.map(s => s.replace('MAP * ~NOTFOUND', 'MAP fixture.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND')),
       '--load-extension=' + ext, '--ignore-certificate-errors-spki-list=' + pin] });
@@ -89,12 +115,12 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
   const target = await browser.waitForTarget(item => item.type() === 'service_worker' && item.url().endsWith('/extension-worker.js'));
   const worker = await target.worker();
   await worker.evaluate(async (base, token, device, instance) => {
-    await chrome.storage.session.set({ 'cxplus.ordinary.native.v1': { instance, hostName: 'org.cxplus.ordinary_' + instance.replaceAll('-', '') } });
     await chrome.storage.local.set({ 'common.settings.tiku-adapter.baseurl': base, 'common.settings.tiku-adapter.key': token,
       'common.settings.device-id': device, 'common.settings.device-instance': instance, 'cx.new.study.deepThinking': true });
-  }, base, token, device, instance);
+    await chrome.storage.session.set({ 'cxplus.ordinary.native.v1': { instance, hostName: 'org.cxplus.ordinary_' + instance.replaceAll('-', '') } });
+  }, local ? base + '/adapter-service/' : base, token, device, instance);
   const page = await browser.newPage();
-  await page.goto(base + '/owned');
+  await page.goto(pageBase + '/owned');
   const status = '[data-cx-panel-tab="status"]';
   const study = '[data-cx-panel-tab="study"]';
   await page.waitForSelector(status + ':enabled', { timeout: 9000 });
@@ -139,9 +165,9 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
         await chrome.storage.session.set({ 'cxplus.ordinary.native.v1': { instance, hostName: 'org.cxplus.ordinary_' + instance.replaceAll('-', '') } });
         await chrome.storage.local.set({ 'common.settings.tiku-adapter.baseurl': base, 'common.settings.tiku-adapter.key': token,
           'common.settings.device-id': device, 'common.settings.device-instance': instance });
-      }, base, token, device, file);
+      }, local ? base + '/api/' : base, token, device, file);
       const second = await other.newPage();
-      await second.goto(base + '/owned');
+      await second.goto(pageBase + '/owned');
       await second.waitForSelector(cacheTab + ':enabled', {timeout:7000});
       await second.click(cacheTab);
       await second.waitForFunction(() => document.body.innerText.includes('fixture-only-cache'), { timeout: 7000 });
@@ -162,10 +188,22 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
     } finally { await other.close(); }
   });
   const initial = await worker.evaluate(() => globalThis.queries);
+  const probe = async state => {
+    await page.evaluate(() => document.dispatchEvent(new Event('owned-health-probe')));
+    await page.waitForFunction(expected => document.title === 'owned-health-' + expected, { timeout: 5000 }, state);
+  };
+  await probe('ok');
+  assert.deepEqual(calls.splice(0), [{ path: '/api/search/health', token: true, device: true, instance: true }]);
+  if (local) {
+    redirectProbe = true;
+    await probe('server-error');
+    assert.deepEqual(calls.splice(0).map(call => call.path), ['/api/search/health'], 'a redirect must not transfer device headers');
+    redirectProbe = false;
+  }
   await page.click(status);
   await page.waitForSelector('[data-cx-status-kind="empty"]', { timeout: 5500 });
   assert.deepEqual(calls, ['/api/service-status/summary', '/api/service-status/series'].map(path => ({ path, token: true, device: true, instance: true })));
-  assert.ok(await worker.evaluate(() => globalThis.queries) >= initial + 2);
+  assert.ok(await worker.evaluate(() => globalThis.queries) >= initial + (local ? 4 : 3));
   assert.equal(await worker.evaluate(() => globalThis.prompts), 0);
   await worker.evaluate(() => { globalThis.granted = false; });
   await page.click('[data-cx-panel-tab="overview"]');
@@ -191,8 +229,13 @@ test('ordinary Windows extension uses only host settings and rechecks each statu
   await background.bringToFront();
   await page.bringToFront();
   await page.waitForSelector(status + ':enabled', { timeout: 5000 });
-  await worker.evaluate(() => chrome.storage.local.set({ 'common.settings.tiku-adapter.baseurl': 'https://other.invalid' }));
+  await worker.evaluate(next => chrome.storage.local.set({ 'common.settings.tiku-adapter.baseurl': next }),
+    local ? 'http://127.0.0.1:' + listener.address().port : 'https://other.invalid');
   await page.waitForSelector(status + ':disabled', { timeout: 5000 });
   assert.equal(calls.length, 2, 'a changed local origin cannot inherit the session');
+  await page.reload();
+  await page.waitForSelector(status, { timeout: 5000 });
+  assert.equal(await page.$eval(status, el => el.disabled), true,
+    'a fresh document cannot inherit the old host grant at a different provider');
   assert.equal(await worker.evaluate(async () => Object.hasOwn(await chrome.storage.local.get(null), 'agreement.approved-provider.v1')), false);
 });

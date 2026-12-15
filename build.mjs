@@ -44,7 +44,8 @@ function copyStaticFiles() {
       default_popup: 'popup.html'
     },
     content_scripts: [
-      { ...contentCoverage, js: ['extension-agreement-view.js', 'extension-agreement-content.js', 'extension-entry.js'], run_at: 'document_start' },
+      { ...contentCoverage, js: ['extension-agreement-view.js', 'extension-agreement-content.js',
+        ...(ordinaryNative ? ['ordinary-provider.js'] : []), 'extension-entry.js'], run_at: 'document_start' },
       // Static library imports may require <head>; keep privileged runtime isolated and run after DOM creation.
       { ...contentCoverage, js: ['chaoxing-plus.js'], run_at: 'document_end' },
       // No network, credentials or commands in this narrow, read-only MAIN script.
@@ -73,7 +74,7 @@ function copyStaticFiles() {
   }
   for (const file of [
     'extension-tab-pause.js', 'extension-worker.js', 'extension-agreement-core.js', 'extension-exam-preview.js',
-    'extension-agreement-worker.js', 'extension-switch-state.js', 'ordinary-native-authority.js', 'ordinary-question-cache.js', 'extension-agreement-view.js', 'extension-agreement-content.js',
+    'extension-agreement-worker.js', 'extension-switch-state.js', 'ordinary-native-authority.js', 'ordinary-provider.js', 'ordinary-question-cache.js', 'extension-agreement-view.js', 'extension-agreement-content.js',
     'extension-agreement.html', 'extension-course-metadata.js',
     'extension-deep-thinking.js', 'extension-deep-thinking-worker.js',
     'extension-deep-thinking-settings.html', 'extension-deep-thinking-settings.js'

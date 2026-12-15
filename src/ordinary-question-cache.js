@@ -1,9 +1,9 @@
 /* Only the Windows multi-browser worker registers this listener. The native
  * host chooses the file from its admitted identity. It only sees ciphertext. */
-import { isNativeContent } from './ordinary-native-authority.js';
+import { isNativeContent, ORDINARY_NATIVE_SLOT, readNativeSession } from './ordinary-native-authority.js';
+import './ordinary-provider.js';
 
 const KIND = 'chaoxing-plus:ordinary-question-cache';
-const SLOT = 'cxplus.ordinary.native.v1';
 const BASE = 'common.settings.tiku-adapter.baseurl';
 const KEY = 'common.settings.tiku-adapter.key';
 const INSTANCE = 'common.settings.device-instance';
@@ -112,26 +112,21 @@ function exchange(chrome, context, revision, data = '') {
 export function registerOrdinaryQuestionCache(chrome) {
   let context, serial = 0, queue = Promise.resolve();
   chrome.storage.onChanged.addListener((changes, area) => {
-    if ((area === 'session' && changes[SLOT]) || (area === 'local' && IDENTITY.some(key => changes[key]))) {
+    if ((area === 'session' && changes[ORDINARY_NATIVE_SLOT]) || (area === 'local' && IDENTITY.some(key => changes[key]))) {
       context = undefined;
       ++serial;
     }
   });
   async function resolveContext(current) {
     if (context) return context;
-    const [session, local] = await Promise.all([
-      chrome.storage.session.get(SLOT), chrome.storage.local.get(IDENTITY)
+    const [slot, local] = await Promise.all([
+      readNativeSession(chrome), chrome.storage.local.get(IDENTITY)
     ]);
-    const slot = session[SLOT];
-    if (!uuid.test(slot?.instance) || slot.instance !== local[INSTANCE]
-        || slot.hostName !== 'org.cxplus.ordinary_' + slot.instance.replaceAll('-', '')
+    if (!slot || slot.instance !== local[INSTANCE]
         || local[NO_DISK] === true || local[ENABLED] === false || local['common.settings.extension-enabled'] === false
-        || typeof local[BASE] !== 'string' || !local[BASE].startsWith('https://')
         || typeof local[KEY] !== 'string' || !/^tk_[!-~]{1,4092}$/.test(local[KEY])) return;
-    // Match cx_adapter_agreement_base, including historical API suffixes.
-    const address = new URL(local[BASE]);
-    if (address.protocol !== 'https:' || address.username || address.password || address.search || address.hash) return;
-    const base = address.origin + address.pathname.replace(/\/+$/, '').replace(/\/(?:api|adapter-service)$/, '');
+    const base = globalThis.__CXPLUS_ORDINARY_BASE__(local[BASE]);
+    if (!base) return;
     const material = utf8.encode(JSON.stringify(['question-cache-key/v1', base, local[KEY]]));
     const digest = await crypto.subtle.digest('SHA-256', material);
     material.fill(0);

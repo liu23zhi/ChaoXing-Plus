@@ -146,6 +146,15 @@ static BOOL test_channel_open(const WCHAR *instance, const WCHAR *id, const WCHA
 static BOOL test_channel_attach(CX_ORDINARY_CHANNEL *channel, HANDLE job) { (void)channel; (void)job; return FALSE; }
 static void test_channel_close(CX_ORDINARY_CHANNEL *channel) { (void)channel; }
 static const WCHAR *test_channel_name(const CX_ORDINARY_CHANNEL *channel) { (void)channel; return L"owned-test-no-registry"; }
+static DWORD guideSiteCalls;
+static HWND guideSiteOwner;
+static WCHAR guideSiteUrl[CX_HOME_ADAPTER_URL_CAP];
+static BOOL test_open_website(HWND owner, const WCHAR *homePage) {
+    ++guideSiteCalls;
+    guideSiteOwner = owner;
+    lstrcpynW(guideSiteUrl, homePage, ARRAYSIZE(guideSiteUrl));
+    return TRUE;
+}
 static BOOL deleteTokenFixture, changeAddressFixture;
 static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere) {
     if (changeAddressFixture && parent && signedHere) {
@@ -222,6 +231,7 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #define cx_ordinary_channel_close test_channel_close
 #define cx_ordinary_channel_name test_channel_name
 #define cx_account_window test_account_window
+#define cx_ordinary_open_website test_open_website
 #define cx_adapter_report_script_ready test_script_ready
 #define QueueUserWorkItem test_queue_script_work
 #define cx_adapter_request test_script_request
@@ -2542,6 +2552,7 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
         HWND guide = state->guide;
         HA_NATIVE_OWNER *owner = &state->agreementOwner;
         DWORD requests = networkCalls, opened = browserStarts;
+        WCHAR expectedSite[CX_HOME_ADAPTER_URL_CAP];
         check(guide && ordinary_window_fits(guide, "guide-at-launch") && !IsWindowEnabled(window)
             && state->guideStep == 1 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_REVIEW))
             && !GetDlgItem(guide, 1436) && !FindWindowExW(guide, NULL, L"BUTTON", L"服务地址")
@@ -2554,6 +2565,9 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
         SendMessageW(guide, WM_COMMAND, MAKEWPARAM(HOME_GUIDE_NEXT, BN_CLICKED),
             (LPARAM)GetDlgItem(guide, HOME_GUIDE_NEXT));
         check(state->guideStep == 1 && !state->worker, "disabled Next cannot skip the signature");
+        SendMessageW(guide, WM_COMMAND, MAKEWPARAM(HOME_GUIDE_WEBSITE, BN_CLICKED),
+            (LPARAM)GetDlgItem(guide, HOME_GUIDE_WEBSITE));
+        check(!guideSiteCalls, "unsigned guide cannot open the website");
         SendDlgItemMessageW(guide, IDCANCEL, BM_CLICK, 0, 0);
         check(GetFocus() == GetDlgItem(window, HOME_GUIDE)
             && ordinary_revealed(window, HOME_TITLE, client, "title-visible-after-close")
@@ -2584,8 +2598,18 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
             && (GetWindowLongW(GetDlgItem(guide, HOME_GUIDE_INPUT), GWL_STYLE) & ES_PASSWORD)
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN)),
             "a signed device reopens at token setup without signing again");
+        SendMessageW(guide, WM_COMMAND, MAKEWPARAM(HOME_GUIDE_WEBSITE, BN_CLICKED), 0);
+        check(!guideSiteCalls, "a bare guide command cannot launch a URL");
+        SendDlgItemMessageW(guide, HOME_GUIDE_WEBSITE, BM_CLICK, 0, 0);
+        check(guideSiteCalls == 1 && guideSiteOwner == guide
+            && cx_ordinary_home_page(shared.adapterBaseUrl, expectedSite, ARRAYSIZE(expectedSite))
+            && !lstrcmpW(guideSiteUrl, expectedSite)
+            && !state->worker && networkCalls == requests && browserStarts == opened,
+            "guide opens only the saved home through the shared system URL action");
         SetDlgItemTextW(guide, HOME_GUIDE_INPUT, L"invalid");
-        check(IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN))
+        SendMessageW(guide, WM_COMMAND, MAKEWPARAM(HOME_GUIDE_WEBSITE, BN_CLICKED),
+            (LPARAM)GetDlgItem(guide, HOME_GUIDE_WEBSITE));
+        check(guideSiteCalls == 1 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN))
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_NEXT))
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_WEBSITE)),
             "a token draft cannot be skipped or forwarded to the website");
@@ -2955,6 +2979,14 @@ static void ready_owner_unknown_tests(void) {
         lstrcpyA(state->admittedOwner.version, "v1.other");
         check(!home_receipts_enabled(state, &state->admittedOwner), "the digest cannot replace an unrelated agreement");
         lstrcpyA(state->admittedOwner.version, "v1.0");
+        lstrcpyW(state->admittedOwner.base, L"http://127.0.0.1:8060");
+        native->owner = state->admittedOwner;
+        home_device_kick(state, HOME_DEVICE_INSPECT | HOME_DEVICE_RECEIPTS, 0);
+        check(!home_ready_enqueue(state, &slot) && !home_ready_retry_enabled(state)
+            && !state->diagnosticReadyCount && !state->devicePending && !state->deviceOperation,
+            "a signed local HTTP test session cannot inspect, enqueue or send diagnostics");
+        lstrcpyW(state->admittedOwner.base, L"https://fixture.invalid");
+        native->owner = state->admittedOwner;
         check(home_ready_enqueue(state, &slot) && state->diagnosticReadyCount == 1,
             "a signed mandatory notice permits enqueue despite an earlier local opt-out");
         readyTestDecision = READY_TEST_CURRENT;
@@ -2993,6 +3025,9 @@ static void ready_owner_unknown_tests(void) {
         ready_fixture_heartbeat(state);
         check(!readyTestPosts && !readyTestUnexpected && !state->diagnosticReadyCount && cx_or_absent(storage.path),
             "expired, replaced, disabled or in-flight outdated ready never reaches disk or POST");
+        if (i == 2) check(!state->diagnosticReady[0].instance[2] && !state->diagnosticReady[0].version[0]
+            && !state->diagnosticReady[0].epoch && !state->diagnosticReady[0].observed.dwHighDateTime,
+            "disabled reporting clears the whole deferred event from the dynamic queue");
         ready_unknown_close(state);
         if (i == 2 && !cx_ordinary_receipts_set_local_enabled(path, TRUE)) ExitProcess(7);
     }

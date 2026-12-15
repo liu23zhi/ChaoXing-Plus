@@ -1,10 +1,25 @@
 // Only the signed native build enables this path. storage.session stays
 // trusted-context-only; its public connection locator is not an authorization.
-const SLOT = 'cxplus.ordinary.native.v1';
+export const ORDINARY_NATIVE_SLOT = 'cxplus.ordinary.native.v1';
 const HOST_PREFIX = 'org.cxplus.ordinary_';
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const deny = () => ({ allowed: false });
 const pendingReads = new WeakMap();
+const retired = new WeakSet();
+
+// Each ordinary browser starts with a fresh profile. A host grant for one
+// configured identity cannot be reused after an edit, even on a new page.
+export function retireNativeSession(chrome) {
+  retired.add(chrome);
+  void chrome.storage.session?.remove(ORDINARY_NATIVE_SLOT).catch(() => {});
+}
+
+export async function readNativeSession(chrome) {
+  if (retired.has(chrome) || !chrome.storage.session) return;
+  const state = (await chrome.storage.session.get(ORDINARY_NATIVE_SLOT))[ORDINARY_NATIVE_SLOT];
+  if (!retired.has(chrome) && state && Object.keys(state).length === 2 && typeof state.instance === 'string'
+      && UUID.test(state.instance) && state.hostName === HOST_PREFIX + state.instance.replaceAll('-', '')) return state;
+}
 
 export function isNativeContent(sender) {
   if (!Number.isInteger(sender.tab?.id) || !Number.isInteger(sender.frameId) || sender.frameId < 0
@@ -29,12 +44,11 @@ async function query(chrome, timeoutMs) {
       resolve(value);
     };
     void (async () => {
-      const state = (await chrome.storage.session.get(SLOT))[SLOT];
-      if (!state || Object.keys(state).length !== 2 || typeof state.instance !== 'string' || !UUID.test(state.instance)
-          || state.hostName !== HOST_PREFIX + state.instance.replaceAll('-', '')) return finish(deny());
+      const state = await readNativeSession(chrome);
+      if (!state) return finish(deny());
       if (!pending) return;
       chrome.runtime.sendNativeMessage(state.hostName, { op: 'authorize', instance: state.instance }, result => {
-        if (chrome.runtime.lastError || !result || Object.keys(result).length !== 1
+        if (chrome.runtime.lastError || retired.has(chrome) || !result || Object.keys(result).length !== 1
             || !Object.hasOwn(result, 'allowed') || typeof result.allowed !== 'boolean') return finish(deny());
         finish({ allowed: result.allowed });
       });

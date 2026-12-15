@@ -19,6 +19,14 @@ type ExtensionRuntime = {
 export function usesBrowserAgreementGate(): boolean {
   return typeof __CXPLUS_BROWSER_AGREEMENT_GATE__ !== 'undefined' && __CXPLUS_BROWSER_AGREEMENT_GATE__;
 }
+function usesOrdinaryNativeGate(): boolean {
+  return typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
+}
+// Native consent authorizes only the configured endpoint. A 307 could
+// otherwise forward a request body and device headers to another service.
+export function nativeProviderRequestOptions(): Pick<RequestInit, 'redirect'> {
+  return usesOrdinaryNativeGate() ? { redirect: 'error' } : {};
+}
 export function browserExtensionRuntime(): ExtensionRuntime | undefined {
   const runtime = (globalThis as { chrome?: { runtime?: ExtensionRuntime } }).chrome?.runtime;
   return usesBrowserAgreementGate() && runtime?.id && typeof runtime.sendMessage === 'function' ? runtime : undefined;
@@ -61,7 +69,7 @@ export async function hasTikuAgreement(base: string, key: string, mayDispatch?: 
   if (!usesBrowserAgreementGate()) return true;
   const runtime = browserExtensionRuntime();
   if (!runtime || !navigator.onLine) return false;
-  const ordinaryNative = typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
+  const ordinaryNative = usesOrdinaryNativeGate();
   if (!ordinaryNative && (!base || !key || browserSettingsLocked())) return false;
   const settings = privateState();
   if (ordinaryNative) {

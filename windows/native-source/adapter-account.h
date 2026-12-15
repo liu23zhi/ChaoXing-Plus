@@ -36,8 +36,11 @@ BOOL cx_adapter_request(const WCHAR *baseUrl, const WCHAR *method,
     DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply,
     WCHAR *error, DWORD errorCap);
 void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply);
-/* Authenticated requests, probes and diagnostics always require HTTPS. */
+/* Strict HTTPS canonicalizer shared with the exam and diagnostic paths. */
 BOOL cx_adapter_agreement_base(const WCHAR *input, WCHAR *out, DWORD cap);
+/* Same input rule for the native editors, startup and HTTP transport. */
+BOOL cx_ordinary_personal_token(const WCHAR *token);
+/* Ordinary quota and health also accept a personal token on literal 127.0.0.1. */
 BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
     BOOL quota, CX_ADAPTER_REPLY *reply);
 /* Only this ordinary agreement API accepts NULL authorization. Enrollment

@@ -7,7 +7,7 @@ static BOOL home_ordinary_same_owner(const HA_NATIVE_OWNER *a, const HA_NATIVE_O
 
 static BOOL home_ordinary_config_matches(const HA_NATIVE_OWNER *owner, const CX_HOME_CONFIG *config) {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP];
-    return cx_adapter_agreement_base(config->adapterBaseUrl, base, ARRAYSIZE(base))
+    return cx_ordinary_source_base(config->adapterBaseUrl, base, ARRAYSIZE(base))
         && !lstrcmpW(base, owner->base) && !lstrcmpW(config->apiKey, owner->key);
 }
 
@@ -220,7 +220,7 @@ static BOOL home_ordinary_candidate(const WCHAR *device, void *context) {
        Validate the bearer and this exact proof before the admission POST. */
     if (home->pendingOwner.deviceOnly &&
         home_ordinary_consent_decision(&home->pendingOwner, NULL) != HOME_NATIVE_CURRENT) {
-        home_copy(home->error, ARRAYSIZE(home->error), L"本机已签署用户协议，但未通过访问令牌核验，暂时无法使用搜题等联网功能。");
+        home_copy(home->error, ARRAYSIZE(home->error), L"本机已签署用户协议，令牌验证未通过，请核对后重试。");
         return FALSE;
     }
     return TRUE;
@@ -312,9 +312,10 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
     const CX_HOME_CONFIG *cfg = &home->pendingConfig;
     BOOL justAccepted = FALSE;
     if (home->examPage || cfg->examTestPage || cfg->scriptIdentity[0] || cx_script_lease_active()
-        || ha_memory_only(home) || !cfg->apiKey[0] || !cx_adapter_agreement_base(cfg->adapterBaseUrl, base, ARRAYSIZE(base))
+        || ha_memory_only(home) || !cfg->apiKey[0] || !cx_ordinary_source_base(cfg->adapterBaseUrl, base, ARRAYSIZE(base))
+        || (CompareStringOrdinal(base, 7, L"http://", 7, TRUE) == CSTR_EQUAL && !cx_ordinary_personal_token(cfg->apiKey))
         || !home_device_config_path(home, path, ARRAYSIZE(path))) {
-        home_copy(home->error, ARRAYSIZE(home->error), L"普通会话需要可写配置、HTTPS 服务地址、个人访问令牌和当前协议签收。");
+        home_copy(home->error, ARRAYSIZE(home->error), L"普通会话需要可写配置、有效服务地址、个人访问令牌和当前协议签收。");
         return FALSE;
     }
     if (lstrcmpW(cfg->adapterBaseUrl, home->config->adapterBaseUrl)

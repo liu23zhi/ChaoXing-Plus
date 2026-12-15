@@ -33,23 +33,34 @@ test('native adapter keeps device consent separate from protected transport and 
     ['POST', '/api/agreements/decisions', '{"action":"withdraw"}', 200],
     ['GET', '/api/agreements/current?version=v1.0', '', 302]
   ];
-  let scenario = '', requests = [], handlerError;
+  const ordinary = [
+    ...agreement.slice(1), // The device is already enrolled.
+    ['GET', '/api/user/device-quota', '', 200],
+    ['GET', '/api/search/health', '', 200],
+    ['GET', '/api/search/health', '', 307]
+  ];
+  const personal = 'Bearer tk_owned_local_fixture';
+  let scenario = '', requests = [], connections = 0, handlerError;
   const server = http.createServer(async (req, res) => {
     try {
       const body = Buffer.concat(await Array.fromAsync(req)).toString('utf8');
       requests.push(req.url);
       assert.equal(req.headers['x-script-identity'], undefined);
+      assert.equal(req.headers['x-script-token'], undefined);
       assert.equal(req.headers['x-script-launcher'], undefined);
-      assert.equal(req.headers['x-device-id'], undefined);
+      const deviceProbe = scenario === 'ordinary-token' && ['/api/user/device-quota', '/api/search/health'].includes(req.url);
+      assert.equal(req.headers['x-device-id'], deviceProbe ? '12345678-1234-4234-8234-123456789abc' : undefined);
       assert.equal(req.headers.cookie, undefined, 'native requests must not reuse web cookies');
       const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
-      if (scenario === 'agreement') {
-        const [method, url, expectedBody, status] = agreement[requests.length - 1];
+      if (scenario === 'agreement' || scenario === 'ordinary-token') {
+        const authenticated = scenario === 'ordinary-token';
+        const [method, url, expectedBody, status] = (authenticated ? ordinary : agreement)[requests.length - 1];
         assert.deepEqual([req.method, req.url, body], [method, url, expectedBody]);
-        assert.equal(req.headers.authorization, undefined);
-        assert.equal(req.headers['x-agreement-device'], url === '/api/agreements/devices'
+        assert.equal(req.headers.authorization, authenticated ? personal : undefined);
+        assert.equal(req.headers['x-agreement-device'], deviceProbe || url === '/api/agreements/devices'
           ? undefined : 'agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG');
-        if (status === 302) res.setHeader('Location', '/unexpected-redirect');
+        res.setHeader('Set-Cookie', 'owned_fixture=ignored; Path=/');
+        if (status === 302 || status === 307) res.setHeader('Location', '/unexpected-redirect');
         return json(status, {});
       }
       assert.equal(body, '');
@@ -68,7 +79,7 @@ test('native adapter keeps device consent separate from protected transport and 
       assert.equal(req.method, 'GET');
       if (scenario === 'bearer' || scenario === 'unauthorized') {
         assert.equal(req.url, '/api/user/device-quota');
-        assert.equal(req.headers.authorization, 'Bearer fixture-access-token');
+        assert.equal(req.headers.authorization, personal);
         return json(scenario === 'bearer' ? 200 : 401, {});
       }
       assert.equal(req.headers.authorization, undefined, 'public extension requests must not include any credential');
@@ -86,13 +97,14 @@ test('native adapter keeps device consent separate from protected transport and 
       throw new Error(`unexpected request ${req.method} ${req.url}`);
     } catch (error) { handlerError = error; res.writeHead(500); res.end('mock assertion failed'); }
   });
+  server.on('connection', () => { connections++; });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    for (scenario of ['script-address', 'bearer', 'unauthorized', 'agreement', 'insecure', 'extension', 'hash', 'size', 'version', 'source', 'url', 'redirect']) {
-      requests = []; handlerError = undefined;
+    for (scenario of ['script-address', 'bearer', 'unauthorized', 'agreement', 'ordinary-token', 'insecure', 'extension', 'hash', 'size', 'version', 'source', 'url', 'redirect']) {
+      requests = []; connections = 0; handlerError = undefined;
       const result = await run(process.env.CX_NATIVE_ADAPTER_EXE, {
-        CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}${['script-address', 'agreement', 'insecure'].includes(scenario) ? '' : '/adapter-service'}`,
+        CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}${['script-address', 'agreement', 'ordinary-token', 'insecure'].includes(scenario) ? '' : '/adapter-service'}`,
         CX_ADAPTER_TEST_SCENARIO: scenario
       });
       if (handlerError) throw handlerError;
@@ -102,7 +114,11 @@ test('native adapter keeps device consent separate from protected transport and 
         assert.deepEqual(requests, ['/available', '/', '/available', '/available', '/available', '/no-marker', '/web-ui', '/redirect']);
       }
       if (scenario === 'agreement') assert.deepEqual(requests, agreement.map(([, url]) => url));
-      if (scenario === 'insecure') assert.deepEqual(requests, [], 'no authenticated, diagnostic or quota request over HTTP');
+      if (scenario === 'ordinary-token') assert.deepEqual(requests, ordinary.map(([, url]) => url));
+      if (scenario === 'insecure') {
+        assert.deepEqual(requests, [], 'invalid credentials, unsupported routes and diagnostics must not be sent');
+        assert.equal(connections, 0, 'rejected requests must not open a connection');
+      }
       if (scenario === 'bearer' || scenario === 'unauthorized') {
         assert.deepEqual(requests, ['/api/user/device-quota'], 'a rejected token must not trigger another request');
       }
@@ -125,7 +141,7 @@ test('native service HWND saves the address and optional token with one action a
   try {
     for (const [scenario, dpi] of [
       ['unsigned', '144'], ['forget', '144'], ['no-token', '96'], ['website', '120'], ['website-local', '96'], ['website-invalid', '96'],
-      ['save-address', '96'], ['save-same', '120'], ['accept', '144'], ['replace', '96'], ['invalid', '192'],
+      ['save-address', '96'], ['save-same', '120'], ['accept', '144'], ['accept-local', '144'], ['replace', '96'], ['invalid', '192'],
       ['keyboard-token', '96'], ['keyboard-address', '144'], ['keyboard-both', '120'], ['keyboard-empty', '96'],
       ['escape', '120'], ['cancel', '96'], ['close', '144'], ['quit', '96']
     ]) {

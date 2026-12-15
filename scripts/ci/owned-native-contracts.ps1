@@ -177,7 +177,7 @@ try {
         'elevation.c', 'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c',
         'browser-session.c', 'adapter-account.c', 'account-window.c', 'home.c', 'device-quota.c',
         'script-lease.c', 'json.c', 'memory.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib',
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
         'shell32.lib', 'comdlg32.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib'
     ) @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'standalone read-only script URL dispatch (no network or launch)' (Join-Path $scratch.FullName 'owned-read-only-script-url.exe') @()
@@ -238,7 +238,7 @@ try {
         'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c', 'elevation.c',
         'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c', 'browser-session.c',
         'adapter-account.c', 'account-window.c', 'device-quota.c', 'script-lease.c', 'json.c', 'memory.c'
-    ) @('/SUBSYSTEM:WINDOWS', '/ENTRY:SilentEntryTestMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib', 'ws2_32.lib',
+    ) @('/SUBSYSTEM:WINDOWS', '/ENTRY:SilentEntryTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'shell32.lib', 'comdlg32.lib', 'ws2_32.lib',
         'advapi32.lib', 'iphlpapi.lib', 'version.lib')
     $previousSilentEntry = $env:CX_NATIVE_SILENT_ENTRY_EXE
     try {

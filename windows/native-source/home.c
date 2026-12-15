@@ -8,7 +8,6 @@
 #include "account-window.h"
 #include "ordinary-ui.h"
 #include "ordinary-edit.h"
-#include <shellapi.h>
 #include "ordinary-source.h"
 #include "ordinary-source-store.h"
 #include "config-store.h"
@@ -1364,6 +1363,7 @@ static void home_device_release_stop(HOME_DEVICE_JOB *job) {
    replaces that choice, and only for its own receipt generation. */
 static BOOL home_receipts_enabled(const HOME_STATE *state, const HA_NATIVE_OWNER *owner) {
     WCHAR generation[82];
+    if (CompareStringOrdinal(owner->base, 8, L"https://", 8, TRUE) != CSTR_EQUAL) return FALSE;
     if (lstrcmpA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH) && lstrcmpA(owner->hash, CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))
         return cx_ordinary_receipts_local_enabled(state->options->dataDir);
     if (lstrcmpA(owner->version, "v1.0")) return FALSE;
@@ -1537,7 +1537,11 @@ static DWORD WINAPI home_device_work(LPVOID context) {
 static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
     if (!state || !state->deviceInitialized || !state->admittedOwner.key[0]
         || state->examPage || home_agreement_withdrawal_held(state)) return;
-    if (state->closing) operation &= ~(HOME_DEVICE_RECEIPTS | HOME_DEVICE_INSPECT);
+    /* Local HTTP can report session counts, but never collect or upload
+       diagnostics. Strip those flags before choosing a cancellable HTTPS
+       transport for an otherwise ordinary quota or count request. */
+    if (state->closing || CompareStringOrdinal(state->admittedOwner.base, 8, L"https://", 8, TRUE) != CSTR_EQUAL)
+        operation &= ~(HOME_DEVICE_RECEIPTS | HOME_DEVICE_INSPECT);
     if (operation & HOME_DEVICE_REPORT) {
         /* 没有 device_id 时上报无意义（服务端无从定位设备）；查询配额仍可做。 */
         if (!state->deviceId[0]) operation &= ~HOME_DEVICE_REPORT;
@@ -1579,7 +1583,7 @@ static void home_device_kick(HOME_STATE *state, DWORD operation, int count) {
         state->diagnosticReadyCount = home_ready_compact(state->diagnosticReady, state->diagnosticReadyCount,
             state->deviceJob->diagnosticGuard.epoch, home_diagnostic_scope(state));
         if (state->diagnosticReadyCount && state->diagnosticReady[0].heartbeatOnly && !home_ready_retry_enabled(state)) {
-            ZeroMemory(state->diagnosticReady, sizeof(state->diagnosticReady));
+            ZeroMemory(state->diagnosticReady, state->diagnosticReadyCount * sizeof(*state->diagnosticReady));
             state->diagnosticReadyCount = 0;
         }
         if (state->diagnosticReadyCount && (!state->diagnosticReady[0].heartbeatOnly

@@ -1,5 +1,6 @@
 #include "../account-window.h"
 #include "../ordinary-ui.h"
+#include "../ordinary-website.h"
 
 static CX_HOME_CONFIG config;
 static WCHAR scenario[64], original[CX_HOME_ADAPTER_URL_CAP], local[CX_HOME_ADAPTER_URL_CAP], other[CX_HOME_ADAPTER_URL_CAP];
@@ -37,6 +38,34 @@ static BOOL wait_focus(HWND target) {
     } while (GetTickCount() - started < 3000);
     return FALSE;
 }
+/* Exercise the production COM call without activating the user's browser. */
+static DWORD desktopCalls;
+static HRESULT STDMETHODCALLTYPE test_desktop_execute(IShellDispatch2 *shell, BSTR url,
+    VARIANT args, VARIANT directory, VARIANT verb, VARIANT show) {
+    check(shell && url && !lstrcmpW(url, expectedSite) && SysStringLen(url) == (UINT)lstrlenW(expectedSite)
+        && V_VT(&args) == VT_EMPTY && V_VT(&directory) == VT_EMPTY
+        && V_VT(&verb) == VT_EMPTY && V_VT(&show) == VT_EMPTY,
+        "desktop receives the exact home URL and no program, parameters or custom action");
+    return ++desktopCalls == 1 ? S_OK : E_FAIL;
+}
+static void check_desktop_request(void) {
+    IShellDispatch2Vtbl methods = {0};
+    IShellDispatch2 shell;
+    methods.ShellExecute = test_desktop_execute;
+    shell.lpVtbl = &methods;
+    check(!cx_desktop_open_home(NULL, expectedSite)
+        && !cx_desktop_open_home(&shell, L"https://name@invalid.test/")
+        && !cx_desktop_open_home(&shell, L"https://example.invalid/path/")
+        && !cx_desktop_open_home(&shell, L"https://example.invalid/?key=sentinel")
+        && !cx_desktop_open_home(&shell, L"http://remote.invalid/")
+        && !cx_desktop_open_home(&shell, L"file:///example")
+        && !desktopCalls, "missing desktop and non-home URLs cannot trigger dispatch");
+    check(cx_desktop_open_home(&shell, expectedSite) && desktopCalls == 1,
+        "explicit URL action is delivered once through the desktop");
+    check(!cx_desktop_open_home(&shell, expectedSite) && desktopCalls == 2,
+        "desktop failure is returned without a second attempt");
+}
+
 /* Intercept the exact argument to the system browser. No real URL handler
    or network service participates in these window tests. */
 static BOOL record_site(HWND window, const WCHAR *url) {
@@ -71,8 +100,8 @@ static void check_feedback_color(BOOL invalid) {
 }
 static void check_layout(HWND window) {
     HWND child;
-    MONITORINFO monitor;
-    RECT frame, client, previousRect[11], overlap;
+    MONITORINFO monitor = {0};
+    RECT frame = {0}, client = {0}, previousRect[11], overlap;
     WCHAR text[256], name[32]; char info[128]; LOGFONTW font;
     int availableWidth, availableHeight, expectedWidth, expectedHeight, edits = 0, buttons = 0, count = 0, i;
     monitor.cbSize = sizeof(monitor);
@@ -263,7 +292,7 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         for (i = 3; i < CX_HOME_API_KEY_CAP; ++i) text[i] = L'a';
         text[i] = 0; SetWindowTextW(key, text); reject(save);
         SendMessageW(cancel, BM_CLICK, 0, 0);
-    } else if (is_case(L"accept") || is_case(L"replace")) {
+    } else if (is_case(L"accept") || is_case(L"accept-local") || is_case(L"replace")) {
         if (is_case(L"replace")) {
             /* Deleting a draft via an ordinary editable operation can leave
                the value in the undo buffer even while the field is empty. */
@@ -353,9 +382,11 @@ void WinMainCRTStartup(void) {
     config.examTestPage = TRUE;
     check(!cx_account_window(NULL, &config, TRUE), "ordinary editor unavailable in exam mode");
     config.examTestPage = FALSE;
+    if (is_case(L"accept-local")) lstrcpyW(original, local);
     if (is_case(L"website") || is_case(L"website-local")) {
         if (is_case(L"website-local")) lstrcpyW(original, local);
         lstrcpyW(expectedSite, original); lstrcatW(expectedSite, L"/");
+        check_desktop_request();
         lstrcatW(original, is_case(L"website-local") ? L"/api/" : L"/tenant/service/api/");
     } else if (is_case(L"website-invalid")) {
         lstrcpyW(original, L"https://name@invalid.test/app?token=sentinel");
@@ -370,7 +401,7 @@ void WinMainCRTStartup(void) {
     accepted = cx_account_window_with_opener(owner, &config, !is_case(L"unsigned"), record_site);
     WaitForSingleObject(inspector, INFINITE); CloseHandle(inspector);
     check(IsWindowEnabled(owner), "modal owner restored");
-    if (is_case(L"accept") || is_case(L"no-token")) {
+    if (is_case(L"accept") || is_case(L"accept-local") || is_case(L"no-token")) {
         found = NULL;
         inspector = CreateThread(NULL, 0, inspect_reopened, NULL, 0, NULL);
         check(inspector != NULL, "reopen inspector created");
@@ -382,7 +413,7 @@ void WinMainCRTStartup(void) {
     if (is_case(L"forget") || is_case(L"no-token"))
         check(accepted == is_case(L"forget") && !config.apiKey[0] && !lstrcmpW(config.adapterBaseUrl, original),
             "only confirmed deletion clears the existing token and never applies pending edits");
-    else if (is_case(L"accept") || is_case(L"keyboard-token"))
+    else if (is_case(L"accept") || is_case(L"accept-local") || is_case(L"keyboard-token"))
         check(accepted && !lstrcmpW(config.apiKey, replacement) && !lstrcmpW(config.adapterBaseUrl, original), "token applied");
     else if (is_case(L"replace") || is_case(L"keyboard-both"))
         check(accepted && !lstrcmpW(config.apiKey, replacement) && !lstrcmpW(config.adapterBaseUrl, original),

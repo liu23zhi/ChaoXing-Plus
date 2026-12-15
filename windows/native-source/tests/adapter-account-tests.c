@@ -9,8 +9,9 @@ static void check(BOOL condition, const char *message) {
     out("FAIL "); out(message); out("\r\n"); ExitProcess(1);
 }
 static const WCHAR proof[] = L"agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
-static const WCHAR bearer[] = L"Bearer fixture-access-token";
-static void device_agreement(const WCHAR *base) {
+static const WCHAR personal[] = L"Bearer tk_owned_local_fixture";
+static const WCHAR device[] = L"12345678-1234-4234-8234-123456789abc";
+static void device_agreement(const WCHAR *base, const WCHAR *authorization) {
     static const struct {
         const WCHAR *method, *path, *credential;
         const char *body;
@@ -26,12 +27,70 @@ static void device_agreement(const WCHAR *base) {
     };
     DWORD i;
     CX_ADAPTER_REPLY reply;
-    for (i = 0; i < ARRAYSIZE(cases); ++i) {
-        check(cx_adapter_agreement_request(base, cases[i].method, cases[i].path, NULL,
+    /* Enrollment is always anonymous, including when the host has a token. */
+    for (i = authorization ? 1 : 0; i < ARRAYSIZE(cases); ++i) {
+        check(cx_adapter_agreement_request(base, cases[i].method, cases[i].path, authorization,
             cases[i].credential, cases[i].body, 1024, &reply) && reply.status == cases[i].status,
-            "device agreement requires no bearer and never follows a redirect");
+            "ordinary agreement preserves the selected credentials and never follows a redirect");
         cx_adapter_reply_free(&reply);
     }
+}
+static void denied_loopback_requests(const WCHAR *base) {
+    static WCHAR tooLong[CX_ADAPTER_TOKEN_CAP + 8];
+    static const WCHAR *invalid[] = {
+        L"Bearer fixture-access-token", L"Bearer sr_owned_script", L"Bearer tk_", L"tk_owned_local_fixture",
+        L"Bearer tk_white space", L"Bearer tk_bad\r\nX-Device-Id: other"
+    };
+    static const struct {
+        const WCHAR *method, *path;
+        const char *body;
+    } denied[] = {
+        {L"POST", L"api/agreements/devices", NULL},
+        {L"POST", L"api/agreements/status", "{}"},
+        {L"GET", L"api/agreements/current?version=v1.0&other=1", NULL},
+        {L"GET", L"api/user/device-quota", NULL},
+        {L"GET", L"api/extension-logs/receipt-policy?mode=native_browser", NULL},
+        {L"POST", L"api/extension-logs/batches", "{}"},
+        {L"POST", L"api/extension-logs/script-ready", "{}"},
+        {L"POST", L"api/extension-logs/status/admission?mode=native_browser", "{}"}
+    };
+    CX_ADAPTER_REPLY reply;
+    HANDLE stop;
+    DWORD i;
+    for (i = 0; i < ARRAYSIZE(invalid); ++i) {
+        check(!cx_adapter_agreement_request(base, L"GET", L"api/agreements/status", invalid[i], proof, NULL, 1024, &reply)
+            && !cx_adapter_ordinary_device_probe(base, invalid[i], device, TRUE, &reply)
+            && !cx_adapter_ordinary_device_probe(base, invalid[i], device, FALSE, &reply),
+            "loopback credentials must be personal access tokens");
+    }
+    lstrcpyW(tooLong, L"Bearer tk_");
+    for (i = (DWORD)lstrlenW(tooLong); i < ARRAYSIZE(tooLong) - 1; ++i) tooLong[i] = L'x';
+    check(!cx_adapter_agreement_request(base, L"GET", L"api/agreements/status", tooLong, proof, NULL, 1024, &reply)
+        && !cx_adapter_ordinary_device_probe(base, tooLong, device, TRUE, &reply),
+        "an oversized personal token cannot be truncated and sent");
+    for (i = 0; i < ARRAYSIZE(denied); ++i) {
+        check(!cx_adapter_agreement_request(base, denied[i].method, denied[i].path, personal, proof,
+            denied[i].body, 1024, &reply), "ordinary HTTP authorization is limited to fixed agreement requests");
+    }
+    check(!cx_adapter_agreement_request(base, L"GET", L"api/agreements/status", personal, NULL, NULL, 1024, &reply),
+        "a personal token does not replace the installation proof");
+    check(!cx_adapter_ordinary_device_probe(base, personal, L"wrong-device", TRUE, &reply),
+        "the ordinary probe still requires a valid device");
+    check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/extension-logs/receipt-policy?mode=native_browser",
+        personal, proof, NULL, 1024, &reply, NULL), "receipt policy requires HTTPS even with a personal token");
+    check(!cx_adapter_diagnostic_agreement_request(base, L"POST", L"api/extension-logs/batches",
+        personal, proof, "{}", 1024, &reply, NULL), "receipt upload requires HTTPS");
+    check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/agreements/status", NULL, proof,
+        NULL, 1024, &reply, NULL), "a null stop event does not authorize anonymous diagnostics");
+    check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/agreements/status", personal, proof,
+        NULL, 1024, &reply, NULL) && !cx_adapter_diagnostic_device_probe(base, personal, device, TRUE, &reply, NULL)
+        && !cx_adapter_diagnostic_device_probe(base, personal, device, FALSE, &reply, NULL),
+        "diagnostic rechecks cannot select the ordinary HTTP exception");
+    stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    check(stop && !cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/agreements/decisions",
+        personal, proof, NULL, 1024, &reply, stop) && !cx_adapter_diagnostic_device_probe(base, personal, device, TRUE, &reply, stop),
+        "cancellable diagnostic rechecks still require HTTPS");
+    CloseHandle(stop);
 }
 void WinMainCRTStartup(void) {
     static WCHAR base[2048], scenario[64], error[512], version[128];
@@ -69,24 +128,28 @@ void WinMainCRTStartup(void) {
     } else if (!lstrcmpW(scenario, L"bearer") || !lstrcmpW(scenario, L"unauthorized")) {
         CX_ADAPTER_REPLY reply;
         DWORD expected = !lstrcmpW(scenario, L"bearer") ? 200 : 401;
-        check(cx_adapter_request(base, L"GET", L"/api/user/device-quota", L"Bearer fixture-access-token",
+        check(cx_adapter_request(base, L"GET", L"/api/user/device-quota", personal,
             NULL, 5000, 1024, &reply, error, 512), "single request with caller-supplied access token");
         check(reply.status == expected, "transport preserves success and authorization failures");
         cx_adapter_reply_free(&reply);
         check(!reply.body && !reply.length && !reply.status, "reply released");
     } else if (!lstrcmpW(scenario, L"agreement")) {
-        device_agreement(base);
-    } else if (!lstrcmpW(scenario, L"insecure")) {
+        device_agreement(base, NULL);
+    } else if (!lstrcmpW(scenario, L"ordinary-token")) {
         CX_ADAPTER_REPLY reply;
+        device_agreement(base, personal);
+        check(cx_adapter_ordinary_device_probe(base, personal, device, TRUE, &reply) && reply.status == 200,
+            "ordinary loopback quota uses the host device and personal token");
+        cx_adapter_reply_free(&reply);
+        check(cx_adapter_ordinary_device_probe(base, personal, device, FALSE, &reply) && reply.status == 200,
+            "ordinary loopback health uses the host device and personal token");
+        cx_adapter_reply_free(&reply);
+        check(cx_adapter_ordinary_device_probe(base, personal, device, FALSE, &reply) && reply.status == 307,
+            "ordinary loopback health does not follow redirects");
+        cx_adapter_reply_free(&reply);
+    } else if (!lstrcmpW(scenario, L"insecure")) {
         check(!cx_adapter_agreement_base(base, version, ARRAYSIZE(version)), "secure service origin still requires HTTPS");
-        check(!cx_adapter_agreement_request(base, L"GET", L"api/agreements/status", bearer, proof,
-            NULL, 1024, &reply), "a bearer never crosses HTTP, including on loopback");
-        check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/extension-logs/receipt-policy?mode=native_browser",
-            bearer, proof, NULL, 1024, &reply, NULL), "ordinary diagnostics require HTTPS");
-        check(!cx_adapter_diagnostic_agreement_request(base, L"GET", L"api/agreements/status", NULL, proof,
-            NULL, 1024, &reply, NULL), "a null stop event does not authorize anonymous diagnostics");
-        check(!cx_adapter_ordinary_device_probe(base, bearer, L"12345678-1234-1234-1234-123456789abc", TRUE, &reply),
-            "device quota requires HTTPS");
+        denied_loopback_requests(base);
     } else {
         ok = cx_adapter_extension_fetch(base, L"EDGE", &package, &size, version, 128, error, 512);
         if (!lstrcmpW(scenario, L"extension")) {

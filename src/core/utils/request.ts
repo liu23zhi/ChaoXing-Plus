@@ -13,7 +13,7 @@ import {
   recoverDeviceIdAfterConflict,
   matchesOrdinaryDeviceProvider, tikuAdapterAdmittedDeviceHeaders, usesOrdinaryDeviceAdmission
 } from '../../runtime/device-identity.js';
-import { AgreementRequiredError, hasTikuAgreement, usesBrowserAgreementGate } from '../../runtime/agreement-gate.js';
+import { AgreementRequiredError, hasTikuAgreement, nativeProviderRequestOptions, usesBrowserAgreementGate } from '../../runtime/agreement-gate.js';
 import { runtimeStore } from '../../runtime/store.js';
 
 export async function request<T extends 'json' | 'text'>(
@@ -132,6 +132,7 @@ export async function request<T extends 'json' | 'text'>(
       if (!currentProvider()) throw conflictReplay?.error ?? new Error(DEVICE_ADMISSION_REQUIRED_MESSAGE);
       observedConflict = undefined; // Preserve the outcome of the actual replay once it dispatches.
       const response = await fetch(url, {
+        ...(isTikuAdapterRequest ? nativeProviderRequestOptions() : {}),
         method: upperMethod,
         headers: Object.keys(attemptHeaders).length ? attemptHeaders : undefined,
         body,

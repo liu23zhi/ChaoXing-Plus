@@ -26,6 +26,7 @@ static const char badEpoch[] = DECISION_PREFIX
 static const WCHAR *expectedMethod, *expectedPath;
 static const char *expectedBody;
 static BOOL expectedAuth, expectedProofOnly;
+static INTERNET_PORT expectedLocalPort;
 static DWORD responseCode, remaining, limit;
 static int opened, sent, issues, failures;
 
@@ -40,13 +41,14 @@ static HINTERNET WINAPI fake_open(LPCWSTR a,DWORD access,LPCWSTR p,LPCWSTR b,DWO
 }
 static HINTERNET WINAPI fake_connect(HINTERNET h,LPCWSTR host,INTERNET_PORT port,DWORD r) {
     (void)h;(void)r;
-    if (lstrcmpW(host,L"owned.fixture.test") || port!=443) ++issues;
+    if (expectedLocalPort ? (lstrcmpW(host,L"127.0.0.1") || port!=expectedLocalPort)
+                          : (lstrcmpW(host,L"owned.fixture.test") || port!=443)) ++issues;
     return (HINTERNET)2;
 }
 static HINTERNET WINAPI fake_request(HINTERNET h,LPCWSTR m,LPCWSTR p,LPCWSTR version,LPCWSTR ref,LPCWSTR *a,DWORD f) {
     (void)h;(void)version;(void)ref;(void)a;
     if (!expectedMethod || !expectedPath || lstrcmpW(m,expectedMethod) ||
-        lstrcmpW(p,expectedPath) || f!=WINHTTP_FLAG_SECURE) ++issues;
+        lstrcmpW(p,expectedPath) || f!=(expectedLocalPort ? 0 : WINHTTP_FLAG_SECURE)) ++issues;
     return (HINTERNET)3;
 }
 static BOOL WINAPI fake_timeouts(HINTERNET r,int a,int b,int c,int d) {
@@ -67,7 +69,10 @@ static BOOL WINAPI fake_headers(HINTERNET r,LPCWSTR h,DWORD n,DWORD f) {
     const WCHAR *run = wcsstr(h,L"X-Script-Identity:");
     (void)r;(void)n;(void)f;
     if (wcsstr(h,L"Cookie:") || wcsstr(h,L"X-Device-Id:")) ++issues;
-    if (expectedProofOnly) {
+    if (expectedLocalPort) {
+        if (!auth || !wcsstr(auth,L"Authorization: Bearer tk_fixture\r\n") || run ||
+            !scope || !wcsstr(scope,L"X-Agreement-Device: agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n")) ++issues;
+    } else if (expectedProofOnly) {
         if (auth || run || !scope || !wcsstr(scope,L"X-Agreement-Device: agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n")) ++issues;
     } else if (expectedAuth) {
         if (!auth || !wcsstr(auth,L"Authorization: Bearer sr_synthetic_receipt_123456789\r\n") ||
@@ -96,12 +101,14 @@ static BOOL WINAPI fake_read(HINTERNET r,LPVOID out,DWORD cap,LPDWORD got) {
 static BOOL WINAPI fake_close(HINTERNET h) { (void)h;return TRUE; }
 static void expect_request(const WCHAR *m,const WCHAR *p,const char *b,BOOL a,DWORD status,DWORD size) {
     expectedMethod=m;expectedPath=p;expectedBody=b;expectedAuth=a;
-    expectedProofOnly=FALSE;
+    expectedProofOnly=FALSE;expectedLocalPort=0;
     responseCode=status;remaining=size;limit=8500;opened=sent=issues=0;
 }
 static void ordinary_device_agreements(void) {
     static const WCHAR bearer[] = L"Bearer tk_fixture";
+    static const WCHAR device[] = L"12345678-1234-4234-8234-123456789abc";
     static const WCHAR *invalidBase[] = {
+        L"http://owned.fixture.test", L"http://2130706433", L"http://127.0.0.1:0080", L"http://127.0.0.1:65536",
         L"http://localhost", L"http://[::1]", L"http://127.1", L"http://127.0.0.2", L"http://127.0.0.1.invalid",
         L"http://127.0.0.1@owned.fixture.test", L"http://owned.fixture.test@127.0.0.1", L"http://127.0.0.1:0",
         L"http://127.0.0.1:", L"http://127.0.0.1:65537", L"http://127.0.0.1:80:80", L"http://127.0.0.1:80x",
@@ -153,12 +160,29 @@ static void ordinary_device_agreements(void) {
             && opened == 1 && sent == 1 && !issues && r.status == 200, "ordinary HTTPS accept and withdraw use the device proof alone");
         cx_adapter_reply_free(&r);
     }
+    /* Use real WinHttpCrackUrl, but no actual port 80/65535 or non-local connection. */
+    for (i = 0; i < 2; ++i) {
+        const WCHAR *base = i ? L"http://127.0.0.1:65535" : L"http://127.0.0.1";
+        expect_request(L"GET", L"/api/agreements/status", NULL, FALSE, 200, 0);
+        expectedLocalPort = i ? 65535 : 80;
+        check(cx_adapter_agreement_request(base, L"GET", L"api/agreements/status", bearer, proof, NULL, 2048, &r)
+            && opened == 1 && sent == 1 && !issues && r.status == 200,
+            "ordinary local status uses the exact literal authority, selected port, token and proof");
+        cx_adapter_reply_free(&r);
+    }
     expect_request(NULL, NULL, NULL, FALSE, 0, 0);
     check(cx_d04_transport_allowed(origin, L"POST", CX_D04_ADMISSION_PATH, "{}"),
         "the D04 origin in this transport fixture is pinned");
-    for (i = 0; i < ARRAYSIZE(invalidBase); ++i)
+    for (i = 0; i < ARRAYSIZE(invalidBase); ++i) {
         check(!cx_adapter_agreement_request(invalidBase[i], L"GET", L"api/agreements/status", NULL, proof, NULL, 2048, &r)
             && !opened && !r.body && !r.status, "ambiguous service, port or path rejected before opening WinHTTP");
+        if (!wcsncmp(invalidBase[i], L"http://", 7)) {
+            check(!cx_adapter_agreement_request(invalidBase[i], L"GET", L"api/agreements/status", bearer, proof, NULL, 2048, &r)
+                && !cx_adapter_ordinary_device_probe(invalidBase[i], bearer, device, TRUE, &r)
+                && !cx_adapter_ordinary_device_probe(invalidBase[i], bearer, device, FALSE, &r)
+                && !opened && !sent && !r.body && !r.status, "nonliteral, remote or malformed HTTP never receives a token");
+        }
+    }
     for (i = 0; i < ARRAYSIZE(denied); ++i)
         check(!cx_adapter_agreement_request(origin, denied[i].method, denied[i].path, denied[i].auth,
             denied[i].credential, denied[i].body, 2048, &r) && !opened && !r.body && !r.status,
@@ -214,7 +238,9 @@ int wmain(void) {
         && !opened,"escaped authority cannot be used as an HTTPS pin");
     alternate=g; lstrcpyW(alternate.service,L"http://127.0.0.1");
     check(!cx_adapter_exam_agreement_request(alternate.service,&alternate,CX_EXAM_AGREEMENT_ENROLL,NULL,NULL,NULL,&r)
-        && !opened,"no HTTP loopback exception for agreement operations");
+        && !cx_adapter_exam_agreement_request(alternate.service,&alternate,CX_EXAM_AGREEMENT_STATUS,proof,NULL,NULL,&r)
+        && !cx_adapter_exam_agreement_request(alternate.service,&alternate,CX_EXAM_AGREEMENT_DECISION,proof,NULL,decision,&r)
+        && !opened && !sent,"no HTTP loopback exception for exam agreement operations");
     alternate=g; alternate.identity[0]=L'G';
     check(!cx_adapter_exam_agreement_request(origin,&alternate,CX_EXAM_AGREEMENT_STATUS,proof,NULL,NULL,&r)
         && !opened,"invalid lease identity cannot be normalized or forwarded");

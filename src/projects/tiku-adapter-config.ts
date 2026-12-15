@@ -1,6 +1,6 @@
 /// <reference path="../types.d.ts" />
 import md5 from 'md5';
-import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
+import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, nativeProviderRequestOptions, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { type SearchInformation, type QuestionEvidence } from '../core/index.js';
 import type { AnswererWrapper } from '../core/answer-wrapper/interface.js';
 import { pollTikuAdapterSearchTask, pollTikuAdapterTask, type TikuAdapterTaskEnvelope } from '../core/answer-wrapper/task-poller.js';
@@ -169,6 +169,7 @@ export async function testTikuAdapterConfig(
     const deviceHeaders = await authorizedReadHeaders({ baseurl, key }, () => !controller.signal.aborted);
     if (controller.signal.aborted) throw controller.signal.reason;
     const response = await fetch(createTikuAdapterSearchHealthUrl(baseurl), {
+      ...nativeProviderRequestOptions(),
       method: 'GET',
       headers: {
         ...deviceHeaders,
@@ -284,6 +285,7 @@ export async function requestTikuAdapterAnswerEvidence(
     if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
     if (controller.signal.aborted) throw controller.signal.reason;
     const response = await fetch(createTikuAdapterEvidenceUrl(baseurl), {
+      ...nativeProviderRequestOptions(),
       method: 'POST',
       headers: {
         // 141 §7 入口 3：上传答题证据。设备头放在最前，业务头覆盖它。
@@ -905,6 +907,7 @@ async function requestTikuAdapterJSON<T>(
       }
       if (controller.signal.aborted) throw controller.signal.reason;
       const response = await fetch(url, {
+        ...nativeProviderRequestOptions(),
         method: options.method,
         headers: {
           // 141 §7 入口 4：配置探测 / 搜索任务 / 轮询共用的 JSON 通道。

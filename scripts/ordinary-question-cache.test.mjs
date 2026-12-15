@@ -108,6 +108,49 @@ test('an equivalent service URL uses the same encryption key while a different s
   assert.equal((await different.read()).ok, false);
 });
 
+test('the native cache binds literal loopback to the selected port, scheme and personal token', async () => {
+  const files = new Map();
+  for (const base of ['http://127.0.0.1', 'http://127.0.0.1:1', 'http://127.0.0.1:8060', 'http://127.0.0.1:65535']) {
+    const source = launch(files, { base });
+    assert.equal((await source.append([example('loopback')])).ok, true);
+    const aliases = [base + '/api', base.toUpperCase() + '/Adapter-Service/'];
+    if (!new URL(base).port) aliases.push(base + ':80/');
+    for (const equivalent of aliases) {
+      const target = launch(files, { base: equivalent });
+      files.set(target.scope, files.get(source.scope));
+      assert.deepEqual((await target.read()).rows.map(row => row.title), ['loopback']);
+    }
+    for (const other of [{ base: 'http://127.0.0.1:8061' }, { base: base.replace('http:', 'https:') }, { base, token: 'tk_other' }]) {
+      const target = launch(files, other);
+      files.set(target.scope, files.get(source.scope));
+      assert.equal((await target.read()).ok, false);
+    }
+  }
+});
+
+test('non-literal, ambiguous or untrusted native providers never reach the cache host', async () => {
+  const loopback = 'http://127.0.0.1';
+  const invalid = [
+    'http://remote.invalid', 'http://localhost', 'http://[::1]', 'http://127.1', 'http://127.0.0.2',
+    'http://127.0.0.01', 'http://0177.0.0.1', 'http://0x7f000001', 'http://2130706433', 'http://%31%32%37.0.0.1',
+    'http://user:pass@127.0.0.1', 'http://@127.0.0.1', 'http:///127.0.0.1', 'http://127.0.0.1.invalid',
+    'https://@fixture.invalid', 'https://fixture.invalid:', 'https://fixture.invalid:0', 'https://fixture.invalid:65536',
+    'https://user:pass@fixture.invalid', 'https://fixture.invalid?', 'https://fixture.invalid#',
+    ...[':', ':0', ':0080', ':65536', ':8060x', ':+80', ':80:80', ':80@remote.invalid', '/other', '/api/other',
+      '/./api', '//api', '/adapter-service/api', '/%61pi', '\\api', '?', '#', '\r\n', ' ', '\0'].map(suffix => loopback + suffix)
+  ];
+  for (const base of invalid) {
+    const profile = launch(new Map(), { base });
+    assert.equal((await profile.read()).ok, false, base);
+    assert.equal(profile.frames.length, 0, base);
+  }
+  for (const token of ['', 'sr_script', 'tk_', 'tk_new\nline']) {
+    const profile = launch(new Map(), { base: loopback, token });
+    assert.equal((await profile.read()).ok, false);
+    assert.equal(profile.frames.length, 0);
+  }
+});
+
 test('clearing invalidates outstanding snapshots without losing later additions, including across worker restarts', async () => {
   const store = new Map(), a = launch(store), b = launch(store);
   await a.append([example('old')]);

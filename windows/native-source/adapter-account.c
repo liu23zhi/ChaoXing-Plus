@@ -387,7 +387,7 @@ done:
     return ok;
 }
 
-typedef enum { CX_HTTP_SERVICE, CX_HTTP_HTTPS_ONLY, CX_HTTP_DEVICE_AGREEMENT } CX_HTTP_POLICY;
+typedef enum { CX_HTTP_SERVICE, CX_HTTP_HTTPS_ONLY, CX_HTTP_DEVICE_AGREEMENT, CX_HTTP_ORDINARY } CX_HTTP_POLICY;
 
 static BOOL cx_exact(const WCHAR *left, const WCHAR *right) {
     return CompareStringOrdinal(left, -1, right, -1, FALSE) == CSTR_EQUAL;
@@ -396,8 +396,8 @@ static BOOL cx_exact(const WCHAR *left, const WCHAR *right) {
 /* The installation proof is only sent to the configured service. Match the
    literal authority against what WinHTTP actually parsed, including a port
    that WinHttpCrackUrl could otherwise narrow to WORD. Plain HTTP is limited
-   to one literal IPv4 address and an unprefixed agreement route. */
-static BOOL cx_device_agreement_target(const WCHAR *base, const WCHAR *path, const URL_COMPONENTS *parts) {
+   to one literal IPv4 address and the exact route supplied by the caller. */
+static BOOL cx_ordinary_target(const WCHAR *base, const WCHAR *path, const URL_COMPONENTS *parts) {
     BOOL local = parts->nScheme == INTERNET_SCHEME_HTTP;
     DWORD start = local ? 7 : 8, n = cx_wlen(base), port = local ? 80 : 443;
     DWORD i = start + parts->dwHostNameLength, j, prefix;
@@ -410,6 +410,7 @@ static BOOL cx_device_agreement_target(const WCHAR *base, const WCHAR *path, con
         if (c <= 32 || c == 127 || c == L'?' || c == L'#' || c == L'@' || c == L'\\' || c == L'%') return FALSE;
     }
     if (base[i] == L':') {
+        if (local && base[i + 1] == L'0') return FALSE;
         port = 0;
         for (++i; i < n && base[i] != L'/'; ++i) {
             if (base[i] < L'0' || base[i] > L'9') return FALSE;
@@ -429,6 +430,22 @@ static BOOL cx_device_agreement_target(const WCHAR *base, const WCHAR *path, con
     prefix = cx_strip_api_prefix(base + i, n - i);
     return prefix < parts->dwUrlPathLength && cx_mem_equal(base + i, object, prefix * sizeof(WCHAR))
         && object[prefix] == L'/' && cx_exact(object + prefix + 1, path);
+}
+
+BOOL cx_ordinary_personal_token(const WCHAR *token) {
+    DWORD i;
+    if (!token || token[0] != L't' || token[1] != L'k' || token[2] != L'_' || !token[3]) return FALSE;
+    for (i = 3; token[i]; ++i) {
+        if (i >= CX_ADAPTER_TOKEN_CAP - 1 || token[i] <= 32 || token[i] > 126) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL cx_ordinary_local_bearer(const WCHAR *auth) {
+    static const WCHAR prefix[] = L"Bearer ";
+    const DWORD n = ARRAYSIZE(prefix) - 1;
+    return auth && cx_wlen(auth) > n && cx_mem_equal(auth, prefix, n * sizeof(WCHAR))
+        && cx_ordinary_personal_token(auth + n);
 }
 
 static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCHAR *method, const WCHAR *auth, const WCHAR *runIdentity, const char *json, DWORD timeout, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap, BOOL scriptAddressProbe, CX_HTTP_POLICY policy, const WCHAR *agreementProof, const WCHAR *ordinaryDevice, HANDLE diagnosticStop) {
@@ -456,8 +473,11 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
         cx_error(error, errorCap, L"脚本地址必须使用 HTTPS，本机回环地址可使用 HTTP。"); goto done;
     }
     if (policy == CX_HTTP_HTTPS_ONLY && parts.nScheme != INTERNET_SCHEME_HTTPS) goto done;
+    if (policy == CX_HTTP_ORDINARY && parts.nScheme == INTERNET_SCHEME_HTTP &&
+        (runIdentity || diagnosticStop || !cx_ordinary_local_bearer(auth)
+            || !cx_ordinary_target(base, path, &parts))) goto done;
     if (policy == CX_HTTP_DEVICE_AGREEMENT && (auth || runIdentity || ordinaryDevice || diagnosticStop
-        || !cx_device_agreement_target(base, path, &parts))) goto done;
+        || !cx_ordinary_target(base, path, &parts))) goto done;
     if (runIdentity && parts.nScheme != INTERNET_SCHEME_HTTPS && lstrcmpiW(host,L"localhost")
         && lstrcmpW(host,L"127.0.0.1") && lstrcmpW(host,L"[::1]") && lstrcmpW(host,L"::1")) goto done;
     session = g_http.open(L"超星学习助手/0.1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
@@ -622,6 +642,16 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
         return cx_http_url_internal(base, path, method, NULL, NULL, json, 8500, limit, reply, NULL, 0,
             FALSE, CX_HTTP_DEVICE_AGREEMENT, proof, NULL, NULL);
     }
+    /* An HTTP personal token can accompany the proof only on the fixed
+       ordinary agreement routes. Diagnostics always use the HTTPS lane. */
+    if (base && cx_wlen(base) >= 7 && CompareStringOrdinal(base, 7, L"http://", 7, TRUE) == CSTR_EQUAL) {
+        if (reply) ZeroMemory(reply, sizeof(*reply));
+        if (!method || !path || !reply || !limit || limit > 2UL * 1024UL * 1024UL
+            || cx_wlen(base) >= 4096 || cx_alen(json) > 65536 || !cx_agreement_proof_valid(proof)
+            || !cx_device_agreement_route(method, path, json)) return FALSE;
+        return cx_http_url_internal(base, path, method, authorization, NULL, json, 8500, limit, reply, NULL, 0,
+            FALSE, CX_HTTP_ORDINARY, proof, NULL, NULL);
+    }
     return cx_adapter_agreement_request_internal(base, method, path, authorization, proof, json, limit, reply, NULL);
 }
 BOOL cx_adapter_diagnostic_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
@@ -629,8 +659,8 @@ BOOL cx_adapter_diagnostic_agreement_request(const WCHAR *base, const WCHAR *met
     return cx_adapter_agreement_request_internal(base, method, path, authorization, proof, json, limit, reply, stop);
 }
 /* The native authorization check is read-only: never use admission POST as a probe. */
-BOOL cx_adapter_diagnostic_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
-    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+static BOOL cx_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop, CX_HTTP_POLICY policy) {
     DWORD i;
     if (reply) ZeroMemory(reply, sizeof(*reply));
     if (!base || !authorization || !device || cx_wlen(device) != 36) return FALSE;
@@ -641,11 +671,15 @@ BOOL cx_adapter_diagnostic_device_probe(const WCHAR *base, const WCHAR *authoriz
     }
     for (i = 0; authorization[i]; ++i) if (authorization[i] < 32 || authorization[i] > 126) return FALSE;
     return cx_http_url_internal(base, quota ? L"api/user/device-quota" : L"api/search/health", L"GET",
-        authorization, NULL, NULL, 2500, 131072, reply, NULL, 0, FALSE, CX_HTTP_HTTPS_ONLY, NULL, device, stop);
+        authorization, NULL, NULL, 2500, 131072, reply, NULL, 0, FALSE, policy, NULL, device, stop);
+}
+BOOL cx_adapter_diagnostic_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
+    BOOL quota, CX_ADAPTER_REPLY *reply, HANDLE stop) {
+    return cx_device_probe(base, authorization, device, quota, reply, stop, CX_HTTP_HTTPS_ONLY);
 }
 BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
     BOOL quota, CX_ADAPTER_REPLY *reply) {
-    return cx_adapter_diagnostic_device_probe(base, authorization, device, quota, reply, NULL);
+    return cx_device_probe(base, authorization, device, quota, reply, NULL, CX_HTTP_ORDINARY);
 }
 void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) { if (reply && reply->body) HeapFree(GetProcessHeap(), 0, reply->body); if (reply) { reply->body = NULL; reply->length = 0; reply->status = 0; } }
 

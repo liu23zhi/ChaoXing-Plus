@@ -4,9 +4,8 @@
 #include "home.h"
 #include "adapter-account.h"
 
-/* This is the editable, ordinary Windows provider. The HTTP exception is
-   restricted to an explicit local address for device-only agreements.
-   Authenticated native requests still use cx_adapter_agreement_base. */
+/* Personal tokens use HTTPS except for a literal IPv4 loopback test
+   origin. Only the ordinary client uses this normalizer. */
 static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) {
     static const WCHAR loopback[] = L"http://127.0.0.1";
     DWORD i, start, n, port = 0;
@@ -38,6 +37,7 @@ static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) 
         if (i == start) return FALSE;
     }
     if (input[i] == L':') {
+        if (local && input[i + 1] == L'0') return FALSE;
         for (++i; i < n && input[i] != L'/'; ++i) {
             if (input[i] < L'0' || input[i] > L'9') return FALSE;
             port = port * 10 + (input[i] - L'0');
@@ -96,15 +96,6 @@ static void cx_ordinary_token_field(HWND field, BOOL allowed) {
     EnableWindow(field, allowed);
 }
 
-static BOOL cx_ordinary_personal_token(const WCHAR *token) {
-    DWORD i;
-    if (!token || token[0] != L't' || token[1] != L'k' || token[2] != L'_' || !token[3]) return FALSE;
-    for (i = 3; token[i]; ++i) {
-        if (i >= CX_HOME_API_KEY_CAP - 1 || token[i] <= 32 || token[i] > 126) return FALSE;
-    }
-    return TRUE;
-}
-
 /* NULL explicitly saves just the service address. Only an equivalent
    provider can keep a previously configured token. No network or file I/O. */
 static BOOL cx_ordinary_source_apply(CX_HOME_CONFIG *config, const WCHAR *address, const WCHAR *token,
@@ -118,8 +109,6 @@ static BOOL cx_ordinary_source_apply(CX_HOME_CONFIG *config, const WCHAR *addres
         problem = L"请使用有效的 HTTPS 服务地址。本机测试可使用 http://127.0.0.1 加端口。";
     } else if (token && !cx_ordinary_personal_token(token)) {
         problem = L"请填写有效的个人访问令牌。";
-    } else if (token && CompareStringOrdinal(next, 8, L"https://", 8, TRUE) != CSTR_EQUAL) {
-        problem = L"本机 HTTP 可以查看和签署用户协议。使用访问令牌需要 HTTPS。";
     }
     if (!problem) {
         same = cx_ordinary_source_base(config->adapterBaseUrl, previous, ARRAYSIZE(previous))

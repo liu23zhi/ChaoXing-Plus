@@ -1,5 +1,5 @@
 import { resolveTikuAdapterRequestIdentity } from '../core/utils/tiku-adapter-error.js';
-import { usesBrowserAgreementGate } from './agreement-gate.js';
+import { nativeProviderRequestOptions, usesBrowserAgreementGate } from './agreement-gate.js';
 import { authorizedReadHeaders, tikuAdapterDeviceHeaders } from './device-identity.js';
 
 export const $gm = {
@@ -26,6 +26,7 @@ export async function gmRequest<T>(url: string, init?: RequestInit): Promise<T> 
   if (init?.signal?.aborted) throw init.signal.reason;
   const response = await fetch(url, {
     ...init,
+    ...nativeProviderRequestOptions(),
     headers: {
       ...device,
       ...headers

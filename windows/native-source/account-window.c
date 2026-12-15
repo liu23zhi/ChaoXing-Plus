@@ -1,8 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <shellapi.h>
 #include "account-window.h"
 #include "ordinary-source.h"
+#include "ordinary-website.h"
 #include "ordinary-ui.h"
 #include "ordinary-edit.h"
 #include "resource.h"
@@ -243,12 +243,22 @@ static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-static BOOL aw_open_site(HWND owner, const WCHAR *homePage) {
-    return (INT_PTR)ShellExecuteW(owner, L"open", homePage, NULL, NULL, SW_SHOWNORMAL) > 32;
+BOOL cx_ordinary_open_website(HWND owner, const WCHAR *homePage) {
+    IShellDispatch2 *shell;
+    HRESULT init;
+    BOOL opened;
+    if (!IsWindow(owner)) return FALSE;
+    init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return FALSE;
+    shell = cx_desktop_shell();
+    opened = cx_desktop_open_home(shell, homePage);
+    if (shell) shell->lpVtbl->Release(shell);
+    if (SUCCEEDED(init)) CoUninitialize();
+    return opened;
 }
 
 BOOL cx_account_window(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere) {
-    return cx_account_window_with_opener(parent, config, signedHere, aw_open_site);
+    return cx_account_window_with_opener(parent, config, signedHere, cx_ordinary_open_website);
 }
 
 BOOL cx_account_window_with_opener(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere, CX_ACCOUNT_SITE_OPENER openSite) {

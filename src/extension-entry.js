@@ -211,19 +211,15 @@
       lockSettings(lockKeys.some(key => values[key] !== undefined));
     });
   }
-  function initialHostConfig(values) {
+  function initialHostBase(values) {
     // The ordinary host populates extension-local storage in a fresh profile
     // before navigation. The page's shared settings are never an input here.
-    try {
-      if (typeof values[baseKey] !== 'string' || !values[baseKey].startsWith('https://') ||
-          /[\s\\?#]/.test(values[baseKey])) return false;
-      const url = new URL(values[baseKey]);
-      return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash
-        && typeof values[keyKey] === 'string' && /^tk_[!-~]{1,4092}$/.test(values[keyKey])
-        && typeof values[deviceKey] === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(values[deviceKey])
-        && typeof values[instanceKey] === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(values[instanceKey])
-        && !scriptKeys.some(key => values[key]);
-    } catch { return false; }
+    const base = globalThis.__CXPLUS_ORDINARY_BASE__?.(values?.[baseKey]);
+    return base
+      && typeof values[keyKey] === 'string' && /^tk_[!-~]{1,4092}$/.test(values[keyKey])
+      && typeof values[deviceKey] === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(values[deviceKey])
+      && typeof values[instanceKey] === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(values[instanceKey])
+      && !scriptKeys.some(key => values[key]) ? base : '';
   }
   async function checkHost() {
     if (!nativeConfigured || !navigator.onLine) return;
@@ -349,7 +345,11 @@
         if (isolated && !native && !lockRead) {
           lockSettings(!!chrome.runtime.lastError || !result || lockKeys.some(key => result[key] !== undefined));
         }
-        if (native && !lockRead) nativeConfigured = initialHostConfig(result);
+        if (native && !lockRead && !chrome.runtime.lastError) {
+          const base = initialHostBase(result);
+          nativeConfigured = !!base;
+          if (base) result = { ...result, [baseKey]: base };
+        }
         applySharedStoreValues(result ?? {});
         resolve();
       });

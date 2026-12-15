@@ -19,7 +19,8 @@ test('native transport guards precisely the two ordinary D04 routes with the bui
   const regular = body(adapter, '\nBOOL cx_adapter_agreement_request(');
   const diagnostic = body(adapter, '\nBOOL cx_adapter_diagnostic_agreement_request(');
   const winhttp = body(adapter, 'static BOOL cx_http_url_internal(');
-  // Both authenticated paths use the same credential checks and strict HTTPS policy.
+  // Both paths use the strict HTTPS lane for D04. The HTTP exception is
+  // confined to ordinary agreements and is unavailable to diagnostics.
   assert.match(regular, /return cx_adapter_agreement_request_internal\(base, method, path, authorization, proof, json, limit, reply, NULL\);/);
   assert.match(diagnostic, /return cx_adapter_agreement_request_internal\(base, method, path, authorization, proof, json, limit, reply, stop\);/);
   assert.match(shared, /if \(!cx_device_agreement_route\(method, path, json\)\s*&& !cx_d04_transport_allowed\(base, method, path, json\)/);
@@ -28,7 +29,8 @@ test('native transport guards precisely the two ordinary D04 routes with the bui
   assert.match(shared, /return cx_http_url_internal\([^;]*FALSE, CX_HTTP_HTTPS_ONLY, proof, NULL, stop\);/);
   assert.match(winhttp, /policy == CX_HTTP_HTTPS_ONLY && parts.nScheme != INTERNET_SCHEME_HTTPS/);
   assert.match(regular, /if \(!authorization\)[\s\S]*!cx_agreement_proof_valid\(proof\) \|\| !cx_device_agreement_route\(method, path, json\)/);
-  assert.doesNotMatch(diagnostic + shared, /CX_HTTP_DEVICE_AGREEMENT/);
+  assert.match(regular, /!cx_device_agreement_route\(method, path, json\)\) return FALSE;\s*return cx_http_url_internal\([^;]*CX_HTTP_ORDINARY/);
+  assert.doesNotMatch(diagnostic + shared, /CX_HTTP_DEVICE_AGREEMENT|CX_HTTP_ORDINARY/);
   assert.doesNotMatch(body(adapter, 'static BOOL cx_device_agreement_route('), /extension-logs|cx_d04|consents/);
   assert.match(winhttp, /if \(parts.nScheme == INTERNET_SCHEME_HTTPS\) flags = WINHTTP_FLAG_SECURE/);
   assert.doesNotMatch(shared + winhttp, /WINHTTP_OPTION_SECURITY_FLAGS|SECURITY_FLAG_IGNORE/);

@@ -2,7 +2,7 @@ import {
   AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, AGREEMENT_PENDING_CONSENT_KEY, AGREEMENT_VIEW_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY,
   LEARNING_ENABLED_KEY, createAgreementController, needsAgreementRecheck
 } from './extension-agreement-core.js';
-import { isNativeContent, readNativeAuthorization } from './ordinary-native-authority.js';
+import { isNativeContent, readNativeAuthorization, retireNativeSession } from './ordinary-native-authority.js';
 
 const RECOVERY_ALARM = 'agreement.offline-recheck';
 
@@ -139,7 +139,16 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     return true;
   });
 
-  if (ordinaryNative) return async () => null;
+  if (ordinaryNative) {
+    const hostKeys = [...AGREEMENT_CONFIG_KEYS, 'common.settings.tiku-adapter.script-session-token'];
+    chrome.storage.onChanged.addListener((changes, area) => {
+      // Initial host injection has no previous values. Ignore preference
+      // changes, but never carry the grant over to a replaced source.
+      if (area === 'local' && hostKeys.some(key => changes[key]?.oldValue !== undefined &&
+          changes[key].oldValue !== changes[key].newValue)) retireNativeSession(chrome);
+    });
+    return async () => null;
+  }
   const alarms = chrome.alarms;
   let alarmQueue = Promise.resolve();
   function updateRecoveryAlarm() {

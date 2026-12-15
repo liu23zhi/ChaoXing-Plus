@@ -22,7 +22,7 @@ try {
         ForEach-Object { Join-Path $src $_ }
     & cl.exe /nologo /TC /utf-8 /DUNICODE /D_UNICODE /O1 /Gy /GS- /Gs9999999 /Zl ("/FI" + $pin) /Fe:client.exe `
         (Join-Path $PSScriptRoot 'native-client.c') @units /link /MACHINE:X86 /INCREMENTAL:NO /OPT:REF /NODEFAULTLIB `
-        /ENTRY:D04ClientMain /SUBSYSTEM:CONSOLE kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib winhttp.lib comdlg32.lib ws2_32.lib iphlpapi.lib version.lib
+        /ENTRY:D04ClientMain /SUBSYSTEM:CONSOLE kernel32.lib user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib advapi32.lib winhttp.lib comdlg32.lib ws2_32.lib iphlpapi.lib version.lib
     if ($LASTEXITCODE -ne 0) { throw "Native D04 client compile/link exit $LASTEXITCODE." }
 } finally {
     Pop-Location
