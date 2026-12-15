@@ -1,4 +1,8 @@
-import { SETTINGS_LOCK_KEYS, settingsLocked } from './extension-agreement-core.js';
+import {
+  AGREEMENT_VIEW_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY, DIAGNOSTICS_WITHDRAWAL_FENCE,
+  SETTINGS_LOCK_KEYS, settingsLocked
+} from './extension-agreement-core.js';
+import { DEEP_THINKING_KEYS, readDeepThinkingState } from './extension-deep-thinking.js';
 
 const homepage = 'https://www.chaoxing.com/';
 // Content scripts already consume this key. Only a stored false is off.
@@ -15,7 +19,7 @@ const diagnosticsStatus = {
   'waiting-device': '协议已签收，等待扩展设备就绪。',
   'waiting-agreement': '请先确认当前用户协议。',
   'host-unavailable': '当前宿主未提供可信诊断授权',
-  unconfigured: '需要配置 HTTPS 题库地址和有效的访问令牌。',
+  unconfigured: '请在题库设置里核对地址和访问令牌。',
   unavailable: '暂时无法确认服务状态。可重新打开扩展面板检查。'
 };
 const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -97,29 +101,99 @@ document.querySelector('.local-links').hidden = ordinaryNative;
 const website = document.getElementById('open-chaoxing');
 const settings = document.getElementById('open-settings');
 const lockHint = document.getElementById('settings-lock-hint');
-let linksRevision = 0;
-function renderLinks(locked) {
+const agreement = document.getElementById('agreement-state');
+const status = document.getElementById('diagnostics-state');
+const thinking = document.getElementById('thinking-state');
+const guide = document.getElementById('thinking-help');
+const thinkingHelp = guide.textContent;
+const overviewKeys = [...SETTINGS_LOCK_KEYS, AGREEMENT_VIEW_KEY, ...DEEP_THINKING_KEYS];
+const agreementStatus = {
+  pending: '请打开协议页阅读并签署',
+  accepted: '本机已有签收记录',
+  'accepted-offline': '已有签收记录，待联网复核',
+  'sync-pending': '已在本机记录，待服务器确认',
+  withdrawn: '已撤回同意',
+  'withdrawal-unconfirmed': '已暂停联网，请核对撤回结果',
+  offline: '离线，暂时无法核对协议',
+  'not-published': '服务端尚未发布协议',
+  'version-changed': '协议已更新，请重新查看',
+  'source-unconfirmed': '请先在题库设置里确认地址',
+  configuration: '请先检查题库设置',
+  contract: '协议校验失败，请重新查看',
+  unavailable: '暂时无法确认，请查看用户协议'
+};
+// This is presentation only. A saved view never proves live access to the service.
+function agreementPhase(values, locked) {
+  const hold = values?.[AGREEMENT_WITHDRAWAL_HOLD_KEY];
+  if (hold !== undefined) return hold === 'withdrawn' ? hold : 'withdrawal-unconfirmed';
+  const view = values?.[AGREEMENT_VIEW_KEY];
+  const phase = view?.consentPending === true ? 'sync-pending' : view?.phase;
+  if (locked) return phase === 'sync-pending' ? phase : 'unavailable';
+  if (phase === 'accepted' || phase === 'accepted-offline') {
+    if (view.publicReadOnly || typeof view.acceptedVersion !== 'string' || !view.acceptedVersion
+      || view.document?.version !== view.acceptedVersion || typeof view.document.body !== 'string') return 'unavailable';
+    if (!navigator.onLine) return 'accepted-offline';
+  }
+  return typeof phase === 'string' && has(agreementStatus, phase) ? phase : 'unavailable';
+}
+function renderDiagnostics() {
+  const phase = status.dataset.phase;
+  const consent = agreement.dataset.phase;
+  // Older notices may have a valid local receipt without diagnostic permission.
+  if (phase === 'waiting-agreement' && (consent === 'accepted' || consent === 'accepted-offline')) {
+    status.textContent = '尚未确认诊断回传授权';
+  } else if (phase === 'waiting-agreement' && consent === 'sync-pending') {
+    status.textContent = '等待签收记录同步';
+  } else status.textContent = diagnosticsStatus[phase];
+}
+let overviewRevision = 0;
+function disableSettings() {
+  settings.removeAttribute('href');
+  settings.setAttribute('aria-disabled', 'true');
+}
+function renderOverview(values) {
+  const locked = settingsLocked(values);
+  const phase = agreementPhase(values, locked);
+  agreement.dataset.phase = phase;
+  agreement.textContent = agreementStatus[phase];
+  renderDiagnostics();
+  const choice = readDeepThinkingState(values);
+  thinking.textContent = !values ? '暂不可用' : choice.prompted
+    ? (choice.enabled ? '已开启' : '已关闭') : (choice.enabled ? '已开启（旧设置）' : '未选择');
+  guide.textContent = locked ? '答题设置暂不可用。请先查看用户协议，确认签收状态。' : thinkingHelp;
   lockHint.hidden = !locked;
   if (locked) {
-    settings.removeAttribute('href');
-    settings.setAttribute('aria-disabled', 'true');
+    lockHint.textContent = !values ? '暂时无法读取本机设置，请重新打开扩展面板。'
+      : phase === 'sync-pending' ? '题库设置已锁定，服务器确认签收后即可恢复。'
+      : '题库设置已锁定。请打开“查看用户协议”重新签署，确认后即可恢复。';
+    disableSettings();
   } else {
     settings.href = './extension-tiku-settings.html';
     settings.removeAttribute('aria-disabled');
   }
 }
-async function refreshLinks() {
-  const revision = ++linksRevision;
-  let locked = true;
-  try { locked = settingsLocked(await chrome.storage.local.get(SETTINGS_LOCK_KEYS)); }
-  catch { /* Keep navigation disabled if the local state is unavailable. */ }
-  if (revision === linksRevision) renderLinks(locked);
+async function refreshOverview() {
+  const revision = ++overviewRevision;
+  let values;
+  try {
+    const stored = await chrome.storage.local.get(overviewKeys);
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) values = stored;
+  } catch { /* Keep navigation disabled if the local state is unavailable. */ }
+  if (revision === overviewRevision) renderOverview(values);
 }
-if (!ordinaryNative) void refreshLinks();
+if (ordinaryNative) {
+  agreement.textContent = '由 Windows 客户端管理';
+  thinking.textContent = '由 Windows 客户端管理';
+  guide.textContent = '请在 Windows 客户端中选择深度思考，再新建浏览器会话。';
+} else {
+  void refreshOverview();
+  document.getElementById('extension-enabled-retry').addEventListener('click', refreshOverview);
+  window.addEventListener('offline', refreshOverview);
+  window.addEventListener('online', refreshOverview);
+}
 website.addEventListener('click', event => {
   if (event.isTrusted) chrome.tabs.create({ url: homepage });
 });
-const status = document.getElementById('diagnostics-state');
 let inspection = 0;
 async function refreshDiagnostics() {
   const current = ++inspection;
@@ -130,7 +204,7 @@ async function refreshDiagnostics() {
   } catch { /* A worker failure cannot confirm a diagnostic state. */ }
   if (current !== inspection) return;
   status.dataset.phase = phase;
-  status.textContent = diagnosticsStatus[phase];
+  renderDiagnostics();
 }
 if (ordinaryNative) {
   document.getElementById('diagnostics-hint').hidden = true;
@@ -142,13 +216,14 @@ if (ordinaryNative) {
 chrome.storage.onChanged?.addListener((changes, area) => {
   if (area !== 'local') return;
   if (has(changes, extensionEnabledKey)) void refreshExtension();
-  if (!ordinaryNative && SETTINGS_LOCK_KEYS.some(key => has(changes, key))) {
+  if (!ordinaryNative && overviewKeys.some(key => has(changes, key))) {
+    // Do not leave navigation active while a withdrawal is being read.
     if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) {
-      ++linksRevision;
-      renderLinks(true);
-    } else void refreshLinks();
+      disableSettings();
+    }
+    void refreshOverview();
   }
-  if (!ordinaryNative && ['agreement.view.v1', 'agreement.diagnostics-withdrawal-fence.v1', 'agreement.withdrawal-hold.v1',
+  if (!ordinaryNative && [AGREEMENT_VIEW_KEY, DIAGNOSTICS_WITHDRAWAL_FENCE, AGREEMENT_WITHDRAWAL_HOLD_KEY,
     'common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', 'common.settings.device-id']
     .some(key => has(changes, key))) void refreshDiagnostics();
 });

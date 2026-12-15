@@ -7,286 +7,223 @@
     <style>
       :root {
         color-scheme: light;
-        font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
-        /* 与悬浮面板同一套语义色：正文 9.65:1、说明 7.6:1、弱化 5.1:1（均 ≥ WCAG AA 4.5:1）。 */
-        --ink: #7a1039;
-        --ink-muted: #8a1a4d;
-        --ink-subtle: #7d2f52;
-        --line: rgba(244, 114, 182, 0.24);
-        --line-strong: rgba(219, 39, 119, 0.34);
-        --surface: #fffafd;
+        font: 13px/1.5 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+        --ink: #45253d;
+        --ink-muted: #64465b;
+        --ink-subtle: #76576a;
+        --line: #efdee8;
         --surface-strong: #ffffff;
-        --accent: #db2777;
-        --accent-deep: #be185d;
+        --accent: #ad3675;
+        --accent-deep: #922760;
+        --good: #126b60;
+        --warning: #8d4b12;
       }
 
-      *,
-      *::before,
-      *::after {
-        box-sizing: border-box;
-      }
-
+      *, *::before, *::after { box-sizing: border-box; }
+      [hidden] { display: none !important; }
+      h1, h2, p { margin: 0; }
       body {
-        margin: 0;
-        /* Chromium 用内容宽度决定工具栏弹窗的初始尺寸。保留首选宽度，窄窗口仅用 max-width 限制。 */
+        /* Chromium sizes the action popup from the preferred content width. */
         width: 440px;
         max-width: 100%;
-        min-width: 0;
-        grid-template-columns: minmax(0, 1fr);
-        padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
-        display: grid;
-        align-content: center;
-        background: linear-gradient(180deg, #fff0f7 0%, #fffafd 52%, #ffecf4 100%);
+        margin: 0;
+        padding: 20px;
+        font: inherit;
         color: var(--ink);
+        background: linear-gradient(150deg, #fff3fa, #fffbfd 52%, #e7f8f5);
+        overflow-wrap: anywhere;
       }
-
       .card {
         display: grid;
         grid-template-columns: minmax(0, 1fr);
-        gap: 12px;
-        min-width: 0;
-        overflow-wrap: anywhere;
-        padding: 16px;
-        border-radius: 16px;
-        background: rgba(255, 255, 255, 0.96);
-        border: 1px solid var(--line);
-        /* 紧凑阴影：与悬浮面板同一策略，不用大半径光晕。 */
-        box-shadow: 0 10px 28px rgba(190, 24, 93, 0.14), 0 2px 8px rgba(190, 24, 93, 0.10);
-        width: 100%;
-        max-width: 440px;
-        margin-inline: auto;
+        gap: 14px;
+        padding: 18px;
+        border-radius: 22px;
+        background: var(--surface-strong);
+        box-shadow: 0 5px 24px #83375e1c;
       }
-
-      /* 标题靠字号 + 字重 + 下方间距三项与正文区分，不只靠颜色。 */
-      .title {
-        margin: 0;
-        font-size: 18px;
-        font-weight: 800;
-        line-height: 1.35;
-        letter-spacing: 0.01em;
+      svg {
+        width: 17px;
+        height: 17px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex: none;
       }
-
-      .desc {
-        font-size: 13px;
-        line-height: 1.65;
-        color: var(--ink-muted);
-      }
-
-      .switch-row {
+      header, .switch-row, .status-row, summary {
         display: flex;
         align-items: center;
         justify-content: space-between;
         flex-wrap: wrap;
-        gap: 10px;
-        min-height: 44px;
-        padding: 12px 14px;
-        border-radius: 14px;
-        background: var(--surface);
-        border: 1px solid var(--line);
-        cursor: pointer;
+        gap: 6px 10px;
       }
-
-      .switch-copy {
-        flex: 1 1 7em;
+      .brand {
         display: grid;
-        gap: 2px;
-        min-width: 0;
-        overflow-wrap: anywhere;
+        place-items: center;
+        width: 44px;
+        height: 44px;
+        border-radius: 15px;
+        color: var(--accent);
+        background: #fbe4f0;
       }
-
-      .switch-label {
-        font-size: 14px;
-        font-weight: 700;
-        line-height: 1.4;
-      }
-
-      .settings-section {
-        min-width: 0;
-        display: grid;
-        grid-template-columns: minmax(0, 1fr);
+      .brand svg { width: 26px; height: 26px; }
+      .intro { flex: 1 1 176px; }
+      .title { font-size: 18px; line-height: 1.4; letter-spacing: .02em; }
+      .desc, .note, .switch-state { color: var(--ink-subtle); font-size: 12px; }
+      .desc { margin-top: 2px; }
+      #extension-enabled-state[data-phase="ready"] {
+        display: inline-flex;
+        align-items: center;
         gap: 6px;
+        border-radius: 99px;
+        padding: 4px 10px;
+        background: #f5f2f5;
+        font-weight: 600;
       }
-
-      [hidden] { display: none !important; }
-
-      .settings-section h2 {
-        margin: 0;
-        font-size: 14px;
-        line-height: 1.4;
+      #extension-enabled-state[data-phase="ready"]::before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        background: currentColor;
+        border-radius: 50%;
       }
-
-      .retry {
-        justify-self: start;
-        color: var(--ink);
-        border: 1px solid var(--line-strong);
-        border-radius: 9px;
-        background: var(--surface-strong);
-        padding: 6px 10px;
-        min-height: 36px;
-        max-width: 100%;
-        white-space: normal;
+      body[data-extension-enabled="true"] #extension-enabled-state[data-phase="ready"] {
+        color: var(--good);
+        background: #e5f6f1;
+      }
+      [data-phase="error"], [data-phase="unavailable"], #settings-lock-hint {
+        color: var(--warning);
+      }
+      .switch-row {
+        min-height: 44px;
+        border: 1px solid var(--line);
+        border-radius: 15px;
+        padding: 12px 14px;
+        background: #fff9fc;
         cursor: pointer;
       }
-
-      .switch input:disabled ~ .switch-track { opacity: .65; }
-
-      .switch-state {
-        overflow-wrap: anywhere;
-        font-size: 12px;
-        line-height: 1.4;
-        color: var(--ink-subtle);
-      }
-
-      .switch {
-        position: relative;
-        flex: 0 0 auto;
-        width: 46px;
-        height: 26px;
-      }
-
+      .switch-copy { flex: 1 1 140px; min-width: 0; }
+      .switch-label { display: block; font-size: 14px; font-weight: 700; line-height: 20px; }
+      #extension-hint { display: block; margin-top: 3px; max-width: 18em; }
+      .switch { position: relative; flex: none; width: 48px; height: 28px; }
       .switch input {
         position: absolute;
         inset: 0;
+        width: 100%;
+        height: 100%;
         margin: 0;
         opacity: 0;
         cursor: pointer;
       }
-
-      .switch-track {
-        pointer-events: none;
+      .switch-track, .switch-thumb {
         position: absolute;
         inset: 0;
-        border-radius: 999px;
-        background: #cbd5e1;
-        transition: background 0.2s ease;
-      }
-
-      .switch-thumb {
         pointer-events: none;
-        position: absolute;
-        top: 3px;
-        left: 3px;
+        border-radius: 20px;
+        background: #887481;
+      }
+      .switch-thumb {
+        inset: 4px auto 4px 4px;
         width: 20px;
-        height: 20px;
-        border-radius: 50%;
-        background: #ffffff;
-        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.25);
-        transition: transform 0.2s ease;
+        background: white;
+        box-shadow: 0 1px 4px #45253d42;
       }
-
-      .switch input:checked ~ .switch-track {
-        background: linear-gradient(135deg, #db2777 0%, #be185d 100%);
-      }
-
-      .switch input:checked ~ .switch-thumb {
-        transform: translateX(20px);
-      }
-
-      .switch input:focus-visible ~ .switch-track {
-        outline: 2px solid var(--accent);
-        outline-offset: 2px;
-      }
-
-      .note {
-        font-size: 12px;
-        line-height: 1.6;
-        color: var(--ink-subtle);
-      }
-
-      .button {
-        appearance: none;
-        border: 1px solid var(--line-strong);
-        border-radius: 12px;
-        padding: 10px 14px;
+      .switch input:checked ~ .switch-track { background: var(--accent); }
+      .switch input:checked ~ .switch-thumb { transform: translateX(20px); }
+      .switch input:disabled { cursor: wait; }
+      .switch input:disabled ~ span { opacity: .6; }
+      .switch input:focus-visible ~ .switch-track,
+      :is(a, button, summary):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 3px; }
+      .status-section { display: grid; gap: 8px; padding: 0 3px; }
+      .status-row h2 { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+      .status-row svg { color: var(--ink-subtle); }
+      .status-row .switch-state { flex: 1 1 130px; min-width: 0; text-align: right; color: var(--ink-muted); }
+      .status-row :is([data-phase="accepted"], [data-phase="received"], [data-phase="enabled"]) { color: var(--good); }
+      .status-row :is([data-phase="withdrawn"], [data-phase="withdrawal-unconfirmed"], [data-phase="unavailable"]) { color: var(--warning); }
+      #diagnostics-hint { line-height: 1.65; }
+      .retry { margin-top: 8px; }
+      .actions { display: grid; gap: 8px; }
+      .local-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .button, .retry {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        padding: 7px 10px;
         min-height: 44px;
-        font-size: 14px;
-        font-weight: 800;
-        color: #ffffff;
-        background: linear-gradient(135deg, #db2777 0%, #be185d 100%);
-        box-shadow: 0 10px 24px rgba(190, 24, 93, 0.24);
+        border: 1px solid #e7d2de;
+        border-radius: 12px;
+        background: white;
+        color: var(--ink-muted);
+        font: inherit;
+        font-weight: 600;
+        text-decoration: none;
+        text-align: center;
         cursor: pointer;
       }
-
-      .button:focus-visible,
-      .retry:focus-visible {
-        outline: 2px solid var(--accent-deep);
-        outline-offset: 2px;
+      .button[href]:hover, .retry:hover { color: var(--accent-deep); background: #fff6fb; }
+      .button[aria-disabled="true"] { color: var(--ink-subtle); background: #f5f2f5; cursor: not-allowed; }
+      #open-chaoxing {
+        border: 0;
+        background: linear-gradient(115deg, var(--accent), var(--accent-deep));
+        box-shadow: 0 5px 14px #ae357328;
+        font-size: 14px;
+        color: white;
       }
-
-      @media (prefers-reduced-motion: reduce) {
-        .switch-track, .switch-thumb { transition: none; }
-      }
-
-      .button:hover {
-        filter: brightness(1.03);
-      }
-
-      .local-links {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(min(100%, 112px), 1fr));
-        gap: 8px;
-      }
-
-      .local-links .button {
-        display: grid;
-        place-items: center;
-        padding-inline: 6px;
-        text-decoration: none;
-        background: var(--surface);
-        box-shadow: none;
-        color: var(--accent-deep);
-      }
-
-      .local-links .button:hover { background: #fff1f7; }
-      .button:disabled, .local-links .button[aria-disabled="true"] {
-        background: #f5f3f4;
-        border-color: #d7c7cf;
-        color: #79636f;
-        box-shadow: none;
-        cursor: not-allowed;
-      }
-
+      #open-chaoxing:hover { background: var(--accent-deep); }
+      details { border-top: 1px solid var(--line); padding-top: 6px; margin-bottom: -6px; }
+      summary { list-style: none; padding: 5px 2px; border-radius: 6px; cursor: pointer; color: var(--ink-muted); }
+      summary strong { margin-left: 6px; }
+      .guide-action { display: inline-flex; align-items: center; gap: 3px; font-weight: 600; color: var(--accent); }
+      details[open] .guide-action svg { transform: rotate(180deg); }
+      details[open] .guide-open, details:not([open]) .guide-close { display: none; }
+      details p { padding: 3px 2px 6px; }
       @media (max-width: 480px) {
         body {
-          padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-          display: block;
-        }
-
-        .card {
-          border-radius: 14px;
-        }
-
-        .title {
-          font-size: 17px;
-        }
-
-        .desc,
-        .note {
-          font-size: 12px;
-        }
-
-        .switch-row {
-          padding: 12px;
+          padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+            max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
         }
       }
-      @media (max-width: 260px) {
-        body { padding: 8px; }
-        .card { padding: 10px; gap: 10px; }
-        .switch-row { padding: 8px; }
-        .title { font-size: 16px; }
-        .button { padding-inline: 6px; }
+      @media (max-width: 370px) {
+        .brand { display: none; }
+        .card { padding: 13px; gap: 12px; }
+        .intro { flex-basis: 155px; }
+        .switch-row { padding: 10px; }
+        .button { padding-inline: 5px; }
+        .button svg { display: none; }
+      }
+      @media (max-width: 295px) {
+        body { padding: 6px; }
+        .card { padding: 10px; }
+        .local-links { grid-template-columns: minmax(0, 1fr); }
+        .status-row .switch-state { text-align: left; }
+      }
+      @media (forced-colors: active) {
+        .switch-track, .switch-thumb { border: 1px solid ButtonText; }
+        .switch input:checked ~ .switch-thumb { background: Highlight; }
+        #open-chaoxing { border: 1px solid ButtonText; }
       }
     </style>
   </head>
   <body>
-    <section class="card">
-      <h1 class="title">超星学习助手</h1>
-      <div class="desc">在支持的超星页面使用学习工具。</div>
-      <section class="settings-section" aria-labelledby="extension-title">
+    <main class="card">
+      <header>
+        <span class="brand" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M10 4c1.2 6.2 2.8 7.8 9 9-6.2 1.2-7.8 2.8-9 9-1.2-6.2-2.8-7.8-9-9 6.2-1.2 7.8-2.8 9-9Z M19 2v6 M16 5h6 M20 17v4 M18 19h4"/></svg>
+        </span>
+        <div class="intro">
+          <h1 class="title">超星学习助手</h1>
+          <p class="desc">在支持的超星页面使用学习工具。</p>
+        </div>
+        <span class="switch-state" id="extension-enabled-state" role="status" aria-atomic="true" data-phase="loading">正在加载扩展设置…</span>
+      </header>
+      <section aria-labelledby="extension-title">
         <label class="switch-row" for="extension-enabled">
           <span class="switch-copy">
             <span class="switch-label" id="extension-title">启用扩展</span>
-            <span class="switch-state" id="extension-enabled-state" role="status" aria-atomic="true" data-phase="loading">正在加载扩展设置…</span>
+            <span class="note" id="extension-hint">仅控制学习工具。切换会刷新超星页面，不影响协议和诊断。</span>
           </span>
           <span class="switch">
             <input id="extension-enabled" type="checkbox" role="switch" aria-labelledby="extension-title" aria-describedby="extension-enabled-state extension-hint" disabled />
@@ -295,20 +232,52 @@
           </span>
         </label>
         <button type="button" class="retry" id="extension-enabled-retry" hidden>重试读取扩展设置</button>
-        <div class="note" id="extension-hint">仅控制学习工具。切换会刷新超星页面，不影响协议和诊断。</div>
       </section>
-      <section class="settings-section" aria-labelledby="diagnostics-title">
-        <h2 id="diagnostics-title">扩展诊断回传</h2>
-        <div class="switch-state" id="diagnostics-state" role="status" aria-atomic="true" data-phase="checking">正在检查回传状态…</div>
-        <div class="note" id="diagnostics-hint">签收协议后自动开启，不能单独关闭。撤回同意后停止自动连接题库服务器。设备开关状态单独上报，不含页面地址、题目或答案。</div>
+      <section class="status-section" aria-label="协议与诊断">
+        <div class="status-row">
+          <h2>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H5v20h14V7z M14 2v5h5 M8 12h8 M8 16h6"/></svg>
+            用户协议
+          </h2>
+          <p class="switch-state" id="agreement-state" role="status" aria-atomic="true">正在读取本机记录…</p>
+        </div>
+        <div class="status-row">
+          <h2 id="diagnostics-title">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+            扩展诊断回传
+          </h2>
+          <p class="switch-state" id="diagnostics-state" role="status" aria-atomic="true" data-phase="checking">正在检查回传状态…</p>
+        </div>
+        <p class="note" id="diagnostics-hint">签收当前版协议后自动开启，不能单独关闭。撤回同意后停止自动连接题库服务器。设备开关状态单独上报，不含页面地址、题目或答案。</p>
+        <p class="note" id="settings-lock-hint" role="status" hidden></p>
       </section>
-      <button id="open-chaoxing" class="button" type="button">打开超星官网</button>
-      <div class="local-links" hidden>
-        <a id="open-settings" class="button" aria-disabled="true" target="_blank" rel="noopener noreferrer">题库设置</a>
-        <a id="open-agreement" class="button" href="./extension-agreement.html" target="_blank" rel="noopener noreferrer">查看用户协议</a>
-      </div>
-      <div class="note" id="settings-lock-hint" role="status" hidden>题库设置已锁定。请打开“查看用户协议”重新签署，确认后即可恢复。</div>
-    </section>
+      <nav class="actions" aria-label="常用操作">
+        <button id="open-chaoxing" class="button" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7 M21 3 10 14 M10 4H4v16h16v-6"/></svg>
+          打开超星官网
+        </button>
+        <div class="local-links" hidden>
+          <a id="open-settings" class="button" aria-disabled="true" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4 M11 7h10 M3 17h10 M17 17h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>
+            题库设置
+          </a>
+          <a id="open-agreement" class="button" href="./extension-agreement.html" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5z M8 12l3 3 5-6"/></svg>
+            查看用户协议
+          </a>
+        </div>
+      </nav>
+      <details id="thinking-guide">
+        <summary>
+          <span>深度思考<strong id="thinking-state">正在读取…</strong></span>
+          <span class="guide-action">
+            <span class="guide-open">查看引导</span><span class="guide-close">收起引导</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </span>
+        </summary>
+        <p class="note" id="thinking-help">在超星页面的悬浮窗中，打开「答题设置」，在「AI 搜题」里选择深度思考。开启后等待时间更长，费用也可能更高。</p>
+      </details>
+    </main>
     <script type="module" src="./popup.js"></script>
   </body>
 </html>

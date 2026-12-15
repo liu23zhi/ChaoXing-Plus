@@ -1,4 +1,4 @@
-import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
+import { needsLANConfirmation, normalizeAgreementBase, SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
 
 (() => {
   const form = document.querySelector('form');
@@ -23,13 +23,25 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
       return chrome.runtime.sendMessage({ kind: 'chaoxing-plus:agreement', operation, ...params }).catch(() => null);
     } catch { return Promise.resolve(null); }
   }
+  function report(text, tone = 'neutral', showAgreement = false) {
+    message.dataset.tone = tone;
+    message.textContent = text;
+    agreement.hidden = !showAgreement;
+  }
   function paint() {
     for (const control of [sourceBase, sourceKey, sourceSave, sourceCancel, sourceProbe]) control.disabled = busy || !editable;
     sourceSave.textContent = awaitingLAN ? '确认风险并保存' : '保存';
     sourceClear.disabled = busy || !editable || !hasToken;
     sourceClear.textContent = confirmClear ? '确认删除令牌' : '删除已保存的令牌';
+    sourceClear.toggleAttribute('data-confirm', confirmClear);
     sourceWebsite.disabled = busy || !editable || !website;
-    sourceKey.placeholder = !editable ? '' : hasToken ? '已保存' : '可留空';
+    // Use the worker's normalization so a trailing slash is not a change of service.
+    const sameBase = normalizeAgreementBase(sourceBase.value) === configuredBase;
+    sourceKey.placeholder = !editable ? '' : hasToken && sameBase ? '已保存' : '可留空';
+    tokenHint.hidden = !editable;
+    tokenHint.textContent = !hasToken ? '尚未保存访问令牌。需要使用时，请输入令牌。'
+      : sameBase ? '留空则继续使用原令牌。如需更新，请输入新令牌。'
+      : '原令牌不适用于此服务。留空保存将清除原令牌。';
   }
   function freeze() {
     // A former request can finish after the user has already re-signed.
@@ -39,9 +51,7 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
     awaitingLAN = '';
     loaded = editable = busy = confirmClear = hasToken = false;
     sourceKey.value = sourceBase.value = configuredBase = website = '';
-    message.textContent = '题库设置已锁定。重新签署用户协议并经服务器确认后即可使用。';
-    agreement.hidden = false;
-    tokenHint.hidden = true;
+    report('题库设置已锁定。重新签署用户协议并经服务器确认后即可使用。', 'warning', true);
     paint();
   }
   function stale(revision, result) {
@@ -61,20 +71,18 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
     if (result?.locked) { freeze(); return; }
     if (!result || typeof result.editable !== 'boolean' || typeof result.serviceBase !== 'string') {
       editable = false;
-      message.textContent = '暂时无法读取题库配置，请重新打开或刷新页面。';
+      report('暂时无法读取题库配置，请重新打开或刷新页面。', 'warning');
     } else if (typeof result.hasToken !== 'boolean' || typeof result.website !== 'string') {
       editable = false;
-      message.textContent = '扩展后台仍是旧版。请在浏览器的扩展管理页重新加载本扩展，再打开题库设置。';
+      report('扩展后台仍是旧版。请在浏览器的扩展管理页重新加载本扩展，再打开题库设置。', 'warning');
     } else {
-      agreement.hidden = true;
-      tokenHint.hidden = false;
       if (!loaded) sourceKey.value = '';
       if (!loaded || sourceBase.value.trim() === configuredBase) sourceBase.value = result.serviceBase;
       configuredBase = result.serviceBase;
       hasToken = result.hasToken === true;
       website = result.website || '';
       editable = result.editable;
-      if (!loaded) message.textContent = editable ? '' : '当前模式不能在此修改题库配置。';
+      if (!loaded || !editable) report(editable ? '' : '当前模式不能在此修改题库配置。');
       loaded = true;
     }
     paint();
@@ -87,7 +95,7 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
     const lan = needsLANConfirmation(base);
     if (lan && awaitingLAN !== base) {
       awaitingLAN = base;
-      message.textContent = '局域网 HTTP 不加密。访问令牌、设备凭据、题目和诊断日志可能被截获或篡改。请仅在可信网络中测试，确认后再保存。';
+      report('局域网 HTTP 不加密。访问令牌、设备凭据、题目和诊断日志可能被截获或篡改。请仅在可信网络中测试，确认后再保存。', 'warning');
       paint();
       return;
     }
@@ -96,16 +104,16 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
     sourceKey.value = '';
     busy = true;
     paint();
-    message.textContent = '正在保存题库配置…';
+    report('正在保存题库配置…');
     try {
       const result = await send('configure-source', { base, key, ...(lan && {allowLAN:true}) });
       if (stale(revision, result)) return;
       if (result?.sourceSaved === true && typeof result.serviceBase === 'string') {
         configuredBase = result.serviceBase;
         sourceBase.value = configuredBase;
-        message.textContent = '题库地址已确认。';
+        report('题库地址已确认。', 'success');
         await refresh();
-      } else message.textContent = typeof result?.sourceError === 'string' ? result.sourceError : '无法保存配置，请重试。';
+      } else report(typeof result?.sourceError === 'string' ? result.sourceError : '无法保存配置，请重试。', 'warning');
     } finally { finish(revision); }
   }
   function unsaved() {
@@ -117,7 +125,7 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
     confirmClear = false;
     sourceKey.value = '';
     sourceBase.value = configuredBase;
-    message.textContent = '已取消修改。';
+    report('已取消修改。');
     paint();
   }
   async function openWebsite(event) {
@@ -126,7 +134,7 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
     confirmClear = false;
     paint();
     if (unsaved()) {
-      message.textContent = '请先保存或取消修改，再跳转到网站。';
+      report('请先保存或取消修改，再跳转到网站。', 'warning');
       return;
     }
     const revision = ++actionRevision;
@@ -136,35 +144,35 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
       const current = await send('source-settings');
       if (stale(revision, current)) return;
       if (!current?.editable || !website || current.website !== website || current.serviceBase !== sourceBase.value.trim()) {
-        message.textContent = '服务地址已变更，请核对后再打开。';
+        report('服务地址已变更，请核对后再打开。', 'warning');
         await refresh();
         return;
       }
       await chrome.tabs.create({ url: website });
-      if (!stale(revision)) message.textContent = '已打开网站首页。';
-    } catch { if (!stale(revision)) message.textContent = '无法打开网站，请检查已保存的服务地址。'; }
+      if (!stale(revision)) report('已打开网站首页。', 'success');
+    } catch { if (!stale(revision)) report('无法打开网站，请检查已保存的服务地址。', 'warning'); }
     finally { finish(revision); }
   }
   async function act(event) {
     if (!event.isTrusted || event.currentTarget.disabled || !editable) return;
     const clear = event.currentTarget === sourceClear;
+    awaitingLAN = '';
     if (clear && !confirmClear) {
       confirmClear = true;
-      message.textContent = '再次确认后将删除扩展保存的令牌并丢弃未保存的修改，网站上的令牌仍有效。';
+      report('再次确认后将删除扩展保存的令牌并丢弃未保存的修改，网站上的令牌仍有效。', 'warning');
       paint();
       return;
     }
-    awaitingLAN = '';
     confirmClear = false;
     if (!clear && unsaved()) {
-      message.textContent = '请先确认并保存当前输入，再测试连接。';
+      report('请先确认并保存当前输入，再测试连接。', 'warning');
       paint();
       return;
     }
     const revision = ++actionRevision;
     busy = true;
     paint();
-    message.textContent = clear ? '正在移除本地令牌…' : '正在测试连接…';
+    report(clear ? '正在移除本地令牌…' : '正在测试连接…');
     try {
       const result = await send(clear ? 'clear-source-key' : 'diagnose');
       if (stale(revision, result)) return;
@@ -176,7 +184,8 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
           await refresh();
           if (stale(revision)) return;
         }
-        message.textContent = result?.cleared ? '已移除本地令牌，未替你在服务器撤销该令牌。' : '无法移除当前令牌。';
+        if (result?.cleared) report('已移除本地令牌，未替你在服务器撤销该令牌。', 'success');
+        else report('无法移除当前令牌。', 'warning');
         return;
       }
       const used = Number.isSafeInteger(result?.deviceUsed) && Number.isSafeInteger(result?.deviceLimit)
@@ -190,7 +199,9 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
         'connection-failed': '无法连接题库。请检查网络、题库服务及 HTTPS 证书。',
         'invalid-key': '访问令牌未获服务器许可。', 'rate-limited': '校验过于频繁，请稍后再试。',
         'device-limit-exceeded': '超出设备数量上限' + used + '。', 'server-error': '无法验证题库服务响应。' };
-      message.textContent = messages[result?.state] ?? '无法完成连接测试。';
+      const state = result?.state;
+      report(Object.hasOwn(messages, state) ? messages[state] : '无法完成连接测试。',
+        state === 'ok' ? 'success' : 'warning', state === 'agreement-required');
     } finally { finish(revision); }
   }
   form.addEventListener('submit', save);
@@ -207,7 +218,7 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
     if (!editable) return;
     awaitingLAN = '';
     confirmClear = false;
-    message.textContent = '';
+    report('');
     paint();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -216,6 +227,7 @@ import { needsLANConfirmation, SETTINGS_LOCK_KEYS } from './extension-agreement-
     if ([...sourceKeys, ...SETTINGS_LOCK_KEYS].some(key => Object.hasOwn(changes, key))) {
       awaitingLAN = '';
       confirmClear = false;
+      if (!busy && editable) report('');
       paint();
       void refresh();
     }

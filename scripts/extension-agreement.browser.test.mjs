@@ -882,12 +882,21 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   assert.deepEqual(await settings.$$eval('.actions button', buttons => buttons.map(b => b.textContent)),
     ['保存', '取消', '删除已保存的令牌', '跳转到网站']);
   const activeSource = await settings.$eval('.source-base', el => el.value);
-  await settings.$eval('.source-base', el => { el.value = 'https://draft.invalid/ignored'; });
+  const editBase = value => settings.$eval('.source-base', (el, value) => {
+    el.value = value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, value);
+  await editBase(activeSource + '/');
+  assert.match(await settings.$eval('#token-hint', el => el.innerText), /留空则继续使用原令牌/u);
+  await editBase('https://draft.invalid/ignored');
+  assert.match(await settings.$eval('#token-hint', el => el.innerText), /不适用于此服务.*清除原令牌/u);
+  assert.equal(await settings.$eval('.source-key', input => input.placeholder), '可留空');
   await clickSetting('source-website', true);
   assert.match(await settings.$eval('.source-status', el => el.textContent), /先保存或取消/);
   await clickSetting('source-cancel', true);
   assert.deepEqual(await settings.evaluate(() => [document.querySelector('.source-base').value, document.querySelector('.source-key').value]),
     [activeSource, ''], 'cancel resets the form without writing the draft');
+  assert.equal(await settings.$eval('.source-key', input => input.placeholder), '已保存');
   const beforeDiagnosis = healthHits;
   await clickSetting('source-probe');
   const sourceMessage = (tab, text) => tab.waitForFunction(value =>
@@ -897,6 +906,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       throw new Error('题库配置状态：期望 ' + text + '，实际 ' + JSON.stringify(observed), { cause });
     });
   await sourceMessage(settings, '同意当前用户协议');
+  assert.equal(await settings.$eval('.source-status', el => el.dataset.tone), 'warning');
+  assert.equal(await settings.$eval('.source-agreement', el => !el.hidden && el.href), readerURL);
   assert.equal(healthHits, beforeDiagnosis, 'diagnosing an approved provider still requires current consent');
   const updated = await openPrivateReader();
   try {
@@ -914,6 +925,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   await byText(first, '题库配置');
   await clickSetting('source-probe', true);
   await sourceMessage(settings, '已用 3/2 台');
+  assert.equal(await settings.$eval('.source-status', el => el.dataset.tone), 'success');
+  assert.equal(await settings.$eval('.source-agreement', el => el.hidden), true);
   assert.equal(healthHits, beforeDiagnosis + 1);
   const beforeSwitch = statusHits.length;
   await settings.$eval('.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port + '/');
@@ -957,6 +970,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   await clickSetting('source-clear', true);
   await sourceMessage(settings, '已移除本地令牌');
   assert.equal(await settings.$eval('.source-clear', button => button.disabled), true);
+  assert.match(await settings.$eval('#token-hint', el => el.innerText), /尚未保存访问令牌/u);
   await clickSetting('source-probe', true);
   await sourceMessage(settings, '请先配置访问令牌');
   assert.equal(healthHits, beforeDiagnosis + 1, 'revoked key does not create a new health request');

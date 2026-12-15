@@ -12,7 +12,8 @@ const puppeteer = createRequire(resolve(process.env.CX_BROWSER_DEPENDENCIES || '
 const dist = resolve(process.env.CX_POPUP_DIST || 'dist');
 const enabledKey = 'common.settings.extension-enabled';
 const diagnosticsKey = 'extension.diagnostics.enabled.v2';
-const preferences = { [enabledKey]: false, [diagnosticsKey]: false, 't15.fixture.unrelated': 'not touched' };
+const preferences = { [enabledKey]: false, [diagnosticsKey]: false, 'cx.new.study.deepThinking': true,
+  't15.fixture.unrelated': 'not touched' };
 const chromeArgs = [
   ...diagnosticBrowserArgs,
   ...(process.platform === 'linux' && process.getuid?.() === 0 ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
@@ -30,7 +31,7 @@ async function measurePopup(page, scenario) {
   const layout = await page.evaluate(() => ({
     width: innerWidth, scroll: document.documentElement.scrollWidth,
     scale: getComputedStyle(document.documentElement).zoom,
-    rects: [...document.querySelectorAll('.card, .switch-row, #extension-enabled, #diagnostics-state, #open-chaoxing, #open-settings, #open-agreement')]
+    rects: [...document.querySelectorAll('.card, .switch-row, #extension-enabled, #agreement-state, #diagnostics-state, #open-chaoxing, #open-settings, #open-agreement, summary, #thinking-help')]
       .filter(el => el.getClientRects().length > 0)
       .map(el => {
         const r = el.getBoundingClientRect();
@@ -47,7 +48,7 @@ async function measurePopup(page, scenario) {
 
 test('ordinary packaged popup rendering distinguishes pending, saved, unavailable and permission states', { timeout: 55_000 }, async t => {
   const assets = {};
-  for (const name of ['popup.html', 'popup.js', 'extension-agreement-core.js', 'ordinary-provider.js']) {
+  for (const name of ['popup.html', 'popup.js', 'extension-agreement-core.js', 'extension-deep-thinking.js', 'ordinary-provider.js']) {
     assets['/' + name] = await readFile(join(dist, name));
   }
   // The compiled popup is served verbatim; only its browser APIs are simulated.
@@ -73,7 +74,8 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   await page.evaluateOnNewDocument((initial) => {
     const owned = window.ownedT15 = { values: { ...initial }, writes: [], observers: [], blocked: false,
       pendingRead: [], pendingSave: [], holdRead: true, holdSave: false, failRead: false, failSave: false,
-      manifestVersionName: '', diagnosticsState: 'waiting-agreement', inspectorCalls: 0, tabs: [] };
+      manifestVersionName: location.hash === '#native-fixture' ? '普通 Windows 原生通道 v1' : '',
+      diagnosticsState: 'waiting-agreement', inspectorCalls: 0, tabs: [] };
     const local = {
       get(key, callback) {
         const work = (owned.holdRead ? new Promise(resolve => owned.pendingRead.push(resolve)) : Promise.resolve())
@@ -188,24 +190,67 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
     }, phase);
     await waitPhase(page, 'diagnostics-state', phase);
   }
-  const changeLock = (key, value) => page.evaluate(({key,value}) => {
+  const changeLocal = (key, value) => page.evaluate(({key,value}) => {
     if (value === undefined) delete ownedT15.values[key];
     else ownedT15.values[key] = value;
     for (const listener of ownedT15.observers) listener({[key]:{newValue:value}},'local');
   }, {key,value});
-  const hold = 'agreement.withdrawal-hold.v1', lock = 'agreement.settings-locked.v1';
-  await changeLock(hold,'withdrawal-unconfirmed');
+  const summary = '#thinking-guide summary';
+  const snapshot = () => page.evaluate(() => [ownedT15.writes, ownedT15.inspectorCalls, ownedT15.tabs]);
+  const beforeGuide = await snapshot();
+  assert.equal(await page.$eval('#thinking-state', e => e.textContent), '已开启（旧设置）');
+  await page.focus(summary);
+  await page.keyboard.press('Space');
+  await page.waitForSelector('#thinking-guide[open] #thinking-help', { visible: true });
+  assert.match(await page.$eval('#thinking-help', e => e.textContent), /答题设置.*AI 搜题.*费用/u);
+  for (const [key, value, expected] of [
+    ['deepThinkingEnabled', false, '未选择'],
+    ['hasPromptedDeepThinking', true, '已关闭'],
+    ['deepThinkingEnabled', true, '已开启'],
+    ['deepThinkingEnabled', 'not-a-choice', '未选择']
+  ]) {
+    await changeLocal(key, value);
+    await page.waitForFunction(text => document.querySelector('#thinking-state').textContent === text, {}, expected);
+  }
+  assert.deepEqual(await snapshot(), beforeGuide, 'the guide never prompts, writes, starts inspection or opens a tab');
+
+  const view = 'agreement.view.v1', hold = 'agreement.withdrawal-hold.v1', lock = 'agreement.settings-locked.v1';
+  const signed = { phase: 'accepted', acceptedVersion: 'v1', document: { version: 'v1', body: 'fixture-internal' } };
+  for (const [value, phase] of [
+    [{ phase: 'pending' }, 'pending'], [{ phase: 'fixture-internal' }, 'unavailable'],
+    [{ ...signed, acceptedVersion: 'older' }, 'unavailable'],
+    [{ ...signed, publicReadOnly: true }, 'unavailable'],
+    [{ ...signed, phase: 'accepted-offline' }, 'accepted-offline'], [signed, 'accepted']
+  ]) {
+    await changeLocal(view, value);
+    await waitPhase(page, 'agreement-state', phase);
+    assert.doesNotMatch(await page.evaluate(() => document.body.innerText), /fixture-internal|题库服务已就绪|已连接/u);
+  }
+  await page.setOfflineMode(true);
+  await waitPhase(page, 'agreement-state', 'accepted-offline');
+  await page.setOfflineMode(false);
+  await waitPhase(page, 'agreement-state', 'accepted');
+  await changeLocal(hold,'withdrawal-unconfirmed');
   await page.waitForSelector('#open-settings[aria-disabled="true"]:not([href])');
+  await waitPhase(page, 'agreement-state', 'withdrawal-unconfirmed');
+  assert.match(await page.$eval('#thinking-help', e => e.textContent), /答题设置暂不可用/u);
   assert.equal((await detail(page,'open-chaoxing')).disabled,false);
   assert.equal((await detail(page,'extension-enabled')).disabled,false);
   assert.ok(await page.$('#open-agreement[href]'));
   await page.click('#open-settings');
   assert.deepEqual(await page.evaluate(() => ownedT15.tabs),[]);
-  await changeLock(lock,true);
-  await changeLock(hold,undefined);
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  await changeLocal(hold,'withdrawn');
+  await waitPhase(page, 'agreement-state', 'withdrawn');
+  await changeLocal(lock,true);
+  await changeLocal(view,{phase:'sync-pending'});
+  await changeLocal(hold,undefined);
+  await waitPhase(page, 'agreement-state', 'sync-pending');
   assert.ok(await page.$('#open-settings:not([href])'),'the re-sign is still pending');
-  await changeLock(lock,undefined);
+  await changeLocal(view,signed);
+  await waitPhase(page, 'agreement-state', 'unavailable');
+  assert.ok(await page.$('#open-settings:not([href])'),'a stale accepted view cannot clear the lock');
+  await changeLocal(lock,undefined);
+  await waitPhase(page, 'agreement-state', 'accepted');
   await page.waitForSelector('#open-settings[href]');
   assert.equal((await detail(page,'open-chaoxing')).disabled,false);
   assert.ok(await page.evaluate(key => ownedT15.writes.every(write => !Object.hasOwn(write,key)), diagnosticsKey));
@@ -237,8 +282,18 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   assert.equal(await page.evaluate(() => document.activeElement.id), 'open-settings');
   await page.keyboard.press('Tab');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'open-agreement');
+  await page.keyboard.press('Tab');
+  assert.ok(await page.$('summary:focus'));
   assert.equal(await page.evaluate(() => ownedT15.tabs.length), 0, 'no external homepage was opened');
   t.diagnostic(JSON.stringify({ narrow, zoom, controls: 'keyboard+layout', preferenceParser: 'actual popup' }));
+
+  await page.evaluate(() => { location.hash = 'native-fixture'; });
+  await page.reload();
+  await waitPhase(page, 'diagnostics-state', 'host-managed');
+  assert.equal(await page.$eval('.local-links', el => el.hidden), true);
+  assert.match((await status(page, 'agreement-state')).text, /Windows 客户端/u);
+  assert.match(await page.$eval('#thinking-state', el => el.textContent), /Windows 客户端/u);
+  assert.deepEqual(await snapshot(), [[], 0, []]);
 });
 
 test('real ordinary extension reload keeps older stored preferences and never rewrites them', { timeout: 110_000 }, async t => {
@@ -285,6 +340,7 @@ test('real ordinary extension reload keeps older stored preferences and never re
   const result = await next.page.evaluate(keys => chrome.storage.local.get(keys),Object.keys(preferences));
   assert.deepEqual(result,preferences,'existing settings and unrelated value unchanged');
   assert.equal((await status(next.page,'extension-enabled-state')).text,'已关闭');
+  await next.page.waitForFunction(() => document.querySelector('#thinking-state').textContent === '已开启（旧设置）');
   assert.deepEqual(await detail(next.page,'extension-enabled'),{checked:false,disabled:false});
   assert.equal(await next.page.$('#diagnostics-enabled'), null);
   assert.equal(await next.page.$$eval('[role="switch"]', switches => switches.length), 1);
@@ -296,6 +352,7 @@ test('real ordinary extension reload keeps older stored preferences and never re
   assert.deepEqual(await settings.$$eval('.actions button', buttons => buttons.map(b=>b.textContent)),
     ['保存', '取消', '删除已保存的令牌', '跳转到网站']);
   assert.equal(await settings.$eval('.source-key', el=>el.value), '');
+  assert.equal(await settings.$eval('#token-hint', el=>el.innerText), '尚未保存访问令牌。需要使用时，请输入令牌。');
   assert.equal(await settings.$eval('.source-clear', el=>el.disabled), true);
   assert.equal(await settings.evaluate(() => window.opener), null);
   t.diagnostic('actual MV3 local archive reopen and upgrade; baseline=' + (baseline === dist ? 'same build with old-format keys' : 'previous code'));

@@ -180,6 +180,15 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   const popup=await browser.newPage();
   await popup.goto(new URL('popup.html',readerURL).href);
   await popup.waitForSelector('#open-settings[href]');
+  const checkPopup = async (phase, message) => {
+    await popup.waitForFunction(({ phase, message }) =>
+      document.querySelector('#agreement-state')?.dataset.phase === phase &&
+      document.querySelector('#diagnostics-state')?.textContent.includes(message),
+    { timeout: 10000, polling: 100 }, { phase, message });
+    assert.doesNotMatch(await popup.evaluate(() => document.body.innerText), /本地演练|已连接|题库服务已就绪/u);
+  };
+  // A signed test notice is a valid receipt, but grants no diagnostics.
+  await checkPopup('accepted', '尚未确认诊断回传授权');
   const configPage=await browser.newPage();
   await configPage.goto(statusPage.url());
   await configPage.waitForSelector('[data-cx-panel-tab="tiku"]:enabled');
@@ -213,6 +222,7 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   await checkLockedTabs(configPage);
   await checkLockedForm(settings);
   await popup.waitForSelector('#open-settings[aria-disabled="true"]:not([href])');
+  await checkPopup('withdrawn', '已停止联网');
   assert.equal(await popup.$eval('#open-agreement',el=>el.href),readerURL);
   assert.equal(await popup.$eval('#open-chaoxing',el=>el.disabled),false);
   const openPages=(await browser.pages()).length;
@@ -267,6 +277,7 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   await checkLockedTabs(configPage);
   await checkLockedForm(settings);
   assert.equal(await popup.$('#open-settings[href]'),null,'an unsynchronized click does not unlock settings');
+  await checkPopup('sync-pending', '等待签收记录同步');
   const alarm = 'agreement.offline-recheck', intentKey = 'agreement.pending-consent.v1';
   await reader.waitForFunction(async name => (await chrome.alarms.get(name))?.periodInMinutes === 5,
     { timeout: 12000 }, alarm);
@@ -286,6 +297,7 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   assert.equal(accepted,true);
   await popup.bringToFront();
   await popup.waitForSelector('#open-settings[href]');
+  await checkPopup('accepted', '尚未确认诊断回传授权');
   await settings.waitForSelector('.source-clear:enabled');
   assert.deepEqual(await settings.$$eval('input',inputs=>inputs.map(el=>el.value)),[base,'']);
   assert.equal(await settings.evaluate(async key=>(await chrome.storage.local.get(key))[key]===undefined,

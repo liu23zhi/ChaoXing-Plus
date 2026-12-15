@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { extensionArchive } from './build/extension-archive.mjs';
 
 const buildScriptPath = resolve(process.cwd(), 'build.mjs');
 const packageJsonPath = resolve(process.cwd(), 'package.json');
@@ -41,17 +42,21 @@ test('build script declares extension icons, popup, and updated description', as
   assert.equal(source.includes("'512': 'icon_512X512.png'"), true);
 });
 
-test('package versions follow the extension manifest version from build script', async () => {
-  const source = await readFile(buildScriptPath, 'utf8');
+test('browser ZIP uses the built manifest version and contains the exact extension output', async () => {
+  const dist = resolve(process.cwd(), 'dist');
+  const manifest = JSON.parse(await readFile(resolve(dist, 'manifest.json'), 'utf8'));
+  assert.equal(typeof manifest.version, 'string');
+  assert.match(manifest.version, /^\d+(?:\.\d+){1,3}$/u);
+  const archive = await readFile(resolve(process.cwd(), 'chaoxing-plus-' + manifest.version + '.zip'));
+  assert.ok(archive.equals(extensionArchive(dist)), 'browser ZIP and dist must come from the same build');
+});
+
+test('the independent Windows package version stays in sync with its lock file', async () => {
   const packageJson = JSON.parse(await readFile(packageJsonPath, 'utf8'));
   const packageLock = JSON.parse(await readFile(packageLockPath, 'utf8'));
-  const manifestVersion = source.match(/version: '([^']+)'/)?.[1];
-
-  assert.equal(typeof manifestVersion, 'string');
-  const expectedPackageVersion = manifestVersion.split('.').concat(['0', '0']).slice(0, 3).join('.');
-  assert.equal(packageJson.version, expectedPackageVersion);
-  assert.equal(packageLock.version, expectedPackageVersion);
-  assert.equal(packageLock.packages[''].version, expectedPackageVersion);
+  assert.match(packageJson.version, /^\d+\.\d+\.\d+$/u);
+  assert.equal(packageLock.version, packageJson.version);
+  assert.equal(packageLock.packages[''].version, packageJson.version);
 });
 
 test('popup page introduces the extension for Chaoxing users', async () => {
