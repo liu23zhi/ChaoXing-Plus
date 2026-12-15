@@ -4,7 +4,7 @@ enum {
     SR_OK, SR_CLOSED, SR_CHANGED, SR_STOP_AFTER_POLICY, SR_STOP_AFTER_POST,
     SR_OFF, SR_OLD_HASH, SR_EXTRA, SR_DUPLICATE, SR_WRONG_TYPE, SR_UNSIGNED,
     SR_REDIRECT, SR_POLICY_BUSY, SR_POST_BUSY, SR_LOST, SR_REVOKED, SR_STILL_BUSY,
-    SR_REFUSED, SR_BODY, SR_WRONG_CODE
+    SR_REFUSED, SR_BODY, SR_WRONG_CODE, SR_PREVIOUS, SR_REPUBLISHED
 };
 static int srChecks;
 
@@ -43,6 +43,7 @@ static BOOL WINAPI sr_headers(HINTERNET request, LPCWSTR h, DWORD len, DWORD fla
 }
 static BOOL WINAPI sr_send(HINTERNET request, LPCWSTR headers, DWORD hLen, LPVOID body, DWORD len,
     DWORD total, DWORD_PTR context) {
+    static const char oldPacket[] = "{\"version\":\"6.3.0\",\"content_hash\":\"" CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH "\"}";
     static const char packet[] = "{\"version\":\"6.3.0\",\"content_hash\":\"" CX_AUTO_DIAGNOSTIC_HASH "\"}";
     static const char allowed[] = "{\"enabled\":true,\"content_hash\":\"" CX_AUTO_DIAGNOSTIC_HASH "\"}";
     (void)request;
@@ -53,6 +54,8 @@ static BOOL WINAPI sr_send(HINTERNET request, LPCWSTR headers, DWORD hLen, LPVOI
         if (body || len) ++unexpected;
         status = 200;
         reply = allowed;
+        if (scenario == SR_PREVIOUS || (scenario == SR_REPUBLISHED && policyCount > 1))
+            reply = "{\"enabled\":true,\"content_hash\":\"" CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH "\"}";
         if (scenario == SR_OFF || (scenario == SR_REVOKED && policyCount > 1))
             reply = "{\"enabled\":false,\"content_hash\":\"" CX_AUTO_DIAGNOSTIC_HASH "\"}";
         if (scenario == SR_OLD_HASH) reply = "{\"enabled\":true,\"content_hash\":\"" CX_D04_HASH "\"}";
@@ -63,14 +66,14 @@ static BOOL WINAPI sr_send(HINTERNET request, LPCWSTR headers, DWORD hLen, LPVOI
         if (scenario == SR_REDIRECT) status = 302;
         if (scenario == SR_POLICY_BUSY && policyCount == 1) status = 503;
     } else {
-        if (!body || len != sizeof(packet) - 1 || memcmp(body, packet, len)) ++unexpected;
+        if (!body || len != sizeof(packet) - 1 || memcmp(body, scenario == SR_PREVIOUS ? oldPacket : packet, len)) ++unexpected;
         status = 204;
         reply = "";
         if (scenario == SR_WRONG_CODE) status = 200;
         if (scenario == SR_BODY) reply = "{}";
         if (scenario == SR_REFUSED) status = 403;
         if (scenario == SR_STILL_BUSY || (scenario == SR_POST_BUSY && batchCount == 1)) status = 503;
-        if ((scenario == SR_LOST || scenario == SR_REVOKED) && batchCount == 1) dropped = TRUE;
+        if ((scenario == SR_LOST || scenario == SR_REVOKED || scenario == SR_REPUBLISHED) && batchCount == 1) dropped = TRUE;
     }
     return TRUE;
 }
@@ -98,6 +101,8 @@ static void script_ready_tests(const CX_OWNED_RUN_GRANT *grant) {
         {SR_EXTRA, 1, 0, FALSE, "unexpected policy fields"},
         {SR_DUPLICATE, 1, 0, FALSE, "duplicate enabled fields"},
         {SR_WRONG_TYPE, 1, 0, FALSE, "enabled must be a boolean"},
+        {SR_PREVIOUS, 1, 1, TRUE, "a previous same-version script posts its exact signed hash"},
+        {SR_REPUBLISHED, 2, 1, FALSE, "a policy hash change cannot transfer pending authorization"},
         {SR_UNSIGNED, 1, 0, FALSE, "unsigned script denied despite plausible policy body"},
         {SR_REDIRECT, 1, 0, FALSE, "policy redirect not followed"},
         {SR_POLICY_BUSY, 2, 1, TRUE, "temporary policy failure rechecks the active grant"},

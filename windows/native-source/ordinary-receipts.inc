@@ -407,14 +407,14 @@ static CX_OR_MODE cx_or_local_mode(const CX_OR_LOCATION *location) {
 /* The host supplies the accepted digest and epoch, never a user setting.
    Match exact ASCII code units and the host's positive safe-integer range. */
 static BOOL cx_or_bind_generation(CX_OR_LOCATION *location, const WCHAR *generation) {
-    static const char hash[] = CX_AUTO_DIAGNOSTIC_HASH;
     DWORD i;
-    BOOL exact = TRUE;
-    if (!generation || sizeof(hash) != 65) return FALSE;
+    BOOL current = TRUE, previous = TRUE;
+    if (!generation) return FALSE;
     for (i = 0; i < 64; ++i) {
         WCHAR c = generation[i];
         if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return FALSE;
-        if (c != (WCHAR)hash[i]) exact = FALSE;
+        if (c != (WCHAR)CX_AUTO_DIAGNOSTIC_HASH[i]) current = FALSE;
+        if (c != (WCHAR)CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH[i]) previous = FALSE;
     }
     if (generation[64] != L':' || generation[65] < L'1' || generation[65] > L'9') return FALSE;
     generation += 65;
@@ -422,7 +422,7 @@ static BOOL cx_or_bind_generation(CX_OR_LOCATION *location, const WCHAR *generat
         if (i >= 16 || generation[i] < L'0' || generation[i] > L'9') return FALSE;
     if (i == 16 && CompareStringOrdinal(generation, 16, L"9007199254740991", 16, FALSE) == CSTR_GREATER_THAN)
         return FALSE;
-    location->mandatory = exact;
+    location->mandatory = current || previous;
     return TRUE;
 }
 

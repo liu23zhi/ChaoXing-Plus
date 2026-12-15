@@ -391,7 +391,7 @@ export type ServiceStatusSnapshot = {
   searchSummaryWindowMinutes?: number;
 };
 
-export type ServiceStatusFetchOptions = { now: number };
+export type ServiceStatusFetchOptions = { now: number; signal?: AbortSignal };
 
 /** 一次拉取。失败请抛错——调用方会保留旧快照并降级显示，不会清空。 */
 export type ServiceStatusFetcher = (options: ServiceStatusFetchOptions) => Promise<ServiceStatusSnapshot | null>;
@@ -810,8 +810,18 @@ export function createFixtureServiceStatusSnapshot(nowMs: number = Date.now()): 
 let serviceStatusFetcher: ServiceStatusFetcher = async (options) => createFixtureServiceStatusSnapshot(options.now);
 let cachedServiceStatusSnapshot: ServiceStatusSnapshot | null = null;
 let serviceStatusRefreshPromise: Promise<ServiceStatusSnapshot | null> | null = null;
+let statusController: AbortController | undefined;
 let readStatusProviderRevision: (() => number | undefined) | undefined;
 let cachedStatusProviderRevision: number | undefined;
+
+/** A withdrawn grant invalidates the cached view and any outstanding refresh. */
+export function invalidateServiceStatusSnapshot() {
+  statusController?.abort();
+  statusController = undefined;
+  serviceStatusRefreshPromise = null;
+  cachedServiceStatusSnapshot = null;
+  cachedStatusProviderRevision = undefined;
+}
 
 export function setServiceStatusFetcher(
   fetcher: ServiceStatusFetcher,
@@ -859,9 +869,12 @@ export function refreshServiceStatusSnapshot(
   const now = Number.isFinite(options.now) ? Number(options.now) : Date.now();
   const scoped = Boolean(readStatusProviderRevision);
   const revision = readStatusProviderRevision?.();
+  const controller = scoped && typeof AbortController === 'function' ? new AbortController() : undefined;
+  statusController = controller;
   serviceStatusRefreshPromise = (async () => {
     try {
-      const snapshot = await serviceStatusFetcher({ now });
+      const snapshot = await serviceStatusFetcher(controller ? { now, signal: controller.signal } : { now });
+      if (controller?.signal.aborted) return null;
       if (snapshot && (scoped
         ? revision !== undefined && revision === readStatusProviderRevision?.()
         : !readStatusProviderRevision)) {
@@ -870,9 +883,12 @@ export function refreshServiceStatusSnapshot(
       }
       return readCachedServiceStatusSnapshot();
     } catch {
-      return readCachedServiceStatusSnapshot();
+      return controller?.signal.aborted ? null : readCachedServiceStatusSnapshot();
     } finally {
-      serviceStatusRefreshPromise = null;
+      if (statusController === controller) {
+        serviceStatusRefreshPromise = null;
+        statusController = undefined;
+      }
     }
   })();
   return serviceStatusRefreshPromise;
@@ -1043,7 +1059,7 @@ function createSearchStatusCard(
   if (snapshot?.kind === 'agreement-required') {
     card.append(createHintLine(theme, '请先联网确认并同意当前用户协议，再刷新题库状态。'));
   } else if (snapshot?.kind === 'no-token') {
-    card.append(createHintLine(theme, '状态数据需要通过访问令牌读取。请在「题库配置」里填写 tikuAdapter 访问令牌后刷新。'));
+    card.append(createHintLine(theme, '状态数据需要通过访问令牌读取。请在「题库配置」里填写访问令牌后刷新。'));
   } else if (snapshot?.kind === 'rejected' || snapshot?.kind === 'forbidden') {
     const serverMessage = String(snapshot.serverMessage ?? '').trim();
     card.append(createHintLine(theme, serverMessage || (snapshot.authProblem === 'forbidden'

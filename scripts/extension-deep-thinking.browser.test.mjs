@@ -172,6 +172,13 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     await confirmation.focus('.swal2-popup');
     await modalInput(() => page.keyboard.press('Escape'));
   }
+  async function closeGuide(confirmation) {
+    // Wait for the frame's own visibility check so the close click lands on
+    // the settled dialog, including while a previous page is being replaced.
+    await confirmation.waitForSelector('#deep-thinking-enable:enabled', { timeout: 12000 });
+    await modalInput(() => confirmation.click('.swal2-close'));
+    await noGuide();
+  }
   async function openSettings(page) {
     await page.bringToFront();
     const windows = () => settings.evaluate(async () => (await chrome.windows.getAll()).map(item => item.id).sort());
@@ -283,8 +290,7 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   assert.deepEqual(await read(), initialChoice, 'Escape does not save');
   await reloadHost(first);
   offered = await guide(first);
-  await modalInput(() => offered.click('.swal2-close'));
-  await noGuide();
+  await closeGuide(offered);
   assert.deepEqual(await read(), initialChoice, 'close button does not save');
   await reloadHost(first);
   offered = await guide(first);
@@ -359,8 +365,7 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
   await checked(first, true);
   offered = await guide(first);
   assert.deepEqual(await read(), { [keys[2]]: true }, 'legacy true preserved but not inferred to be an explicit recorded choice');
-  await modalInput(() => offered.click('.swal2-close'));
-  await noGuide();
+  await closeGuide(offered);
   await first.close();
   await set({ [keys[0]]: 'false', [keys[1]]: true, [keys[2]]: 'true', 'common.settings.work-options': { deepThinking: 'true' } });
   await reloadHost(second);

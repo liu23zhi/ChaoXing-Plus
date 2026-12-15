@@ -903,7 +903,7 @@ static BOOL cx_adapter_extension_fetch_online(const WCHAR *baseUrl, const WCHAR 
     if (!cx_adapter_request(baseUrl, L"GET", latestPath, NULL, NULL, 15000, 65536, &latest, error, errorCap)) goto done;
     if (latest.status < 200 || latest.status >= 300) {
         cx_error(error, errorCap, latest.status == 503 ? L"服务端尚无已验证扩展，请在管理后台检查扩展更新。"
-            : latest.status == 404 ? L"扩展来源或分发接口尚未配置，请先部署 tikuAdapter 更新服务。"
+            : latest.status == 404 ? L"题库服务尚未配置扩展更新，请联系管理员。"
             : L"扩展服务暂时不可用，请稍后重试。");
         goto done;
     }
@@ -1156,6 +1156,7 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
     char packet[sizeof(cx_exam_version) + sizeof(CX_AUTO_DIAGNOSTIC_HASH) + 40];
     CX_ADAPTER_REPLY reply = {0};
     DWORD attempt, timeout;
+    const char *acceptedHash = NULL, *policyHash;
     BOOL received, confirmed = FALSE;
     if (!grant || !current) return FALSE;
     snapshot = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), 0, sizeof(*snapshot));
@@ -1164,13 +1165,23 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
     if (!cx_exam_grant_valid(snapshot) || !cx_script_ready_origin(snapshot->service, origin, ARRAYSIZE(origin))) goto done;
     lstrcpyW(auth, L"Bearer ");
     lstrcpyW(auth + 7, snapshot->token);
-    wsprintfA(packet, "{\"version\":\"%s\",\"content_hash\":\"%s\"}", cx_exam_version, CX_AUTO_DIAGNOSTIC_HASH);
     for (attempt = 0; attempt < 2; ++attempt) {
         timeout = cx_script_ready_timeout(grant, snapshot, current, context);
         if (!timeout) break;
         received = cx_http_url_internal(origin, path, L"GET", auth, snapshot->identity, NULL, timeout, 512,
             &reply, NULL, 0, FALSE, CX_HTTP_HTTPS_ONLY, NULL, NULL, NULL);
-        if (received && cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)) {
+        policyHash = NULL;
+        if (received) {
+            if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH))
+                policyHash = CX_AUTO_DIAGNOSTIC_HASH;
+            else if (cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))
+                policyHash = CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH;
+        }
+        if (policyHash) {
+            /* A retry cannot borrow another publication's authorization. */
+            if (acceptedHash && lstrcmpA(acceptedHash, policyHash)) break;
+            acceptedHash = policyHash;
+            wsprintfA(packet, "{\"version\":\"%s\",\"content_hash\":\"%s\"}", cx_exam_version, acceptedHash);
             cx_adapter_reply_free(&reply);
             timeout = cx_script_ready_timeout(grant, snapshot, current, context);
             if (!timeout) break;

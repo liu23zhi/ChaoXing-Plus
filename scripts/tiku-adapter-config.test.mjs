@@ -792,7 +792,7 @@ test('cx logs adapter warnings only through the admin debug log path', async () 
 
   // 必须存在一个只写调试日志的转发函数。
   assert.match(source, /function logTikuAdapterWarnings/);
-  assert.match(source, /logDebug\('warn', 'tikuAdapter 管理提示'/);
+  assert.match(source, /logDebug\('warn', '题库管理提示'/);
 
   // 提示不得进入用户可见的提示/弹窗/错误通道。
   const forwardingBlock = source.slice(

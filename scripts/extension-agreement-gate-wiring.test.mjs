@@ -1,7 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 import { loadCompiledTypeScriptModule } from './test-helpers/load-compiled-typescript.mjs';
+
+test('the isolated settings bridge waits for withdrawal state and rejects an older startup snapshot', async () => {
+  const key = 'cx.new.study.enableAnswer';
+  const lock = 'agreement.settings-locked.v1';
+  const events = new Map(), reads = [], writes = [];
+  let changed;
+  // Leave the document in loading state so storage can deliver its change
+  // notification before the initial asynchronous get has returned.
+  const scope = {
+    window: { addEventListener() {} }, mountCxAgreement() {}, btoa, Event, CustomEvent,
+    location: { href: 'https://school.chaoxing.com/' },
+    document: {
+      documentElement: { setAttribute() {}, removeAttribute() {} }, readyState: 'loading',
+      addEventListener(name, listener) { events.set(name, listener); },
+      dispatchEvent() {}, querySelectorAll: () => []
+    },
+    chrome: { runtime: {}, storage: {
+      onChanged: { addListener(listener) { changed = listener; } },
+      local: { get(keys, reply) { reads.push(reply); }, set(values) { writes.push(values[key]); } }
+    } }
+  };
+  runInNewContext(await readFile(new URL('../src/extension-entry.js', import.meta.url), 'utf8'), scope);
+  const edit = () => events.get('chaoxing-plus:shared-store-sync')({ detail: { [key]: false } });
+  edit();
+  assert.deepEqual(writes, [], 'no answer settings writes before the first snapshot');
+  changed({ [lock]: { newValue: true } }, 'local');
+  reads.shift()({});
+  edit();
+  assert.deepEqual(writes, [], 'a stale snapshot cannot unlock the bridge');
+  changed({ [lock]: { oldValue: true } }, 'local');
+  edit();
+  assert.deepEqual(writes, []);
+  reads.shift()({});
+  edit();
+  assert.deepEqual(writes, [false], 'a fresh snapshot with both markers absent restores editing');
+});
 
 test('ordinary packaged browser gate stops the real task, synchronous, AI and evidence entry points before fetch', async () => {
   const old = { window: globalThis.window, document: globalThis.document, chrome: globalThis.chrome, online: globalThis.navigator, fetch: globalThis.fetch };
@@ -108,7 +145,7 @@ for (const native of [false, true]) {
     globalThis.__CXPLUS_PRIVATE_SETTINGS__ = {
       has: () => true, revision: () => revision, set: () => assert.fail('no new identity'),
       get: k => ({ 'common.settings.device-id': identity.deviceId, 'common.settings.device-instance': native ? id : '',
-        'common.settings.tiku-adapter.baseurl': baseurl })[k]
+        'common.settings.tiku-adapter.baseurl': baseurl, 'common.settings.tiku-adapter.key': key })[k]
     };
     globalThis.chrome = { runtime: { id: 'owned', async sendMessage(message) {
       if (message.operation === 'admit-device') return identity;
@@ -145,6 +182,13 @@ for (const native of [false, true]) {
     await assert.rejects(gmRequest(baseurl + '/api/search', { headers: { Authorization: 'Bearer ' + key } }), /阅读并同意/);
     assert.deepEqual(sent, []);
     allowed = true;
+    if (native) {
+      const { hasTikuAgreement } = await loadCompiledTypeScriptModule('src/runtime/agreement-gate.ts');
+      const before = checks.length;
+      assert.equal(await hasTikuAgreement('https://other.invalid', key), false);
+      assert.equal(await hasTikuAgreement(baseurl, 'another-fixture'), false);
+      assert.equal(checks.length, before, 'the host boolean cannot authorize a substituted provider or credential');
+    }
     revokeAt = '/api/service-status/summary';
     assert.equal((await current()).kind, 'agreement-required');
     assert.deepEqual(sent.splice(0), [revokeAt], 'withdrawal during the summary must suppress the series and its previous data');

@@ -119,14 +119,17 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
     /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()),{timeout:15000});
   const readerURL=new URL('extension-agreement.html',worker.url()).href;
   const reader=await (await browser.waitForTarget(target=>target.type()==='page'&&target.url()===readerURL,{timeout:15000})).page();
+  const settingsURL=new URL('extension-tiku-settings.html', readerURL).href;
   const settings=await browser.newPage();
-  await settings.goto(new URL('extension-tiku-settings.html', readerURL).href);
+  await settings.goto(settingsURL);
   await settings.waitForSelector('.source-key:enabled');
   assert.equal(await reader.$('pierce/.source-key'),null,'protocol-only page exposes no credential field');
   await settings.type('.source-key',token);
   await settings.click('.source-save');
   await settings.waitForFunction(()=>document.querySelector('.source-status').textContent.includes('题库地址已确认'));
-  await settings.close();
+  await settings.waitForSelector('.source-clear:enabled');
+  await settings.type('.source-key','unsubmitted-key');
+  await settings.$eval('.source-base', input => { input.value='https://draft.invalid/unsaved'; });
   await reader.bringToFront();
   // Source storage change can leave a byte-identical worker view; this must
   // reach the same pending reader without any manual click on Re-fetch.
@@ -135,6 +138,27 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   // Only this owned listener and the inert document are reachable.
   const statusPage=await browser.newPage();
   await statusPage.goto('https://fixture.chaoxing.com:'+listener.address().port+'/owned-status');
+  const checkLockedTabs = async page => {
+    await page.waitForFunction(() => ['tiku','status','answer'].every(name => {
+      const tab = document.querySelector('[data-cx-panel-tab="'+name+'"]');
+      return tab?.disabled && tab.getAttribute('aria-disabled') === 'true';
+    }), {timeout:10000, polling:100});
+    assert.equal(await page.$('iframe[data-cx-tiku-settings-frame]'), null);
+    assert.equal(await page.$('[data-cx-status-kind]'), null, 'the signed status snapshot was removed');
+    assert.ok(await page.$('[data-cx-panel-tab="agreement"][aria-selected="true"]'));
+    assert.ok(await page.$eval('[data-cx-panel-tab="agreement"]', tab => {
+      const visible = tab.parentElement.getBoundingClientRect(), rect = tab.getBoundingClientRect();
+      return rect.left >= visible.left - 1 && rect.right <= visible.right + 1;
+    }), 'the agreement tab scrolls into view after withdrawal');
+  };
+  const checkLockedForm = async page => {
+    await page.waitForFunction(() => !document.querySelector('.source-agreement').hidden
+      && Array.from(document.querySelectorAll('input,button')).every(el=>el.disabled),
+    {timeout:10000,polling:100});
+    assert.deepEqual(await page.$$eval('input', inputs=>inputs.map(el=>el.value)),['','']);
+    assert.equal(await page.$eval('.source-agreement',link=>link.href), readerURL);
+    assert.match(await page.$eval('.source-status',el=>el.textContent), /锁定.*重新签署/);
+  };
   const inspectStatus=async kind=>{
     await statusPage.bringToFront();
     await statusPage.waitForSelector('[data-cx-panel-tab="status"]');
@@ -153,6 +177,20 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   const expectedReads=['/api/service-status/summary','/api/service-status/series'];
   await inspectStatus('empty');
   assert.deepEqual(statusReads.splice(0), expectedReads);
+  const popup=await browser.newPage();
+  await popup.goto(new URL('popup.html',readerURL).href);
+  await popup.waitForSelector('#open-settings[href]');
+  const configPage=await browser.newPage();
+  await configPage.goto(statusPage.url());
+  await configPage.waitForSelector('[data-cx-panel-tab="tiku"]:enabled');
+  await configPage.$eval('[data-cx-panel-tab="tiku"]',button=>button.click());
+  const iframe=await configPage.waitForSelector('iframe[data-cx-tiku-settings-frame]',{visible:true,timeout:10000});
+  const panel=await iframe.contentFrame();
+  await panel.waitForSelector('.source-key:enabled');
+  await panel.type('.source-key','unsubmitted-iframe-key');
+  assert.equal(await panel.$eval('.source-key',el=>el.value),'unsubmitted-iframe-key');
+  assert.equal(await settings.$eval('.source-key',el=>el.value),'unsubmitted-key');
+  assert.equal(await iframe.evaluate(frame=>frame.contentDocument),null);
   await reader.bringToFront();
   const before=decisionReads;
   await click(reader,'withdraw-start');await visible(reader,'withdraw-confirm');
@@ -171,7 +209,32 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   await Promise.all([ui(tabA,'已撤回本设备'),ui(tabB,'已撤回本设备')]);
   assert.deepEqual(observed.map(x=>[x.action,x.epoch]),[['accept',0],['withdraw',1]]);
   assert.equal(accepted,false);
-  await inspectStatus('agreement-required');
+  await checkLockedTabs(statusPage);
+  await checkLockedTabs(configPage);
+  await checkLockedForm(settings);
+  await popup.waitForSelector('#open-settings[aria-disabled="true"]:not([href])');
+  assert.equal(await popup.$eval('#open-agreement',el=>el.href),readerURL);
+  assert.equal(await popup.$eval('#open-chaoxing',el=>el.disabled),false);
+  const openPages=(await browser.pages()).length;
+  await popup.bringToFront();
+  await popup.click('#open-settings');
+  await settings.bringToFront();
+  await settings.click('.source-website');
+  const blocked=await settings.evaluate(async ({wrongBase})=>{
+    const request=(operation,extra)=>chrome.runtime.sendMessage({kind:'chaoxing-plus:agreement',operation,...extra});
+    return [await request('source-settings'),await request('configure-source',{base:wrongBase,key:'untrusted-change'}),
+      await request('clear-source-key'),await request('diagnose')];
+  },{wrongBase:'https://draft.invalid/unsaved'});
+  assert.deepEqual(blocked[0],{locked:true,editable:false,serviceBase:'',website:'',hasToken:false});
+  assert.equal(blocked[1].locked,true);
+  assert.deepEqual(blocked[2],{locked:true,cleared:false});
+  assert.deepEqual(blocked[3],{state:'agreement-required'});
+  await settings.reload();
+  await checkLockedForm(settings);
+  await popup.bringToFront();
+  await popup.reload();
+  await popup.waitForSelector('#settings-lock-hint:not([hidden])');
+  assert.equal((await browser.pages()).length,openPages,'no disabled navigation created a new tab');
   assert.deepEqual(statusReads, [], 'withdrawn profiles do not fetch summary or series');
   const tabC = await openDiagnosticPage(browser);
   await ui(tabC, '已撤回本设备');
@@ -187,7 +250,8 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   await ui(reader, '完整阅读并同意');
   const previewReads = apiRequests.length;
   assert.ok(previewReads > afterWithdrawal, 'only the explicit internal review may check the provider again');
-  await inspectStatus('agreement-required');
+  await checkLockedTabs(statusPage);
+  await checkLockedForm(settings);
   assert.deepEqual(apiRequests.slice(previewReads), [], 'preview alone never restarts the status consumer');
   cutNextAccept = true;
   await clickAccept(reader);
@@ -200,6 +264,9 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
     throw new Error('Expected the durable sync phase: ' + JSON.stringify({ evidence, accepted, epoch, attempts: observed.length }), { cause: error });
   });
   assert.equal(accepted, false, 'a lost connection before commit is not a consent receipt');
+  await checkLockedTabs(configPage);
+  await checkLockedForm(settings);
+  assert.equal(await popup.$('#open-settings[href]'),null,'an unsynchronized click does not unlock settings');
   const alarm = 'agreement.offline-recheck', intentKey = 'agreement.pending-consent.v1';
   await reader.waitForFunction(async name => (await chrome.alarms.get(name))?.periodInMinutes === 5,
     { timeout: 12000 }, alarm);
@@ -217,11 +284,23 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   assert.deepEqual(observed[2], observed[3], 'the alarm sent the same pending decision, not a new one');
   assert.equal(await reader.evaluate(async key => (await chrome.storage.local.get(key))[key], intentKey), undefined);
   assert.equal(accepted,true);
+  await popup.bringToFront();
+  await popup.waitForSelector('#open-settings[href]');
+  await settings.waitForSelector('.source-clear:enabled');
+  assert.deepEqual(await settings.$$eval('input',inputs=>inputs.map(el=>el.value)),[base,'']);
+  assert.equal(await settings.evaluate(async key=>(await chrome.storage.local.get(key))[key]===undefined,
+    'agreement.settings-locked.v1'),true);
+  await configPage.bringToFront();
+  await configPage.waitForSelector('[data-cx-panel-tab="tiku"]:enabled');
+  await configPage.$eval('[data-cx-panel-tab="tiku"]',button=>button.click());
+  const restoredFrame=await (await configPage.waitForSelector('iframe[data-cx-tiku-settings-frame]',{visible:true})).contentFrame();
+  await restoredFrame.waitForSelector('.source-save:enabled');
+  assert.equal(await restoredFrame.$eval('.source-key',el=>el.value),'','an old iframe draft cannot come back');
   await inspectStatus('empty');
   assert.deepEqual(statusReads, expectedReads, 'same mounted status consumer recovers after a confirmed re-consent');
   // Close the other targets before toggling. Follow the remaining target
   // through the real toolbar-triggered reloads and keep the private reader open.
-  await Promise.all([tabA.close(), tabB.close(), tabC.close()]);
+  await Promise.all([tabA.close(), tabB.close(), tabC.close(),configPage.close(),popup.close(),settings.close()]);
   await reader.bringToFront();
   await ui(reader, '服务端已确认同意当前版本');
   const setLearning = async enabled => {

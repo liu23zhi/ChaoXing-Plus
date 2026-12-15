@@ -1,5 +1,6 @@
 import {
-  AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY, LEARNING_ENABLED_KEY, digest
+  AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, DIAGNOSTICS_WITHDRAWAL_FENCE, LEARNING_ENABLED_KEY,
+  SETTINGS_LOCK_KEYS, digest, settingsLocked
 } from './extension-agreement-core.js';
 import {
   DEEP_THINKING_KIND, DEEP_THINKING_KEYS, DEEP_THINKING_SETTINGS_PAGE,
@@ -21,13 +22,15 @@ export function registerDeepThinking(chrome) {
   let pending = Promise.resolve();
   async function inspect() {
     const values = await chrome.storage.local.get([
-      ...DEEP_THINKING_KEYS, ...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY
+      ...DEEP_THINKING_KEYS, ...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY,
+      ...SETTINGS_LOCK_KEYS, DIAGNOSTICS_WITHDRAWAL_FENCE
     ]);
     const view = values[AGREEMENT_VIEW_KEY];
-    const allowed = values[LEARNING_ENABLED_KEY] !== false && values[AGREEMENT_WITHDRAWAL_HOLD_KEY] === undefined
+    const allowed = values[LEARNING_ENABLED_KEY] !== false && !settingsLocked(values)
       && !values[instanceKey] && !values[scriptKey] && view?.phase === 'accepted';
     const scope = allowed ? await digest(JSON.stringify([
-      values[baseKey], values[keyKey], values[deviceKey], view.scope, view.document?.hash
+      values[baseKey], values[keyKey], values[deviceKey], view.scope, view.document?.hash,
+      values[DIAGNOSTICS_WITHDRAWAL_FENCE]
     ])) : null;
     return { state: { ...readDeepThinkingState(values), allowed }, scope };
   }
@@ -45,6 +48,11 @@ export function registerDeepThinking(chrome) {
     pending = task;
     return task;
   }
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) {
+      void enqueue(() => store({}));
+    }
+  });
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const op = message?.operation;

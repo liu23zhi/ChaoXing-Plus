@@ -62,6 +62,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const examSearches = [];
   let denyAgreementStatus = false, outageHits = 0, acceptanceMetadataHits = 0;
   const statusHits = [];
+  let delayedStatus;
   const course = '<!doctype html><title>Owned course</title><input id="curCourseId" value="course">' +
     '<input id="curClazzId" value="class"><input id="curChapterId" value="chapter">' +
     '<div class="posCatalog_select posCatalog_active" id="chapter"><input class="jobUnfinishCount" value="1"></div>' +
@@ -163,6 +164,11 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     const authorized = req.headers.authorization === 'Bearer ' + (second ? secondAccess : access);
     if (path.startsWith('/api/service-status/')) {
       statusHits.push({ second, authorized, hasAuthorization: Boolean(req.headers.authorization) });
+      if (delayedStatus && path.endsWith('/summary')) {
+        delayedStatus.started();
+        await delayedStatus.wait;
+        if (res.destroyed) return;
+      }
       return reply({ schemaVersion: 1, status: 'healthy', retained: 0 });
     }
     if (path === '/api/search/health') {
@@ -559,6 +565,83 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     }
     assert.equal(searches, searchCount, 'settings changes do not start a search on a passive page');
   });
+  await t.test('the private withdrawal lock retires an in-flight status read and open answer controls across tabs', async () => {
+    // Drive the same two storage markers as the worker without changing
+    // this fixture's server consent. The withdrawal suite covers the full
+    // two-step user action, lost acknowledgement and fresh confirmation.
+    const markers = ['agreement.withdrawal-hold.v1', 'agreement.settings-locked.v1'];
+    const preference = 'cx.new.study.upload';
+    const before = await setup.evaluate(key => chrome.storage.local.get(key), preference);
+    const status = await browser.newPage(), answer = await browser.newPage();
+    const choose = async (page, name) => {
+      await page.bringToFront();
+      const tab = '[data-cx-panel-tab="' + name + '"]';
+      await page.waitForSelector(tab + ':enabled', { timeout: 6000 });
+      // A background agreement refresh can rebuild the tab strip between
+      // Puppeteer's scroll and click. Resolve and dispatch in one turn.
+      await page.evaluate(selector => document.querySelector(selector).click(), tab);
+    };
+    const frozen = page => page.waitForFunction(() =>
+      ['tiku', 'status', 'answer'].every(name => {
+        const tab = document.querySelector('[data-cx-panel-tab="' + name + '"]');
+        return tab?.disabled && tab.getAttribute('aria-disabled') === 'true';
+      }) && !document.querySelector('iframe[data-cx-tiku-settings-frame], [data-cx-status-kind], [data-cx-panel-tab-panel="answer"] button'),
+    { timeout: 6000, polling: 75 });
+    const requests = statusHits.length;
+    let started, resume;
+    const sent = new Promise(resolve => { started = resolve; });
+    delayedStatus = { started, wait: new Promise(resolve => { resume = resolve; }) };
+    try {
+      await Promise.all([status.goto(ownedPage + 'fixture/inflight'), answer.goto(ownedPage + 'fixture/settings')]);
+      await choose(answer, 'answer');
+      const oldAction = await answer.evaluateHandle(() =>
+        Array.from(document.querySelectorAll('[data-cx-panel-tab-panel="answer"] button'))
+          .find(button => button.textContent.trim() === '自动保存'));
+      assert.ok(oldAction.asElement());
+      await choose(status, 'status');
+      await Promise.race([sent, new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('no authorized status request to suspend')), 5000).unref();
+      })]);
+      await setup.evaluate(([hold, lock]) => chrome.storage.local.set({ [hold]: 'withdrawal-unconfirmed', [lock]: true }), markers);
+      await Promise.all([frozen(status), frozen(answer)]);
+      for (const page of [status, answer]) {
+        assert.equal(await page.$eval('[data-cx-panel-tab][aria-selected="true"]', el => el.dataset.cxPanelTab), 'agreement');
+      }
+      resume();
+      await answer.evaluate((button, key) => {
+        button.click();
+        document.dispatchEvent(new CustomEvent('chaoxing-plus:shared-store-sync', { detail: { [key]: 'save' } }));
+        document.querySelector('[data-cx-panel-tab="status"]').click();
+      }, oldAction, preference);
+      await answer.bringToFront();
+      await answer.keyboard.press('Enter');
+      await frozen(answer);
+      await choose(answer, 'study');
+      await answer.waitForSelector('[data-cx-deep-thinking-toggle]:disabled');
+      assert.ok(await answer.$('[data-cx-panel-tab-panel="study"] button:enabled'));
+      await choose(answer, 'cache');
+      await status.reload();
+      await frozen(status);
+      assert.equal(statusHits.length, requests + 1, 'no follow-up series or stale status refresh');
+      assert.deepEqual(await setup.evaluate(key => chrome.storage.local.get(key), preference), before);
+      await setup.evaluate(keys => chrome.storage.local.remove(keys), markers);
+      await answer.waitForSelector('[data-cx-panel-tab="answer"]:enabled');
+      await answer.evaluate(button => button.click(), oldAction);
+      assert.deepEqual(await setup.evaluate(key => chrome.storage.local.get(key), preference), before);
+      await oldAction.dispose();
+      delayedStatus = undefined;
+      await choose(status, 'status');
+      await status.waitForSelector('[data-cx-status-kind="empty"]', { timeout: 8000 });
+      assert.equal(statusHits.length, requests + 3, 'a fresh status read can run independently');
+    } finally {
+      resume();
+      delayedStatus = undefined;
+      await setup.evaluate(keys => chrome.storage.local.remove(keys), markers);
+      await Promise.all([status.close(), answer.close()]);
+      await first.bringToFront();
+      await waitUi(first, '已确认同意');
+    }
+  });
   await t.test('a signed provider outage keeps the panel open without extra requests from other tabs', async () => {
     const work = await browser.newPage(), other = await browser.newPage(), review = await browser.newPage();
     const before = { reads, consents, searches };
@@ -827,8 +910,9 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   await byText(first, '题库状态');
   for (let n = 0; n < 60 && statusHits.length < beforeStatus + 2; n++) await new Promise(resolve => setTimeout(resolve, 75));
   assert.deepEqual(statusHits.slice(beforeStatus), Array(2).fill({ second: false, authorized: true, hasAuthorization: true }));
+  await first.waitForSelector('[data-cx-status-kind="empty"]', { visible: true, timeout: 8000 });
   await byText(first, '题库配置');
-  await clickSetting('source-probe');
+  await clickSetting('source-probe', true);
   await sourceMessage(settings, '已用 3/2 台');
   assert.equal(healthHits, beforeDiagnosis + 1);
   const beforeSwitch = statusHits.length;
@@ -879,7 +963,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const beforeClearRefresh = statusHits.length;
   await first.bringToFront();
   await byText(first, '题库状态');
-  await first.waitForFunction(() => document.body.textContent.includes('状态数据需要通过访问令牌读取'));
+  await first.waitForFunction(() => document.body.textContent.includes('状态数据需要通过访问令牌读取。请在「题库配置」里填写访问令牌后刷新。'));
   assert.equal(statusHits.length, beforeClearRefresh);
 
   await setup.evaluate(() => chrome.storage.local.set({ 'common.settings.extension-enabled': false }));

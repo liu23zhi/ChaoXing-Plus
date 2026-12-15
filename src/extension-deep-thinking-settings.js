@@ -1,5 +1,5 @@
 import {
-  AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY, LEARNING_ENABLED_KEY
+  AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY, SETTINGS_LOCK_KEYS
 } from './extension-agreement-core.js';
 import {
   DEEP_THINKING_KEYS, DEEP_THINKING_KIND, DEEP_THINKING_SETTINGS_PAGE, isDeepThinkingTarget
@@ -10,7 +10,7 @@ if (window.parent !== window && window.parent === window.top
   const Swal = window.Swal;
   const description = document.getElementById('deep-thinking-description');
   const watched = [
-    ...DEEP_THINKING_KEYS, ...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY
+    ...DEEP_THINKING_KEYS, ...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY
   ];
   let token, parentOrigin, state, observer, observedPopup, visibleSince;
   let active = false, opened = false, pending = false;
@@ -159,7 +159,9 @@ if (window.parent !== window && window.parent === window.top
   }
 
   const changed = (changes, area) => {
-    if (area === 'local' && watched.some(key => key in changes)) void refresh();
+    if (area !== 'local') return;
+    if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) finish();
+    else if (watched.some(key => key in changes)) void refresh();
   };
   window.addEventListener('message', event => {
     if (token || event.source !== window.parent || !isDeepThinkingTarget(event.origin)

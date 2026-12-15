@@ -14,8 +14,11 @@ type GuideGlobals = {
     sendMessage(message: Record<string, unknown>): Promise<{ opened?: boolean; token?: string } | undefined>;
   } };
   __CXPLUS_AGREEMENT_PRESENTATION__?: AgreementPresentation;
+  __CXPLUS_PRIVATE_SETTINGS__?: { get(key: string): unknown };
 };
 
+declare const __CXPLUS_ORDINARY_NATIVE__: boolean;
+const nativeManaged = typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
 const globals = globalThis as GuideGlobals;
 // Undefined is not a fresh/no-choice record: do not offer the guide or consume historical true until read succeeds.
 let state: DeepThinkingState | undefined;
@@ -24,10 +27,13 @@ let closeDialog: (() => void) | undefined;
 let opening: Promise<boolean> | undefined;
 let dialogGeneration = 0;
 
-export const browserDeepThinkingEnabled = () => state?.enabled === true;
+export const browserDeepThinkingEnabled = () => nativeManaged
+  ? globals.__CXPLUS_PRIVATE_SETTINGS__?.get('cx.new.study.deepThinking') === true
+  : state?.enabled === true;
 export const onBrowserDeepThinkingChanged = (callback: () => void) => { observers.add(callback); };
 
 export async function openBrowserDeepThinkingSettings() {
+  if (nativeManaged) return false;
   return requestChoice('open');
 }
 
@@ -116,6 +122,7 @@ function mountDialog(url: string, token: string) {
 }
 
 export async function startBrowserDeepThinking() {
+  if (nativeManaged) return;
   const storage = globals.chrome?.storage;
   if (!browserExtensionRuntime() || !storage) return;
   const presentation = window === window.top && isDeepThinkingTarget(location.href)

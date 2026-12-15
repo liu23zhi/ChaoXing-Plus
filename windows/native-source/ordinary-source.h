@@ -58,6 +58,26 @@ static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) 
     return TRUE;
 }
 
+/* Editing an address must not carry an already unlocked credential field
+   over to a service for which the device has not confirmed an agreement. */
+static BOOL cx_ordinary_same_input(HWND field, const CX_HOME_CONFIG *saved) {
+    WCHAR input[CX_HOME_ADAPTER_URL_CAP], current[CX_HOME_ADAPTER_URL_CAP], next[CX_HOME_ADAPTER_URL_CAP];
+    int length = GetWindowTextLengthW(field);
+    return length > 0 && length < (int)ARRAYSIZE(input)
+        && GetWindowTextW(field, input, ARRAYSIZE(input)) == length
+        && cx_ordinary_source_base(saved->adapterBaseUrl, current, ARRAYSIZE(current))
+        && cx_ordinary_source_base(input, next, ARRAYSIZE(next))
+        && CompareStringOrdinal(current, -1, next, -1, FALSE) == CSTR_EQUAL;
+}
+
+static void cx_ordinary_token_field(HWND field, BOOL allowed) {
+    if (!allowed && GetWindowTextLengthW(field)) {
+        SetWindowTextW(field, L"");
+        SendMessageW(field, EM_EMPTYUNDOBUFFER, 0, 0);
+    }
+    EnableWindow(field, allowed);
+}
+
 static BOOL cx_ordinary_personal_token(const WCHAR *token) {
     DWORD i;
     if (!token || token[0] != L't' || token[1] != L'k' || token[2] != L'_' || !token[3]) return FALSE;

@@ -124,7 +124,7 @@ test('native service HWND saves the address and optional token with one action a
   const host = '127.0.0.1:' + server.address().port;
   try {
     for (const [scenario, dpi] of [
-      ['forget', '144'], ['no-token', '96'], ['website', '120'], ['website-local', '96'], ['website-invalid', '96'],
+      ['unsigned', '144'], ['forget', '144'], ['no-token', '96'], ['website', '120'], ['website-local', '96'], ['website-invalid', '96'],
       ['save-address', '96'], ['save-same', '120'], ['accept', '144'], ['replace', '96'], ['invalid', '192'],
       ['keyboard-token', '96'], ['keyboard-address', '144'], ['keyboard-both', '120'], ['keyboard-empty', '96'],
       ['escape', '120'], ['cancel', '96'], ['close', '144'], ['quit', '96']

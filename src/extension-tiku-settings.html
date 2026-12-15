@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
   <title>题库设置 · 超星学习助手</title>
   <link rel="stylesheet" href="extension-tiku-settings.css">
-  <script defer src="extension-tiku-settings.js"></script>
+  <script type="module" src="extension-tiku-settings.js"></script>
 </head>
 <body>
   <header>
@@ -28,6 +28,7 @@
       <button type="button" class="source-website" disabled>跳转到网站</button>
     </div>
     <p role="status" aria-live="polite" class="source-status">正在读取题库配置…</p>
+    <a class="source-agreement" href="./extension-agreement.html" target="_blank" rel="noopener noreferrer" hidden>查看用户协议</a>
   </form>
 </body>
 </html>

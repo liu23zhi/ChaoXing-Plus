@@ -54,7 +54,7 @@ const mountCxAgreement = ({ internal, send }) => {
   const withdrawPanel = internal ? create('section', 'withdraw-controls', '', card) : undefined;
   const withdrawStart = withdrawPanel ? create('button', 'withdraw-start', '撤回本设备协议同意', withdrawPanel) : undefined;
   const withdrawPrompt = withdrawPanel ? create('p', 'withdraw-prompt',
-    '撤回后，扩展将停止连接题库服务，包括搜题、查询服务器状态和诊断回传。只有您主动重新签署才能恢复。其他设备和历史记录不受影响。', withdrawPanel) : undefined;
+    '撤回后，扩展将停止连接题库服务和回传诊断。题库配置、题库状态和答题设置将锁定，重新签署并经服务器确认后恢复。其他设备和历史记录不受影响。', withdrawPanel) : undefined;
   const withdrawConfirm = withdrawPanel ? create('button', 'withdraw-confirm', '确认撤回本设备', withdrawPanel) : undefined;
   const withdrawCancel = withdrawPanel ? create('button', 'withdraw-cancel', '取消', withdrawPanel) : undefined;
   for (const button of [withdrawStart, withdrawConfirm, withdrawCancel]) if (button) button.type = 'button';

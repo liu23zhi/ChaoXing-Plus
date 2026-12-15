@@ -79,7 +79,7 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
         const work = (owned.holdRead ? new Promise(resolve => owned.pendingRead.push(resolve)) : Promise.resolve())
           .then(() => {
             if (owned.failRead) throw new Error('synthetic unavailable preference');
-            return { [key]: owned.values[key] };
+            return Object.fromEntries([key].flat().filter(k => Object.hasOwn(owned.values,k)).map(k => [k,owned.values[k]]));
           });
         if (callback) {
           void work.then(callback, () => callback(undefined));
@@ -188,6 +188,26 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
     }, phase);
     await waitPhase(page, 'diagnostics-state', phase);
   }
+  const changeLock = (key, value) => page.evaluate(({key,value}) => {
+    if (value === undefined) delete ownedT15.values[key];
+    else ownedT15.values[key] = value;
+    for (const listener of ownedT15.observers) listener({[key]:{newValue:value}},'local');
+  }, {key,value});
+  const hold = 'agreement.withdrawal-hold.v1', lock = 'agreement.settings-locked.v1';
+  await changeLock(hold,'withdrawal-unconfirmed');
+  await page.waitForSelector('#open-settings[aria-disabled="true"]:not([href])');
+  assert.equal((await detail(page,'open-chaoxing')).disabled,false);
+  assert.equal((await detail(page,'extension-enabled')).disabled,false);
+  assert.ok(await page.$('#open-agreement[href]'));
+  await page.click('#open-settings');
+  assert.deepEqual(await page.evaluate(() => ownedT15.tabs),[]);
+  await changeLock(lock,true);
+  await changeLock(hold,undefined);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  assert.ok(await page.$('#open-settings:not([href])'),'the re-sign is still pending');
+  await changeLock(lock,undefined);
+  await page.waitForSelector('#open-settings[href]');
+  assert.equal((await detail(page,'open-chaoxing')).disabled,false);
   assert.ok(await page.evaluate(key => ownedT15.writes.every(write => !Object.hasOwn(write,key)), diagnosticsKey));
 
   await page.evaluate(() => { ownedT15.holdSave = true; ownedT15.failSave = true; });

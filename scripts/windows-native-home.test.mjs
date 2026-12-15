@@ -90,6 +90,8 @@ function runHome(dpi, visible = false) {
     'script activation uses a fresh 32 byte cryptographic hexadecimal identity',
     'the confirmed first-party exchange automatically checks script diagnostics policy',
     'non-token credentials cannot authorize script inspection',
+    'ordinary startup opens the device consent guide',
+    'closing the guide leaves home accessible without a diagnostic checkbox',
     'ordinary home initially omits the exam button',
     'five title clicks reveal only the button',
     'activated sessions replace consumed tickets in memory and force no disk writes',

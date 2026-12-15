@@ -10,7 +10,8 @@ const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
   ['v1.3-extension', new Set(['2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'])],
   ['v1.0', new Set([
     '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
-    '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'
+    '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
+    '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
   ])]
 ]);
 // The original v1.0 still uses the local preference. Later v1.0 notices
@@ -18,6 +19,18 @@ const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
 const ORIGINAL_V1_HASH = 'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed';
 const isAutomaticV1 = (version, hash) => version === 'v1.0' && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version).has(hash);
 export const AGREEMENT_WITHDRAWAL_HOLD_KEY = 'agreement.withdrawal-hold.v1';
+// Explicit re-signing can resume receipt synchronization before the provider
+// confirms it. Keep settings closed across that interval and worker restarts.
+export const AGREEMENT_SETTINGS_LOCK_KEY = 'agreement.settings-locked.v1';
+export const SETTINGS_LOCK_KEYS = [AGREEMENT_WITHDRAWAL_HOLD_KEY, AGREEMENT_SETTINGS_LOCK_KEY];
+export const settingsLocked = values => !values || SETTINGS_LOCK_KEYS.some(key => values[key] !== undefined);
+const SOURCE_ACTIONS = new Set(['source-settings', 'configure-source', 'confirm-source', 'clear-source-key', 'diagnose']);
+function frozenSource(operation) {
+  if (operation === 'source-settings') return {locked:true, editable:false, serviceBase:'', hasToken:false, website:''};
+  if (operation === 'diagnose') return {state:'agreement-required'};
+  if (operation === 'clear-source-key') return {locked:true, cleared:false};
+  return {locked:true, sourceError:'题库设置已锁定，请重新签署用户协议。'};
+}
 export const DIAGNOSTICS_WITHDRAWAL_FENCE = 'agreement.diagnostics-withdrawal-fence.v1';
 const BASE = 'common.settings.tiku-adapter.baseurl';
 const KEY = 'common.settings.tiku-adapter.key';
@@ -129,8 +142,10 @@ export function createAgreementController({
   // The in-memory latch also blocks concurrent diagnostics before storage commits.
   let localWithdrawal;
   async function withdrawalState() {
-    const saved = localWithdrawal ?? (await read([AGREEMENT_WITHDRAWAL_HOLD_KEY]))[AGREEMENT_WITHDRAWAL_HOLD_KEY];
-    return saved === undefined ? null : saved === 'withdrawn' ? saved : 'withdrawal-unconfirmed';
+    const state = await read(SETTINGS_LOCK_KEYS);
+    const saved = localWithdrawal ?? state[AGREEMENT_WITHDRAWAL_HOLD_KEY];
+    const hold = saved === undefined ? null : saved === 'withdrawn' ? saved : 'withdrawal-unconfirmed';
+    return {hold, locked: !!hold || settingsLocked(state)};
   }
 
   function changed(changes) {
@@ -538,7 +553,7 @@ export function createAgreementController({
   // diagnostic check never enrolls a device or trusts a persisted display phase.
   async function diagnosticAuthority({ forSwitch = false } = {}) {
     if (forSwitch && offline()) return null;
-    const hold = await withdrawalState();
+    const {hold} = await withdrawalState();
     if (hold) return { state: hold };
     const cfg = await configuration();
     if (cfg.mode !== 'extension') return { state: 'host-unavailable' };
@@ -825,7 +840,7 @@ export function createAgreementController({
     } catch { return { ...local, reviewFailed: true }; }
   }
   async function refresh(cfg, online = false) {
-    const hold = await withdrawalState();
+    const {hold, locked} = await withdrawalState();
     if (hold) return withdrawnView(cfg, hold);
     let pending = await readPendingConsent(cfg);
     if (cfg.mode !== 'extension') return display(null, null, cfg.mode);
@@ -904,7 +919,9 @@ export function createAgreementController({
       resetObsoleteReaders(cfg, current.document);
       if (committed) await noteD04Reaccept(cfg, current.document, committed).catch(() => {});
       if (pending) return display(cfg, current, 'sync-pending');
-      return display(cfg, current, status.needsAcceptance ? 'pending' : 'accepted', status.needsAcceptance ? status.version : null);
+      const view = await display(cfg, current, status.needsAcceptance ? 'pending' : 'accepted', status.needsAcceptance ? status.version : null);
+      if (locked && view.phase === 'accepted') await remove([AGREEMENT_SETTINGS_LOCK_KEY]);
+      return view;
     } catch (error) {
       await ensureCurrent(cfg);
       const phase = ['not-published', 'version-changed', 'configuration', 'contract', 'source-unconfirmed'].includes(error?.message)
@@ -1016,7 +1033,8 @@ export function createAgreementController({
     try {
       // Persist the stop before the only permitted request. A lost response
       // never schedules a retry or a follow-up status read.
-      await write({ [AGREEMENT_WITHDRAWAL_HOLD_KEY]: localWithdrawal, [DIAGNOSTICS_WITHDRAWAL_FENCE]: crypto.randomUUID() });
+      await write({ [AGREEMENT_WITHDRAWAL_HOLD_KEY]: localWithdrawal, [AGREEMENT_SETTINGS_LOCK_KEY]: true,
+        [DIAGNOSTICS_WITHDRAWAL_FENCE]: crypto.randomUUID() });
       await remove([AGREEMENT_PENDING_CONSENT_KEY]);
       if (offline()) throw new Error('offline');
       await sendDecision(cfg, doc, prior);
@@ -1027,14 +1045,14 @@ export function createAgreementController({
   }
   async function dispatch(operation, data, reader) {
     if (operation === 'abandon') { readers.delete(reader); return null; }
-    const hold = await withdrawalState();
+    const {hold, locked} = await withdrawalState();
+    if (locked && SOURCE_ACTIONS.has(operation)) return frozenSource(operation);
     if (operation === 'admit-device' || operation === 'authorize') {
-      if (hold || (await read([LEARNING_ENABLED_KEY]))[LEARNING_ENABLED_KEY] === false) {
+      if (locked || (await read([LEARNING_ENABLED_KEY]))[LEARNING_ENABLED_KEY] === false) {
         return operation === 'authorize' ? { allowed: false } : null;
       }
       if (operation === 'admit-device') return admitDevice(data);
     }
-    if (hold && operation === 'diagnose') return { state: 'agreement-required' };
     if (operation === 'install') {
       readers.clear();
       await write({ [AGREEMENT_INSTALL_KEY]: 'incomplete', [AGREEMENT_VIEW_KEY]: null });
@@ -1054,7 +1072,7 @@ export function createAgreementController({
         website: editable && cfg.base && trusted ? new URL(cfg.base).origin + '/' : '' };
     }
     const cfg = await context();
-    if (hold && !['configure-source', 'confirm-source', 'clear-source-key'].includes(operation)) {
+    if (hold) {
       const local = await withdrawnView(cfg, hold);
       if (operation === 'review-withdrawn') return reviewWithdrawn(cfg, reader, local);
       const prior = readers.get(reader);
@@ -1076,6 +1094,9 @@ export function createAgreementController({
         if (prior.epoch !== snapshot.epoch || prior.deviceId !== snapshot.deviceId) return local;
         if (!stillAccepted) await recordPendingConsent(cfg, doc, prior);
         await ensureCurrent(cfg);
+        // Older versions wrote only the hold. Persist the settings lock
+        // before releasing it, including when the previous POST was lost.
+        await write({ [AGREEMENT_SETTINGS_LOCK_KEY]: true });
         await remove([AGREEMENT_WITHDRAWAL_HOLD_KEY]);
         localWithdrawal = undefined;
         readers.clear();
@@ -1185,7 +1206,11 @@ export function createAgreementController({
       for (const id of readers.keys()) if (id.startsWith(tab + ':')) readers.delete(id);
     },
     run(operation, data = {}, reader = '') {
-      const task = queue.then(() => dispatch(operation, data, reader)).catch(() =>
+      // Check both at receipt and again inside dispatch. A command sent by
+      // an old open frame must not wait out a re-sign queued ahead of it.
+      const frozen = SOURCE_ACTIONS.has(operation) && withdrawalState().then(state => state.locked, () => true);
+      const task = queue.then(async () => frozen && await frozen
+        ? frozenSource(operation) : dispatch(operation, data, reader)).catch(() =>
         operation === 'authorize' ? { allowed: false } : operation === 'admit-device' ? null
           : { phase: 'configuration', canSign: false, document: null, pendingVersion: null });
       queue = task;

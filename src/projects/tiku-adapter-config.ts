@@ -892,7 +892,7 @@ async function requestTikuAdapterJSON<T>(
       throw createTikuAdapterRequestError({ code: 'INSUFFICIENT_BALANCE' });
     }
     const remainingMs = options.deadlineAt === undefined ? Infinity : options.deadlineAt - Date.now();
-    if (remainingMs <= 0) throw new Error('tikuAdapter request timed out');
+    if (remainingMs <= 0) throw new Error('Request timed out');
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), Math.min(options.timeoutMs, remainingMs));
     try {
@@ -978,7 +978,7 @@ async function requestTikuAdapterJSON<T>(
       clearTimeout(timeout);
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'tikuAdapter request failed'));
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'Request failed'));
 }
 
 function readRetryAfterMs(value: string | null): number | undefined {

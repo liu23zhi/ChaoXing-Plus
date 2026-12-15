@@ -149,8 +149,8 @@ static BOOL test_channel_attach(CX_ORDINARY_CHANNEL *channel, HANDLE job) { (voi
 static void test_channel_close(CX_ORDINARY_CHANNEL *channel) { (void)channel; }
 static const WCHAR *test_channel_name(const CX_ORDINARY_CHANNEL *channel) { (void)channel; return L"owned-test-no-registry"; }
 static BOOL deleteTokenFixture;
-static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config) {
-    if (!deleteTokenFixture || !parent || !config->apiKey[0]) return FALSE;
+static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere) {
+    if (!signedHere || !deleteTokenFixture || !parent || !config->apiKey[0]) return FALSE;
     SecureZeroMemory(config->apiKey, sizeof(config->apiKey));
     return TRUE;
 }
@@ -1448,6 +1448,11 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     if (!home) return;
     KillTimer(NULL, timer); ++homeInspections;
     state = (HOME_STATE *)GetWindowLongPtrW(home, GWLP_USERDATA);
+    check(state->guide && !IsWindowEnabled(home) && state->guideStep == 1,
+        "ordinary startup opens the device consent guide");
+    if (state->guide) SendMessageW(state->guide, WM_CLOSE, 0, 0);
+    check(!state->guide && IsWindowEnabled(home) && !GetDlgItem(home, 1421),
+        "closing the guide leaves home accessible without a diagnostic checkbox");
     test_title_expansion(home);
     for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) if (!GetDlgItem(home, ids[i])) controls = FALSE;
     check(controls && GetDlgItem(home, HOME_SESSION_LIST), "the actual home page creates every workflow control");
@@ -2356,7 +2361,10 @@ static void CALLBACK ordinary_override_tick(HWND timerWindow, UINT message, UINT
     check(SendDlgItemMessageW(dialog, SETTINGS_PANEL_THEME, CB_GETCURSEL, 0, 0) == 2,
         "an explicit valid in-memory theme overrides the older typed option");
     check(!GetWindowTextLengthW(GetDlgItem(dialog, SETTINGS_API_KEY)), "common settings do not prefill a token");
+    SetDlgItemTextW(dialog, SETTINGS_API_KEY, L"tk_draft_only");
     SetDlgItemTextW(dialog, SETTINGS_BASE_URL, L"http://127.0.0.1:18060/");
+    check(!IsWindowEnabled(GetDlgItem(dialog, SETTINGS_API_KEY)) &&
+        !GetWindowTextLengthW(GetDlgItem(dialog, SETTINGS_API_KEY)), "common settings freeze the token for an unsigned address");
     SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(SETTINGS_SAVE, BN_CLICKED), 0);
     check(!IsWindow(dialog), "ordinary Save accepts the legacy settings without changing the selected theme");
     if (IsWindow(dialog)) SendMessageW(dialog, WM_CLOSE, 0, 0);
@@ -2443,7 +2451,7 @@ static void ordinary_list_view_tests(HWND window) {
 
 static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
     static const int ids[] = { HOME_SESSION_LIST, HOME_STATUS, HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
-        HOME_SETTINGS, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_NATIVE_DIAGNOSTICS };
+        HOME_SETTINGS, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_GUIDE, HOME_AGREEMENT_REVIEW };
     HWND window = owned_window(HOME_CLASS);
     RECT client;
     int width = MulDiv(320, ordinary_layout_dpi, 96), height = MulDiv(300, ordinary_layout_dpi, 96);
@@ -2461,36 +2469,78 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     client = ordinary_resize(window, width, height);
     ordinary_geometry("home-client", 0, client);
     check(client.right == width && client.bottom == height, "home actual client is 320x300 logical pixels");
-    test_title_expansion(window);
     {
-        HWND control = GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS);
+        HWND guide = state->guide;
         HA_NATIVE_OWNER *owner = &state->agreementOwner;
-        check(control && !IsWindowEnabled(control) && IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_UNCHECKED,
-            "an unsigned device cannot enable Windows diagnostics");
+        DWORD requests = networkCalls, opened = browserStarts;
+        check(guide && ordinary_window_fits(guide, "guide-at-launch") && !IsWindowEnabled(window)
+            && state->guideStep == 1 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_SOURCE))
+            && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_NEXT))
+            && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN))
+            && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_THINKING)),
+            "guide starts with an explicit agreement action and address-only setup");
+        SendMessageW(guide, WM_COMMAND, MAKEWPARAM(HOME_GUIDE_NEXT, BN_CLICKED),
+            (LPARAM)GetDlgItem(guide, HOME_GUIDE_NEXT));
+        check(state->guideStep == 1 && !state->worker, "disabled Next cannot skip the signature");
+        SendDlgItemMessageW(guide, IDCANCEL, BM_CLICK, 0, 0);
+        check(!state->guide && IsWindowEnabled(window) && !GetDlgItem(window, 1421)
+            && IsWindowEnabled(GetDlgItem(window, HOME_ACCOUNT)) && IsWindowEnabled(GetDlgItem(window, HOME_AGREEMENT_REVIEW))
+            && !IsWindowEnabled(GetDlgItem(window, HOME_EDGE)) && !IsWindowEnabled(GetDlgItem(window, HOME_SEPARATE))
+            && !IsWindowEnabled(GetDlgItem(window, HOME_SETTINGS)) && !IsWindowEnabled(GetDlgItem(window, HOME_UPDATE)),
+            "unsigned home keeps address and agreement while protected commands are frozen");
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_EDGE, BN_CLICKED), 0);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_CHROME, BN_CLICKED), 0);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SEPARATE, BN_CLICKED), 0);
+        check(!state->worker && requests == networkCalls && opened == browserStarts,
+            "stale unsigned commands open neither protected work nor a settings window");
         owner->deviceOnly = TRUE;
+        check(cx_ordinary_source_base(shared.adapterBaseUrl, owner->base, ARRAYSIZE(owner->base)), "guide source normalized");
+        lstrcpyW(owner->device, readyTestDevice);
         lstrcpyW(owner->logicalDevice, readyTestLogical); lstrcpyW(owner->proof, readyTestProof);
         lstrcpyA(owner->version, "v1.0"); lstrcpyA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH); lstrcpyA(owner->epoch, "1");
         home_buttons(state, TRUE);
-        check(!IsWindowEnabled(control) && IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_CHECKED,
-            "the signed notice locks the Windows diagnostic requirement on without a token");
-        CheckDlgButton(window, HOME_NATIVE_DIAGNOSTICS, BST_UNCHECKED);
-        SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_NATIVE_DIAGNOSTICS, BN_CLICKED), (LPARAM)control);
-        check(IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_CHECKED,
-            "a stale toggle command cannot override the device decision");
+        check(IsWindowEnabled(GetDlgItem(window, HOME_SETTINGS)) && !IsWindowEnabled(GetDlgItem(window, HOME_EDGE)),
+            "a verified signature allows preferences without granting business access");
+        SendDlgItemMessageW(window, HOME_GUIDE, BM_CLICK, 0, 0);
+        guide = state->guide;
+        check(guide && state->guideStep == 2 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN)),
+            "a signed device reopens at token setup without signing again");
+        SendDlgItemMessageW(guide, HOME_GUIDE_NEXT, BM_CLICK, 0, 0);
+        check(state->guideStep == 3 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_THINKING))
+            && IsDlgButtonChecked(guide, HOME_GUIDE_THINKING) == BST_UNCHECKED,
+            "thinking starts off and remains an explicit local choice");
+        SendDlgItemMessageW(guide, HOME_GUIDE_THINKING, BM_CLICK, 0, 0);
+        SendDlgItemMessageW(guide, HOME_GUIDE_BACK, BM_CLICK, 0, 0);
+        SendDlgItemMessageW(guide, HOME_GUIDE_NEXT, BM_CLICK, 0, 0);
+        check(IsDlgButtonChecked(guide, HOME_GUIDE_THINKING) == BST_CHECKED,
+            "stepping back preserves an unsaved choice");
+        SendMessageW(guide, WM_CLOSE, 0, 0);
+        check(!state->guide && !lstrcmpW(shared.settingsJson,L"{}"), "closing the guide discards unsaved preferences");
+        SendDlgItemMessageW(window, HOME_GUIDE, BM_CLICK, 0, 0);
+        guide = state->guide;
+        SendDlgItemMessageW(guide, HOME_GUIDE_NEXT, BM_CLICK, 0, 0);
+        SendDlgItemMessageW(guide, HOME_GUIDE_THINKING, BM_CLICK, 0, 0);
+        SendDlgItemMessageW(guide, HOME_GUIDE_NEXT, BM_CLICK, 0, 0);
+        check(!state->guide && script_text_contains(shared.settingsJson,L"\"cx.new.study.deepThinking\":true")
+            && script_text_contains(shared.settingsJson,L"\"cx.new.study.enableLocalQuestionCache\":true")
+            && !shared.apiKey[0] && !state->worker && networkCalls == requests,
+            "Finish stores only session preferences and does not grant access or connect");
+        lstrcpyW(shared.settingsJson, L"{}");
         InterlockedExchange(&state->agreementWithdrawalHold, 1);
         home_buttons(state, TRUE);
-        check(!IsWindowEnabled(control) && IsDlgButtonChecked(window, HOME_NATIVE_DIAGNOSTICS) == BST_UNCHECKED,
-            "withdrawal clears the read-only state");
+        check(!IsWindowEnabled(GetDlgItem(window, HOME_SETTINGS)) && !IsWindowEnabled(GetDlgItem(window, HOME_EDGE)),
+            "withdrawal freezes previously authorized controls");
         InterlockedExchange(&state->agreementWithdrawalHold, 0);
-        SecureZeroMemory(owner, sizeof(*owner));
         home_buttons(state, TRUE);
     }
+    test_title_expansion(window);
     SendMessageW(window, WM_VSCROLL, SB_TOP, 0);
     ordinary_check_controls("home-control", window, ids, ARRAYSIZE(ids));
     ordinary_list_view_tests(window);
     check(!GetDlgItem(window, HOME_SCRIPT_URL) && !GetDlgItem(window, HOME_SCRIPT_CHECK)
-        && !IsWindowEnabled(GetDlgItem(window, HOME_NATIVE_DIAGNOSTICS)),
-        "ordinary menu retains its exam entry without exposing script input or enabling no-disk diagnostics");
+        && !GetDlgItem(window, 1421),
+        "ordinary menu retains its exam entry without exposing script input or diagnostic controls");
     SendMessageW(window, WM_VSCROLL, SB_BOTTOM, 0);
     check(ordinary_revealed(window, HOME_EXIT, client, "home-exit-revealed"), "ordinary Exit is vertically reachable");
     check(ordinary_revealed(window, HOME_SETTINGS, client, "home-settings-revealed"), "ordinary Settings is vertically reachable");
@@ -2521,6 +2571,8 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     check(!lstrcmpW(shared.adapterBaseUrl, L"http://127.0.0.1:18060") && !shared.apiKey[0]
         && !state->deviceInitialized && !state->admittedOwner.key[0] && !state->worker && !publicRequests,
         "changing only the address clears the previous grant and does not contact the provider");
+    check(!home_signed_here(state) && !IsWindowEnabled(GetDlgItem(window, HOME_SETTINGS)),
+        "an old agreement does not authorize the new service");
     {
         HWND review = GetDlgItem(window, HOME_AGREEMENT_REVIEW), reader = NULL;
         DWORD start = GetTickCount(); BOOL seen = FALSE;
@@ -2557,6 +2609,8 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     mock_authorized_update(state);
     state->heartbeatAt = GetTickCount();
     home_buttons(state, TRUE);
+    /* The guide and settings interactions are not part of the worker's timeout. */
+    ordinary_start_tick = GetTickCount();
     if (SetTimer(NULL, 0, 20, ordinary_update_tick)) {
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_UPDATE, BN_CLICKED), 0);
         check(ordinary_text_prefix(window, HOME_STATUS, L"正在检查扩展更新")
@@ -3125,7 +3179,10 @@ static void CALLBACK ordinary_notice_tick(HWND timerWindow, UINT message, UINT_P
         return;
     }
     ordinaryNoticeRan = TRUE;
+    if (state->guide) SendMessageW(state->guide, WM_CLOSE, 0, 0);
     test_attach_admitted_device(state);
+    home_copy(shared.apiKey, ARRAYSIZE(shared.apiKey), state->admittedOwner.key);
+    home_copy(shared.adapterBaseUrl, ARRAYSIZE(shared.adapterBaseUrl), state->admittedOwner.base);
     state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)42;
     state->heartbeatAt = GetTickCount();
     state->quota.known = TRUE; state->quota.limit = 3; state->quota.used = 1;

@@ -13,6 +13,7 @@
 #define ACCOUNT_STATUS 1609
 #define ACCOUNT_DELETE 1610
 #define ACCOUNT_SITE 1611
+#define ACCOUNT_HINT 1612
 
 static const WCHAR tokenHint[] = L"如需更新，请输入新令牌。";
 
@@ -22,7 +23,7 @@ typedef struct ACCOUNT_WINDOW {
     CX_ACCOUNT_SITE_OPENER openSite;
     DWORD dpi;
     HFONT font;
-    BOOL accepted;
+    BOOL accepted, signedHere;
     /* One extra character detects a paste beyond the configuration capacity. */
     WCHAR address[CX_HOME_ADAPTER_URL_CAP + 1], token[CX_HOME_API_KEY_CAP + 1];
 } ACCOUNT_WINDOW;
@@ -90,22 +91,23 @@ static BOOL aw_controls(ACCOUNT_WINDOW *state) {
     state->key = aw_control(state, L"EDIT", L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
         24, 106, 488, 32, ACCOUNT_TOKEN);
     if (!state->key) return FALSE;
+    EnableWindow(state->key, state->signedHere);
     SendMessageW(state->base, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP, 0);
     SendMessageW(state->key, EM_SETLIMITTEXT, CX_HOME_API_KEY_CAP, 0);
-    if (!aw_control(state, L"STATIC", L"留空则继续使用原令牌。",
-        SS_NOPREFIX, 24, 146, 488, 24, 0)) return FALSE;
-    state->status = aw_control(state, L"STATIC", tokenHint, SS_NOPREFIX,
+    if (!aw_control(state, L"STATIC", state->signedHere ? L"留空则继续使用原令牌。" : L"请先查看并签署用户协议。",
+        SS_NOPREFIX, 24, 146, 488, 24, ACCOUNT_HINT)) return FALSE;
+    state->status = aw_control(state, L"STATIC", state->signedHere ? tokenHint : L"签署后即可设置访问令牌。", SS_NOPREFIX,
         24, 172, 488, 54, ACCOUNT_STATUS);
     return state->status &&
-        aw_control(state, L"BUTTON", L"删除已保存的令牌", WS_TABSTOP | (state->config->apiKey[0] ? 0 : WS_DISABLED),
+        aw_control(state, L"BUTTON", L"删除已保存的令牌", WS_TABSTOP | (state->signedHere && state->config->apiKey[0] ? 0 : WS_DISABLED),
             24, 228, 162, 34, ACCOUNT_DELETE) &&
-        aw_control(state, L"BUTTON", L"跳转到网站", WS_TABSTOP, 196, 228, 112, 34, ACCOUNT_SITE) &&
+        aw_control(state, L"BUTTON", L"跳转到网站", WS_TABSTOP | (state->signedHere ? 0 : WS_DISABLED), 196, 228, 112, 34, ACCOUNT_SITE) &&
         aw_control(state, L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON, 332, 228, 84, 34, IDOK) &&
         aw_control(state, L"BUTTON", L"取消", WS_TABSTOP, 428, 228, 84, 34, IDCANCEL);
 }
 
 static void aw_delete_token(ACCOUNT_WINDOW *state) {
-    if (!state->config->apiKey[0]) return;
+    if (!state->signedHere || !state->config->apiKey[0]) return;
     if (MessageBoxW(state->window,
         L"确认删除本次运行中保存的访问令牌吗？\r\n网站上的令牌不会被撤销。未保存的修改将被丢弃。",
         L"删除已保存的令牌", MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) return;
@@ -133,6 +135,7 @@ static BOOL aw_home_page(const WCHAR *saved, WCHAR *url, DWORD cap) {
 
 static void aw_visit(ACCOUNT_WINDOW *state) {
     const WCHAR *saved = state->config->adapterBaseUrl;
+    if (!state->signedHere) return;
     if (GetWindowTextLengthW(state->key) || GetWindowTextLengthW(state->base) >= CX_HOME_ADAPTER_URL_CAP ||
         GetWindowTextW(state->base, state->address, ARRAYSIZE(state->address)) != lstrlenW(saved) ||
         CompareStringOrdinal(state->address, -1, saved, -1, FALSE) != CSTR_EQUAL) {
@@ -151,6 +154,10 @@ static void aw_visit(ACCOUNT_WINDOW *state) {
 static void aw_apply(ACCOUNT_WINDOW *state) {
     WCHAR error[256] = {0};
     int tokenLength = GetWindowTextLengthW(state->key);
+    if (tokenLength && (!state->signedHere || !cx_ordinary_same_input(state->base, state->config))) {
+        SetWindowTextW(state->status, L"签署后即可设置访问令牌。");
+        return;
+    }
     if (GetWindowTextLengthW(state->base) >= CX_HOME_ADAPTER_URL_CAP ||
         tokenLength >= CX_HOME_API_KEY_CAP) {
         SetWindowTextW(state->status, L"输入内容过长，请检查后重试。");
@@ -186,7 +193,14 @@ static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM
         else if (action == ACCOUNT_SITE && HIWORD(wParam) == BN_CLICKED &&
             (HWND)lParam == GetDlgItem(window, ACCOUNT_SITE)) aw_visit(state);
         else if (state->status && HIWORD(wParam) == EN_CHANGE &&
-            (action == ACCOUNT_ADDRESS || action == ACCOUNT_TOKEN)) SetWindowTextW(state->status, tokenHint);
+            (action == ACCOUNT_ADDRESS || action == ACCOUNT_TOKEN)) {
+            BOOL allowed = state->signedHere && cx_ordinary_same_input(state->base, state->config);
+            if (action == ACCOUNT_ADDRESS) {
+                cx_ordinary_token_field(state->key, allowed);
+                SetDlgItemTextW(window, ACCOUNT_HINT, allowed ? L"留空则继续使用原令牌。" : L"请先查看并签署用户协议。");
+            }
+            SetWindowTextW(state->status, allowed ? tokenHint : L"签署后即可设置访问令牌。");
+        }
         return 0;
     }
     case WM_CLOSE:
@@ -208,11 +222,11 @@ static BOOL aw_open_site(HWND owner, const WCHAR *homePage) {
     return (INT_PTR)ShellExecuteW(owner, L"open", homePage, NULL, NULL, SW_SHOWNORMAL) > 32;
 }
 
-BOOL cx_account_window(HWND parent, CX_HOME_CONFIG *config) {
-    return cx_account_window_with_opener(parent, config, aw_open_site);
+BOOL cx_account_window(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere) {
+    return cx_account_window_with_opener(parent, config, signedHere, aw_open_site);
 }
 
-BOOL cx_account_window_with_opener(HWND parent, CX_HOME_CONFIG *config, CX_ACCOUNT_SITE_OPENER openSite) {
+BOOL cx_account_window_with_opener(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere, CX_ACCOUNT_SITE_OPENER openSite) {
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
     ACCOUNT_WINDOW *state;
@@ -226,6 +240,7 @@ BOOL cx_account_window_with_opener(HWND parent, CX_HOME_CONFIG *config, CX_ACCOU
     state = (ACCOUNT_WINDOW *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state) return FALSE;
     state->config = config;
+    state->signedHere = signedHere;
     state->openSite = openSite;
     state->dpi = aw_ui_dpi();
     if (!aw_frame(state, parent, style, exStyle, &bounds)) goto done;

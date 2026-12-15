@@ -12,7 +12,8 @@
   // Isolated, presentation-only signal. The guide waits behind this page's reader;
   // this is not authorization and never exposes a credential or agreement document.
   const presentation = new EventTarget();
-  presentation.isAccepted = () => active && current?.phase === 'accepted' && navigator.onLine;
+  presentation.isAccepted = () => active && current?.phase === 'accepted' && navigator.onLine
+    && !globalThis.__CXPLUS_PRIVATE_SETTINGS__?.locked?.();
   if (top && !internal) globalThis.__CXPLUS_AGREEMENT_PRESENTATION__ = presentation;
 
   const send = (operation, data) => {
@@ -35,9 +36,12 @@
     // click. A passive refresh must not replace it or restart the clock.
     if ((!internal && learningEnabled === false) || (internal && view?.reviewingWithdrawal?.() && navigator.onLine)) return;
     const serial = ++refreshSerial;
+    const settings = globalThis.__CXPLUS_PRIVATE_SETTINGS__;
+    const revision = settings?.revision?.();
     const result = await send('refresh', { online });
     if (active && serial === refreshSerial) {
       if (!internal) learningEnabled = result?.phase !== 'disabled';
+      if (!internal) settings?.nativeAuthorization?.(result?.phase === 'accepted' && navigator.onLine, revision);
       render(result);
     }
   }
@@ -64,6 +68,7 @@
   function onOnline(event) { if (event.isTrusted) void refresh(true); }
   function onOffline(event) {
     if (!event.isTrusted || (!internal && learningEnabled === false)) return;
+    if (!internal) globalThis.__CXPLUS_PRIVATE_SETTINGS__?.nativeAuthorization?.(false);
     if (['withdrawn', 'withdrawal-unconfirmed'].includes(current?.phase)) {
       render(current);
       void send('abandon');

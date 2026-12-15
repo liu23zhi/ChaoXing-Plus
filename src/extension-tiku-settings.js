@@ -1,3 +1,5 @@
+import { SETTINGS_LOCK_KEYS } from './extension-agreement-core.js';
+
 (() => {
   const form = document.querySelector('form');
   const sourceBase = form.querySelector('.source-base');
@@ -8,10 +10,12 @@
   const sourceProbe = document.querySelector('.source-probe');
   const sourceClear = form.querySelector('.source-clear');
   const message = form.querySelector('.source-status');
+  const agreement = form.querySelector('.source-agreement');
+  const tokenHint = form.querySelector('#token-hint');
   const sourceKeys = ['common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key',
     'common.settings.extension-enabled', 'common.settings.device-instance', 'common.settings.tiku-adapter.script-identity'];
   let configuredBase = '', loaded = false, editable = false, busy = false, version = 0;
-  let confirmClear = false, hasToken = false, website = '';
+  let confirmClear = false, hasToken = false, website = '', actionRevision = 0;
 
   function send(operation, params) {
     try {
@@ -23,12 +27,35 @@
     sourceClear.disabled = busy || !editable || !hasToken;
     sourceClear.textContent = confirmClear ? '确认删除令牌' : '删除已保存的令牌';
     sourceWebsite.disabled = busy || !editable || !website;
-    sourceKey.placeholder = hasToken ? '已保存' : '可留空';
+    sourceKey.placeholder = !editable ? '' : hasToken ? '已保存' : '可留空';
+  }
+  function freeze() {
+    // A former request can finish after the user has already re-signed.
+    // Do not let it restore an old draft, confirmation or navigation target.
+    ++version;
+    ++actionRevision;
+    loaded = editable = busy = confirmClear = hasToken = false;
+    sourceKey.value = sourceBase.value = configuredBase = website = '';
+    message.textContent = '题库设置已锁定。重新签署用户协议并经服务器确认后即可使用。';
+    agreement.hidden = false;
+    tokenHint.hidden = true;
+    paint();
+  }
+  function stale(revision, result) {
+    if (revision !== actionRevision) return true;
+    if (result?.locked) { freeze(); return true; }
+    return false;
+  }
+  function finish(revision) {
+    if (revision !== actionRevision) return;
+    busy = false;
+    paint();
   }
   async function refresh() {
     const request = ++version;
     const result = await send('source-settings');
     if (request !== version) return;
+    if (result?.locked) { freeze(); return; }
     if (!result || typeof result.editable !== 'boolean' || typeof result.serviceBase !== 'string') {
       editable = false;
       message.textContent = '暂时无法读取题库配置，请重新打开或刷新页面。';
@@ -36,6 +63,9 @@
       editable = false;
       message.textContent = '扩展后台仍是旧版。请在浏览器的扩展管理页重新加载本扩展，再打开题库设置。';
     } else {
+      agreement.hidden = true;
+      tokenHint.hidden = false;
+      if (!loaded) sourceKey.value = '';
       if (!loaded || sourceBase.value.trim() === configuredBase) sourceBase.value = result.serviceBase;
       configuredBase = result.serviceBase;
       hasToken = result.hasToken === true;
@@ -50,6 +80,7 @@
     event.preventDefault();
     if (!event.isTrusted || sourceSave.disabled) return;
     confirmClear = false;
+    const revision = ++actionRevision;
     const base = sourceBase.value.trim(), key = sourceKey.value.trim();
     sourceKey.value = '';
     busy = true;
@@ -57,13 +88,14 @@
     message.textContent = '正在保存题库配置…';
     try {
       const result = await send('configure-source', { base, key });
+      if (stale(revision, result)) return;
       if (result?.sourceSaved === true && typeof result.serviceBase === 'string') {
         configuredBase = result.serviceBase;
         sourceBase.value = configuredBase;
         message.textContent = '题库地址已确认。';
         await refresh();
       } else message.textContent = typeof result?.sourceError === 'string' ? result.sourceError : '无法保存配置，请重试。';
-    } finally { busy = false; paint(); }
+    } finally { finish(revision); }
   }
   function unsaved() {
     return sourceBase.value.trim() !== configuredBase || !!sourceKey.value.trim();
@@ -84,22 +116,24 @@
       message.textContent = '请先保存或取消修改，再跳转到网站。';
       return;
     }
+    const revision = ++actionRevision;
     busy = true;
     paint();
     try {
       const current = await send('source-settings');
+      if (stale(revision, current)) return;
       if (!current?.editable || !website || current.website !== website || current.serviceBase !== sourceBase.value.trim()) {
         message.textContent = '服务地址已变更，请核对后再打开。';
         await refresh();
         return;
       }
       await chrome.tabs.create({ url: website });
-      message.textContent = '已打开网站首页。';
-    } catch { message.textContent = '无法打开网站，请检查已保存的服务地址。'; }
-    finally { busy = false; paint(); }
+      if (!stale(revision)) message.textContent = '已打开网站首页。';
+    } catch { if (!stale(revision)) message.textContent = '无法打开网站，请检查已保存的服务地址。'; }
+    finally { finish(revision); }
   }
   async function act(event) {
-    if (!event.isTrusted || sourceSave.disabled) return;
+    if (!event.isTrusted || event.currentTarget.disabled || !editable) return;
     const clear = event.currentTarget === sourceClear;
     if (clear && !confirmClear) {
       confirmClear = true;
@@ -113,17 +147,20 @@
       paint();
       return;
     }
+    const revision = ++actionRevision;
     busy = true;
     paint();
     message.textContent = clear ? '正在移除本地令牌…' : '正在测试连接…';
     try {
       const result = await send(clear ? 'clear-source-key' : 'diagnose');
+      if (stale(revision, result)) return;
       if (clear) {
         if (result?.cleared) {
           sourceKey.value = '';
           sourceBase.value = configuredBase;
           hasToken = false;
           await refresh();
+          if (stale(revision)) return;
         }
         message.textContent = result?.cleared ? '已移除本地令牌，未替你在服务器撤销该令牌。' : '无法移除当前令牌。';
         return;
@@ -140,7 +177,7 @@
         'invalid-key': '访问令牌未获服务器许可。', 'rate-limited': '校验过于频繁，请稍后再试。',
         'device-limit-exceeded': '超出设备数量上限' + used + '。', 'server-error': '无法验证题库服务响应。' };
       message.textContent = messages[result?.state] ?? '无法完成连接测试。';
-    } finally { busy = false; paint(); }
+    } finally { finish(revision); }
   }
   form.addEventListener('submit', save);
   sourceCancel.addEventListener('click', cancel);
@@ -153,16 +190,22 @@
   sourceProbe.addEventListener('click', act);
   sourceClear.addEventListener('click', act);
   form.addEventListener('input', () => {
+    if (!editable) return;
     confirmClear = false;
     message.textContent = '';
     paint();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local' && sourceKeys.some(key => Object.hasOwn(changes, key))) {
+    if (area !== 'local') return;
+    if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) { freeze(); return; }
+    if ([...sourceKeys, ...SETTINGS_LOCK_KEYS].some(key => Object.hasOwn(changes, key))) {
       confirmClear = false;
       paint();
       void refresh();
     }
+  });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) { freeze(); void refresh(); }
   });
   void refresh();
 })();

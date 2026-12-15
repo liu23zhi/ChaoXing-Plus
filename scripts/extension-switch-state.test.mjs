@@ -110,7 +110,10 @@ test('exact v1.3 sites retain switch reports, but their policy check and acknowl
   assert.deepEqual(f.posts(),[0,1].map(()=>({device_id:device,enabled:true,changed:false})));
 });
 
-test('same-version v1.0 texts require separate consent proofs, policy checks and switch acknowledgements',async()=>{
+for (const hash of [
+  '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
+  '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
+]) test(`same-version v1.0 text ${hash.slice(0, 8)} requires its own consent proof, policy and switch acknowledgement`,async()=>{
   const f=await fixture();
   f.admit();
   await waitFor(()=>Object.values(f.session.data).some(x=>x?.enabled===true));
@@ -118,7 +121,7 @@ test('same-version v1.0 texts require separate consent proofs, policy checks and
   const signal=new AbortController().signal;
   assert.equal((await before.send(null,signal)).status,200);
   const saved=f.local.data[f.cache];
-  saved.document={version:'v1.0',hash:'30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'};
+  saved.document={version:'v1.0',hash};
   assert.equal(await f.controller.diagnosticAuthority({forSwitch:true}),null);
   saved.offlineProof=await digest(JSON.stringify([await digest(key),deviceCredential,null,saved.document.hash]));
   const after=await f.controller.diagnosticAuthority({forSwitch:true});

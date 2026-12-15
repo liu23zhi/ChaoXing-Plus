@@ -410,9 +410,13 @@ test('a new explicit automatic-diagnostics agreement supersedes only the legacy 
   const original = {version:'v1.0',hash:'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed'};
   const signed = {deviceId,offlineProof:await digest(JSON.stringify([keyHash,secret,null,doc.hash])),
     document:doc,acceptedVersion:doc.version};
-  const latest = {version:'v1.0',hash:'30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'};
+  const previousWindows = {version:'v1.0',hash:'30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'};
+  const signedWindows = {...signed,document:previousWindows,offlineProof:await digest(JSON.stringify([keyHash,secret,null,previousWindows.hash]))};
+  const latest = {version:'v1.0',hash:'3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'};
   const signedLatest = {...signed,document:latest,offlineProof:await digest(JSON.stringify([keyHash,secret,null,latest.hash]))};
   for (const receipt of [
+    {...signedWindows,document:latest},
+    {...signedLatest,document:previousWindows},
     {...signed,document:latest},
     {...signedLatest,document:doc},
     {...signedLatest,acceptedVersion:null},
@@ -464,10 +468,15 @@ test('a new explicit automatic-diagnostics agreement supersedes only the legacy 
   await sender.record('sync.failed');
   const firstLaunch = (await storage.get(OUTBOX_KEY))[OUTBOX_KEY].streams[0].snapshot.scope.launch_id;
   assert.deepEqual(requests.splice(0),['GET','GET','POST','GET']);
+  await storage.set({[cache]:signedWindows});
+  const previousGrant = await controller.diagnosticAuthority();
+  assert.notEqual(previousGrant.binding,firstV1Grant.binding);
   await storage.set({[cache]:signedLatest});
   const latestGrant = await controller.diagnosticAuthority();
   assert.equal(latestGrant.binding, await digest(JSON.stringify([base,keyHash,scope,device,deviceId,secret,latest.hash])));
   assert.notEqual(latestGrant.binding,firstV1Grant.binding);
+  assert.notEqual(latestGrant.binding,previousGrant.binding);
+  assert.deepEqual(await previousGrant.send(null,new AbortController().signal),{status:403});
   assert.deepEqual(await firstV1Grant.send(null,new AbortController().signal),{status:403});
   await sender.wake();
   assert.deepEqual(requests.splice(0),['GET'],'same-version notices cannot exchange queued diagnostics');

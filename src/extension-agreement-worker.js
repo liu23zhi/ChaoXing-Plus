@@ -106,11 +106,14 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
         authorizations.set(check, result);
       }
     } else if (settings && (op === 'source-settings' || op === 'diagnose' || op === 'clear-source-key')) {
+      if (Object.keys(message).length !== 2) return false;
       result = controller.run(op);
     } else if (settings && op === 'configure-source') {
-      if (typeof message.base !== 'string' || message.base.length > 2048 || typeof message.key !== 'string' || message.key.length > 1024) return false;
+      if (Object.keys(message).length !== 4 || typeof message.base !== 'string' || message.base.length > 2048
+        || typeof message.key !== 'string' || message.key.length > 1024) return false;
       result = controller.run(op, { base: message.base, key: message.key }).then(value =>
-        value?.sourceSaved ? { serviceBase: value.serviceBase, sourceSaved: true } : { sourceError: value?.sourceError });
+        value?.sourceSaved ? { serviceBase: value.serviceBase, sourceSaved: true }
+          : { sourceError: value?.sourceError, ...(value?.locked && {locked:true}) });
     } else if (internal || topContent) {
       const reader = id(sender);
       const privateReader = internal && sender.frameId === 0 && sender.origin === internalOrigin

@@ -17,6 +17,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid #b5165e; outline-
 .source-clear:enabled { color: #9c2943; }
 .source-probe { color: #a71755; background: transparent; border: none; padding: 2px 4px; min-height: 26px; }
 .source-status { color: #72224c; }
+.source-agreement { justify-self: start; color: #a71755; font-weight: 600; text-underline-offset: 3px; }
+.source-agreement:focus-visible { outline: 2px solid #b5165e; outline-offset: 2px; }
 @media (max-width: 274px) {
   body { padding: 8px; }
   .source-clear, .source-website { grid-column: 1 / -1; }

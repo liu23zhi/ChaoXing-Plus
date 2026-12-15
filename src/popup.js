@@ -1,3 +1,5 @@
+import { SETTINGS_LOCK_KEYS, settingsLocked } from './extension-agreement-core.js';
+
 const homepage = 'https://www.chaoxing.com/';
 // Content scripts already consume this key. Only a stored false is off.
 const extensionEnabledKey = 'common.settings.extension-enabled';
@@ -89,13 +91,34 @@ function bindPreference(id, key, description) {
   return refresh;
 }
 
-document.getElementById('open-chaoxing')?.addEventListener('click', () => {
-  chrome.tabs.create({ url: homepage });
-});
-
 const refreshExtension = bindPreference('extension-enabled', extensionEnabledKey, '扩展');
 const ordinaryNative = chrome.runtime.getManifest?.()?.version_name === '普通 Windows 原生通道 v1';
 document.querySelector('.local-links').hidden = ordinaryNative;
+const website = document.getElementById('open-chaoxing');
+const settings = document.getElementById('open-settings');
+const lockHint = document.getElementById('settings-lock-hint');
+let linksRevision = 0;
+function renderLinks(locked) {
+  lockHint.hidden = !locked;
+  if (locked) {
+    settings.removeAttribute('href');
+    settings.setAttribute('aria-disabled', 'true');
+  } else {
+    settings.href = './extension-tiku-settings.html';
+    settings.removeAttribute('aria-disabled');
+  }
+}
+async function refreshLinks() {
+  const revision = ++linksRevision;
+  let locked = true;
+  try { locked = settingsLocked(await chrome.storage.local.get(SETTINGS_LOCK_KEYS)); }
+  catch { /* Keep navigation disabled if the local state is unavailable. */ }
+  if (revision === linksRevision) renderLinks(locked);
+}
+if (!ordinaryNative) void refreshLinks();
+website.addEventListener('click', event => {
+  if (event.isTrusted) chrome.tabs.create({ url: homepage });
+});
 const status = document.getElementById('diagnostics-state');
 let inspection = 0;
 async function refreshDiagnostics() {
@@ -112,13 +135,19 @@ async function refreshDiagnostics() {
 if (ordinaryNative) {
   document.getElementById('diagnostics-hint').hidden = true;
   status.dataset.phase = 'host-managed';
-  status.textContent = '普通 Windows 诊断回传请在宿主窗口管理；浏览器不发送诊断。';
+  status.textContent = '必要诊断由 Windows 客户端按协议回传，撤回同意后停止。';
 } else {
   void refreshDiagnostics();
 }
 chrome.storage.onChanged?.addListener((changes, area) => {
   if (area !== 'local') return;
   if (has(changes, extensionEnabledKey)) void refreshExtension();
+  if (!ordinaryNative && SETTINGS_LOCK_KEYS.some(key => has(changes, key))) {
+    if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) {
+      ++linksRevision;
+      renderLinks(true);
+    } else void refreshLinks();
+  }
   if (!ordinaryNative && ['agreement.view.v1', 'agreement.diagnostics-withdrawal-fence.v1', 'agreement.withdrawal-hold.v1',
     'common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', 'common.settings.device-id']
     .some(key => has(changes, key))) void refreshDiagnostics();

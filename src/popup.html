@@ -238,6 +238,13 @@
       }
 
       .local-links .button:hover { background: #fff1f7; }
+      .button:disabled, .local-links .button[aria-disabled="true"] {
+        background: #f5f3f4;
+        border-color: #d7c7cf;
+        color: #79636f;
+        box-shadow: none;
+        cursor: not-allowed;
+      }
 
       @media (max-width: 480px) {
         body {
@@ -297,9 +304,10 @@
       </section>
       <button id="open-chaoxing" class="button" type="button">打开超星官网</button>
       <div class="local-links" hidden>
-        <a id="open-settings" class="button" href="./extension-tiku-settings.html" target="_blank" rel="noopener noreferrer">题库设置</a>
+        <a id="open-settings" class="button" aria-disabled="true" target="_blank" rel="noopener noreferrer">题库设置</a>
         <a id="open-agreement" class="button" href="./extension-agreement.html" target="_blank" rel="noopener noreferrer">查看用户协议</a>
       </div>
+      <div class="note" id="settings-lock-hint" role="status" hidden>题库设置已锁定。请打开“查看用户协议”重新签署，确认后即可恢复。</div>
     </section>
     <script type="module" src="./popup.js"></script>
   </body>

@@ -108,8 +108,8 @@ static void check_layout(HWND window) {
     check(edits == 2 && buttons == 4 && count == 10, "only two editors and four actions");
     check(FindWindowExW(window, NULL, L"STATIC", L"服务地址") &&
         FindWindowExW(window, NULL, L"STATIC", L"访问令牌") &&
-        FindWindowExW(window, NULL, L"STATIC", L"留空则继续使用原令牌。") &&
-        FindWindowExW(window, NULL, L"STATIC", L"如需更新，请输入新令牌。"),
+        FindWindowExW(window, NULL, L"STATIC", is_case(L"unsigned") ? L"请先查看并签署用户协议。" : L"留空则继续使用原令牌。") &&
+        FindWindowExW(window, NULL, L"STATIC", is_case(L"unsigned") ? L"签署后即可设置访问令牌。" : L"如需更新，请输入新令牌。"),
         "token hints explain keeping or replacing the token");
 }
 static void reject(HWND button) {
@@ -155,6 +155,18 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         "token field is masked and never prefilled");
     check(SendMessageW(base, EM_GETLIMITTEXT, 0, 0) == CX_HOME_ADAPTER_URL_CAP &&
         SendMessageW(key, EM_GETLIMITTEXT, 0, 0) == CX_HOME_API_KEY_CAP, "input limits include overflow sentinels");
+    if (is_case(L"unsigned")) {
+        check(IsWindowEnabled(base) && !IsWindowEnabled(key) && !IsWindowEnabled(remove) && !IsWindowEnabled(site),
+            "before consent only the address can be edited");
+        SendMessageW(found, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(site), BN_CLICKED), (LPARAM)site);
+        SendMessageW(found, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(remove), BN_CLICKED), (LPARAM)remove);
+        check(!opened && !lstrcmpW(config.apiKey, previous), "blocked controls reject stale commands");
+        SetWindowTextW(key, replacement); reject(save);
+        SetWindowTextW(key, L""); SetWindowTextW(base, local);
+        SendMessageW(save, BM_CLICK, 0, 0);
+        return 0;
+    }
+    check(IsWindowEnabled(key) && IsWindowEnabled(site), "signed user can enter a token and visit the site");
     check(IsWindowEnabled(remove) == !is_case(L"no-token"), "deletion requires a saved token");
     check(GetNextDlgTabItem(found, base, FALSE) == key &&
         GetNextDlgTabItem(found, key, FALSE) == (is_case(L"no-token") ? site : remove) &&
@@ -197,7 +209,7 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         SetWindowTextW(key, replacement);
         SetWindowTextW(base, L""); reject(save);
         SetWindowTextW(base, L"https://name@invalid.test"); reject(save);
-        SetWindowTextW(base, local); reject(save);
+        SetWindowTextW(base, local); SetWindowTextW(key, replacement); reject(save);
         lstrcpyW(text, local); lstrcatW(text, L"/tenant/service/api/");
         SetWindowTextW(key, L""); SetWindowTextW(base, text); reject(save);
         SetWindowTextW(base, other); SetWindowTextW(key, previous); reject(save);
@@ -210,7 +222,16 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         text[i] = 0; SetWindowTextW(key, text); reject(save);
         SendMessageW(cancel, BM_CLICK, 0, 0);
     } else if (is_case(L"accept") || is_case(L"replace")) {
-        if (is_case(L"replace")) SetWindowTextW(base, other);
+        if (is_case(L"replace")) {
+            SetWindowTextW(key, replacement);
+            SetWindowTextW(base, other);
+            check(!IsWindowEnabled(key) && !GetWindowTextLengthW(key),
+                "an address outside the signed scope clears and freezes the draft token");
+            SetWindowTextW(key, replacement); reject(save);
+            SetWindowTextW(key, L"");
+            SetWindowTextW(base, original);
+            check(IsWindowEnabled(key), "returning to the signed service restores token editing");
+        }
         SetWindowTextW(key, replacement);
         SendMessageW(save, BM_CLICK, 0, 0);
     } else if (is_case(L"save-same")) {
@@ -222,13 +243,20 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         SendMessageW(save, BM_CLICK, 0, 0);
     } else if (is_case(L"keyboard-token") || is_case(L"keyboard-empty")) {
         check(wait_focus(base) && PostMessageW(base, WM_KEYDOWN, VK_TAB, 0) && wait_focus(key), "Tab reaches token field");
-        if (is_case(L"keyboard-empty")) SetWindowTextW(base, local);
-        else SetWindowTextW(key, replacement);
-        PostMessageW(key, WM_KEYDOWN, VK_RETURN, 0);
+        if (is_case(L"keyboard-empty")) {
+            SetWindowTextW(base, local);
+            check(!IsWindowEnabled(key), "a new address cannot use the confirmed source's token control");
+            PostMessageW(base, WM_KEYDOWN, VK_RETURN, 0);
+        } else {
+            SetWindowTextW(key, replacement);
+            PostMessageW(key, WM_KEYDOWN, VK_RETURN, 0);
+        }
     } else if (is_case(L"keyboard-address") || is_case(L"keyboard-both")) {
         check(wait_focus(base), "focus begins on service address");
         if (is_case(L"keyboard-both")) {
-            SetWindowTextW(base, other);
+            lstrcpyW(text, original); lstrcatW(text, L"/api/");
+            SetWindowTextW(base, text);
+            check(IsWindowEnabled(key), "the equivalent signed base with /api still allows an updated token");
             SetWindowTextW(key, replacement);
         } else SetWindowTextW(base, local);
         PostMessageW(base, WM_KEYDOWN, VK_RETURN, 0);
@@ -257,7 +285,7 @@ void WinMainCRTStartup(void) {
         for (i = 0; dpiText[i]; ++i) dpi = dpi * 10 + (DWORD)(dpiText[i] - L'0');
     }
     config.examTestPage = TRUE;
-    check(!cx_account_window(NULL, &config), "ordinary editor unavailable in exam mode");
+    check(!cx_account_window(NULL, &config, TRUE), "ordinary editor unavailable in exam mode");
     config.examTestPage = FALSE;
     if (is_case(L"website") || is_case(L"website-local")) {
         if (is_case(L"website-local")) lstrcpyW(original, local);
@@ -273,7 +301,7 @@ void WinMainCRTStartup(void) {
     check(owner != NULL, "owner HWND created");
     inspector = CreateThread(NULL, 0, inspect_window, NULL, 0, NULL);
     check(inspector != NULL, "UI inspector created");
-    accepted = cx_account_window_with_opener(owner, &config, record_site);
+    accepted = cx_account_window_with_opener(owner, &config, !is_case(L"unsigned"), record_site);
     WaitForSingleObject(inspector, INFINITE); CloseHandle(inspector);
     check(IsWindowEnabled(owner), "modal owner restored");
     DestroyWindow(owner);
@@ -283,9 +311,9 @@ void WinMainCRTStartup(void) {
     else if (is_case(L"accept") || is_case(L"keyboard-token"))
         check(accepted && !lstrcmpW(config.apiKey, replacement) && !lstrcmpW(config.adapterBaseUrl, original), "token applied");
     else if (is_case(L"replace") || is_case(L"keyboard-both"))
-        check(accepted && !lstrcmpW(config.apiKey, replacement) && !lstrcmpW(config.adapterBaseUrl, other),
-            "new service and its token applied together");
-    else if (is_case(L"save-address") || is_case(L"keyboard-address") || is_case(L"keyboard-empty"))
+        check(accepted && !lstrcmpW(config.apiKey, replacement) && !lstrcmpW(config.adapterBaseUrl, original),
+            "only an equivalent signed service accepts the new token");
+    else if (is_case(L"unsigned") || is_case(L"save-address") || is_case(L"keyboard-address") || is_case(L"keyboard-empty"))
         check(accepted && !config.apiKey[0] && !lstrcmpW(config.adapterBaseUrl, local), "address changed without a token");
     else if (is_case(L"save-same"))
         check(accepted && !lstrcmpW(config.apiKey, previous) && !lstrcmpW(config.adapterBaseUrl, original), "same service keeps existing token");

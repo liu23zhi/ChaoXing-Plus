@@ -3905,7 +3905,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             "  无参数启动显示首页，可创建 Edge/Chrome 临时会话，或进入考试客户端选择窗口。\n"
             "  --exam-test（进入脚本授权页，须取得有效的脚本短期访问令牌）\n"
             "  --script-url [URL或PowerShell命令]（单独使用时只读检查，不获取授权或启动客户端）\n"
-            "  浏览器扩展仅从 tikuAdapter 在线获取；关闭临时会话后清理资料。\n"
+            "  浏览器扩展从题库服务在线获取，关闭临时会话后清理资料。\n"
             "  common 只检查常见根目录及一级子目录；fallback-all 仅在常规无结果时递归。\n"
             "  原生选择/进度窗口为 DPI 感知界面，会按系统缩放比例调整控件与字体。\n"
             "  --scan-all|--no-scan-all（常规无结果时是否全盘回退） --rescan（绕过缓存并更新）\n"

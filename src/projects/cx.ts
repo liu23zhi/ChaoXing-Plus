@@ -2890,7 +2890,7 @@ const aiFallbackNoAnswerMessage = 'AI 兜底未返回可用答案。';
 function logTikuAdapterWarnings(warnings: string[], source: string) {
   warnings.forEach((warning) => {
     // logDebug 仅在调试日志面板开启时才会真正落到面板里。
-    logDebug('warn', 'tikuAdapter 管理提示', { source, warning }, warning);
+    logDebug('warn', '题库管理提示', { source, warning }, warning);
   });
 }
 

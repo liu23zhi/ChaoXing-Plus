@@ -168,27 +168,90 @@
   const baseKey = 'common.settings.tiku-adapter.baseurl';
   const keyKey = 'common.settings.tiku-adapter.key';
   const deviceKey = 'common.settings.device-id';
+  const instanceKey = 'common.settings.device-instance';
   const bindingKey = 'agreement.approved-provider.v1';
   const debugLogPanelKey = 'cx.new.study.enableDebugLogPanel';
-  const privateKeys = new Set([baseKey, keyKey, deviceKey, bindingKey, debugLogPanelKey, 'common.settings.device-instance',
-    'common.settings.tiku-adapter.script-identity', 'common.settings.tiku-adapter.script-session-token']);
+  const scriptKeys = ['common.settings.tiku-adapter.script-identity', 'common.settings.tiku-adapter.script-session-token'];
+  const manifest = isolated ? chrome.runtime.getManifest?.() : undefined;
+  const native = manifest?.version_name === '普通 Windows 原生通道 v1' && Array.isArray(manifest.permissions)
+    && manifest.permissions.includes('nativeMessaging');
+  const privateKeys = new Set([baseKey, keyKey, deviceKey, bindingKey, debugLogPanelKey, instanceKey, ...scriptKeys]);
+  if (native) privateKeys.add(legacyDeepThinkingKey);
   const privateValues = {};
   let providerRevision = 0;
+  const lockKeys = ['agreement.withdrawal-hold.v1', 'agreement.settings-locked.v1'];
+  const answerKeys = new Set(['enableAnswer', 'enableChapterTest', 'enableAIFallbackAnswer', 'useAsyncTikuSearch', 'deepThinking',
+    'aiFallbackFailureAction', 'upload', 'enableExamAutoSubmit', 'enableLocalQuestionCache', 'enableRandomFallbackAnswer']
+    .map(key => 'cx.new.study.' + key));
+  const lockObservers = new Set();
+  // The shared-store listener is live before the first storage callback.
+  // Wait for that snapshot (or the host's authorization) before accepting edits.
+  let settingsLocked = isolated, lockRead = 0;
+  let nativeConfigured = false;
+  function lockSettings(locked) {
+    if (settingsLocked === locked) return;
+    settingsLocked = locked;
+    // Invalidate cached status, queued reads and any previously rendered controls.
+    providerRevision++;
+    for (const listener of lockObservers) listener();
+    globalThis.__CXPLUS_AGREEMENT_PRESENTATION__?.dispatchEvent(new Event('change'));
+  }
+  function readLock() {
+    const serial = ++lockRead;
+    chrome.storage.local.get(lockKeys, values => {
+      if (serial !== lockRead || chrome.runtime.lastError || !values) return;
+      lockSettings(lockKeys.some(key => values[key] !== undefined));
+    });
+  }
+  function initialHostConfig(values) {
+    // The ordinary host populates extension-local storage in a fresh profile
+    // before navigation. The page's shared settings are never an input here.
+    try {
+      if (typeof values[baseKey] !== 'string' || !values[baseKey].startsWith('https://') ||
+          /[\s\\?#]/.test(values[baseKey])) return false;
+      const url = new URL(values[baseKey]);
+      return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash
+        && typeof values[keyKey] === 'string' && /^tk_[!-~]{1,4092}$/.test(values[keyKey])
+        && typeof values[deviceKey] === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(values[deviceKey])
+        && typeof values[instanceKey] === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(values[instanceKey])
+        && !scriptKeys.some(key => values[key]);
+    } catch { return false; }
+  }
+  async function checkHost() {
+    if (!nativeConfigured || !navigator.onLine) return;
+    const revision = providerRevision;
+    let allowed = false;
+    try {
+      const reply = await chrome.runtime.sendMessage({ kind: 'chaoxing-plus:agreement', operation: 'authorize' });
+      allowed = reply?.allowed === true && navigator.onLine;
+    } catch { /* The host may be unavailable. No browser consent fallback. */ }
+    globalThis.__CXPLUS_PRIVATE_SETTINGS__.nativeAuthorization(allowed, revision);
+  }
   if (isolated) {
     globalThis.__CXPLUS_PRIVATE_SETTINGS__ = {
       has: key => privateKeys.has(key),
       revision: () => providerRevision,
+      locked: () => settingsLocked,
+      isAnswerSetting: key => answerKeys.has(key),
+      onLockChange: listener => lockObservers.add(listener),
+      nativeAuthorization(allowed, revision) {
+        if (native && (revision === undefined || revision === providerRevision)) {
+          lockSettings(!nativeConfigured || allowed !== true);
+        }
+      },
       get(key) {
         // The isolated extension must never inherit opt-in from a page's storage or DOM.
         if (key === debugLogPanelKey) return privateValues[key] === true;
         if (key !== keyKey) return privateValues[key];
+        if (settingsLocked) return undefined;
+        if (native) return nativeConfigured ? privateValues[key] : undefined;
         const binding = privateValues[bindingKey];
         return binding && binding.rawBase === (privateValues[baseKey] ?? '') && binding.key === privateValues[keyKey] ? binding.key : undefined;
       },
       set(key, value) {
         if (key === debugLogPanelKey && typeof value === 'boolean') {
           applySharedStoreValues({ [key]: value });
-        } else if (key === deviceKey) {
+        } else if (key === deviceKey && !native) {
           privateValues[key] = value;
         } else {
           return;
@@ -238,7 +301,8 @@
     Object.entries(detail).forEach(([key, value]) => {
       // Native-owned browser sessions write this UUID in the extension's own storage before opening the site.
       // Page settings must not manufacture/change the host's browser identity or script authorization.
-      if ((isolated && (privateKeys.has(key) || key === 'common.settings.work-options'))
+      if ((isolated && (privateKeys.has(key) || key === 'common.settings.work-options' ||
+          (settingsLocked && answerKeys.has(key))))
         || ['common.settings.device-instance','common.settings.tiku-adapter.script-identity',
         'common.settings.tiku-adapter.script-session-token'].includes(key) || !shouldShareStoreKey(key)) {
         return;
@@ -271,6 +335,10 @@
   if (chrome?.storage?.local?.get) {
     hydrateReady = new Promise(resolve => {
       chrome.storage.local.get(null, (result) => {
+        if (isolated && !native && !lockRead) {
+          lockSettings(!!chrome.runtime.lastError || !result || lockKeys.some(key => result[key] !== undefined));
+        }
+        if (native && !lockRead) nativeConfigured = initialHostConfig(result);
         applySharedStoreValues(result ?? {});
         resolve();
       });
@@ -281,6 +349,18 @@
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local') {
         return;
+      }
+      if (isolated && !native && lockKeys.some(key => key in changes)) {
+        lockRead++;
+        lockSettings(true);
+        // The hold can disappear before re-signing is confirmed. Only a
+        // single, current snapshot with neither marker may release the UI.
+        if (!lockKeys.some(key => changes[key]?.newValue !== undefined)) readLock();
+      }
+      if (native && [baseKey, keyKey, deviceKey, instanceKey, ...scriptKeys].some(key => key in changes)) {
+        lockRead++;
+        nativeConfigured = false;
+        lockSettings(true);
       }
 
       const nextValues = {};
@@ -305,6 +385,13 @@
       if (!fence && (scopeChanged || view?.phase === 'accepted')) reportReadiness();
     });
   }
+
+  if (isolated && !native) window.addEventListener('pageshow', event => {
+    if (event.isTrusted && event.persisted) {
+      lockSettings(true);
+      readLock();
+    }
+  });
 
   document.querySelectorAll(panelSelectors).forEach((node) => {
     node.remove();
@@ -447,6 +534,14 @@
     }
 
     await Promise.all([hydrateTabPause(), hydrateReady]);
+    if (native) {
+      await checkHost();
+      // The host returns only a live boolean. A denial may be temporary;
+      // recheck when the user returns from the Windows client.
+      window.addEventListener('focus', event => {
+        if (event.isTrusted && settingsLocked) void checkHost();
+      });
+    }
 
     root.dataset[injectedMarkerKey] = frameMarker;
     window[injectedWindowKey] = frameMarker;
