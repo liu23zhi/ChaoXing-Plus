@@ -20,6 +20,7 @@ WINDOWS_RUN = {
     "windows-browser": (
         "npm ci", "npm run build", "tab-answer-pause.test.mjs", "extension-diagnostics.browser.test.mjs",
         "owned-profiles.browser.test.mjs", "extension-popup-ui.browser.test.mjs",
+        "windows-panel-shortcut.browser.test.mjs",
         "extension-agreement-withdrawal.browser.test.mjs", "ordinary-native-settings.browser.test.mjs",
     ),
     "windows-native": (

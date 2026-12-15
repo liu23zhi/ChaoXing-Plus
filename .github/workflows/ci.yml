@@ -34,6 +34,7 @@ jobs:
             scripts/extension-debug-log-panel.browser.test.mjs `
             scripts/extension-exam-diagnostics.browser.test.mjs `
             scripts/ci/owned-profiles.browser.test.mjs `
+            scripts/windows-panel-shortcut.browser.test.mjs `
             scripts/extension-popup-ui.browser.test.mjs `
             scripts/ordinary-native-settings.browser.test.mjs `
             scripts/extension-agreement-withdrawal.browser.test.mjs 2>&1 |

@@ -892,7 +892,7 @@ test('按住显示面板：未按下隐藏、按下显示、松开/失焦收起'
   assert.deepEqual(hotkeys.map((message) => message.detail.action), ['panel-show', 'panel-hide', 'panel-show', 'panel-hide']);
 });
 
-test('按键只匹配完整组合：缺修饰键或被按住重复都不算', async () => {
+test('按键只匹配完整组合：缺少修饰键或多按修饰键都不显示', async () => {
   const harness = createHarness({
     config: {
       'common.settings.extension-enabled': true,
@@ -907,6 +907,149 @@ test('按键只匹配完整组合：缺修饰键或被按住重复都不算', as
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
   harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), '1');
+});
+
+test('面板组合键可先按主键再补修饰键，左右修饰键均可用，重复按键不会重复触发', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    }
+  });
+  await harness.run();
+  const root = harness.document.documentElement;
+  const visible = () => root.getAttribute('data-cx-win-panel-visible') === '1';
+  harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH' });
+  harness.fireWindowEvent({ type: 'keydown', key: 'Control', code: 'ControlRight', ctrlKey: true });
+  assert.equal(visible(), false);
+  harness.fireWindowEvent({ type: 'keydown', key: 'Alt', code: 'AltLeft', ctrlKey: true, altKey: true });
+  assert.equal(visible(), true);
+  harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true, repeat: true });
+  harness.fireWindowEvent({ type: 'keyup', key: 'Alt', code: 'AltLeft', ctrlKey: true });
+  assert.equal(visible(), false);
+  harness.fireWindowEvent({ type: 'keydown', key: 'Alt', code: 'AltLeft', ctrlKey: true, altKey: true });
+  assert.equal(visible(), true, '主键尚未松开，可以再次按下修饰键');
+  harness.fireWindowEvent({ type: 'keyup', key: 'Unidentified', code: 'KeyH', ctrlKey: true, altKey: true });
+  assert.equal(visible(), false);
+  const actions = harness.parseMessages().filter(({ kind }) => kind === 'hotkey').map(({ detail }) => detail.action);
+  assert.deepEqual(actions, ['panel-show', 'panel-hide', 'panel-show', 'panel-hide']);
+});
+
+test('仅在 key 不可用时用 code 或旧内核 keyCode 识别主键，保留布局和输入法语义', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+H'
+    }
+  });
+  await harness.run();
+  const root = harness.document.documentElement;
+  const visible = () => root.getAttribute('data-cx-win-panel-visible') === '1';
+  const press = (event) => harness.fireWindowEvent({ type: 'keydown', ctrlKey: true, ...event });
+  const release = (event) => harness.fireWindowEvent({ type: 'keyup', ctrlKey: true, ...event });
+  press({ key: 'a', code: 'KeyH', keyCode: 72 });
+  assert.equal(visible(), false, '有效的布局字符优先于键位');
+  press({ key: 'Unidentified', code: 'KeyH', isComposing: true });
+  press({ key: 'Process', code: 'KeyH', keyCode: 229 });
+  press({ key: 'Dead', code: 'KeyH' });
+  press({ key: 'Unidentified', code: 'MediaPlayPause', keyCode: 72 });
+  assert.equal(visible(), false, '不把输入法、死键或媒体键当成快捷键');
+  press({ key: 'Unidentified', code: 'KeyH' });
+  assert.equal(visible(), true);
+  release({ key: 'h', code: 'KeyH' });
+  assert.equal(visible(), false);
+  press({ key: '\u0008', code: 'KeyH' });
+  assert.equal(visible(), true, '旧内核可能只给出 Ctrl 组合产生的控制字符');
+  release({ key: 'Control', ctrlKey: false });
+  assert.equal(visible(), false);
+  release({ key: 'h', code: 'KeyH' });
+  press({ key: 'Unidentified', keyCode: 72 });
+  assert.equal(visible(), true);
+  release({ key: 'Unidentified', keyCode: 72 });
+  assert.equal(visible(), false);
+});
+
+test('面板组合键不由 AltGr、失焦后的重复键或不完整组合触发', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    }
+  });
+  await harness.run();
+  const root = harness.document.documentElement;
+  const visible = () => root.getAttribute('data-cx-win-panel-visible') === '1';
+  harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true,
+    getModifierState: (name) => name === 'AltGraph' });
+  assert.equal(visible(), false);
+  harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true });
+  assert.equal(visible(), true);
+  harness.fireWindowEvent({ type: 'blur' });
+  harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true, repeat: true });
+  harness.fireWindowEvent({ type: 'keydown', key: 'Alt', code: 'AltRight', ctrlKey: true, altKey: true });
+  assert.equal(visible(), false);
+  harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true });
+  assert.equal(visible(), true);
+  harness.fireDocumentEvent({ type: 'visibilitychange' });
+  assert.equal(visible(), false);
+  harness.fireWindowEvent({ type: 'keydown', key: 'Alt', code: 'AltRight', ctrlKey: true, altKey: true });
+  assert.equal(visible(), false, '切页清掉旧的主键状态');
+});
+
+test('Ctrl+Shift+A 在修饰键快照缺失时仍遵循当前窗口的按下和松开事件', async () => {
+  const harness = createHarness({ config: {
+    'script.ui.panelMode': 'hold',
+    'script.ui.panelShortcut': 'Ctrl+Shift+A',
+  } });
+  await harness.run();
+  const visible = () => harness.document.documentElement.getAttribute('data-cx-win-panel-visible') === '1';
+  const key = (type, code, fields = {}) => harness.fireWindowEvent({ type, code, key: 'Unidentified', ...fields });
+  for (const ctrl of ['ControlLeft', 'ControlRight']) {
+    for (const shift of ['ShiftLeft', 'ShiftRight']) {
+      key('keydown', ctrl);
+      key('keydown', shift);
+      assert.equal(visible(), false);
+      key('keydown', 'KeyA', { key: '\u0001' });
+      assert.equal(visible(), true, '缺少修饰键标志，窗口已收到 Ctrl 和 Shift');
+      key('keyup', shift, { ctrlKey: true, shiftKey: true });
+      assert.equal(visible(), false, '即使修饰键快照滞后，收到松键也收起');
+      key('keyup', 'KeyA');
+      key('keyup', ctrl);
+    }
+  }
+  key('keydown', 'KeyA', { key: 'A', ctrlKey: true });
+  assert.equal(visible(), false);
+  key('keyup', 'KeyA');
+  key('keydown', 'ControlLeft');
+  key('keydown', 'ShiftRight');
+  harness.fireWindowEvent({ type: 'blur' });
+  key('keydown', 'KeyA');
+  assert.equal(visible(), false, '不复用离开窗口前的修饰键');
+  key('keyup', 'KeyA');
+  key('keydown', 'KeyA', { key: 'a', ctrlKey: true, shiftKey: true, altKey: true });
+  assert.equal(visible(), false);
+  key('keyup', 'KeyA');
+  key('keydown', 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true, keyCode: 229 });
+  assert.equal(visible(), false, '保留输入法编辑键');
+  key('keydown', 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true });
+  assert.equal(visible(), true);
+  harness.fireDocumentEvent({ type: 'compositionstart' });
+  assert.equal(visible(), false);
+  key('keydown', 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true });
+  assert.equal(visible(), true);
+  key('keyup', 'Unidentified', { ctrlKey: true, shiftKey: true });
+  assert.equal(visible(), false, '无法识别松开的键时不保留显示状态');
+  key('keydown', 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true });
+  harness.fireWindowEvent({ type: 'pagehide' });
+  assert.equal(visible(), false, '页面离开后不保留按住状态');
+  key('keydown', 'ControlRight');
+  key('keydown', 'ShiftLeft');
+  harness.window.__CX_WIN_ON_CONFIG__({ kind: 'config', values: { 'script.ui.panelShortcut': 'Ctrl+Shift+B' } });
+  key('keydown', 'KeyB');
+  assert.equal(visible(), false, '切换配置后重新按键');
 });
 
 test('宿主完整配置刷新不丢失面板显示模式；任一组合键松开即收起', async () => {

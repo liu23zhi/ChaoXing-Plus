@@ -107,8 +107,106 @@
       && Boolean(event.metaKey) === shortcut.meta;
   }
 
-  // 按住显示是"面板默认隐藏"的模式：只要模式是 hold 就必须先藏起来，
-  // 即使按键没配好也不能退化成"一直显示"（考试期被拍进抓屏比没有面板更糟）。
+  // Hold keys use the browser's logical key when it is available. Some older
+  // keyboard paths report no printable key for modified input. In that case
+  // use an identified key position, or a bounded legacy value if code is absent.
+  function panelEventKey(event) {
+    var key = shortcutEventKey(event);
+    if (key && key !== 'unidentified' && !/^[\x00-\x1f\x7f]$/.test(key)) {
+      return hasOwn(KEY_ALIASES, key) ? KEY_ALIASES[key] : key;
+    }
+    var code = String(event.code || '');
+    var match = /^Key([A-Z])$/.exec(code);
+    if (match) return match[1].toLowerCase();
+    if (/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(code)) return code.toLowerCase();
+    if (code === 'Space') return ' ';
+    if (code === 'NumpadEnter') return 'enter';
+    if (/^(?:Enter|Escape|Tab|Insert|Delete|Home|End|PageUp|PageDown|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)$/.test(code)) {
+      return code.toLowerCase();
+    }
+    if (!code || code === 'Unidentified') {
+      var legacy = event.keyCode;
+      if ((legacy >= 65 && legacy <= 90) || (legacy >= 48 && legacy <= 57)) {
+        return String.fromCharCode(legacy).toLowerCase();
+      }
+      if (legacy >= 112 && legacy <= 135) return 'f' + (legacy - 111);
+    }
+    return '';
+  }
+
+  // Only remember the configured chord, and only for this focused document.
+  // null = released. An empty string means a down event had no physical code.
+  var panelBaseCode = null;
+  var panelModifiers = {};
+  var panelIsShown = false;
+
+  function changePanelHold(visible, report) {
+    if (panelIsShown === visible) return;
+    panelIsShown = visible;
+    setHeldPanelVisible(visible);
+    if (report) send('hotkey', { action: visible ? 'panel-show' : 'panel-hide' });
+  }
+
+  function resetPanelHold(report) {
+    panelBaseCode = null;
+    panelModifiers = {};
+    // A same-origin frame can have shown the top document's panel.
+    if (panelIsShown) changePanelHold(false, report);
+    else setHeldPanelVisible(false);
+  }
+
+  function panelModifier(event) {
+    var key = String(event.key || '').toLowerCase();
+    if (hasOwn(MODIFIER_ALIASES, key)) return MODIFIER_ALIASES[key];
+    var code = /^(Control|Alt|Shift|Meta)(?:Left|Right)$/.exec(event.code || '');
+    if (code) return MODIFIER_ALIASES[code[1].toLowerCase()];
+    if (!event.code || event.code === 'Unidentified') {
+      if (event.keyCode === 16) return 'shift';
+      if (event.keyCode === 17) return 'ctrl';
+      if (event.keyCode === 18) return 'alt';
+    }
+    return '';
+  }
+
+  function updatePanelHold(event, shortcut, down) {
+    var key = event.key;
+    if (event.isTrusted === false) return false;
+    if (event.isComposing || event.keyCode === 229 || key === 'Process' || key === 'Dead' ||
+        key === 'AltGraph' || (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph'))) {
+      resetPanelHold(true);
+      return false;
+    }
+    var code = event.code && event.code !== 'Unidentified' ? event.code : '';
+    var modifier = panelModifier(event);
+    var base = panelEventKey(event) === shortcut.key;
+    var activeBase = panelBaseCode && code ? panelBaseCode === code : base;
+    if (modifier && shortcut[modifier]) {
+      if (!event.repeat) panelModifiers[modifier] = down;
+    } else if (down && base && !event.repeat) {
+      panelBaseCode = code;
+      activeBase = true;
+    } else if (!down && (activeBase || (!code && (!key || key === 'Unidentified') && !event.keyCode))) {
+      resetPanelHold(true);
+      return false;
+    }
+    // A modifier's own release takes precedence over a stale event snapshot.
+    // Other events may omit flags despite a preceding modifier keydown.
+    function pressed(name) {
+      if (modifier === name) return down;
+      return Boolean(event[name + 'Key'] || panelModifiers[name]);
+    }
+    var complete = panelBaseCode !== null &&
+      pressed('ctrl') === shortcut.ctrl && pressed('alt') === shortcut.alt &&
+      pressed('shift') === shortcut.shift && pressed('meta') === shortcut.meta;
+    if (!complete) changePanelHold(false, true);
+    else if (down && !event.repeat && (activeBase || (modifier && shortcut[modifier]))) {
+      changePanelHold(true, true);
+      return true;
+    }
+    return down && activeBase && panelIsShown;
+  }
+
+  // 按住显示模式默认不展开面板，按键没配好时也保留这个设置。
   function panelHoldMode() {
     return Boolean(config) && config[PANEL_MODE_KEY] === 'hold';
   }
@@ -240,7 +338,7 @@
   }
 
   function hideHeldPanel() {
-    setHeldPanelVisible(false);
+    resetPanelHold(false);
   }
 
   function syntheticAnswerEvent(source) {
@@ -330,11 +428,9 @@
           return;
         }
         var hold = panelHoldShortcut();
-        if (hold && shortcutMatches(event, hold)) {
-          setHeldPanelVisible(true);
+        if (hold && updatePanelHold(event, hold, true)) {
           try { event.preventDefault(); } catch (error2) { /* ignore */ }
           try { event.stopPropagation(); } catch (error3) { /* ignore */ }
-          send('hotkey', { action: 'panel-show' });
           return;
         }
         if (!event.repeat && shortcutMatches(event, answerShortcut())) {
@@ -345,27 +441,26 @@
       }, true);
       win.addEventListener('keyup', function (event) {
         var hold = panelHoldShortcut();
-        if (!hold || !event || event[SYNTHETIC_FLAG] ||
-          (shortcutEventKey(event) !== hold.key && (!hold.ctrl || event.ctrlKey) &&
-            (!hold.alt || event.altKey) && (!hold.shift || event.shiftKey) && (!hold.meta || event.metaKey))) {
-          return;
-        }
-        hideHeldPanel();
-        send('hotkey', { action: 'panel-hide' });
+        if (hold && event && !event[SYNTHETIC_FLAG]) updatePanelHold(event, hold, false);
       }, true);
-      // 失焦/切页必须收起：否则面板会一直留在屏幕上（抓屏时尤其危险）。
+      // 失焦或切页时，页面可能收不到松键事件。
       win.addEventListener('blur', function () {
         if (!panelHoldShortcut()) {
           return;
         }
-        hideHeldPanel();
-        send('hotkey', { action: 'panel-hide' });
+        resetPanelHold(true);
+      });
+      win.addEventListener('pagehide', function () {
+        if (panelHoldMode()) resetPanelHold(false);
       });
       doc.addEventListener('visibilitychange', function () {
         if (!panelHoldShortcut()) {
           return;
         }
         hideHeldPanel();
+      });
+      doc.addEventListener('compositionstart', function () {
+        resetPanelHold(true);
       });
     } catch (error) {
       send('bootstrap-error', { stage: 'hotkey-bridge', message: String((error && error.message) || error) });
@@ -1384,6 +1479,7 @@ function isExamRelatedUrl(url) {
     if (payload.kind === 'config') {
       var wasEnabled = isEnabled();
       var wasPanelEnabled = isPanelEnabled();
+      var previousPanelMode = config[PANEL_MODE_KEY];
       var previousPanelShortcut = config[PANEL_SHORTCUT_KEY];
       var values = payload.values || {};
       var removedKeys = [];
@@ -1407,7 +1503,7 @@ function isExamRelatedUrl(url) {
       }
       noDiskWriteEnabled = config[NO_DISK_WRITE_KEY] === true;
       // Hydration can synchronously publish notices; apply visibility before it.
-      if (previousPanelShortcut !== config[PANEL_SHORTCUT_KEY]) hideHeldPanel();
+      if (previousPanelMode !== config[PANEL_MODE_KEY] || previousPanelShortcut !== config[PANEL_SHORTCUT_KEY]) hideHeldPanel();
       applyPanelHoldMode();
       // Hydrate the current write policy before runtimeStore handles removals.
       applySharedValues(values, true);
