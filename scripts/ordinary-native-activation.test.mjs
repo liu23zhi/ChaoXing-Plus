@@ -49,8 +49,8 @@ test('startup checks the exact prior receipt and first use goes through explicit
 test('a separate browser keeps the main host registration scope even before first admission', () => {
   // Bound this check to the settings function, not the unrelated next symbol.
   const settings = inside('static BOOL home_settings_dialog(', '\n}')
-  assert.match(settings, /EnableWindow\(state->baseUrl, FALSE\)/)
-  assert.match(settings, /EnableWindow\(state->apiKey, FALSE\)/)
+  assert.doesNotMatch(settings, /SETTINGS_BASE_URL|SETTINGS_API_KEY|ES_PASSWORD/)
+  assert.match(settings, /home_copy\(out->adapterBaseUrl,[^;]*home->config->adapterBaseUrl\)/)
   assert.match(settings, /home_copy\(out->apiKey,[^;]*home->config->apiKey\)/)
   const wiring = readFileSync(new URL('../windows/native-source/home-native-admission.inc', import.meta.url), 'utf8')
   assert.match(wiring, /lstrcmpW\(cfg->apiKey, home->config->apiKey\)/)

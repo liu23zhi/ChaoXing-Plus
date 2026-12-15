@@ -1,4 +1,5 @@
 #include "../account-window.h"
+#include "../ordinary-ui.h"
 
 static CX_HOME_CONFIG config;
 static WCHAR scenario[64], original[CX_HOME_ADAPTER_URL_CAP], local[CX_HOME_ADAPTER_URL_CAP], other[CX_HOME_ADAPTER_URL_CAP];
@@ -59,10 +60,19 @@ static void confirm_delete(HWND button, int choice) {
     while (IsWindow(prompt) && GetTickCount() - started < 5000) Sleep(10);
     check(!IsWindow(prompt), "confirmation dismissed");
 }
+static void check_feedback_color(BOOL invalid) {
+    HWND status = GetDlgItem(found, 1609);
+    HDC dc = GetDC(status);
+    HBRUSH brush = (HBRUSH)SendMessageW(found, WM_CTLCOLORSTATIC, (WPARAM)dc, (LPARAM)status);
+    COLORREF expected = cx_ui_contrast() ? GetSysColor(COLOR_WINDOWTEXT) : invalid ? CX_UI_ERROR : CX_UI_MUTED;
+    check(brush == GetSysColorBrush(COLOR_WINDOW) && GetTextColor(dc) == expected,
+        "feedback uses validation colors or the high-contrast system palette");
+    ReleaseDC(status, dc);
+}
 static void check_layout(HWND window) {
     HWND child;
     MONITORINFO monitor;
-    RECT frame, client, previousRect[10], overlap;
+    RECT frame, client, previousRect[11], overlap;
     WCHAR text[256], name[32]; char info[128]; LOGFONTW font;
     int availableWidth, availableHeight, expectedWidth, expectedHeight, edits = 0, buttons = 0, count = 0, i;
     monitor.cbSize = sizeof(monitor);
@@ -74,11 +84,13 @@ static void check_layout(HWND window) {
     availableHeight = monitor.rcWork.bottom - monitor.rcWork.top - (frame.bottom - frame.top - client.bottom);
     wsprintfA(info, "INFO requested DPI=%lu client=%ldx%ld\r\n", dpi, client.right, client.bottom);
     out(info);
-    dpi = min(dpi, (DWORD)min(availableWidth * 96 / 536, availableHeight * 96 / 280));
-    expectedWidth = MulDiv(536, (int)dpi, 96); expectedHeight = MulDiv(280, (int)dpi, 96);
+    dpi = min(dpi, (DWORD)min(availableWidth * 96 / 552, availableHeight * 96 / 336));
+    expectedWidth = MulDiv(552, (int)dpi, 96); expectedHeight = MulDiv(336, (int)dpi, 96);
     check(client.right == expectedWidth && client.bottom == expectedHeight, "client dimensions scale with DPI");
     for (child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         RECT bounds;
+        int id = GetDlgCtrlID(child);
+        int pixels = id == 1613 ? 21 : (id == 1609 || id == 1612) ? 14 : 15;
         HFONT face = (HFONT)SendMessageW(child, WM_GETFONT, 0, 0);
         check(count < (int)ARRAYSIZE(previousRect) && GetWindowRect(child, &bounds), "child bounds available");
         MapWindowPoints(NULL, window, (POINT *)&bounds, 2);
@@ -91,22 +103,33 @@ static void check_layout(HWND window) {
         if (!lstrcmpiW(name, L"EDIT") || !lstrcmpiW(name, L"BUTTON"))
             check((GetWindowLongPtrW(child, GWL_STYLE) & WS_TABSTOP) != 0, "interactive control supports Tab");
         check(GetObjectW(face, sizeof(font), &font) == sizeof(font) &&
-            font.lfHeight == -MulDiv(16, (int)dpi, 96), "font scales with DPI");
-        if (!lstrcmpiW(name, L"EDIT")) ++edits;
+            font.lfHeight == -MulDiv(pixels, (int)dpi, 96), "font scales with DPI");
+        if (id == 1613 || id == 1614 || id == 1615)
+            check(font.lfWeight == FW_BOLD, "title and field labels keep their emphasis");
+        if (!lstrcmpiW(name, L"EDIT")) {
+            LRESULT margins = SendMessageW(child, EM_GETMARGINS, 0, 0);
+            ++edits;
+            check(LOWORD(margins) == MulDiv(8, (int)dpi, 96) && HIWORD(margins) == LOWORD(margins),
+                "editor padding scales evenly");
+        }
         else {
             HDC dc = GetDC(child);
             HGDIOBJ old = SelectObject(dc, face);
             SIZE size;
             int length = GetWindowTextW(child, text, ARRAYSIZE(text));
-            if (!lstrcmpiW(name, L"BUTTON")) ++buttons;
+            if (!lstrcmpiW(name, L"BUTTON")) {
+                ++buttons;
+                check(bounds.bottom - bounds.top == MulDiv(38, (int)dpi, 96), "action target scales with DPI");
+            }
             check(length > 0 && GetTextExtentPoint32W(dc, text, length, &size) &&
                 size.cx <= bounds.right - bounds.left && size.cy <= bounds.bottom - bounds.top,
                 "label or button text fits");
             SelectObject(dc, old); ReleaseDC(child, dc);
         }
     }
-    check(edits == 2 && buttons == 4 && count == 10, "only two editors and four actions");
-    check(FindWindowExW(window, NULL, L"STATIC", L"服务地址") &&
+    check(edits == 2 && buttons == 4 && count == 11, "only two editors and four actions");
+    check(FindWindowExW(window, NULL, L"STATIC", L"服务与令牌") &&
+        FindWindowExW(window, NULL, L"STATIC", L"服务地址") &&
         FindWindowExW(window, NULL, L"STATIC", L"访问令牌") &&
         FindWindowExW(window, NULL, L"STATIC", is_case(L"unsigned") ? L"请先查看并签署用户协议。" : L"留空则继续使用原令牌。") &&
         FindWindowExW(window, NULL, L"STATIC", is_case(L"unsigned") ? L"签署后即可设置访问令牌。" : L"如需更新，请输入新令牌。"),
@@ -121,6 +144,7 @@ static void reject(HWND button) {
     check(IsWindow(found) && GetWindowTextW(status, message, ARRAYSIZE(message)) > 0 &&
         !lstrcmpW(config.apiKey, previous) && !lstrcmpW(config.adapterBaseUrl, original),
         "invalid input is explained without changing configuration");
+    check_feedback_color(TRUE);
     dc = GetDC(status);
     old = SelectObject(dc, (HFONT)SendMessageW(status, WM_GETFONT, 0, 0));
     GetClientRect(status, &area); text = area;
@@ -130,6 +154,13 @@ static void reject(HWND button) {
     check(text.right > 0 && text.bottom > 0 && text.right <= area.right && text.bottom <= area.bottom,
         "validation feedback fits in the window");
     SelectObject(dc, old); ReleaseDC(status, dc);
+}
+static void check_selection(HWND field) {
+    LRESULT selection;
+    check(wait_focus(field), "focus is on the field ready for editing");
+    selection = SendMessageW(field, EM_GETSEL, 0, 0);
+    check(!LOWORD(selection) && HIWORD(selection) == GetWindowTextLengthW(field),
+        "the current field can be replaced by typing");
 }
 
 static DWORD WINAPI inspect_window(LPVOID unused) {
@@ -141,6 +172,7 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
     check(SendMessageW(found, WM_GETICON, ICON_BIG, 0) && SendMessageW(found, WM_GETICON, ICON_SMALL, 0) &&
         GetClassLongPtrW(found, GCLP_HICON) && GetClassLongPtrW(found, GCLP_HICONSM), "window and class icons bound");
     check_layout(found);
+    check_feedback_color(FALSE);
     base = FindWindowExW(found, NULL, L"EDIT", NULL);
     key = FindWindowExW(found, base, L"EDIT", NULL);
     save = FindWindowExW(found, NULL, L"BUTTON", L"保存");
@@ -155,13 +187,17 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         "token field is masked and never prefilled");
     check(SendMessageW(base, EM_GETLIMITTEXT, 0, 0) == CX_HOME_ADAPTER_URL_CAP &&
         SendMessageW(key, EM_GETLIMITTEXT, 0, 0) == CX_HOME_API_KEY_CAP, "input limits include overflow sentinels");
+    check_selection(is_case(L"no-token") ? key : base);
     if (is_case(L"unsigned")) {
         check(IsWindowEnabled(base) && !IsWindowEnabled(key) && !IsWindowEnabled(remove) && !IsWindowEnabled(site),
             "before consent only the address can be edited");
         SendMessageW(found, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(site), BN_CLICKED), (LPARAM)site);
         SendMessageW(found, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(remove), BN_CLICKED), (LPARAM)remove);
         check(!opened && !lstrcmpW(config.apiKey, previous), "blocked controls reject stale commands");
+        check(GetNextDlgTabItem(found, base, FALSE) == save, "Tab skips all three unconfirmed controls");
         SetWindowTextW(key, replacement); reject(save);
+        check(!GetWindowTextLengthW(key) && !SendMessageW(key, EM_CANUNDO, 0, 0),
+            "a stale unsigned token is discarded without an undo record");
         SetWindowTextW(key, L""); SetWindowTextW(base, local);
         SendMessageW(save, BM_CLICK, 0, 0);
         return 0;
@@ -183,6 +219,9 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         confirm_delete(remove, IDOK);
     } else if (is_case(L"no-token")) {
         SetWindowTextW(key, replacement);
+        SendMessageW(key, EM_SETSEL, 0, 0);
+        SendMessageW(key, WM_CHAR, 1, 0); /* Ctrl+A inside the focused password editor. */
+        check_selection(key);
         check(!IsWindowEnabled(remove), "a pending token does not enable deletion");
         SendMessageW(cancel, BM_CLICK, 0, 0);
     } else if (is_case(L"website") || is_case(L"website-local") || is_case(L"website-invalid")) {
@@ -203,12 +242,15 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         SendMessageW(cancel, BM_CLICK, 0, 0);
     } else if (is_case(L"invalid")) {
         SetWindowTextW(key, L" "); reject(save);
-        SetWindowTextW(key, L"invalid"); reject(save);
+        check_selection(key);
+        SetWindowTextW(key, L"invalid"); check_feedback_color(FALSE); reject(save);
         SetWindowTextW(key, L"tk_"); reject(save);
         SetWindowTextW(key, L"tk_invalid whitespace"); reject(save);
         SetWindowTextW(key, replacement);
         SetWindowTextW(base, L""); reject(save);
+        check_selection(base);
         SetWindowTextW(base, L"https://name@invalid.test"); reject(save);
+        check_selection(base);
         SetWindowTextW(base, local); SetWindowTextW(key, replacement); reject(save);
         lstrcpyW(text, local); lstrcatW(text, L"/tenant/service/api/");
         SetWindowTextW(key, L""); SetWindowTextW(base, text); reject(save);
@@ -223,10 +265,20 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
         SendMessageW(cancel, BM_CLICK, 0, 0);
     } else if (is_case(L"accept") || is_case(L"replace")) {
         if (is_case(L"replace")) {
+            /* Deleting a draft via an ordinary editable operation can leave
+               the value in the undo buffer even while the field is empty. */
+            SendMessageW(key, EM_REPLACESEL, TRUE, (LPARAM)replacement);
+            SendMessageW(key, EM_SETSEL, 0, -1);
+            SendMessageW(key, EM_REPLACESEL, TRUE, (LPARAM)L"");
+            SetWindowTextW(base, other);
+            check(!IsWindowEnabled(key) && !GetWindowTextLengthW(key) && !SendMessageW(key, EM_CANUNDO, 0, 0),
+                "an erased draft cannot be recovered on a different service");
+            SetWindowTextW(base, original);
             SetWindowTextW(key, replacement);
             SetWindowTextW(base, other);
             check(!IsWindowEnabled(key) && !GetWindowTextLengthW(key),
                 "an address outside the signed scope clears and freezes the draft token");
+            check(!SendMessageW(key, EM_CANUNDO, 0, 0), "no undo operation can restore the prior draft token");
             SetWindowTextW(key, replacement); reject(save);
             SetWindowTextW(key, L"");
             SetWindowTextW(base, original);
@@ -271,6 +323,20 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
     return 0;
 }
 
+static DWORD WINAPI inspect_reopened(LPVOID unused) {
+    DWORD started = GetTickCount();
+    HWND key;
+    (void)unused;
+    while (!found && GetTickCount() - started < 10000) { EnumWindows(find_window, 0); if (!found) Sleep(10); }
+    check(found && !IsWindowEnabled(owner), "reopening still uses a modal owned window");
+    key = GetDlgItem(found, 1608);
+    check(key && !GetWindowTextLengthW(key) && !SendMessageW(key, EM_CANUNDO, 0, 0),
+        "reopening never recovers typed or saved token text");
+    check_selection(config.apiKey[0] ? GetDlgItem(found, 1607) : key);
+    PostMessageW(found, WM_KEYDOWN, VK_ESCAPE, 0);
+    return 0;
+}
+
 void WinMainCRTStartup(void) {
     WCHAR dpiText[16]; DWORD i; HANDLE inspector; MSG message; BOOL accepted, sawQuit = FALSE;
     i = GetEnvironmentVariableW(L"CX_ADAPTER_TEST_BASE", original, ARRAYSIZE(original));
@@ -304,6 +370,14 @@ void WinMainCRTStartup(void) {
     accepted = cx_account_window_with_opener(owner, &config, !is_case(L"unsigned"), record_site);
     WaitForSingleObject(inspector, INFINITE); CloseHandle(inspector);
     check(IsWindowEnabled(owner), "modal owner restored");
+    if (is_case(L"accept") || is_case(L"no-token")) {
+        found = NULL;
+        inspector = CreateThread(NULL, 0, inspect_reopened, NULL, 0, NULL);
+        check(inspector != NULL, "reopen inspector created");
+        check(!cx_account_window_with_opener(owner, &config, TRUE, record_site), "Escape cancels the reopened editor");
+        WaitForSingleObject(inspector, INFINITE); CloseHandle(inspector);
+        check(IsWindowEnabled(owner), "owner restored after reopening");
+    }
     DestroyWindow(owner);
     if (is_case(L"forget") || is_case(L"no-token"))
         check(accepted == is_case(L"forget") && !config.apiKey[0] && !lstrcmpW(config.adapterBaseUrl, original),

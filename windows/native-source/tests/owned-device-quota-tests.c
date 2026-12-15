@@ -51,8 +51,8 @@ void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) { (void)reply; }
 int main(void) {
     const int sessions[] = {3, 0};
     const WCHAR *expected[] = {
-        L"本 exe 占用：3 个（3 个浏览器会话）",
-        L"本 exe 占用：1 个（0 个浏览器会话）"
+        L"当前客户端占用：3 个（3 个浏览器会话）",
+        L"当前客户端占用：1 个（0 个浏览器会话）"
     };
     const struct {
         const char *name;

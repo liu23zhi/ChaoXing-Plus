@@ -58,6 +58,23 @@ static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) 
     return TRUE;
 }
 
+/* Strip the saved API path entirely. Only the validated HTTPS origin or
+   explicit local HTTP exception can reach the system URL handler. */
+static BOOL cx_ordinary_home_page(const WCHAR *saved, WCHAR *url, DWORD cap) {
+    DWORD start, i;
+    if (!cx_ordinary_source_base(saved, url, cap)) return FALSE;
+    start = CompareStringOrdinal(url, 8, L"https://", 8, TRUE) == CSTR_EQUAL ? 8 : 7;
+    for (i = start; url[i] && url[i] != L'/'; ++i) {
+        WCHAR ch = url[i];
+        if (!((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'0' && ch <= L'9') || ch == L'.' || ch == L'-' || ch == L':' ||
+            ch == L'[' || ch == L']')) return FALSE;
+    }
+    if (i == start || i + 2 > cap) return FALSE;
+    url[i] = L'/'; url[i + 1] = 0;
+    return TRUE;
+}
+
 /* Editing an address must not carry an already unlocked credential field
    over to a service for which the device has not confirmed an agreement. */
 static BOOL cx_ordinary_same_input(HWND field, const CX_HOME_CONFIG *saved) {
@@ -71,8 +88,9 @@ static BOOL cx_ordinary_same_input(HWND field, const CX_HOME_CONFIG *saved) {
 }
 
 static void cx_ordinary_token_field(HWND field, BOOL allowed) {
-    if (!allowed && GetWindowTextLengthW(field)) {
-        SetWindowTextW(field, L"");
+    if (!allowed) {
+        if (GetWindowTextLengthW(field)) SetWindowTextW(field, L"");
+        /* An empty field can still undo a deletion from the old source. */
         SendMessageW(field, EM_EMPTYUNDOBUFFER, 0, 0);
     }
     EnableWindow(field, allowed);

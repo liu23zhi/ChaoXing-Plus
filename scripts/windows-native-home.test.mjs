@@ -80,6 +80,8 @@ function runHome(dpi, visible = false) {
     'status reports 无法获取设备配额 when the quota was never fetched',
     'over-limit still starts a browser session on New Session (R8: remind, never block)',
     'the over-limit reminder is shown exactly once per click',
+    'Cancel starts no session or network worker',
+    'closing the quota reminder cancels just this attempt',
     'a missing config file gets a freshly generated device id',
     'the generated device id is written back to the configuration file (C4-1)',
     'a second start reuses the persisted device id instead of regenerating it',

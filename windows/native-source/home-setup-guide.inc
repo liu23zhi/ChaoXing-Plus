@@ -4,8 +4,9 @@
 #define GUIDE_PROGRESS 1440
 #define GUIDE_HEADING 1443
 #define GUIDE_NOTE 1444
-#define GUIDE_WIDTH 550
-#define GUIDE_HEIGHT 324
+#define GUIDE_WIDTH 560
+#define GUIDE_MIN_WIDTH 350
+#define GUIDE_HEIGHT 350
 
 static BOOL home_guide_read_preferences(HOME_STATE *home) {
     char *json = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_OPTIONS_JSON_CAP);
@@ -60,6 +61,27 @@ static void guide_action(HWND hwnd, int id, BOOL show, BOOL enabled) {
     ShowWindow(child, show ? SW_SHOWNA : SW_HIDE);
 }
 
+static int guide_px(HOME_STATE *home, int value) { return MulDiv(value, home->guideDpi, 96); }
+
+static void home_guide_clear_token(HWND hwnd) {
+    HWND edit = GetDlgItem(hwnd, HOME_GUIDE_INPUT);
+    if (!edit) return;
+    if (GetWindowTextLengthW(edit)) SetWindowTextW(edit, L"");
+    SendMessageW(edit, EM_EMPTYUNDOBUFFER, 0, 0);
+    cx_ui_edit_error(edit, FALSE);
+}
+
+static void home_guide_token_actions(HOME_STATE *home) {
+    HWND hwnd = home->guide;
+    BOOL available = home->guideStep == 2 && !home->worker && home_signed_here(home);
+    BOOL filled = GetWindowTextLengthW(GetDlgItem(hwnd, HOME_GUIDE_INPUT)) > 0;
+    EnableWindow(GetDlgItem(hwnd, HOME_GUIDE_TOKEN), available && !home->devicePending &&
+        (filled || (home->config->apiKey[0] && !home_ordinary_ready(home))));
+    EnableWindow(GetDlgItem(hwnd, HOME_GUIDE_WEBSITE), available && !filled);
+    if (home->guideStep == 2)
+        EnableWindow(GetDlgItem(hwnd, HOME_GUIDE_NEXT), available && !filled);
+}
+
 static void home_guide_render(HOME_STATE *home, const WCHAR *notice) {
     HWND hwnd = home->guide;
     BOOL signedHere, ready, busy;
@@ -74,39 +96,58 @@ static void home_guide_render(HOME_STATE *home, const WCHAR *notice) {
         home->guidePreferencesReady = FALSE;
     }
     step = home->guideStep;
+    if (step != 2) home_guide_clear_token(hwnd);
     if (step == 1) {
         heading = signedHere ? L"本机已签署用户协议" : L"先阅读并签署用户协议";
-        text = L"协议按本机设备 ID 签署，无需访问令牌。签署后会按协议自动回传必要的诊断日志，可随时在主页撤回同意。";
-        note = signedHere ? L"你可以再次查看协议，或继续设置访问令牌。" : L"未签署前，访问令牌、答题设置和联网功能暂不可用。";
+        text = L"协议按本机设备 ID 签署，无需访问令牌。签署后会按协议自动回传必要的诊断日志，你可以随时在主页撤回同意。";
+        note = signedHere ? L"可再次查看协议，或继续设置访问令牌。" : L"未签署前，访问令牌、答题设置和联网功能暂不可用。";
     } else if (step == 2) {
-        heading = L"设置个人访问令牌";
-        text = L"登录题库网站，进入「我的令牌」，复制个人访问令牌。点击下方按钮，粘贴令牌并保存。";
-        note = ready ? L"令牌已验证，可以新建浏览器会话。" :
-            home->config->apiKey[0] ? L"令牌尚未通过验证，请核对后重新保存。" : L"可以稍后设置。搜题和查询题库状态需要有效的访问令牌。";
+        heading = L"设置访问令牌";
+        text = L"从题库网站的「我的令牌」复制个人访问令牌，粘贴到下方。";
+        note = ready ? L"已验证。留空则继续使用原令牌。如需更新，请输入新令牌。"
+            : home->config->apiKey[0] ? L"令牌还未通过验证。可重试或输入新令牌。"
+            : L"可以稍后设置。搜题和查询题库状态需要有效的访问令牌。";
     } else {
         heading = L"选择答题偏好";
-        text = L"深度思考可能调用多轮 AI 和联网搜索，等待时间更长，费用也可能更高。";
+        text = L"开启深度思考可能会调用多轮 AI 和联网搜索，增加等待时间和费用。";
         if (!home->guidePreferencesReady) home->guidePreferencesReady = home_guide_read_preferences(home);
-        note = home->guidePreferencesReady ? L"点击「完成」后应用于本次运行中新建的会话。" : L"无法读取答题设置，请关闭向导后重试。";
+        note = !home->guidePreferencesReady ? L"无法读取答题偏好，请关闭向导后重试。"
+            : ready ? L"完成后，偏好将应用于本次运行中新建的会话。"
+            : L"可先保存偏好。新建会话前，请在「服务与令牌」中完成验证。";
+    }
+    home->guideError = !busy && notice && notice[0];
+    {
+        RECT client;
+        GetClientRect(hwnd, &client);
+        SetWindowPos(GetDlgItem(hwnd, GUIDE_HEADING), NULL, 0, 0, client.right - guide_px(home, step == 2 ? 154 : 48),
+            guide_px(home, 33), SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
     }
     SetDlgItemTextW(hwnd, GUIDE_HEADING, heading);
     SetDlgItemTextW(hwnd, HOME_GUIDE_TEXT, text);
     SetDlgItemTextW(hwnd, GUIDE_NOTE, busy ? (home->operation == HOME_AGREEMENT_REVIEW
         ? L"正在核对本机协议，请在协议窗口中完成操作。" : L"正在验证访问令牌和设备…")
-        : notice && notice[0] ? notice : note);
+        : home->guideError ? notice : note);
     SetDlgItemTextW(hwnd, HOME_GUIDE_REVIEW, signedHere ? L"查看用户协议" : L"查看并签署用户协议");
     SetDlgItemTextW(hwnd, HOME_GUIDE_NEXT, step == 3 ? L"完成" : step == 2 && !ready ? L"稍后设置" : L"下一步");
+    cx_ui_button(GetDlgItem(hwnd, HOME_GUIDE_REVIEW), signedHere ? CX_UI_SECONDARY : CX_UI_PRIMARY);
+    cx_ui_button(GetDlgItem(hwnd, HOME_GUIDE_NEXT), step == 2 && !ready ? CX_UI_SECONDARY : CX_UI_PRIMARY);
     guide_action(hwnd, HOME_GUIDE_REVIEW, step == 1, !busy);
+    guide_action(hwnd, HOME_GUIDE_INPUT, step == 2, !busy && signedHere);
     guide_action(hwnd, HOME_GUIDE_TOKEN, step == 2, !busy && signedHere && !home->devicePending);
+    guide_action(hwnd, HOME_GUIDE_WEBSITE, step == 2, !busy && signedHere);
     guide_action(hwnd, HOME_GUIDE_THINKING, step == 3, !busy && signedHere && home->guidePreferencesReady);
     guide_action(hwnd, HOME_GUIDE_CACHE, step == 3, !busy && signedHere && home->guidePreferencesReady);
-    EnableWindow(GetDlgItem(hwnd, HOME_GUIDE_BACK), !busy && step > 1);
-    EnableWindow(GetDlgItem(hwnd, HOME_GUIDE_NEXT), !busy && signedHere && (step < 3 || home->guidePreferencesReady));
+    guide_action(hwnd, HOME_GUIDE_BACK, step > 1, !busy);
+    guide_action(hwnd, HOME_GUIDE_NEXT, step > 1 || signedHere, !busy && signedHere && (step < 3 || home->guidePreferencesReady));
+    if (step == 2) {
+        cx_ui_edit_error(GetDlgItem(hwnd, HOME_GUIDE_INPUT), home->guideError);
+        home_guide_token_actions(home);
+    }
     InvalidateRect(hwnd, NULL, TRUE);
 }
 
 static void home_guide_focus(HOME_STATE *home) {
-    int id = home->guideStep == 1 ? HOME_GUIDE_REVIEW : home->guideStep == 2 ? HOME_GUIDE_TOKEN : HOME_GUIDE_THINKING;
+    int id = home->guideStep == 1 ? HOME_GUIDE_REVIEW : home->guideStep == 2 ? HOME_GUIDE_INPUT : HOME_GUIDE_THINKING;
     HWND control = GetDlgItem(home->guide, id);
     SetFocus(IsWindowEnabled(control) ? control : GetDlgItem(home->guide, IDCANCEL));
 }
@@ -118,7 +159,70 @@ static void home_guide_after_work(HOME_STATE *home, BOOL success) {
     home_guide_focus(home);
 }
 
-static int guide_px(HOME_STATE *home, int value) { return MulDiv(value, home->guideDpi, 96); }
+static void home_guide_verify(HOME_STATE *home) {
+    HWND edit = GetDlgItem(home->guide, HOME_GUIDE_INPUT);
+    int n = GetWindowTextLengthW(edit);
+    WCHAR error[256] = {0};
+    CX_HOME_CONFIG *candidate;
+    WCHAR *token;
+    BOOL ok = FALSE;
+    if (home->guideStep != 2 || !home_signed_here(home) || home->devicePending || home->worker ||
+        (!n && (!home->config->apiKey[0] || home_ordinary_ready(home)))) return;
+    if (n >= CX_HOME_API_KEY_CAP) {
+        home_guide_render(home, L"访问令牌过长，请检查复制的内容。");
+        SetFocus(edit);
+        return;
+    }
+    candidate = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*candidate));
+    token = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_HOME_API_KEY_CAP * sizeof(WCHAR));
+    if (candidate && token && (!n || GetWindowTextW(edit, token, CX_HOME_API_KEY_CAP) == n)) {
+        settings_copy(candidate, home->config);
+        if (cx_ordinary_source_apply(candidate, home->config->adapterBaseUrl, n ? token : NULL, error, ARRAYSIZE(error))) {
+            if (ha_memory_only(home)) home_copy(error, ARRAYSIZE(error), L"本次运行无法登记设备，请在普通模式下验证令牌。");
+            else {
+                home_guide_clear_token(home->guide);
+                ok = home_apply_source(home, candidate, FALSE);
+            }
+        }
+    }
+    if (token) {
+        SecureZeroMemory(token, CX_HOME_API_KEY_CAP * sizeof(WCHAR));
+        HeapFree(GetProcessHeap(), 0, token);
+    }
+    if (candidate) {
+        cx_home_config_clear(candidate);
+        HeapFree(GetProcessHeap(), 0, candidate);
+    }
+    if (!home->guide || home->worker) return;
+    if (ok && home_ordinary_ready(home)) {
+        home_guide_after_work(home, TRUE);
+    } else {
+        home_guide_render(home, error[0] ? error : L"暂时无法验证，请重试。");
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
+}
+
+static void home_guide_paint(HOME_STATE *home, HWND hwnd) {
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(hwnd, &paint);
+    RECT bounds, step;
+    int i, gap = guide_px(home, 8), margin = guide_px(home, 24);
+    BOOL contrast = cx_ui_contrast();
+    GetClientRect(hwnd, &bounds);
+    for (i = 0; i < 3; ++i) {
+        if (!GetWindowRect(GetDlgItem(hwnd, GUIDE_PROGRESS + i), &step)) continue;
+        MapWindowPoints(NULL, hwnd, (POINT *)&step, 2);
+        step.top = guide_px(home, 53); step.bottom = guide_px(home, 56);
+        cx_ui_fill(dc, &step, i < (int)home->guideStep
+            ? (contrast ? GetSysColor(COLOR_HIGHLIGHT) : CX_UI_ACCENT)
+            : (contrast ? GetSysColor(COLOR_GRAYTEXT) : CX_UI_LINE));
+    }
+    SetRect(&step, margin, bounds.bottom - guide_px(home, 79),
+        bounds.right - margin, bounds.bottom - guide_px(home, 79) + max(1, gap / 8));
+    cx_ui_fill(dc, &step, contrast ? GetSysColor(COLOR_GRAYTEXT) : CX_UI_LINE);
+    EndPaint(hwnd, &paint);
+}
 
 static LRESULT CALLBACK home_guide_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     HOME_STATE *home = (HOME_STATE *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -127,23 +231,19 @@ static LRESULT CALLBACK home_guide_proc(HWND hwnd, UINT message, WPARAM wParam, 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)home);
     }
     if (!home) return DefWindowProcW(hwnd, message, wParam, lParam);
-    if (message == WM_CTLCOLORSTATIC) {
+    if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORBTN) {
         int id = GetDlgCtrlID((HWND)lParam);
-        HDC dc = (HDC)wParam;
-        SetBkMode(dc, TRANSPARENT);
+        COLORREF color = CX_UI_TEXT;
         if (id >= GUIDE_PROGRESS && id < GUIDE_PROGRESS + 3)
-            SetTextColor(dc, GetSysColor(id == GUIDE_PROGRESS + (int)home->guideStep - 1 ? COLOR_HIGHLIGHT : COLOR_GRAYTEXT));
-        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+            color = id == GUIDE_PROGRESS + (int)home->guideStep - 1 ? CX_UI_ACCENT : CX_UI_MUTED;
+        else if (id == GUIDE_NOTE) color = home->guideError ? CX_UI_ERROR : CX_UI_MUTED;
+        return (LRESULT)cx_ui_static((HDC)wParam, color);
     }
-    if (message == WM_PAINT) {
-        PAINTSTRUCT paint; RECT line;
-        HDC dc = BeginPaint(hwnd, &paint);
-        DWORD i;
-        for (i = 0; i < 3; ++i) {
-            SetRect(&line, guide_px(home, 24 + 170 * i), guide_px(home, 45), guide_px(home, 186 + 170 * i), guide_px(home, 48));
-            FillRect(dc, &line, GetSysColorBrush(i + 1 <= home->guideStep ? COLOR_HIGHLIGHT : COLOR_3DFACE));
-        }
-        EndPaint(hwnd, &paint);
+    if (message == WM_PAINT) { home_guide_paint(home, hwnd); return 0; }
+    if (message == WM_COMMAND && LOWORD(wParam) == HOME_GUIDE_INPUT && HIWORD(wParam) == EN_CHANGE
+        && home->guideStep == 2 && home->guide == hwnd) {
+        if (home->guideError) home_guide_render(home, NULL);
+        else home_guide_token_actions(home);
         return 0;
     }
     if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wParam) == IDCANCEL)) {
@@ -154,10 +254,13 @@ static LRESULT CALLBACK home_guide_proc(HWND hwnd, UINT message, WPARAM wParam, 
     }
     if (message == WM_DESTROY) {
         home->guide = NULL;
+        home_guide_clear_token(hwnd);
         home->guidePreferencesReady = FALSE;
         if (!home->closing && IsWindow(home->window)) {
             EnableWindow(home->window, TRUE);
             SetActiveWindow(home->window);
+            home_restore_focus(home, home->guideReturn);
+            home->guideReturn = NULL;
         }
     }
     if (message == WM_NCDESTROY) {
@@ -176,13 +279,16 @@ static LRESULT CALLBACK home_guide_proc(HWND hwnd, UINT message, WPARAM wParam, 
             home_begin(home, HOME_AGREEMENT_REVIEW, NULL, home->config);
             return 0;
         }
-        if (id == HOME_GUIDE_TOKEN && home->guideStep == 2) {
-            if (!home_signed_here(home)) return 0;
-            if (home_edit_source(home, TRUE) && home->guide && !home->worker) {
-                if (home_ordinary_ready(home)) home->guideStep = 3;
-                home_guide_render(home, NULL);
-            }
-            if (home->guide && !home->worker) home_guide_focus(home);
+        if (id == HOME_GUIDE_TOKEN) {
+            home_guide_verify(home);
+            return 0;
+        }
+        if (id == HOME_GUIDE_WEBSITE && home->guideStep == 2 && home_signed_here(home)) {
+            WCHAR url[CX_HOME_ADAPTER_URL_CAP];
+            if (GetWindowTextLengthW(GetDlgItem(hwnd, HOME_GUIDE_INPUT))) return 0;
+            if (!cx_ordinary_home_page(home->config->adapterBaseUrl, url, ARRAYSIZE(url))
+                || (INT_PTR)ShellExecuteW(hwnd, L"open", url, NULL, NULL, SW_SHOWNORMAL) <= 32)
+                home_guide_render(home, L"无法打开题库网站，请检查默认浏览器设置。");
             return 0;
         }
         if (id == HOME_GUIDE_BACK && home->guideStep > 1) --home->guideStep;
@@ -192,8 +298,10 @@ static LRESULT CALLBACK home_guide_proc(HWND hwnd, UINT message, WPARAM wParam, 
                     home_guide_render(home, L"无法保存答题偏好，请检查设置后重试。");
                     return 0;
                 }
+                home->guideReturn = GetDlgItem(home->window, home_ordinary_ready(home) ? HOME_EDGE : HOME_ACCOUNT);
+                /* Finish wrapping the status before WM_DESTROY scrolls to the next action. */
+                home_status(home, L"答题偏好已保存，将用于本次运行中新建的会话。");
                 DestroyWindow(hwnd);
-                home_status(home, L"答题偏好已更新。");
                 return 0;
             }
             ++home->guideStep;
@@ -218,7 +326,8 @@ static BOOL guide_control(HOME_STATE *home, int id, const WCHAR *label, DWORD st
 static void home_guide_open(HOME_STATE *home) {
     WNDCLASSW cls = {0};
     MONITORINFO monitor; RECT anchor, frame = {0}, work;
-    int width, height, x, y;
+    int width, height, x, y, logicalWidth, content, tabWidth;
+    HWND input;
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     const DWORD ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
     if (!home->ordinaryLayout || home->examPage || home->guide || home->worker || home->editingSource ||
@@ -236,9 +345,13 @@ static void home_guide_open(HOME_STATE *home) {
         || !GetMonitorInfoW(MonitorFromWindow(home->window, MONITOR_DEFAULTTONEAREST), &monitor)) return;
     work = monitor.rcWork;
     width = frame.right - frame.left; height = frame.bottom - frame.top;
-    home->guideDpi = min((int)home_dpi, min((work.right-work.left-width)*96/GUIDE_WIDTH, (work.bottom-work.top-height)*96/GUIDE_HEIGHT));
+    if (work.right-work.left <= width || work.bottom-work.top <= height) return;
+    home->guideDpi = min((int)home_dpi, min((work.right-work.left-width)*96/GUIDE_MIN_WIDTH, (work.bottom-work.top-height)*96/GUIDE_HEIGHT));
     if (!home->guideDpi || home->guideDpi > home_dpi) return;
-    width += guide_px(home, GUIDE_WIDTH); height += guide_px(home, GUIDE_HEIGHT);
+    logicalWidth = min(GUIDE_WIDTH, (work.right-work.left-width)*96 / (int)home->guideDpi);
+    content = logicalWidth - 48;
+    tabWidth = (content - 16) / 3;
+    width += guide_px(home, logicalWidth); height += guide_px(home, GUIDE_HEIGHT);
     x = max(work.left, min((anchor.left + anchor.right - width)/2, work.right-width));
     y = max(work.top, min((anchor.top + anchor.bottom - height)/2, work.bottom-height));
     home->guideStep = home_ordinary_ready(home) ? 3 : home_signed_here(home) ? 2 : 1;
@@ -246,26 +359,40 @@ static void home_guide_open(HOME_STATE *home) {
         x, y, width, height, home->window, NULL, home_instance, home);
     if (!home->guide) return;
     home_set_icon(home->guide);
-    home->guideFont = CreateFontW(-guide_px(home, 15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    home->guideHeading = CreateFontW(-guide_px(home, 21), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    home->guideReturn = GetDlgItem(home->window, HOME_GUIDE);
+    home->guideFont = cx_ui_font(home->guideDpi, 15, FALSE);
+    home->guideHeading = cx_ui_font(home->guideDpi, 22, TRUE);
     if (!home->guideFont || !home->guideHeading ||
-        !guide_control(home, GUIDE_PROGRESS,   L"1   用户协议", SS_CENTER, 24, 15, 162, 24, FALSE) ||
-        !guide_control(home, GUIDE_PROGRESS+1, L"2   访问令牌", SS_CENTER, 194, 15, 162, 24, FALSE) ||
-        !guide_control(home, GUIDE_PROGRESS+2, L"3   答题偏好", SS_CENTER, 364, 15, 162, 24, FALSE) ||
-        !guide_control(home, GUIDE_HEADING, L"", 0, 24, 68, 502, 34, FALSE) ||
-        !guide_control(home, HOME_GUIDE_TEXT, L"", 0, 24, 110, 502, 52, FALSE) ||
-        !guide_control(home, HOME_GUIDE_REVIEW, L"", BS_PUSHBUTTON, 24, 170, 200, 36, TRUE) ||
-        !guide_control(home, HOME_GUIDE_TOKEN, L"设置访问令牌", BS_PUSHBUTTON, 24, 170, 200, 36, TRUE) ||
-        !guide_control(home, HOME_GUIDE_THINKING, L"开启深度思考", BS_AUTOCHECKBOX, 24, 170, 200, 36, TRUE) ||
-        !guide_control(home, HOME_GUIDE_CACHE, L"启用本地题目缓存", BS_AUTOCHECKBOX, 234, 170, 240, 36, TRUE) ||
-        !guide_control(home, GUIDE_NOTE, L"", 0, 24, 217, 502, 48, FALSE) ||
-        !guide_control(home, IDCANCEL, L"关闭向导", 0, 24, 269, 108, 35, TRUE) ||
-        !guide_control(home, HOME_GUIDE_BACK, L"上一步", 0, 296, 269, 108, 35, TRUE) ||
-        !guide_control(home, HOME_GUIDE_NEXT, L"下一步", 0, 418, 269, 108, 35, TRUE)) {
+        !guide_control(home, GUIDE_PROGRESS, L"1  用户协议", SS_CENTER, 24, 21, tabWidth, 25, FALSE) ||
+        !guide_control(home, GUIDE_PROGRESS+1, L"2  访问令牌", SS_CENTER, 32 + tabWidth, 21, tabWidth, 25, FALSE) ||
+        !guide_control(home, GUIDE_PROGRESS+2, L"3  答题偏好", SS_CENTER, 40 + tabWidth * 2, 21, content - 16 - tabWidth * 2, 25, FALSE) ||
+        !guide_control(home, GUIDE_HEADING, L"", 0, 24, 76, content, 33, FALSE) ||
+        !guide_control(home, HOME_GUIDE_TEXT, L"", 0, 24, 118, content, 64, FALSE) ||
+        !guide_control(home, HOME_GUIDE_REVIEW, L"", BS_PUSHBUTTON, 24, 179, 202, 38, TRUE) ||
+        !guide_control(home, HOME_GUIDE_WEBSITE, L"跳转到网站", BS_PUSHBUTTON, logicalWidth-122, 74, 98, 36, TRUE)) {
         DestroyWindow(home->guide); return;
     }
+    /* A masked draft is never initialized with an existing token. */
+    input = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+        guide_px(home, 24), guide_px(home, 174), guide_px(home, content - 130), guide_px(home, 40),
+        home->guide, (HMENU)(INT_PTR)HOME_GUIDE_INPUT, home_instance, NULL);
+    if (!input) { DestroyWindow(home->guide); return; }
+    SendMessageW(input, WM_SETFONT, (WPARAM)home->guideFont, FALSE);
+    SendMessageW(input, EM_SETLIMITTEXT, CX_HOME_API_KEY_CAP, 0);
+    cx_ui_edit(input, home->guideDpi);
+    if (!guide_control(home, HOME_GUIDE_TOKEN, L"验证并继续", BS_PUSHBUTTON, logicalWidth-144, 174, 120, 40, TRUE) ||
+        !guide_control(home, HOME_GUIDE_THINKING, L"开启深度思考", BS_AUTOCHECKBOX, 24, 177, content/2-5, 34, TRUE) ||
+        !guide_control(home, HOME_GUIDE_CACHE, L"本地题目缓存", BS_AUTOCHECKBOX, 24 + content/2 + 5, 177, content/2-5, 34, TRUE) ||
+        !guide_control(home, GUIDE_NOTE, L"", 0, 24, 224, content, 44, FALSE) ||
+        !guide_control(home, HOME_GUIDE_BACK, L"上一步", 0, logicalWidth - 217, 289, 88, 38, TRUE) ||
+        !guide_control(home, HOME_GUIDE_NEXT, L"下一步", 0, logicalWidth - 119, 289, 95, 38, TRUE) ||
+        !guide_control(home, IDCANCEL, L"关闭向导", 0, 24, 289, 92, 38, TRUE)) {
+        DestroyWindow(home->guide); return;
+    }
+    cx_ui_button(GetDlgItem(home->guide, HOME_GUIDE_TOKEN), CX_UI_PRIMARY);
+    cx_ui_button(GetDlgItem(home->guide, HOME_GUIDE_WEBSITE), CX_UI_SECONDARY);
+    cx_ui_button(GetDlgItem(home->guide, HOME_GUIDE_BACK), CX_UI_SECONDARY);
+    cx_ui_button(GetDlgItem(home->guide, IDCANCEL), CX_UI_QUIET);
     home_guide_render(home, NULL);
     EnableWindow(home->window, FALSE);
     ShowWindow(home->guide, SW_SHOW);

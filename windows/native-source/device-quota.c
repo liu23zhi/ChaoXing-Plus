@@ -1027,12 +1027,12 @@ BOOL cx_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
     quota->limitSource[0] = 0;
     quota->error[0] = 0;
     if (!baseUrl || !baseUrl[0] || !apiKey || !apiKey[0]) {
-        lstrcpynW(quota->error, L"未配置题库服务地址或 API key", 256);
+        lstrcpynW(quota->error, L"未配置题库服务地址或访问令牌", 256);
         return FALSE;
     }
     auth = cx_device_auth(apiKey);
     if (!auth) {
-        lstrcpynW(quota->error, L"API key 为空或过长", 256);
+        lstrcpynW(quota->error, L"访问令牌为空或过长", 256);
         return FALSE;
     }
     error[0] = 0;
@@ -1051,7 +1051,7 @@ BOOL cx_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
         if (reply.status == 404)
             lstrcpynW(quota->error, L"服务端未提供设备配额接口", 256);
         else if (reply.status == 401 || reply.status == 403)
-            lstrcpynW(quota->error, L"API key 无效，无法读取设备配额", 256);
+            lstrcpynW(quota->error, L"访问令牌无效，无法读取设备配额", 256);
         else {
             WCHAR prefix[64];
             wsprintfW(prefix, L"设备配额请求被拒绝（HTTP %lu）", (unsigned long)reply.status);
@@ -1076,7 +1076,7 @@ BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
     BOOL ok;
     if (error && errorCap) error[0] = 0;
     if (!baseUrl || !baseUrl[0] || !apiKey || !apiKey[0] || !deviceId || !deviceId[0]) {
-        if (error && errorCap) lstrcpynW(error, L"缺少题库地址、API key 或设备标识", (int)errorCap);
+        if (error && errorCap) lstrcpynW(error, L"缺少题库地址、访问令牌或设备标识", (int)errorCap);
         return FALSE;
     }
     clamped = cx_device_sessions_clamp(count);
@@ -1114,7 +1114,7 @@ BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
 
     auth = cx_device_auth(apiKey);
     if (!auth) {
-        if (error && errorCap) lstrcpynW(error, L"API key 为空或过长", (int)errorCap);
+        if (error && errorCap) lstrcpynW(error, L"访问令牌为空或过长", (int)errorCap);
         return FALSE;
     }
     ZeroMemory(&reply, sizeof(reply));
@@ -1172,16 +1172,17 @@ BOOL cx_device_status_text(const CX_DEVICE_QUOTA *quota, int openSessions,
     sessions = cx_device_sessions_clamp(openSessions);
     occupied = sessions > 0 ? sessions : 1; /* R5/R7：宿主自己恒占 1 */
     if (!quota || !quota->known) {
-        cx_device_append(out, cap, L"可用设备：无法获取设备配额");
+        cx_device_append(out, cap, L"无法获取设备配额");
     } else {
         cx_device_append(out, cap, L"可用设备：");
         if (quota->limit <= 0) cx_device_append(out, cap, L"不限");
-        else cx_device_append_int(out, cap, quota->available > 0 ? quota->available : 0);
-        cx_device_append(out, cap, L" / ");
-        if (quota->limit <= 0) cx_device_append(out, cap, L"不限");
-        else cx_device_append_int(out, cap, quota->limit);
+        else {
+            cx_device_append_int(out, cap, quota->available > 0 ? quota->available : 0);
+            cx_device_append(out, cap, L" / ");
+            cx_device_append_int(out, cap, quota->limit);
+        }
     }
-    cx_device_append(out, cap, L"　本 exe 占用：");
+    cx_device_append(out, cap, L"　当前客户端占用：");
     cx_device_append_int(out, cap, occupied);
     cx_device_append(out, cap, L" 个（");
     cx_device_append_int(out, cap, sessions);

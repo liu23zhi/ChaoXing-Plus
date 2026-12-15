@@ -335,6 +335,8 @@ static void owned_real_withdraw_confirmation(HOME_STATE *state) {
     }
 }
 
+#include "owned-agreement-reader-layout.inc"
+
 void HomeOwnedAgreementMatrixMain(void) {
     HOME_STATE *state;
     matrixActive = TRUE;
@@ -418,6 +420,7 @@ void HomeOwnedAgreementMatrixMain(void) {
             "native agreement transport is limited to the four agreement endpoints");
     }
     owned_real_reader_tests(state);
+    owned_agreement_reader_layout_tests(state);
     free_home(state);
     CloseHandle(fetchEntered); CloseHandle(fetchRelease);
     SecureZeroMemory(&shared, sizeof(shared));

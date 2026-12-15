@@ -405,24 +405,150 @@ done:
 
 typedef struct HA_READER_STATE {
     HOME_STATE *home;
-    HWND edit, accept, label;
-    BOOL consent, rebind, withdraw, bottom, confirmed;
+    HWND edit, accept, label, heading, source;
+    HFONT titleFont, textFont, hintFont;
+    RECT paper;
+    UINT dpi;
+    BOOL consent, rebind, withdraw, bottom, confirmed, active, narrow;
     DWORD reached;
+    int seconds;
 } HA_READER_STATE;
+
+enum { HA_READER_HEADING = 1724, HA_READER_SOURCE, HA_READER_PROGRESS };
+
+static int ha_reader_px(const HA_READER_STATE *r, int pixels) {
+    return MulDiv(pixels, (int)r->dpi, 96);
+}
+
+/* The reader runs on its own worker. Use the home window only as a monitor
+   hint, never as a cross-thread owner or a target for synchronous messages. */
+static BOOL ha_reader_frame(HA_READER_STATE *r, DWORD style, DWORD exStyle, RECT *bounds) {
+    MONITORINFO monitor = { sizeof(monitor) };
+    RECT frame = {0};
+    BOOL compact = r->withdraw || r->rebind;
+    int width, height, dx, dy;
+    if (!GetMonitorInfoW(MonitorFromWindow(r->home->window, MONITOR_DEFAULTTONEAREST), &monitor) ||
+        !AdjustWindowRectEx(&frame, style, FALSE, exStyle)) return FALSE;
+    dx = frame.right - frame.left;
+    dy = frame.bottom - frame.top;
+    width = monitor.rcWork.right - monitor.rcWork.left - dx - 24;
+    height = monitor.rcWork.bottom - monitor.rcWork.top - dy - 24;
+    if (width <= 0 || height <= 0) return FALSE;
+    /* Shorten the scrollable body before reducing text on a small monitor. */
+    r->dpi = min(home_dpi, (UINT)min(width * 96 / 344, height * 96 / (compact ? 340 : 400)));
+    if (!r->dpi) return FALSE;
+    r->narrow = width < ha_reader_px(r, 536);
+    width = min(width, ha_reader_px(r, compact ? 560 : 752)) + dx;
+    height = min(height, ha_reader_px(r, compact ? (r->narrow ? 380 : 278) : 608)) + dy;
+    bounds->left = monitor.rcWork.left + (monitor.rcWork.right - monitor.rcWork.left - width) / 2;
+    bounds->top = monitor.rcWork.top + (monitor.rcWork.bottom - monitor.rcWork.top - height) / 2;
+    bounds->right = bounds->left + width;
+    bounds->bottom = bounds->top + height;
+    return TRUE;
+}
+
+static HWND ha_reader_control(HWND window, const WCHAR *type, const WCHAR *text, DWORD style,
+    int id, HFONT font, int x, int y, int width, int height) {
+    HWND control = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style, x, y, width, height,
+        window, (HMENU)(INT_PTR)id, home_instance, NULL);
+    if (control) SendMessageW(control, WM_SETFONT, (WPARAM)font, FALSE);
+    return control;
+}
+
+/* Keep long versions and source URLs selectable and fully accessible. A
+   fixed-height static with ellipsis could conceal the end of a service path. */
+static BOOL ha_reader_header(HWND hwnd, HA_READER_STATE *r, const WCHAR *banner, int x, int width, LONG *bottom) {
+    WCHAR heading[128], info[CX_HOME_ADAPTER_URL_CAP + 160];
+    const WCHAR *base = r->withdraw ? home_agreement_subject(r->home)->base : r->home->pendingConfig.adapterBaseUrl;
+    const WCHAR *text = banner;
+    int count = 0, split = 0, y = ha_reader_px(r, 19), height = ha_reader_px(r, 34);
+    int sourceHeight = ha_reader_px(r, 23);
+    HDC dc = GetDC(hwnd);
+    HGDIOBJ original;
+    SIZE extent;
+    BOOL multiline, hasSource, scrollable = FALSE;
+    if (!dc) return FALSE;
+    while (text[count] && text[count] != L'\r' && text[count] != L'\n') {
+        if (count && text[count] == L'·' && text[count - 1] == L' ' && text[count + 1] == L' ') split = count - 1;
+        ++count;
+    }
+    hasSource = text[count] != 0;
+    original = SelectObject(dc, r->titleFont);
+    if (count > 0 && count < (int)ARRAYSIZE(heading) && GetTextExtentPoint32W(dc, text, count, &extent)
+        && extent.cx <= width) {
+        lstrcpynW(heading, text, count + 1);
+        text += count;
+        while (*text == L'\r' || *text == L'\n') ++text;
+    } else if (split && split < (int)ARRAYSIZE(heading) && GetTextExtentPoint32W(dc, text, split, &extent)
+        && extent.cx <= width) {
+        lstrcpynW(heading, text, split + 1);
+        text += split + 3; /* Move the full version to the source area. */
+    } else {
+        lstrcpyW(heading, r->withdraw ? L"撤回协议同意" : r->rebind ? L"重新登记设备" : L"用户协议");
+    }
+    SelectObject(dc, r->hintFont);
+    home_copy(info, ARRAYSIZE(info), text);
+    if (!hasSource) {
+        /* Never include credentials or parameters from an untrusted address. */
+        int i;
+        for (i = 0; base[i] && base[i] > 32 && base[i] != L'@' && base[i] != L'?' && base[i] != L'#'; ++i) { }
+        if (!base[i] && ((i >= 8 && CompareStringOrdinal(base, 8, L"https://", 8, TRUE) == CSTR_EQUAL) ||
+            (i >= 7 && CompareStringOrdinal(base, 7, L"http://", 7, TRUE) == CSTR_EQUAL))) {
+            home_append(info, ARRAYSIZE(info), info[0] ? L"\r\n来源：" : L"来源：");
+            home_append(info, ARRAYSIZE(info), base);
+        }
+    }
+    for (count = 0; info[count] && info[count] != L'\r' && info[count] != L'\n'; ++count) { }
+    multiline = info[count] || !GetTextExtentPoint32W(dc, info, count, &extent) || extent.cx > width;
+    if (multiline && info[0]) {
+        RECT lines = {0, 0, width, 0};
+        int maxHeight = ha_reader_px(r, r->narrow ? 66 : 50);
+        int needed = DrawTextW(dc, info, -1, &lines, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        scrollable = !needed || needed > maxHeight || lines.right > width;
+        sourceHeight = scrollable ? maxHeight : needed;
+    }
+    SelectObject(dc, original);
+    ReleaseDC(hwnd, dc);
+    r->heading = ha_reader_control(hwnd, L"STATIC", heading, SS_NOPREFIX | SS_CENTERIMAGE, HA_READER_HEADING,
+        r->titleFont, x, y, width, height);
+    if (!r->heading) return FALSE;
+    y += height;
+    if (info[0]) {
+        y += ha_reader_px(r, 4);
+        r->source = ha_reader_control(hwnd, scrollable ? L"EDIT" : L"STATIC", info,
+            scrollable ? WS_TABSTOP | WS_VSCROLL | ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL :
+                SS_NOPREFIX | (multiline ? 0 : SS_CENTERIMAGE),
+            HA_READER_SOURCE, r->hintFont, x, y, width, sourceHeight);
+        if (!r->source || GetWindowTextLengthW(r->source) != lstrlenW(info)) return FALSE;
+        y += sourceHeight;
+    }
+    *bottom = y + ha_reader_px(r, 14);
+    return TRUE;
+}
+
 static void ha_reader_tick(HWND hwnd, HA_READER_STATE *r) {
     SCROLLINFO scroll = { sizeof(scroll), SIF_RANGE | SIF_PAGE | SIF_POS };
-    BOOL bottom, ready;
+    DWORD now, elapsed;
+    int seconds;
+    BOOL bottom;
+    WCHAR caption[64];
     if (ha_cancelled(r->home)) { DestroyWindow(hwnd); return; }
-    if (!r->consent || !r->edit) return;
+    if (!r->active || !r->consent) return;
     bottom = GetScrollInfo(r->edit, SB_VERT, &scroll) && scroll.nPage > 0
         && (LONG)scroll.nPos + (LONG)scroll.nPage - 1 >= scroll.nMax;
-    if (bottom && !r->bottom) r->reached = GetTickCount();
+    now = GetTickCount();
+    if (bottom && !r->bottom) r->reached = now;
     r->bottom = bottom;
-    ready = bottom && GetTickCount() - r->reached >= 5000;
-    EnableWindow(r->accept, ready);
-    SetWindowTextW(r->label, ready ? L"已到达底部；你现在可以明确同意或关闭。"
-        : bottom ? L"请在底部至少等待 5 秒。" : L"请先滚动到协议底部。");
+    elapsed = now - r->reached;
+    seconds = !bottom ? -1 : elapsed >= 5000 ? 0 : (int)((5000 - elapsed + 999) / 1000);
+    if (seconds == r->seconds) return;
+    r->seconds = seconds;
+    EnableWindow(r->accept, seconds == 0);
+    if (seconds > 0) wsprintfW(caption, L"请在底部再停留 %d 秒", seconds);
+    SetWindowTextW(r->label, seconds > 0 ? caption : seconds == 0 ?
+        L"已读至文末，请确认是否同意" : L"请滚动至文末并停留 5 秒");
 }
+
 static LRESULT CALLBACK ha_reader_proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     HA_READER_STATE *r = (HA_READER_STATE *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (message == WM_NCCREATE) {
@@ -430,75 +556,145 @@ static LRESULT CALLBACK ha_reader_proc(HWND hwnd, UINT message, WPARAM wParam, L
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)r);
     }
     if (!r) return DefWindowProcW(hwnd, message, wParam, lParam);
-    if (message == WM_TIMER) { ha_reader_tick(hwnd, r); return 0; }
+    if (message == WM_DESTROY) {
+        r->active = FALSE;
+        KillTimer(hwnd, 1);
+        return 0;
+    }
+    if (message == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        cx_ui_round(dc, &r->paper, GetSysColor(COLOR_WINDOW), cx_ui_contrast() ?
+            GetSysColor(COLOR_WINDOWTEXT) : CX_UI_LINE, ha_reader_px(r, 10));
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT) {
+        HWND control = (HWND)lParam;
+        COLORREF color = control == r->source ? CX_UI_MUTED : control == r->label ?
+            (r->consent && r->bottom ? CX_UI_ACCENT : CX_UI_MUTED) : CX_UI_TEXT;
+        return (LRESULT)cx_ui_static((HDC)wParam, color);
+    }
+    if (r->active && ((message == WM_TIMER && wParam == 1) ||
+        (message == WM_COMMAND && HIWORD(wParam) == EN_VSCROLL && (HWND)lParam == r->edit))) {
+        ha_reader_tick(hwnd, r);
+        return 0;
+    }
     if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wParam) == HA_CANCEL)) {
         DestroyWindow(hwnd); return 0;
     }
     if (message == WM_COMMAND && LOWORD(wParam) == HA_ACCEPT && HIWORD(wParam) == BN_CLICKED
-        && lParam && (HWND)lParam == r->accept) {
+        && r->active && lParam && (HWND)lParam == r->accept) {
         ha_reader_tick(hwnd, r);
-        if (!ha_cancelled(r->home) && (r->rebind || r->withdraw || (r->consent && r->bottom && GetTickCount() - r->reached >= 5000))) {
+        if (r->active && !ha_cancelled(r->home) && IsWindowEnabled(r->accept) &&
+            (r->rebind || r->withdraw || (r->consent && r->bottom && GetTickCount() - r->reached >= 5000))) {
             r->confirmed = TRUE; DestroyWindow(hwnd);
         }
         return 0;
     }
     return DefWindowProcW(hwnd, message, wParam, lParam);
 }
+
 static BOOL ha_reader_show(HOME_STATE *home, const WCHAR *banner, const WCHAR *body, BOOL consent, BOOL rebind, BOOL withdraw) {
-    WNDCLASSW klass = {0}; HA_READER_STATE r = {0}; HWND hwnd, cancel; MSG msg;
-    WCHAR *display; DWORD n, i, at = 0;
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    WNDCLASSW klass = {0}; HA_READER_STATE r = {0}; HWND hwnd = NULL, cancel; MSG msg;
+    WCHAR *display = NULL;
+    DWORD n, i, at = 0;
+    RECT bounds, client;
+    int x, width, buttonY, buttonH, cancelX, acceptX, cancelW, acceptW, hintY, hintH, hintW, inset;
+    BOOL action = consent || rebind || withdraw;
     if (ha_cancelled(home)) return FALSE;
+    r.home = home; r.consent = consent; r.rebind = rebind; r.withdraw = withdraw; r.seconds = -2;
+    if (!ha_reader_frame(&r, style, exStyle, &bounds)) return FALSE;
     klass.lpfnWndProc = ha_reader_proc; klass.hInstance = home_instance;
-    klass.hCursor = LoadCursorW(NULL, IDC_ARROW); klass.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    klass.hCursor = LoadCursorW(NULL, IDC_ARROW); klass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
     klass.lpszClassName = HA_READER;
     if (!RegisterClassW(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return FALSE;
+    r.titleFont = cx_ui_font(r.dpi, 21, TRUE);
+    r.textFont = cx_ui_font(r.dpi, 15, FALSE);
+    r.hintFont = cx_ui_font(r.dpi, 14, FALSE);
+    if (!r.titleFont || !r.textFont || !r.hintFont) goto done;
+    hwnd = CreateWindowExW(exStyle, HA_READER, L"原生浏览器 · 用户协议", style,
+        bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+        NULL, NULL, home_instance, &r);
+    if (!hwnd || !GetClientRect(hwnd, &client)) goto done;
+    home_set_icon(hwnd);
+    x = ha_reader_px(&r, r.narrow ? 18 : 24);
+    width = client.right - 2 * x;
+    buttonH = ha_reader_px(&r, 38);
+    buttonY = client.bottom - ha_reader_px(&r, 20) - buttonH;
+    acceptW = r.narrow ? (width - ha_reader_px(&r, 12)) / 2 : ha_reader_px(&r, 128);
+    cancelW = r.narrow && action ? width - acceptW - ha_reader_px(&r, 12) : ha_reader_px(&r, 108);
+    acceptX = client.right - x - acceptW;
+    cancelX = (action ? acceptX - ha_reader_px(&r, 12) : client.right - x) - cancelW;
+    hintY = buttonY; hintH = buttonH; hintW = cancelX - x - ha_reader_px(&r, 12);
+    if (r.narrow && action) {
+        hintH = ha_reader_px(&r, 24);
+        hintY -= hintH + ha_reader_px(&r, 10);
+        hintW = width;
+    }
+    r.paper.left = x; r.paper.right = client.right - x;
+    r.paper.bottom = hintY - ha_reader_px(&r, r.narrow ? 10 : 18);
+    if (!ha_reader_header(hwnd, &r, banner, x, width, &r.paper.top)) goto done;
+    inset = ha_reader_px(&r, r.narrow ? 10 : 14);
+    r.edit = ha_reader_control(hwnd, L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+        HA_BODY, r.textFont, x + inset, r.paper.top + inset, width - 2 * inset, r.paper.bottom - r.paper.top - 2 * inset);
+    if (!r.edit) goto done;
     n = (DWORD)lstrlenW(body);
     display = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (n * 2 + 1) * sizeof(WCHAR));
-    if (!display) return FALSE;
+    if (!display) goto done;
     for (i = 0; i < n; ++i) {
         if (body[i] == L'\n' && (!i || body[i - 1] != L'\r')) display[at++] = L'\r';
         display[at++] = body[i];
     }
     display[at] = 0;
-    r.home = home; r.consent = consent; r.rebind = rebind; r.withdraw = withdraw;
-    hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, HA_READER, L"原生浏览器 · 用户协议",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
-        MulDiv(740, home_dpi, 96), MulDiv(535, home_dpi, 96), NULL, NULL, home_instance, &r);
-    if (!hwnd) { HeapFree(GetProcessHeap(), 0, display); return FALSE; }
-    home_control(0, L"STATIC", banner, WS_CHILD | WS_VISIBLE, 14, 12, 690, 54, hwnd, 0);
-    r.edit = home_control(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL
-        | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 14, 68, 690, 350, hwnd, HA_BODY);
-    if (r.edit) {
-        SendMessageW(r.edit, EM_SETLIMITTEXT, HA_DOC_MAX * 2 + 1, 0);
-        if (!SetWindowTextW(r.edit, display) || (DWORD)GetWindowTextLengthW(r.edit) != at) {
-            DestroyWindow(hwnd); HeapFree(GetProcessHeap(), 0, display); return FALSE;
-        }
-        SendMessageW(r.edit, EM_SETSEL, 0, 0);
-        SendMessageW(r.edit, EM_SCROLLCARET, 0, 0);
+    SendMessageW(r.edit, EM_SETLIMITTEXT, HA_DOC_MAX * 2 + 1, 0);
+    if (!SetWindowTextW(r.edit, display) || (DWORD)GetWindowTextLengthW(r.edit) != at) goto done;
+    HeapFree(GetProcessHeap(), 0, display); display = NULL;
+    SendMessageW(r.edit, EM_SETSEL, 0, 0);
+    SendMessageW(r.edit, EM_SCROLLCARET, 0, 0);
+    if (withdraw || rebind) {
+        SCROLLINFO scroll = { sizeof(scroll), SIF_RANGE | SIF_PAGE };
+        if (GetScrollInfo(r.edit, SB_VERT, &scroll) && (LONG)scroll.nPage > scroll.nMax - scroll.nMin)
+            ShowScrollBar(r.edit, SB_VERT, FALSE);
     }
-    HeapFree(GetProcessHeap(), 0, display);
-    r.label = home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 14, 425, 420, 48, hwnd, 0);
-    cancel = home_control(0, L"BUTTON", consent ? L"拒绝 / 关闭" : L"关闭", WS_CHILD | WS_VISIBLE | WS_TABSTOP
-        | BS_DEFPUSHBUTTON, 470, 439, 106, 30, hwnd, HA_CANCEL);
-    if (consent || rebind || withdraw) r.accept = home_control(0, L"BUTTON",
+    r.label = ha_reader_control(hwnd, L"STATIC", consent ? L"请滚动至文末并停留 5 秒" :
+        withdraw ? L"仅影响本机" : rebind ? L"重新登记后需签署协议" : L"只读模式",
+        SS_CENTERIMAGE | SS_NOPREFIX, HA_READER_PROGRESS, r.hintFont, x, hintY, hintW, hintH);
+    cancel = ha_reader_control(hwnd, L"BUTTON", consent ? L"拒绝 / 关闭" : action ? L"取消" : L"关闭",
+        WS_TABSTOP | BS_DEFPUSHBUTTON, HA_CANCEL, r.textFont, cancelX, buttonY, cancelW, buttonH);
+    if (action) r.accept = ha_reader_control(hwnd, L"BUTTON",
         withdraw ? L"撤回同意" : rebind ? L"重新登记" : L"同意并继续",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | (consent ? WS_DISABLED : 0), 586, 439, 118, 30, hwnd, HA_ACCEPT);
-    if (!r.edit || !r.label || !cancel || ((consent || rebind || withdraw) && !r.accept) || !SetTimer(hwnd, 1, 100, NULL)) {
-        DestroyWindow(hwnd); return FALSE;
-    }
+        WS_TABSTOP | (consent ? WS_DISABLED : 0), HA_ACCEPT, r.textFont, acceptX, buttonY, acceptW, buttonH);
+    if (!r.label || !cancel || (action && !r.accept) || !SetTimer(hwnd, 1, 100, NULL)) goto done;
+    cx_ui_button(cancel, CX_UI_SECONDARY);
+    if (action) cx_ui_button(r.accept, withdraw ? CX_UI_DANGER : CX_UI_PRIMARY);
+    r.active = TRUE;
     ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd); SetFocus(cancel);
-    while (IsWindow(hwnd)) {
-        // A synchronous close/confirm may be dispatched during a message wait without
-        // queuing any further message for this private worker thread.
+    while (IsWindow(hwnd) && !ha_cancelled(home)) {
+        /* Cross-thread closes may arrive inside PeekMessage without queuing
+           another message. A bounded wait also observes host cancellation. */
         if (!PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-            MsgWaitForMultipleObjects(0, NULL, FALSE, 100, QS_ALLINPUT);
+            if (IsWindow(hwnd)) MsgWaitForMultipleObjects(0, NULL, FALSE, 100, QS_ALLINPUT);
         } else if (msg.message == WM_QUIT || (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE)) {
             DestroyWindow(hwnd);
+        } else if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB &&
+                   (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd))) {
+            /* Dialog navigation can select all text on focus and scroll the
+               read-only edit to its end. Move focus without changing the caret. */
+            HWND next = GetNextDlgTabItem(hwnd, GetFocus(), (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            if (next) SetFocus(next);
         } else if (!IsDialogMessageW(hwnd, &msg)) {
             TranslateMessage(&msg); DispatchMessageW(&msg);
         }
     }
-    if (IsWindow(hwnd)) DestroyWindow(hwnd);
+done:
+    if (hwnd && IsWindow(hwnd)) DestroyWindow(hwnd);
+    if (display) HeapFree(GetProcessHeap(), 0, display);
+    if (r.hintFont) DeleteObject(r.hintFont);
+    if (r.textFont) DeleteObject(r.textFont);
+    if (r.titleFont) DeleteObject(r.titleFont);
     return r.confirmed && !ha_cancelled(home);
 }
 static BOOL ha_reader(HOME_STATE *home, const WCHAR *banner, const WCHAR *body, BOOL consent, BOOL rebind) {

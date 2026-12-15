@@ -3,17 +3,22 @@
 #include <shellapi.h>
 #include "account-window.h"
 #include "ordinary-source.h"
+#include "ordinary-ui.h"
+#include "ordinary-edit.h"
 #include "resource.h"
 
 #define ACCOUNT_CLASS L"CXPlusNativeAccount"
-#define ACCOUNT_WIDTH 536
-#define ACCOUNT_HEIGHT 280
+#define ACCOUNT_WIDTH 552
+#define ACCOUNT_HEIGHT 336
 #define ACCOUNT_ADDRESS 1607
 #define ACCOUNT_TOKEN 1608
 #define ACCOUNT_STATUS 1609
 #define ACCOUNT_DELETE 1610
 #define ACCOUNT_SITE 1611
 #define ACCOUNT_HINT 1612
+#define ACCOUNT_TITLE 1613
+#define ACCOUNT_ADDRESS_LABEL 1614
+#define ACCOUNT_TOKEN_LABEL 1615
 
 static const WCHAR tokenHint[] = L"如需更新，请输入新令牌。";
 
@@ -22,8 +27,8 @@ typedef struct ACCOUNT_WINDOW {
     CX_HOME_CONFIG *config;
     CX_ACCOUNT_SITE_OPENER openSite;
     DWORD dpi;
-    HFONT font;
-    BOOL accepted, signedHere;
+    HFONT font, titleFont, labelFont, noteFont;
+    BOOL accepted, signedHere, validationError;
     /* One extra character detects a paste beyond the configuration capacity. */
     WCHAR address[CX_HOME_ADAPTER_URL_CAP + 1], token[CX_HOME_API_KEY_CAP + 1];
 } ACCOUNT_WINDOW;
@@ -75,35 +80,62 @@ static BOOL aw_frame(ACCOUNT_WINDOW *state, HWND parent, DWORD style, DWORD exSt
 
 static HWND aw_control(ACCOUNT_WINDOW *state, const WCHAR *className, const WCHAR *text, DWORD style,
     int x, int y, int width, int height, int id) {
-    HWND control = CreateWindowExW(!lstrcmpW(className, L"EDIT") ? WS_EX_CLIENTEDGE : 0,
+    BOOL edit = !lstrcmpW(className, L"EDIT");
+    HFONT face = state->font;
+    HWND control = CreateWindowExW(edit ? WS_EX_CLIENTEDGE : 0,
         className, text, WS_CHILD | WS_VISIBLE | style, aw_scale(state, x), aw_scale(state, y),
         aw_scale(state, width), aw_scale(state, height), state->window, (HMENU)(INT_PTR)id,
         GetModuleHandleW(NULL), NULL);
-    if (control) SendMessageW(control, WM_SETFONT, (WPARAM)state->font, TRUE);
+    if (!control) return NULL;
+    if (id == ACCOUNT_TITLE) face = state->titleFont;
+    else if (id == ACCOUNT_TOKEN_LABEL || id == ACCOUNT_ADDRESS_LABEL) face = state->labelFont;
+    else if (id == ACCOUNT_HINT || id == ACCOUNT_STATUS) face = state->noteFont;
+    SendMessageW(control, WM_SETFONT, (WPARAM)face, TRUE);
+    if (edit) {
+        cx_ui_edit(control, state->dpi);
+    } else if (!lstrcmpW(className, L"BUTTON")) {
+        cx_ui_button(control, id == IDOK ? CX_UI_PRIMARY : id == ACCOUNT_DELETE ? CX_UI_DANGER
+            : id == ACCOUNT_SITE ? CX_UI_QUIET : CX_UI_SECONDARY);
+    }
     return control;
 }
 
 static BOOL aw_controls(ACCOUNT_WINDOW *state) {
-    if (!aw_control(state, L"STATIC", L"服务地址", 0, 24, 14, 488, 24, 0)) return FALSE;
+    if (!aw_control(state, L"STATIC", L"服务与令牌", SS_CENTERIMAGE, 24, 18, 504, 32, ACCOUNT_TITLE) ||
+        !aw_control(state, L"STATIC", L"服务地址", SS_CENTERIMAGE, 24, 60, 504, 24, ACCOUNT_ADDRESS_LABEL)) return FALSE;
     state->base = aw_control(state, L"EDIT", state->config->adapterBaseUrl,
-        WS_TABSTOP | ES_AUTOHSCROLL, 24, 40, 488, 32, ACCOUNT_ADDRESS);
-    if (!state->base || !aw_control(state, L"STATIC", L"访问令牌", 0, 24, 80, 488, 24, 0)) return FALSE;
+        WS_TABSTOP | ES_AUTOHSCROLL, 24, 90, 504, 34, ACCOUNT_ADDRESS);
+    if (!state->base || !aw_control(state, L"STATIC", L"访问令牌", SS_CENTERIMAGE,
+        24, 140, 108, 24, ACCOUNT_TOKEN_LABEL)) return FALSE;
+    if (!aw_control(state, L"STATIC", state->signedHere ? L"留空则继续使用原令牌。" : L"请先查看并签署用户协议。",
+        SS_NOPREFIX | SS_RIGHT | SS_CENTERIMAGE, 144, 140, 384, 24, ACCOUNT_HINT)) return FALSE;
     state->key = aw_control(state, L"EDIT", L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
-        24, 106, 488, 32, ACCOUNT_TOKEN);
+        24, 170, 504, 34, ACCOUNT_TOKEN);
     if (!state->key) return FALSE;
     EnableWindow(state->key, state->signedHere);
     SendMessageW(state->base, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP, 0);
     SendMessageW(state->key, EM_SETLIMITTEXT, CX_HOME_API_KEY_CAP, 0);
-    if (!aw_control(state, L"STATIC", state->signedHere ? L"留空则继续使用原令牌。" : L"请先查看并签署用户协议。",
-        SS_NOPREFIX, 24, 146, 488, 24, ACCOUNT_HINT)) return FALSE;
-    state->status = aw_control(state, L"STATIC", state->signedHere ? tokenHint : L"签署后即可设置访问令牌。", SS_NOPREFIX,
-        24, 172, 488, 54, ACCOUNT_STATUS);
+    state->status = aw_control(state, L"STATIC", state->signedHere ? tokenHint : L"签署后即可设置访问令牌。",
+        SS_NOPREFIX | SS_EDITCONTROL, 24, 214, 504, 48, ACCOUNT_STATUS);
     return state->status &&
         aw_control(state, L"BUTTON", L"删除已保存的令牌", WS_TABSTOP | (state->signedHere && state->config->apiKey[0] ? 0 : WS_DISABLED),
-            24, 228, 162, 34, ACCOUNT_DELETE) &&
-        aw_control(state, L"BUTTON", L"跳转到网站", WS_TABSTOP | (state->signedHere ? 0 : WS_DISABLED), 196, 228, 112, 34, ACCOUNT_SITE) &&
-        aw_control(state, L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON, 332, 228, 84, 34, IDOK) &&
-        aw_control(state, L"BUTTON", L"取消", WS_TABSTOP, 428, 228, 84, 34, IDCANCEL);
+            24, 274, 152, 38, ACCOUNT_DELETE) &&
+        aw_control(state, L"BUTTON", L"跳转到网站", WS_TABSTOP | (state->signedHere ? 0 : WS_DISABLED), 184, 274, 120, 38, ACCOUNT_SITE) &&
+        aw_control(state, L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON, 334, 274, 92, 38, IDOK) &&
+        aw_control(state, L"BUTTON", L"取消", WS_TABSTOP, 436, 274, 92, 38, IDCANCEL);
+}
+
+static void aw_focus(HWND field) {
+    SetFocus(field);
+    SendMessageW(field, EM_SETSEL, 0, -1);
+}
+
+static void aw_feedback(ACCOUNT_WINDOW *state, const WCHAR *text, HWND invalid) {
+    state->validationError = invalid != NULL;
+    cx_ui_edit_error(state->base, invalid == state->base);
+    cx_ui_edit_error(state->key, invalid == state->key);
+    SetWindowTextW(state->status, text);
+    if (invalid == state->base || invalid == state->key) aw_focus(invalid);
 }
 
 static void aw_delete_token(ACCOUNT_WINDOW *state) {
@@ -116,51 +148,37 @@ static void aw_delete_token(ACCOUNT_WINDOW *state) {
     DestroyWindow(state->window);
 }
 
-/* Strip the saved API path entirely. Only the validated HTTPS origin or
-   explicit local HTTP exception can reach the system URL handler. */
-static BOOL aw_home_page(const WCHAR *saved, WCHAR *url, DWORD cap) {
-    DWORD start, i;
-    if (!cx_ordinary_source_base(saved, url, cap)) return FALSE;
-    start = CompareStringOrdinal(url, 8, L"https://", 8, TRUE) == CSTR_EQUAL ? 8 : 7;
-    for (i = start; url[i] && url[i] != L'/'; ++i) {
-        WCHAR ch = url[i];
-        if (!((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
-            (ch >= L'0' && ch <= L'9') || ch == L'.' || ch == L'-' || ch == L':' ||
-            ch == L'[' || ch == L']')) return FALSE;
-    }
-    if (i == start || i + 2 > cap) return FALSE;
-    url[i] = L'/'; url[i + 1] = 0;
-    return TRUE;
-}
-
 static void aw_visit(ACCOUNT_WINDOW *state) {
     const WCHAR *saved = state->config->adapterBaseUrl;
     if (!state->signedHere) return;
     if (GetWindowTextLengthW(state->key) || GetWindowTextLengthW(state->base) >= CX_HOME_ADAPTER_URL_CAP ||
         GetWindowTextW(state->base, state->address, ARRAYSIZE(state->address)) != lstrlenW(saved) ||
         CompareStringOrdinal(state->address, -1, saved, -1, FALSE) != CSTR_EQUAL) {
-        SetWindowTextW(state->status, L"请先保存或取消修改，再跳转到网站。");
+        aw_feedback(state, L"请先保存或取消修改，再跳转到网站。",
+            IsWindowEnabled(state->key) && GetWindowTextLengthW(state->key) ? state->key : state->base);
         return;
     }
-    if (!aw_home_page(saved, state->address, ARRAYSIZE(state->address))) {
-        SetWindowTextW(state->status, L"请先保存有效的服务地址。");
+    if (!cx_ordinary_home_page(saved, state->address, ARRAYSIZE(state->address))) {
+        aw_feedback(state, L"请先保存有效的服务地址。", state->base);
         return;
     }
     if (!state->openSite(state->window, state->address))
-        SetWindowTextW(state->status, L"无法打开网站，请检查默认浏览器设置。");
-    else SetWindowTextW(state->status, tokenHint);
+        aw_feedback(state, L"无法打开网站，请检查默认浏览器设置。", GetDlgItem(state->window, ACCOUNT_SITE));
+    else aw_feedback(state, tokenHint, NULL);
 }
 
 static void aw_apply(ACCOUNT_WINDOW *state) {
     WCHAR error[256] = {0};
     int tokenLength = GetWindowTextLengthW(state->key);
     if (tokenLength && (!state->signedHere || !cx_ordinary_same_input(state->base, state->config))) {
-        SetWindowTextW(state->status, L"签署后即可设置访问令牌。");
+        cx_ordinary_token_field(state->key, FALSE);
+        aw_feedback(state, L"签署后即可设置访问令牌。", state->base);
         return;
     }
     if (GetWindowTextLengthW(state->base) >= CX_HOME_ADAPTER_URL_CAP ||
         tokenLength >= CX_HOME_API_KEY_CAP) {
-        SetWindowTextW(state->status, L"输入内容过长，请检查后重试。");
+        aw_feedback(state, L"输入内容过长，请检查后重试。",
+            tokenLength >= CX_HOME_API_KEY_CAP ? state->key : state->base);
         return;
     }
     if (!GetWindowTextW(state->base, state->address, ARRAYSIZE(state->address))) state->address[0] = 0;
@@ -170,7 +188,8 @@ static void aw_apply(ACCOUNT_WINDOW *state) {
     }
     SecureZeroMemory(state->token, sizeof(state->token));
     if (state->accepted) DestroyWindow(state->window);
-    else SetWindowTextW(state->status, error[0] ? error : L"无法应用设置，请检查服务地址和访问令牌。");
+    else aw_feedback(state, error[0] ? error : L"无法应用设置，请检查服务地址和访问令牌。",
+        tokenLength ? state->key : state->base);
 }
 
 static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -182,9 +201,14 @@ static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM
     }
     if (!state) return DefWindowProcW(window, message, wParam, lParam);
     switch (message) {
-    case WM_CTLCOLORSTATIC:
-        SetBkMode((HDC)wParam, TRANSPARENT);
-        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_CTLCOLORSTATIC: {
+        int id = GetDlgCtrlID((HWND)lParam);
+        COLORREF color = CX_UI_TEXT;
+        if (id == ACCOUNT_TOKEN) break; /* Keep the system disabled edit colors. */
+        if (id == ACCOUNT_HINT) color = CX_UI_MUTED;
+        if (id == ACCOUNT_STATUS) color = state->validationError ? CX_UI_ERROR : CX_UI_MUTED;
+        return (LRESULT)cx_ui_static((HDC)wParam, color);
+    }
     case WM_COMMAND: {
         int action = LOWORD(wParam);
         if (action == IDOK) aw_apply(state);
@@ -196,10 +220,11 @@ static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM
             (action == ACCOUNT_ADDRESS || action == ACCOUNT_TOKEN)) {
             BOOL allowed = state->signedHere && cx_ordinary_same_input(state->base, state->config);
             if (action == ACCOUNT_ADDRESS) {
+                if (!allowed && GetFocus() == state->key) SetFocus(state->base);
                 cx_ordinary_token_field(state->key, allowed);
                 SetDlgItemTextW(window, ACCOUNT_HINT, allowed ? L"留空则继续使用原令牌。" : L"请先查看并签署用户协议。");
             }
-            SetWindowTextW(state->status, allowed ? tokenHint : L"签署后即可设置访问令牌。");
+            aw_feedback(state, allowed ? tokenHint : L"签署后即可设置访问令牌。", NULL);
         }
         return 0;
     }
@@ -244,9 +269,11 @@ BOOL cx_account_window_with_opener(HWND parent, CX_HOME_CONFIG *config, BOOL sig
     state->openSite = openSite;
     state->dpi = aw_ui_dpi();
     if (!aw_frame(state, parent, style, exStyle, &bounds)) goto done;
-    state->font = CreateFontW(-aw_scale(state, 16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    if (!state->font) goto done;
+    state->font = cx_ui_font(state->dpi, 15, FALSE);
+    state->titleFont = cx_ui_font(state->dpi, 21, TRUE);
+    state->labelFont = cx_ui_font(state->dpi, 15, TRUE);
+    state->noteFont = cx_ui_font(state->dpi, 14, FALSE);
+    if (!state->font || !state->titleFont || !state->labelFont || !state->noteFont) goto done;
     ZeroMemory(&klass, sizeof(klass));
     klass.cbSize = sizeof(klass);
     klass.lpfnWndProc = aw_proc;
@@ -268,7 +295,7 @@ BOOL cx_account_window_with_opener(HWND parent, CX_HOME_CONFIG *config, BOOL sig
     ShowWindow(state->window, SW_SHOW);
     if (!IsWindowVisible(state->window)) ShowWindow(state->window, SW_SHOW);
     UpdateWindow(state->window);
-    SetFocus(state->base);
+    aw_focus(signedHere && !config->apiKey[0] ? state->key : state->base);
     while (IsWindow(state->window)) {
         result = GetMessageW(&message, NULL, 0, 0);
         if (result <= 0) {
@@ -288,6 +315,9 @@ BOOL cx_account_window_with_opener(HWND parent, CX_HOME_CONFIG *config, BOOL sig
 done:
     if (state->window && IsWindow(state->window)) DestroyWindow(state->window);
     accepted = state->accepted;
+    if (state->noteFont) DeleteObject(state->noteFont);
+    if (state->labelFont) DeleteObject(state->labelFont);
+    if (state->titleFont) DeleteObject(state->titleFont);
     if (state->font) DeleteObject(state->font);
     SecureZeroMemory(state, sizeof(*state));
     HeapFree(GetProcessHeap(), 0, state);

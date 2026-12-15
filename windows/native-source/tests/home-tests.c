@@ -148,8 +148,13 @@ static BOOL test_channel_open(const WCHAR *instance, const WCHAR *id, const WCHA
 static BOOL test_channel_attach(CX_ORDINARY_CHANNEL *channel, HANDLE job) { (void)channel; (void)job; return FALSE; }
 static void test_channel_close(CX_ORDINARY_CHANNEL *channel) { (void)channel; }
 static const WCHAR *test_channel_name(const CX_ORDINARY_CHANNEL *channel) { (void)channel; return L"owned-test-no-registry"; }
-static BOOL deleteTokenFixture;
+static BOOL deleteTokenFixture, changeAddressFixture;
 static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere) {
+    if (changeAddressFixture && parent && signedHere) {
+        lstrcpyW(config->adapterBaseUrl, L"http://127.0.0.1:18060");
+        SecureZeroMemory(config->apiKey, sizeof(config->apiKey));
+        return TRUE;
+    }
     if (!signedHere || !deleteTokenFixture || !parent || !config->apiKey[0]) return FALSE;
     SecureZeroMemory(config->apiKey, sizeof(config->apiKey));
     return TRUE;
@@ -739,9 +744,11 @@ static void CALLBACK dialog_tick(HWND window, UINT message, UINT_PTR timer, DWOR
         "settings dialog binds the actual application window icon");
     check(!GetDlgItem(dialog, 1509) && !GetDlgItem(dialog, 1501),
         "settings dialog omits the advanced JSON editor and local CRX input");
-    check(FindWindowExW(dialog, NULL, L"STATIC", L"访问令牌") != NULL
-        && !GetWindowTextLengthW(GetDlgItem(dialog, SETTINGS_API_KEY)),
-        "settings dialog does not copy the existing token into the edit control");
+    check(!GetDlgItem(dialog, 1502) && !GetDlgItem(dialog, 1503)
+        && !FindWindowExW(dialog, NULL, L"STATIC", L"访问令牌"),
+        "preference pages cannot edit the service or token");
+    check((GetDlgItem(dialog, SETTINGS_BROWSER) != NULL) == (dialogInspections == 1),
+        "only custom sessions show a browser selector");
     check(GetDlgItem(dialog, SETTINGS_PANEL_ENABLED) && GetDlgItem(dialog, SETTINGS_PANEL_COLLAPSED)
         && GetDlgItem(dialog, SETTINGS_PANEL_TOP) && GetDlgItem(dialog, SETTINGS_PANEL_RIGHT)
         && GetDlgItem(dialog, SETTINGS_PANEL_WIDTH) && GetDlgItem(dialog, SETTINGS_PANEL_THEME),
@@ -756,8 +763,6 @@ static void CALLBACK dialog_tick(HWND window, UINT message, UINT_PTR timer, DWOR
         && GetDlgItem(dialog, SETTINGS_DEEP_THINKING) && GetDlgItem(dialog, SETTINGS_AI_FAILURE)
         && GetDlgItem(dialog, SETTINGS_EXAM_AUTO_SUBMIT) && GetDlgItem(dialog, SETTINGS_LOCAL_CACHE),
         "settings dialog exposes the same exam and AI controls as the extension floating panel");
-    SetWindowTextW(GetDlgItem(dialog, SETTINGS_BASE_URL), L"https://adapter.example/");
-    SetWindowTextW(GetDlgItem(dialog, SETTINGS_API_KEY), L"tk_separate");
     SendMessageW(GetDlgItem(dialog, SETTINGS_BROWSER), CB_SETCURSEL, 1, 0);
     SendMessageW(GetDlgItem(dialog, SETTINGS_PANEL_ENABLED), BM_SETCHECK, BST_UNCHECKED, 0);
     SendMessageW(GetDlgItem(dialog, SETTINGS_PANEL_COLLAPSED), BM_SETCHECK, BST_CHECKED, 0);
@@ -790,7 +795,7 @@ static void dialog_tests(void) {
     accepted = home_settings_dialog(state, FALSE, L"edge", &separate, browserKind, 16);
     if (accepted) home_build_settings(state, &separate, settingsOutput, sizeof(settingsOutput), &outputLength, errorText, 512);
     check(accepted && !lstrcmpW(separate.apiKey, L"tk_shared") && !lstrcmpW(browserKind, L"chrome"),
-        "separate settings retain the shared owner even when the disabled key field is changed");
+        "separate settings retain the shared owner without a second credential form");
     check(contains(settingsOutput, "\"common.settings.windows-panel-enabled\":false")
         && contains(settingsOutput, "\"common.settings.windows-panel-collapsed\":true")
         && contains(settingsOutput, "\"common.settings.windows-panel-top\":30")
@@ -820,7 +825,8 @@ static void dialog_tests(void) {
         "separate settings never replace the common configuration");
     if (!SetTimer(NULL, 0, 20, dialog_tick)) ExitProcess(5);
     check(home_settings_dialog(state, TRUE, L"edge", NULL, NULL, 0)
-        && !lstrcmpW(shared.apiKey, L"tk_separate"), "saving common settings applies validated values");
+        && !lstrcmpW(shared.apiKey, L"tk_shared") && lstrcmpW(shared.settingsJson, L"{}"),
+        "saving common preferences preserves the service credential");
     check(dialogInspections == 2, "all real settings dialogs complete their message loops");
     free_home(state);
 }
@@ -1329,21 +1335,53 @@ static void device_status_tests(void) {
     ZeroMemory(&quota, sizeof(quota));
     quota.known = TRUE; quota.limit = 3; quota.used = 2; quota.available = 1;
     check(cx_device_status_text(&quota, 0, text, 512)
-        && !lstrcmpW(text, L"可用设备：1 / 3　本 exe 占用：1 个（0 个浏览器会话）"),
+        && !lstrcmpW(text, L"可用设备：1 / 3　当前客户端占用：1 个（0 个浏览器会话）"),
         "status shows available/limit and the host occupies one slot when no session is open");
     check(cx_device_status_text(&quota, 3, text, 512)
-        && !lstrcmpW(text, L"可用设备：1 / 3　本 exe 占用：3 个（3 个浏览器会话）"),
+        && !lstrcmpW(text, L"可用设备：1 / 3　当前客户端占用：3 个（3 个浏览器会话）"),
         "status shows three occupied slots for three browser sessions");
 
     quota.limit = 0; quota.used = 0; quota.available = -1;
     check(cx_device_status_text(&quota, 0, text, 512)
-        && !lstrcmpW(text, L"可用设备：不限 / 不限　本 exe 占用：1 个（0 个浏览器会话）"),
+        && !lstrcmpW(text, L"可用设备：不限　当前客户端占用：1 个（0 个浏览器会话）"),
         "status renders 不限 instead of numbers when the limit is unlimited");
 
     ZeroMemory(&quota, sizeof(quota));
     check(cx_device_status_text(&quota, 0, text, 512)
-        && !lstrcmpW(text, L"可用设备：无法获取设备配额　本 exe 占用：1 个（0 个浏览器会话）"),
+        && !lstrcmpW(text, L"无法获取设备配额　当前客户端占用：1 个（0 个浏览器会话）"),
         "status reports 无法获取设备配额 when the quota was never fetched");
+}
+
+static int quotaChoice, quotaPrompts;
+static void CALLBACK quota_choice_tick(HWND ignored, UINT msg, UINT_PTR timer, DWORD time) {
+    HWND prompt = owned_window(HOME_DEVICE_PROMPT_CLASS);
+    (void)ignored; (void)msg; (void)time;
+    if (!prompt) return;
+    KillTimer(NULL, timer);
+    ++quotaPrompts;
+    if (IsWindowVisible(prompt))
+        check(GetFocus() == GetDlgItem(prompt, HOME_PROMPT_CANCEL), "quota reminder defaults to Cancel");
+    if (quotaChoice == WM_CLOSE) SendMessageW(prompt, WM_CLOSE, 0, 0);
+    else SendDlgItemMessageW(prompt, quotaChoice, BM_CLICK, 0, 0);
+}
+
+static void device_cancel_tests(void) {
+    int i;
+    if (!home_prompt_register()) ExitProcess(4);
+    for (i = 0; i < 2; ++i) {
+        HOME_STATE *state = make_home();
+        UINT_PTR timer;
+        DWORD calls = networkCalls, starts = browserStarts;
+        state->quota.known = TRUE; state->quota.limit = 1; state->quota.used = 1;
+        quotaChoice = i ? WM_CLOSE : HOME_PROMPT_CANCEL;
+        timer = SetTimer(NULL, 0, 30, quota_choice_tick);
+        if (!timer) ExitProcess(5);
+        home_begin(state, HOME_EDGE, L"edge", &shared);
+        KillTimer(NULL, timer);
+        check(!state->worker && networkCalls == calls && browserStarts == starts && IsWindowEnabled(state->window),
+            i ? "closing the quota reminder cancels just this attempt" : "Cancel starts no session or network worker");
+        free_home(state);
+    }
 }
 
 /* C5-2：超限只提醒不拦截（R8）+ 提醒只在「已取到配额、上限有限、已用满」时出现。 */
@@ -1365,23 +1403,23 @@ static void device_over_limit_tests(void) {
     quota.used = 4;
     check(cx_device_over_limit(&quota), "used>limit is over limit");
 
-    /*
-       R8 的核心断言：即使超限，点击「新会话」也必须真的启动浏览器。
-       这里不驱动对话框（那要人工点按钮），而是进程内驱动同一条路径：
-       home_begin 在超限且用户点了「仍然新建」时不得返回、必须置 worker。
-       对话框的默认焦点/文案由 device_prompt_tests 单独覆盖。
-    */
+    /* Exercise the real modal with a synthetic browser and no provider. */
+    if (!home_prompt_register()) ExitProcess(4);
     state = make_home();
     ZeroMemory(&state->quota, sizeof(state->quota));
     state->quota.known = TRUE; state->quota.limit = 1; state->quota.used = 1;
     check(cx_device_over_limit(&state->quota), "precondition: this home state is over limit");
     {
-        home_device_prompt_auto_proceed = TRUE; /* 等价于用户点「仍然新建」 */
+        UINT_PTR timer;
+        quotaChoice = HOME_PROMPT_PROCEED; quotaPrompts = 0;
+        timer = SetTimer(NULL, 0, 30, quota_choice_tick);
+        if (!timer) ExitProcess(5);
         blockFetch = TRUE; ResetEvent(fetchEntered); ResetEvent(fetchRelease);
         home_begin(state, HOME_EDGE, L"edge", &shared);
         check(state->worker != NULL,
             "over-limit still starts a browser session on New Session (R8: remind, never block)");
-        check(home_device_prompt_count == 1,
+        KillTimer(NULL, timer);
+        check(quotaPrompts == 1,
             "the over-limit reminder is shown exactly once per click");
         SetEvent(fetchRelease);
         {
@@ -1390,7 +1428,7 @@ static void device_over_limit_tests(void) {
                 clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
             }
         }
-        clear_messages(); blockFetch = FALSE; home_device_prompt_auto_proceed = FALSE;
+        clear_messages(); blockFetch = FALSE;
     }
     free_home(state);
 }
@@ -2035,7 +2073,7 @@ static const struct {
     {"active-pending", 200, L"：有效；授权待领取；到期 UTC "},
     {"active-occupied", 200, L"：有效；已占用；到期 UTC "},
     {"wrong-domain", 404, L"脚本地址不可用或服务未启用检查。"},
-    {"credential-rejected", 401, L"普通题库账户无法进行检查，请检查 API Key。"},
+    {"credential-rejected", 401, L"访问令牌未通过验证，请检查后重试。"},
     {"transport-failure", 0, L"无法连接题库服务或请求超时。"}
 };
 static const char *inspectMatrixBodies[ARRAYSIZE(inspectMatrixCases)];
@@ -2199,7 +2237,7 @@ void HomeTestMain(void) {
     if (!home_register_class()) ExitProcess(4);
     settings_tests(); dialog_tests(); browser_selection_tests(); worker_tests();
     device_key_tests(); device_injection_tests(); device_report_tests();
-    device_status_tests(); device_over_limit_tests(); device_config_path_tests(); device_id_tests();
+    device_status_tests(); device_over_limit_tests(); device_cancel_tests(); device_config_path_tests(); device_id_tests();
     script_denial_notice_tests();
     script_session_tests();
     no_window_script_resolve_tests();
@@ -2316,12 +2354,14 @@ static void CALLBACK ordinary_settings_keyboard(HWND timerWindow, UINT message, 
 }
 
 static void CALLBACK ordinary_settings_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
-    static const int ids[] = { SETTINGS_BASE_URL, SETTINGS_API_KEY, SETTINGS_BROWSER, SETTINGS_EXTENSION_ENABLED,
-        SETTINGS_ENABLE_ANSWER, SETTINGS_AI_FALLBACK, SETTINGS_ASYNC_SEARCH, SETTINGS_DEEP_THINKING, SETTINGS_AI_FAILURE,
-        SETTINGS_EXAM_AUTO_SUBMIT, SETTINGS_LOCAL_CACHE, SETTINGS_PANEL_ENABLED, SETTINGS_PANEL_COLLAPSED,
-        SETTINGS_PANEL_TOP, SETTINGS_PANEL_RIGHT, SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_THEME, SETTINGS_ANSWER_MODE,
-        SETTINGS_ANSWER_KEY, SETTINGS_ANSWER_THREADS, SETTINGS_ANSWER_DIALOG, SETTINGS_AUTO_SUBMIT,
-        SETTINGS_ANSWER_COUNTDOWN, SETTINGS_ANSWER_RETRY, SETTINGS_LOG_ENABLED, SETTINGS_STATUS, SETTINGS_SAVE, SETTINGS_CANCEL };
+    static const int study[] = { SETTINGS_TAB_STUDY, SETTINGS_TAB_PANEL, SETTINGS_TAB_CLIENT,
+        SETTINGS_EXTENSION_ENABLED, SETTINGS_ENABLE_ANSWER, SETTINGS_AI_FALLBACK, SETTINGS_ASYNC_SEARCH,
+        SETTINGS_DEEP_THINKING, SETTINGS_AI_FAILURE, SETTINGS_EXAM_AUTO_SUBMIT, SETTINGS_LOCAL_CACHE };
+    static const int panel[] = { SETTINGS_PANEL_ENABLED, SETTINGS_PANEL_COLLAPSED,
+        SETTINGS_PANEL_TOP, SETTINGS_PANEL_RIGHT, SETTINGS_PANEL_WIDTH, SETTINGS_PANEL_THEME };
+    static const int clientIds[] = { SETTINGS_ANSWER_MODE, SETTINGS_ANSWER_KEY, SETTINGS_ANSWER_THREADS,
+        SETTINGS_ANSWER_DIALOG, SETTINGS_AUTO_SUBMIT, SETTINGS_ANSWER_COUNTDOWN, SETTINGS_ANSWER_RETRY,
+        SETTINGS_LOG_ENABLED, SETTINGS_STATUS, SETTINGS_SAVE, SETTINGS_CANCEL };
     HWND dialog = owned_window(SETTINGS_CLASS);
     RECT client;
     WCHAR value[32];
@@ -2334,11 +2374,31 @@ static void CALLBACK ordinary_settings_tick(HWND timerWindow, UINT message, UINT
     client = ordinary_resize(dialog, width, height);
     ordinary_geometry("settings-client", 0, client);
     check(client.right == width && client.bottom == height, "settings actual client is 320x220 logical pixels");
-    ordinary_check_controls("settings-control", dialog, ids, ARRAYSIZE(ids));
+    ordinary_check_controls("settings-control", dialog, study, ARRAYSIZE(study));
+    check(GetNextDlgTabItem(dialog, GetDlgItem(dialog, SETTINGS_DEEP_THINKING), FALSE)
+        == GetDlgItem(dialog, SETTINGS_EXAM_AUTO_SUBMIT), "Tab follows the displayed study rows");
+    check(!IsWindowVisible(GetDlgItem(dialog, SETTINGS_PANEL_WIDTH))
+        && !IsWindowVisible(GetDlgItem(dialog, SETTINGS_ANSWER_MODE)),
+        "inactive setting pages stay out of the tab order");
+    SendDlgItemMessageW(dialog, SETTINGS_TAB_PANEL, BM_CLICK, 0, 0);
+    ordinary_check_controls("settings-control", dialog, panel, ARRAYSIZE(panel));
     GetDlgItemTextW(dialog, SETTINGS_PANEL_WIDTH, value, ARRAYSIZE(value));
     check(!lstrcmpW(value, L"520") && IsDlgButtonChecked(dialog, SETTINGS_PANEL_ENABLED) == BST_UNCHECKED &&
         SendDlgItemMessageW(dialog, SETTINGS_PANEL_THEME, CB_GETCURSEL, 0, 0) == 1,
         "prior-format file populates actual 520px, hidden panel, blue theme controls");
+    SendDlgItemMessageW(dialog, SETTINGS_PANEL_WIDTH, EM_SETSEL, 0, -1);
+    SendDlgItemMessageW(dialog, SETTINGS_PANEL_WIDTH, EM_REPLACESEL, FALSE, (LPARAM)L"5200");
+    check(GetWindowTextLengthW(GetDlgItem(dialog, SETTINGS_PANEL_WIDTH)) == 4,
+        "an extra digit is preserved for validation instead of silently accepting a shorter width");
+    SendDlgItemMessageW(dialog, SETTINGS_TAB_CLIENT, BM_CLICK, 0, 0);
+    SendDlgItemMessageW(dialog, SETTINGS_SAVE, BM_CLICK, 0, 0);
+    check(IsWindow(dialog) && IsWindowVisible(GetDlgItem(dialog, SETTINGS_PANEL_WIDTH))
+        && GetFocus() == GetDlgItem(dialog, SETTINGS_PANEL_WIDTH)
+        && ordinary_text_prefix(dialog, SETTINGS_STATUS, L"面板宽度"),
+        "invalid drafts focus their field and identify the correct settings page");
+    SetDlgItemTextW(dialog, SETTINGS_PANEL_WIDTH, L"520");
+    SendDlgItemMessageW(dialog, SETTINGS_TAB_CLIENT, BM_CLICK, 0, 0);
+    ordinary_check_controls("settings-control", dialog, clientIds, ARRAYSIZE(clientIds));
     GetDlgItemTextW(dialog, SETTINGS_ANSWER_KEY, value, ARRAYSIZE(value));
     check(!lstrcmpW(value, L"Alt+F8"), "prior-format shortcut populates the actual text control");
     SendMessageW(dialog, WM_VSCROLL, SB_BOTTOM, 0);
@@ -2346,7 +2406,7 @@ static void CALLBACK ordinary_settings_tick(HWND timerWindow, UINT message, UINT
     check(ordinary_revealed(dialog, SETTINGS_SAVE, client, "settings-save-revealed"), "settings Save remains reachable");
     check(ordinary_revealed(dialog, SETTINGS_CANCEL, client, "settings-cancel-revealed"), "settings Cancel remains reachable");
     SendMessageW(dialog, WM_VSCROLL, SB_TOP, 0);
-    SetFocus(GetDlgItem(dialog, SETTINGS_ANSWER_RETRY)); /* log checkbox is disabled in this no-write fixture */
+    SetFocus(GetDlgItem(dialog, SETTINGS_AUTO_SUBMIT)); /* log checkbox is disabled in this no-write fixture */
     if (SetTimer(NULL, 0, 20, ordinary_settings_keyboard) &&
         PostMessageW(GetFocus(), WM_KEYDOWN, VK_TAB, 0)) return;
     check(FALSE, "settings fixture schedules real Tab");
@@ -2360,11 +2420,8 @@ static void CALLBACK ordinary_override_tick(HWND timerWindow, UINT message, UINT
     KillTimer(NULL, timer);
     check(SendDlgItemMessageW(dialog, SETTINGS_PANEL_THEME, CB_GETCURSEL, 0, 0) == 2,
         "an explicit valid in-memory theme overrides the older typed option");
-    check(!GetWindowTextLengthW(GetDlgItem(dialog, SETTINGS_API_KEY)), "common settings do not prefill a token");
-    SetDlgItemTextW(dialog, SETTINGS_API_KEY, L"tk_draft_only");
-    SetDlgItemTextW(dialog, SETTINGS_BASE_URL, L"http://127.0.0.1:18060/");
-    check(!IsWindowEnabled(GetDlgItem(dialog, SETTINGS_API_KEY)) &&
-        !GetWindowTextLengthW(GetDlgItem(dialog, SETTINGS_API_KEY)), "common settings freeze the token for an unsigned address");
+    check(!GetDlgItem(dialog, 1502) && !GetDlgItem(dialog, 1503) && !GetDlgItem(dialog, SETTINGS_BROWSER),
+        "default preferences contain no credential editor or unused browser selector");
     SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(SETTINGS_SAVE, BN_CLICKED), 0);
     check(!IsWindow(dialog), "ordinary Save accepts the legacy settings without changing the selected theme");
     if (IsWindow(dialog)) SendMessageW(dialog, WM_CLOSE, 0, 0);
@@ -2410,6 +2467,8 @@ static void ordinary_list_view_tests(HWND window) {
         home_copy(state->sessions[i].version, 64, longVersion);
     }
     SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
+    check(IsWindowVisible(list) && !IsWindowVisible(GetDlgItem(window, HOME_EMPTY)),
+        "an active list replaces the empty state");
     SendMessageW(list, LB_SETCURSEL, 5, 0);
     SendMessageW(list, LB_SETTOPINDEX, 3, 0);
     SendMessageW(list, WM_HSCROLL, SB_RIGHT, 0);
@@ -2446,11 +2505,12 @@ static void ordinary_list_view_tests(HWND window) {
     else check(FALSE, "changed version redraws the existing selected row");
     ZeroMemory(state->sessions, sizeof(state->sessions));
     SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
-    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 0, "clearing synthetic rows restores a genuinely empty ordinary list");
+    check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 0 && !IsWindowVisible(list)
+        && IsWindowVisible(GetDlgItem(window, HOME_EMPTY)), "clearing synthetic rows restores a genuinely empty ordinary list");
 }
 
 static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
-    static const int ids[] = { HOME_SESSION_LIST, HOME_STATUS, HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
+    static const int ids[] = { HOME_EMPTY, HOME_PHASE, HOME_STATUS, HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
         HOME_SETTINGS, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_GUIDE, HOME_AGREEMENT_REVIEW };
     HWND window = owned_window(HOME_CLASS);
     RECT client;
@@ -2476,6 +2536,8 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
         check(guide && ordinary_window_fits(guide, "guide-at-launch") && !IsWindowEnabled(window)
             && state->guideStep == 1 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_REVIEW))
             && !GetDlgItem(guide, 1436) && !FindWindowExW(guide, NULL, L"BUTTON", L"服务地址")
+            && !IsWindowVisible(GetDlgItem(guide, HOME_GUIDE_INPUT))
+            && !IsWindowVisible(GetDlgItem(guide, HOME_GUIDE_WEBSITE))
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_NEXT))
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN))
             && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_THINKING)),
@@ -2484,6 +2546,10 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
             (LPARAM)GetDlgItem(guide, HOME_GUIDE_NEXT));
         check(state->guideStep == 1 && !state->worker, "disabled Next cannot skip the signature");
         SendDlgItemMessageW(guide, IDCANCEL, BM_CLICK, 0, 0);
+        check(GetFocus() == GetDlgItem(window, HOME_GUIDE)
+            && ordinary_revealed(window, HOME_TITLE, client, "title-visible-after-close")
+            && ordinary_revealed(window, HOME_GUIDE, client, "guide-visible-after-close"),
+            "closing the startup guide keeps its opener and the top of the home in view");
         check(!state->guide && IsWindowEnabled(window) && !GetDlgItem(window, 1421)
             && IsWindowEnabled(GetDlgItem(window, HOME_ACCOUNT)) && IsWindowEnabled(GetDlgItem(window, HOME_AGREEMENT_REVIEW))
             && !IsWindowEnabled(GetDlgItem(window, HOME_EDGE)) && !IsWindowEnabled(GetDlgItem(window, HOME_SEPARATE))
@@ -2505,8 +2571,23 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
             "a verified signature allows preferences without granting business access");
         SendDlgItemMessageW(window, HOME_GUIDE, BM_CLICK, 0, 0);
         guide = state->guide;
-        check(guide && state->guideStep == 2 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN)),
+        check(guide && state->guideStep == 2 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_INPUT))
+            && (GetWindowLongW(GetDlgItem(guide, HOME_GUIDE_INPUT), GWL_STYLE) & ES_PASSWORD)
+            && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN)),
             "a signed device reopens at token setup without signing again");
+        SetDlgItemTextW(guide, HOME_GUIDE_INPUT, L"invalid");
+        check(IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_TOKEN))
+            && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_NEXT))
+            && !IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_WEBSITE)),
+            "a token draft cannot be skipped or forwarded to the website");
+        SendDlgItemMessageW(guide, HOME_GUIDE_TOKEN, BM_CLICK, 0, 0);
+        check(state->guideError && !state->worker && !shared.apiKey[0] && networkCalls == requests
+            && state->guideStep == 2, "bad token stays editable without a request or registration");
+        SendDlgItemMessageW(guide, HOME_GUIDE_BACK, BM_CLICK, 0, 0);
+        check(state->guideStep == 1 && !GetWindowTextLengthW(GetDlgItem(guide, HOME_GUIDE_INPUT))
+            && !SendDlgItemMessageW(guide, HOME_GUIDE_INPUT, EM_CANUNDO, 0, 0),
+            "Back discards the pending token including its undo buffer");
+        SendDlgItemMessageW(guide, HOME_GUIDE_NEXT, BM_CLICK, 0, 0);
         SendDlgItemMessageW(guide, HOME_GUIDE_NEXT, BM_CLICK, 0, 0);
         check(state->guideStep == 3 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_THINKING))
             && IsDlgButtonChecked(guide, HOME_GUIDE_THINKING) == BST_UNCHECKED,
@@ -2527,9 +2608,19 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
             && script_text_contains(shared.settingsJson,L"\"cx.new.study.enableLocalQuestionCache\":true")
             && !shared.apiKey[0] && !state->worker && networkCalls == requests,
             "Finish stores only session preferences and does not grant access or connect");
+        check(GetFocus() == GetDlgItem(window, HOME_ACCOUNT)
+            && ordinary_revealed(window, HOME_ACCOUNT, client, "service-visible-after-finish"),
+            "finishing without a token leaves service settings visible after status text wraps");
         lstrcpyW(shared.settingsJson, L"{}");
         InterlockedExchange(&state->agreementWithdrawalHold, 1);
         home_buttons(state, TRUE);
+        check(ordinary_text_prefix(window, HOME_PHASE, L"本机已停用"),
+            "a local stop with an outstanding receipt must not be presented as a confirmed withdrawal");
+        owner->epoch[0] = 0;
+        home_buttons(state, TRUE);
+        check(ordinary_text_prefix(window, HOME_PHASE, L"已撤回"),
+            "the home distinguishes a confirmed withdrawal from a local stop");
+        lstrcpyA(owner->epoch, "1");
         check(!IsWindowEnabled(GetDlgItem(window, HOME_SETTINGS)) && !IsWindowEnabled(GetDlgItem(window, HOME_EDGE)),
             "withdrawal freezes previously authorized controls");
         InterlockedExchange(&state->agreementWithdrawalHold, 0);
@@ -2569,6 +2660,11 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     if (SetTimer(NULL, 0, 20, ordinary_override_tick))
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(HOME_SETTINGS, BN_CLICKED), 0);
     else check(FALSE, "settings fixture schedules explicit theme test");
+    check(!lstrcmpW(shared.apiKey, L"tk_prior_source") && state->deviceInitialized
+        && !state->worker && !publicRequests, "saving preferences leaves the active authority untouched");
+    changeAddressFixture = TRUE;
+    SendDlgItemMessageW(window, HOME_ACCOUNT, BM_CLICK, 0, 0);
+    changeAddressFixture = FALSE;
     check(!lstrcmpW(shared.adapterBaseUrl, L"http://127.0.0.1:18060") && !shared.apiKey[0]
         && !state->deviceInitialized && !state->admittedOwner.key[0] && !state->worker && !publicRequests,
         "changing only the address clears the previous grant and does not contact the provider");
@@ -3538,9 +3634,9 @@ static BOOL cold_close(void) {
         || browserStarts || resolveExamCalls || networkCalls || !cold_config_unchanged()) return FALSE;
     quota.known = TRUE;
     if (!cx_device_status_text(&quota, coldCounts[0], text, ARRAYSIZE(text))
-        || !script_text_contains(text, L"本 exe 占用：3 个")
+        || !script_text_contains(text, L"当前客户端占用：3 个")
         || !cx_device_status_text(&quota, coldCounts[1], text, ARRAYSIZE(text))
-        || !script_text_contains(text, L"本 exe 占用：1 个")) return FALSE;
+        || !script_text_contains(text, L"当前客户端占用：1 个")) return FALSE;
     wsprintfA(line, "COLD pid=%lu host_same=1 cold_admission_posts=0 config_unchanged=1 browser_instances_unique=4",
         (unsigned long)GetCurrentProcessId());
     output(line); output("\nSESSION reports=3,0 zero_204_acks=1 occupied_slots=3,1\n");

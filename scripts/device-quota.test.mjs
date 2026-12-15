@@ -23,28 +23,18 @@ test('the browser and native host share the same device storage keys', async () 
   assert.match(header, /#define CX_DEVICE_INSTANCE_KEY "common\.settings\.device-instance"/u);
 });
 
-/*
-  R8 的结构级防线（配合变异 S10）：
-  home_begin 里对超限提醒的调用**必须**丢弃返回值语义上的「拦截」，
-  且同函数体内不得出现「因为 over_limit 而 return」的分支。
-*/
-test('the over-limit prompt never blocks starting a browser (R8)', async () => {
+// A known full quota only displays the reminder. The actual Windows tests
+// drive both choices and Close. A user cancellation must not start a worker.
+test('quota cannot deny a session and the caller respects a cancelled reminder', async () => {
   const source = stripComments(await fs.readFile(HOME_SOURCE, 'utf8'));
   const begin = source.slice(source.indexOf('static void home_begin('));
   const body = begin.slice(0, begin.indexOf('\nstatic void '));
-
-  assert.match(body, /home_device_confirm_over_limit\(state\);/u,
-    'home_begin must consult the over-limit prompt');
-  assert.doesNotMatch(body, /if\s*\(\s*!?\s*home_device_confirm_over_limit/u,
-    'the prompt result must not gate home_begin — that would be blocking, which violates R8');
-  assert.doesNotMatch(body, /cx_device_over_limit\s*\(/u,
-    'home_begin must not make its own over-limit decision; only the prompt does');
-
-  // 提醒函数本身不得有「拒绝」出口：只剩「用户点了仍然新建」与「用户点取消」。
-  const promptFn = source.slice(source.indexOf('static BOOL home_device_confirm_over_limit('));
-  const promptBody = promptFn.slice(0, promptFn.indexOf('\nstatic '));
-  assert.match(promptBody, /return TRUE;/u, 'the prompt must default to TRUE (continue)');
-  assert.doesNotMatch(promptBody, /return FALSE;[\s\S]*?block/u);
+  assert.doesNotMatch(body, /cx_device_over_limit\s*\(|state->quota/u);
+  assert.match(body, /if\s*\(!home_device_confirm_over_limit\(state\)\)\s*\{[^{}]*return;\s*\}/u);
+  assert.ok(body.indexOf('home_device_confirm_over_limit(') < body.indexOf('CreateThread('));
+  const prompt = source.slice(source.indexOf('static BOOL home_device_confirm_over_limit('));
+  assert.match(prompt.slice(0, prompt.indexOf('\n}')),
+    /\{\s*if \(!state \|\| !cx_device_over_limit\(&state->quota\)\) return TRUE;\s*return home_device_prompt_modal\(state\);\s*$/u);
 });
 
 test('over-limit never fires for unlimited accounts or before a quota is known', async () => {

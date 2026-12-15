@@ -136,7 +136,7 @@ BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
 BOOL cx_device_over_limit(const CX_DEVICE_QUOTA *quota);
 
 /* 首页状态栏文案（141 §8.1）：
-   可用设备：X / Y　本 exe 占用：Z 个（N 个浏览器会话） */
+   可用设备：X / Y　当前客户端占用：Z 个（N 个浏览器会话） */
 BOOL cx_device_status_text(const CX_DEVICE_QUOTA *quota, int openSessions,
     WCHAR *out, DWORD cap);
 
