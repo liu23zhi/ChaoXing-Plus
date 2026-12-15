@@ -136,6 +136,10 @@ BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
    只表示「该提醒」，绝不表示「要拦截」。 */
 BOOL cx_device_over_limit(const CX_DEVICE_QUOTA *quota);
 
+/* Only display fixed labels for trusted source values, including on denial. */
+const WCHAR *cx_device_limit_label(const CX_DEVICE_QUOTA *quota);
+void cx_device_limit_notice(const CX_DEVICE_QUOTA *quota, BOOL sessions, WCHAR *out, DWORD cap);
+
 /* 首页状态栏文案（141 §8.1）：
    设备已用：X / Y　当前客户端占用：Z 个 */
 BOOL cx_device_status_text(const CX_DEVICE_QUOTA *quota, int openSessions,

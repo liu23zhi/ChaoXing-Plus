@@ -35,7 +35,8 @@ static const char neverAdmitted[] = "{\"settings\":{\"unknown.interleaved\":{\"v
     "\"version\":9,\"opaque\":[{\"keep\":true}],\"localOnly\":false,\"settings\\u00ad\":7}";
 
 enum SCENARIO { ACCEPT, CONFLICT_ONCE, CONFLICT_ALWAYS, CONFLICT_MALFORMED, GENERIC409, FORBIDDEN,
-    ACCOUNT_DENIED, BLACKLISTED, USER_BLOCKED, SLOT_LIMIT, POLICY_FORBIDDEN, CONFLICT_THEN_LIMIT,
+    ACCOUNT_DENIED, BLACKLISTED, USER_BLOCKED, SLOT_LIMIT, POLICY_FORBIDDEN,
+    PERSONAL_LIMIT, LEVEL_LIMIT, UNKNOWN_LIMIT, ZERO_LIMIT, MIXED_LIMIT, DUPLICATE_LIMIT, MISSING_USAGE, BELOW_LIMIT, CONFLICT_THEN_LIMIT,
     DUPLICATE_REASON, WRONG_REASON_CODE, UNAUTHORIZED, BAD_GATEWAY, WRONG_ID, WRONG_STATUS, ABSENT, CORRUPT, ESCAPED_NUL,
     FALSE_ADMITTED, STRING_ADMITTED, DUPLICATE_ID, EXTRA_RECEIPT_FIELD, CONFLICT_THEN_LOST, MALFORMED_UTF8, LOST_AFTER_ACCEPT, BLOCK_PROMOTION, REENTER };
 
@@ -170,6 +171,30 @@ BOOL cx_adapter_request(const WCHAR *base, const WCHAR *method, const WCHAR *pat
     if (scenario == USER_BLOCKED) { replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"user-blocked\"}"); return TRUE; }
     if (scenario == SLOT_LIMIT || scenario == CONFLICT_THEN_LIMIT) {
         replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":2,\"used\":2}"); return TRUE;
+    }
+    if (scenario == PERSONAL_LIMIT) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":1,\"used\":1,\"limitSource\":\"user_override\",\"message\":\"not UI text\"}"); return TRUE;
+    }
+    if (scenario == LEVEL_LIMIT) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":3,\"used\":4294967298,\"limitSource\":\"level\"}"); return TRUE;
+    }
+    if (scenario == UNKNOWN_LIMIT) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":2,\"used\":2,\"limitSource\":\"do not echo\"}"); return TRUE;
+    }
+    if (scenario == ZERO_LIMIT) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":0,\"used\":2}"); return TRUE;
+    }
+    if (scenario == MIXED_LIMIT) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":1,\"used\":2,\"limitSource\":\"unlimited\"}"); return TRUE;
+    }
+    if (scenario == DUPLICATE_LIMIT) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":1,\"limit\":2,\"used\":2}"); return TRUE;
+    }
+    if (scenario == MISSING_USAGE) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":1}"); return TRUE;
+    }
+    if (scenario == BELOW_LIMIT) {
+        replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"limit-exceeded\",\"limit\":2,\"used\":1}"); return TRUE;
     }
     if (scenario == POLICY_FORBIDDEN) { replyWith(reply, 403, "{\"code\":\"DEVICE_LIMIT_EXCEEDED\",\"reason\":\"forbidden\"}"); return TRUE; }
     if (scenario == DUPLICATE_REASON) {
@@ -312,9 +337,17 @@ static int denialMessages(void) {
         {CONFLICT_ALWAYS, 2, L"设备标识冲突；更换一次后仍未通过登记。"},
         {BLACKLISTED, 1, L"此宿主设备已被限制使用，请联系管理员。"},
         {USER_BLOCKED, 1, L"此宿主设备已被当前账号拉黑。"},
-        {SLOT_LIMIT, 1, L"设备名额已满，请解绑不再使用的设备后重试。"},
+        {PERSONAL_LIMIT, 1, L"设备名额已满，已用 1 / 1（个人自设）。\r\n请到「我的设备」调整上限或解绑。"},
+        {LEVEL_LIMIT, 1, L"设备名额已满，已用 4294967298 / 3（等级上限）。\r\n请到「我的设备」解绑闲置设备。"},
+        {UNKNOWN_LIMIT, 1, L"设备名额已满，已用 2 / 2。\r\n请到「我的设备」调整上限或解绑。"},
+        {ZERO_LIMIT, 1, L"无法确认设备名额，请到「我的设备」核对后重试。"},
+        {MIXED_LIMIT, 1, L"无法确认设备名额，请到「我的设备」核对后重试。"},
+        {DUPLICATE_LIMIT, 1, L"无法确认设备名额，请到「我的设备」核对后重试。"},
+        {MISSING_USAGE, 1, L"无法确认设备名额，请到「我的设备」核对后重试。"},
+        {BELOW_LIMIT, 1, L"无法确认设备名额，请到「我的设备」核对后重试。"},
+        {SLOT_LIMIT, 1, L"设备名额已满，已用 2 / 2。\r\n请到「我的设备」调整上限或解绑。"},
         {POLICY_FORBIDDEN, 1, L"当前账号等级不允许登记设备，请联系管理员。"},
-        {CONFLICT_THEN_LIMIT, 2, L"设备名额已满，请解绑不再使用的设备后重试。"},
+        {CONFLICT_THEN_LIMIT, 2, L"设备名额已满，已用 2 / 2。\r\n请到「我的设备」调整上限或解绑。"},
         {FORBIDDEN, 1, L"普通设备登记未取得有效回执"},
         {DUPLICATE_REASON, 1, L"普通设备登记未取得有效回执"},
         {WRONG_REASON_CODE, 1, L"普通设备登记未取得有效回执"},

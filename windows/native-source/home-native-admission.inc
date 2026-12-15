@@ -38,18 +38,19 @@ static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER
 /* Capacity can recover on the next heartbeat. Only recognize this
    particular health response after confirming the exact device binding.
    A missing binding, revoked credential or blocked device stays denied. */
-static BOOL home_health_capacity(const CX_ADAPTER_REPLY *reply, JT *tokens) {
+static BOOL home_health_capacity(const CX_ADAPTER_REPLY *reply, JT *tokens, CX_DEVICE_QUOTA *quota) {
     char code[48], reason[40];
-    CX_DEVICE_QUOTA quota;
     return reply->status == 403 && ha_object(reply, tokens, 8192)
         && ha_copy_s(reply, tokens, "code", code, ARRAYSIZE(code)) && !lstrcmpA(code, "DEVICE_LIMIT_EXCEEDED")
         && ha_copy_s(reply, tokens, "reason", reason, ARRAYSIZE(reason)) && !lstrcmpA(reason, "limit-exceeded")
         && ha_field(reply->body, tokens, "limit") > 0 && ha_field(reply->body, tokens, "used") > 0
-        && cx_device_quota_parse(reply->body, reply->length, &quota) && quota.limit > 0
-        && (quota.largeUsed[0] || quota.used > quota.limit);
+        && cx_device_quota_parse(reply->body, reply->length, quota) && quota->limit > 0
+        && (quota->largeUsed[0] || quota->used > quota->limit);
 }
 
-static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
+static HOME_NATIVE_DECISION home_ordinary_owner_check(const HA_NATIVE_OWNER *owner, HANDLE stop,
+    CX_DEVICE_QUOTA *capacity) {
+    CX_DEVICE_QUOTA ignored;
     WCHAR bearer[CX_HOME_API_KEY_CAP + 8];
     CX_ADAPTER_REPLY reply = {0};
     JT *tokens = NULL;
@@ -77,7 +78,7 @@ static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *
     ha_release(&reply);
     if (cx_or_stopped(stop) || !home_ordinary_owner_probe(owner, bearer, FALSE, &reply, stop)) goto done;
     if (reply.status == 200) decision = HOME_NATIVE_CURRENT;
-    else if (home_health_capacity(&reply, tokens)) decision = HOME_NATIVE_CAPACITY;
+    else if (home_health_capacity(&reply, tokens, capacity ? capacity : &ignored)) decision = HOME_NATIVE_CAPACITY;
 done:
     if (decision != HOME_NATIVE_CAPACITY && (reply.status == 401 || reply.status == 403))
         decision = HOME_NATIVE_DENIED;
@@ -87,6 +88,10 @@ done:
     return decision;
 }
 
+static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
+    return home_ordinary_owner_check(owner, stop, NULL);
+}
+
 static BOOL home_ordinary_owner_current(const HA_NATIVE_OWNER *owner) {
     return home_ordinary_owner_decision(owner, NULL) == HOME_NATIVE_CURRENT;
 }
@@ -94,13 +99,14 @@ static BOOL home_ordinary_owner_current(const HA_NATIVE_OWNER *owner) {
 /* The explicit "still open" choice applies to a local window only. The
    result channel below always needs HOME_NATIVE_CURRENT for business use. */
 static BOOL home_ordinary_window_ready(HOME_STATE *home, const HA_NATIVE_OWNER *owner) {
-    HOME_NATIVE_DECISION access = home_ordinary_owner_decision(owner, NULL);
+    CX_DEVICE_QUOTA capacity = {0};
+    HOME_NATIVE_DECISION access = home_ordinary_owner_check(owner, NULL, &capacity);
     if (access == HOME_NATIVE_CURRENT) return TRUE;
     if (access != HOME_NATIVE_CAPACITY) return FALSE;
     if (home->quotaAcknowledged && (home->operation == HOME_EDGE || home->operation == HOME_CHROME)
         && home->deviceInitialized && home_ordinary_same_owner(&home->admittedOwner, owner)
         && !lstrcmpW(home->admittedOwner.device, owner->device)) return TRUE;
-    home_copy(home->error, ARRAYSIZE(home->error), L"设备名额已超限，请关闭多余的浏览器会话后重试。");
+    cx_device_limit_notice(&capacity, TRUE, home->error, ARRAYSIZE(home->error));
     return FALSE;
 }
 

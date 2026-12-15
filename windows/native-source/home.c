@@ -1788,9 +1788,12 @@ static BOOL home_device_prompt_modal(HOME_STATE *state) {
     if (state->quota.largeUsed[0])
         wsprintfW(heading, L"设备数量已达上限  %s / %d", state->quota.largeUsed, state->quota.limit);
     else wsprintfW(heading, L"设备数量已达上限  %d / %d", state->quota.used, state->quota.limit);
+    home_append(heading, ARRAYSIZE(heading), cx_device_limit_label(&state->quota));
     title = home_control(0, L"STATIC", heading, WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, prompt.window, 0);
     if (title && state->sectionFont) SendMessageW(title, WM_SETFONT, (WPARAM)state->sectionFont, FALSE);
-    prompt.text = home_control(0, L"STATIC", L"仍可新建会话，但搜题可能失败。可前往网站的「我的设备」移除不再使用的设备。",
+    prompt.text = home_control(0, L"STATIC", !lstrcmpW(state->quota.limitSource, L"user_override")
+        ? L"仍可新建会话，超限后将暂停搜题。可在「我的设备」调整个人上限，填 0 跟随等级。"
+        : L"仍可新建会话，超限后将暂停搜题。可关闭多余会话或在「我的设备」解绑闲置设备。",
         WS_CHILD | WS_VISIBLE | SS_NOPREFIX, 0, 0, 0, 0, prompt.window, 0);
     prompt.proceed = home_control(0, L"BUTTON", L"仍然新建", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, prompt.window, HOME_PROMPT_PROCEED);
     prompt.cancel = home_control(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 0, 0, prompt.window, HOME_PROMPT_CANCEL);

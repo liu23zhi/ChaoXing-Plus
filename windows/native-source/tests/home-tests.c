@@ -1348,6 +1348,20 @@ static void device_status_tests(void) {
         && !lstrcmpW(text, L"设备已用：2 / 3　当前客户端占用：3 个"),
         "status shows three occupied slots for three browser sessions");
 
+    lstrcpyW(quota.limitSource, L"user_override");
+    check(cx_device_status_text(&quota, 1, text, 512)
+        && !lstrcmpW(text, L"设备已用：2 / 3（个人自设）　当前客户端占用：1 个"),
+        "personal cap is distinguished from the membership ceiling");
+    lstrcpyW(quota.limitSource, L"level");
+    check(cx_device_status_text(&quota, 3, text, 512)
+        && !lstrcmpW(text, L"设备已用：2 / 3（等级上限）　当前客户端占用：3 个"),
+        "effective level cap is identified on the home screen");
+    quota.limit = 0; quota.used = 2; quota.available = -1;
+    lstrcpyW(quota.limitSource, L"unlimited");
+    check(!cx_device_over_limit(&quota) && cx_device_status_text(&quota, 1, text, 512)
+        && !lstrcmpW(text, L"设备已用：2 / 不限（跟随等级）　当前客户端占用：1 个"),
+        "an unlimited level never prompts even after prior devices have been admitted");
+    quota.limitSource[0] = 0;
     quota.limit = 0; quota.used = 0; quota.available = -1;
     check(cx_device_status_text(&quota, 0, text, 512)
         && !lstrcmpW(text, L"设备已用：0 / 不限　当前客户端占用：1 个"),
