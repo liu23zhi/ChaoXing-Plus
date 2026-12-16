@@ -193,6 +193,10 @@ typedef struct HOME_STATE {
     BOOL scriptInspectionShown;
     BOOL examPage, localExam;
     DWORD sampleIndex;
+    struct CX_PRACTICE_PAGE *practicePage;
+    BOOL pageQuery, pageDeep, pagePrompt;
+    DWORD pageIndex;
+    int pageAnswer;
     BOOL ordinaryLayout;
     BOOL editingSource;
     HWND guide;
@@ -440,6 +444,7 @@ static void home_show_main(HOME_STATE *state);
 static void home_exam(HOME_STATE *state);
 static void home_initialize_device(HOME_STATE *state);
 static void home_guide_render(HOME_STATE *state, const WCHAR *notice);
+static BOOL home_profile_signed(HOME_STATE *state);
 static BOOL home_signed_here(HOME_STATE *state);
 static BOOL home_ordinary_ready(HOME_STATE *state);
 static const WCHAR home_unsigned[] = L"用户协议未签署，暂时无法使用搜题等联网功能。";
@@ -2231,10 +2236,10 @@ done:
 
 /* This is presentation state, never authority to send requests. A saved
    token, a cached document or an agreement for a previous site is insufficient. */
-static BOOL home_signed_here(HOME_STATE *state) {
+static BOOL home_profile_signed(HOME_STATE *state) {
     const HA_NATIVE_OWNER *owner = home_agreement_subject(state);
     WCHAR base[CX_HOME_ADAPTER_URL_CAP];
-    return state->ordinaryLayout && !state->examPage && !state->closing
+    return state->ordinaryLayout && !state->closing
         && !home_notice_changed(state) && !home_agreement_withdrawal_held(state)
         && (owner == &state->agreementOwner ||
             (state->deviceInitialized && home_ordinary_config_matches(owner, state->config)))
@@ -2243,6 +2248,10 @@ static BOOL home_signed_here(HOME_STATE *state) {
         && ha_valid_epoch(owner->epoch) && owner->epoch[0] != '0'
         && cx_ordinary_source_base(state->config->adapterBaseUrl, base, ARRAYSIZE(base))
         && CompareStringOrdinal(owner->base, -1, base, -1, FALSE) == CSTR_EQUAL;
+}
+
+static BOOL home_signed_here(HOME_STATE *state) {
+    return !state->examPage && home_profile_signed(state);
 }
 
 static BOOL home_ordinary_ready(HOME_STATE *state) {
@@ -2268,7 +2277,7 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     EnableWindow(GetDlgItem(state->window, HOME_UPDATE), ready);
     home_cache_button(state, ready, TRUE);
     if (state->localExam) {
-        for (i=HOME_SAMPLE_FIRST;i<=HOME_SAMPLE_LEAVE;++i) EnableWindow(GetDlgItem(state->window,i),enabled);
+        for (i=HOME_SAMPLE_FIRST;i<=HOME_SAMPLE_SETUP;++i) EnableWindow(GetDlgItem(state->window,i),enabled);
         EnableWindow(GetDlgItem(state->window,HOME_SAMPLE_QUERY),enabled && home_local_sample_ready(state));
     }
     home_stage(state, enabled, signedHere, ready);
@@ -2867,6 +2876,46 @@ static BOOL home_edit_source(HOME_STATE *state, BOOL sourceDialog) {
 
 #include "home-setup-guide.inc"
 
+/* A browser request only selects an owned sample. The existing ordinary
+   worker does the actual permission checks and sends that fixed question. */
+static void home_practice_request(HOME_STATE *state, LONG id) {
+    CX_PRACTICE_PAGE *page = state->practicePage;
+    if (!page || page->id != id || InterlockedCompareExchange(&page->pending, 2, 1) != 1) return;
+    if (!page->linked || !home_local_sample_ready(state)) {
+        cx_practice_complete(page, CX_PRACTICE_DENIED);
+        return;
+    }
+    if (state->worker || !IsWindowEnabled(state->window) || state->pagePrompt) {
+        cx_practice_complete(page, CX_PRACTICE_BUSY);
+        return;
+    }
+    if (!page->remaining) {
+        int choice;
+        state->pagePrompt = TRUE;
+        choice = MessageBoxW(state->window,
+            L"允许模拟页使用当前题库查询最多 6 道内置示例题？\r\n\r\n"
+            L"请求使用已验证的个人访问令牌，可能产生查询费用。浏览器只接收选项序号。",
+            L"确认模拟页题库联测", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND);
+        state->pagePrompt = FALSE;
+        if (state->practicePage != page || page->id != id) return;
+        if (choice != IDYES || state->worker || !home_local_sample_ready(state)) {
+            cx_practice_complete(page, CX_PRACTICE_BUSY);
+            return;
+        }
+        page->remaining = CX_PRACTICE_COUNT;
+    }
+    --page->remaining;
+    state->pageQuery = TRUE;
+    state->pageIndex = (DWORD)page->index;
+    state->pageDeep = page->deep;
+    state->pageAnswer = CX_PRACTICE_DENIED;
+    home_begin(state, HOME_SAMPLE_QUERY, NULL, state->config);
+    if (!state->worker || state->operation != HOME_SAMPLE_QUERY) {
+        state->pageQuery = FALSE;
+        cx_practice_complete(state->practicePage, CX_PRACTICE_BUSY);
+    }
+}
+
 static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     HOME_STATE *state = (HOME_STATE *)GetWindowLongPtrW(window, GWLP_USERDATA);
     if (message == WM_NCCREATE) {
@@ -2874,13 +2923,17 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         state->window = window; SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)state); home_set_icon(window);
     }
     if (!state) return DefWindowProcW(window, message, wParam, lParam);
+    if (message == CX_PRACTICE_ASK) {
+        home_practice_request(state, (LONG)wParam);
+        return 0;
+    }
     if (message == WM_CTLCOLORSTATIC) {
         int id = GetDlgCtrlID((HWND)lParam);
         COLORREF color = id == HOME_STATUS || id == HOME_SCRIPT_NOTICE || id == HOME_SCRIPT_DESCRIPTION ? CX_UI_MUTED : CX_UI_TEXT;
         if (id == HOME_DEVICE && home_over_capacity(state)) color = CX_UI_ERROR;
         return (LRESULT)cx_ui_window_text((HDC)wParam, color, OPAQUE);
     }
-    if (state->examPage && state->ordinaryLayout && !state->worker && !state->closing) {
+    if (state->examPage && state->ordinaryLayout && !state->worker && !state->closing && !state->pagePrompt) {
         if (message==WM_COMMAND && LOWORD(wParam)==HOME_SCRIPT_HEADING && lParam &&
             (HWND)lParam==GetDlgItem(window,HOME_SCRIPT_HEADING) &&
             (HIWORD(wParam)==STN_CLICKED || HIWORD(wParam)==STN_DBLCLK)) {
@@ -2898,7 +2951,14 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             if (HIWORD(wParam)!=BN_CLICKED || !lParam || (HWND)lParam!=GetDlgItem(window,id) ||
                 !IsWindowEnabled((HWND)lParam)) return 0;
             if (id==HOME_SAMPLE_LEAVE) home_set_local_exam(state,FALSE);
-            else if (id==HOME_SAMPLE_CLIENT) home_local_open_client(window);
+            else if (id==HOME_SAMPLE_PAGE) home_open_practice_page(state);
+            else if (id==HOME_SAMPLE_CLIENT) home_local_open_client(state);
+            else if (id==HOME_SAMPLE_SETUP) {
+                BOOL verify = home_sample_can_verify(state);
+                home_show_main(state);
+                if (verify) home_initialize_device(state);
+                else home_edit_source(state, TRUE);
+            }
             else if (id==HOME_SAMPLE_NEXT) {
                 state->sampleIndex=(state->sampleIndex+1)%ARRAYSIZE(home_samples);
                 home_sample_render(state);
@@ -2977,6 +3037,11 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
     if (message == HOME_OPERATION_DONE) {
         if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
         if (state->operation==HOME_SAMPLE_QUERY) {
+            if (state->pageQuery) {
+                state->pageQuery = FALSE;
+                cx_practice_complete(state->practicePage,
+                    home_local_sample_ready(state) ? state->pageAnswer : CX_PRACTICE_DENIED);
+            }
             cx_home_config_clear(&state->pendingConfig);
             if (state->closing) home_begin(state,HOME_EXIT,NULL,NULL);
             else {
@@ -3223,6 +3288,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         }
     }
     if (message == WM_CLOSE) {
+        cx_practice_stop(&state->practicePage);
         if (state->guide) DestroyWindow(state->guide);
         home_device_stop_diagnostics(state);
         InterlockedIncrement(&state->statusGeneration);
@@ -3364,6 +3430,7 @@ static void home_show_exam(HOME_STATE *state) {
 }
 static void home_show_main(HOME_STATE *state) {
     if (!state || !state->examPage) return;
+    cx_practice_stop(&state->practicePage);
     state->scriptInspectionShown = FALSE;
     state->titleClicks=0; state->localExam=FALSE;
     EnumChildWindows(state->window, home_restore_main_control, 0); state->examPage = FALSE;
@@ -3506,6 +3573,7 @@ message_loop:
         else home_dispatch(window, state->examPage || !state->examRun ? &state->scriptView
             : state->ordinaryLayout ? &state->view : NULL, &message);
     }
+    cx_practice_stop(&state->practicePage);
     home_device_stop_diagnostics(state);
     if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
     if (state->guide) DestroyWindow(state->guide);

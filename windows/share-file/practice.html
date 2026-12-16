@@ -1,0 +1,866 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'; img-src data:">
+  <link rel="icon" href="data:,">
+  <title>模拟试题 · 超星学习助手</title>
+  <!-- practice-host -->
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #26313a; --muted: #556974; --line: #d4e0e5; --soft: #f7fafb; --paper: #fff;
+      --rose: #ab3d77; --hover: #923363; --pale: #fff2f8; --pink-line: #dc9cbb;
+      --green: #14715d; --mint: #e8f7f1; --error: #af2232; --blush: #fff1ef;
+      font: 15px/1.55 "Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+      color: var(--ink); background: #f5f7f9;
+    }
+    * { box-sizing: border-box; }
+    body, h1, h2, p, fieldset, dl, dd { margin: 0; }
+    body { min-width: 0; }
+    [hidden] { display: none !important; }
+    button, input { font: inherit; color: inherit; }
+    button, input[type="number"], input[readonly] {
+      min-height: 38px; max-width: 100%; padding: 6px 12px; background: var(--paper);
+      border: 1px solid var(--line); border-radius: 8px;
+    }
+    input, button, summary { accent-color: var(--rose); }
+    .sample-file { color: var(--rose); display: inline-block; margin-top: 8px; text-underline-offset: 3px; }
+    button, summary, input[readonly], label:has(input[type=checkbox]) { cursor: pointer; }
+    button:enabled:hover { color: var(--rose); border-color: var(--pink-line); }
+    button:disabled, input:disabled { cursor: default; }
+    :focus-visible { outline: 3px solid var(--rose); outline-offset: 3px; }
+    input, fieldset, .stage, aside, .bucket, .key, label { min-width: 0; }
+    .wrap { width: min(1190px, 93%); margin: 0 auto; }
+    .row, header .wrap, .brand, .actions, .marks, .progress-head, .toggle, .key {
+      display: flex; align-items: center; gap: 10px;
+    }
+    .row, header .wrap, .toggle, .progress-head { justify-content: space-between; }
+    .row, .actions { flex-wrap: wrap; }
+    header { background: var(--paper); border-bottom: 1px solid var(--line); }
+    header .wrap { min-height: 74px; padding: 12px 0; flex-wrap: wrap; }
+    .logo { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; color: white; background: var(--rose); }
+    .logo svg { width: 25px; height: 25px; }
+    h1 { font-size: 21px; letter-spacing: .04em; }
+    h2 { font-size: 17px; }
+    .muted, small, dt { color: var(--muted); }
+    small, .muted { font-size: 13px; }
+    .quiet { color: var(--muted); font-size: 13px; min-height: 32px; padding: 4px 10px; }
+    .badge, .pill {
+      display: inline-flex; align-items: center; gap: 7px; border-radius: 20px; padding: 5px 11px;
+      color: var(--rose); background: var(--pale); font-size: 13px; font-weight: 600;
+    }
+    .badge { color: var(--green); background: var(--mint); }
+    .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .badge.linked { color: var(--rose); background: var(--pale); }
+    main { display: grid; grid-template-columns: minmax(0,1fr) minmax(320px,360px); gap: 22px; align-items: start; padding: 24px 0 40px; }
+    .card { background: var(--paper); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 3px 12px #2f475409; }
+    .paper { padding: 24px 28px 20px; }
+    .paper:focus { outline: none; }
+    .marks { gap: 7px; flex-wrap: wrap; }
+    .marks button { min-width: 36px; min-height: 36px; padding: 5px 9px; font-size: 14px; font-variant-numeric: tabular-nums; }
+    .marks [aria-current=true] { color: var(--rose); background: var(--pale); border-color: var(--rose); }
+    .marks .correct, .choice.correct { color: var(--green); background: var(--mint); border-color: var(--green); }
+    .marks .wrong, .marks .failed, .choice.wrong { color: var(--error); background: var(--blush); border-color: var(--error); }
+    .marks [aria-current=true]:is(.correct,.wrong,.failed) { box-shadow: 0 0 0 2px var(--paper), 0 0 0 4px currentColor; }
+    .question { margin: 22px 0 18px; font-size: clamp(20px,2.25vw,28px); letter-spacing: .015em; }
+    .choices { display: grid; gap: 10px; }
+    .choice { min-height: 56px; width: 100%; text-align: left; display: flex; gap: 14px; align-items: center; font-size: 17px; padding: 10px 15px; border-radius: 11px; }
+    .choice:enabled:hover { background: var(--pale); }
+    .letter { display: grid; place-items: center; flex: 0 0 30px; height: 30px; border: 1px solid var(--line); border-radius: 9px; font-size: 14px; font-weight: 600; }
+    .correct .letter, .wrong .letter { border-color: currentColor; }
+    .annotation { margin-left: auto; font-size: 13px; }
+    #feedback { margin: 16px 0; min-height: 43px; padding: 10px 13px; font-size: 14px; color: var(--muted); background: var(--soft); border-radius: 8px; }
+    #feedback.correct { color: var(--green); background: var(--mint); }
+    #feedback.wrong, #feedback.failed { color: var(--error); background: var(--blush); }
+    .controls { border-top: 1px solid var(--line); padding-top: 16px; }
+    .primary { color: white; background: var(--rose); border-color: var(--rose); font-weight: 600; padding: 8px 23px; }
+    .primary:enabled:hover { background: var(--hover); color: white; }
+    .primary:disabled, .quiet:disabled { background: var(--soft); border-color: var(--line); color: var(--muted); }
+    .status { flex: 1 1 210px; }
+    #status { display: block; font-size: 15px; }
+    #message { margin-top: 3px; }
+    .report { display: grid; grid-template-columns: minmax(0,1.13fr) minmax(0,1fr); gap: 16px; margin-top: 18px; }
+    #dock { position: relative; min-width: 0; min-height: 151px; }
+    #panel {
+      width: 100%; max-width: min(415px,calc(100vw - 24px)); border: 1px solid var(--pink-line);
+      border-radius: 14px; background: var(--paper); overflow: hidden;
+      box-shadow: 0 7px 20px #70365b15; z-index: 10;
+    }
+    #panel.floating { position: fixed; max-height: calc(100vh - 16px); overflow-y: auto; }
+    #grip {
+      display: flex; align-items: center; gap: 8px; background: var(--pale); color: var(--rose);
+      font-weight: 600; font-size: 14px; padding: 10px 16px; cursor: grab; touch-action: none; user-select: none;
+    }
+    #grip:active { cursor: grabbing; }
+    #grip:focus-visible { outline-offset: -4px; }
+    #grip small { font-weight: normal; margin-left: auto; color: inherit; }
+    #grip svg { width: 13px; height: 16px; }
+    .progress-content { padding: 12px 16px 15px; }
+    .progress-head { font-size: 14px; }
+    .track { height: 7px; margin: 11px 0; border-radius: 5px; background: var(--line); overflow: hidden; }
+    #bar { width: 0; height: 100%; background: var(--rose); }
+    .scores { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; font-size: 13px; color: var(--muted); }
+    .scores b { color: var(--ink); font-size: 16px; }
+    #dockHint { display: grid; align-content: center; min-height: 151px; height: 100%; padding: 18px; background: var(--soft); border: 1px dashed var(--line); border-radius: 14px; color: var(--muted); }
+    .activity { padding: 16px 18px; }
+    .activity h2 { margin-bottom: 7px; font-size: 15px; }
+    #keyFeedback { min-height: 25px; font-size: 14px; font-weight: 600; color: var(--rose); }
+    #keyHelp { font-size: 13px; color: var(--muted); margin-top: 7px; }
+    aside { padding: 18px 21px 21px; }
+    aside .row { padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+    fieldset { border: 0; padding: 0; }
+    .group { margin-top: 16px; }
+    #recordHelp, #panelFields { margin-top: 8px; }
+    .field-title, legend { padding: 0; font-size: 14px; font-weight: 600; }
+    .segments { display: flex; gap: 4px; padding: 4px; margin-top: 7px; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); }
+    .segments label { flex: 1; position: relative; cursor: pointer; }
+    .segments input { margin: 0; position: absolute; opacity: 0; width: 100%; height: 100%; cursor: inherit; }
+    .segments span { display: grid; place-items: center; height: 100%; padding: 7px 2px; border-radius: 6px; font-size: 13px; color: var(--muted); text-align: center; }
+    .segments :checked + span { color: var(--rose); background: var(--paper); box-shadow: 0 1px 5px #3546591f; font-weight: 600; }
+    .segments :focus-visible + span { outline: 2px solid var(--rose); outline-offset: 2px; }
+    .key { gap: 6px; margin: 6px 0 5px; }
+    .key input { flex: 1; width: 100%; font-size: 14px; }
+    input.recording { border-color: var(--rose); background: var(--pale); }
+    .manual { display: grid; grid-template-columns: 1fr 94px; gap: 10px; }
+    .manual input[type=number] { display: block; margin-top: 6px; width: 100%; }
+    small { display: block; }
+    .toggles { padding-top: 12px; border-top: 1px solid var(--line); }
+    .toggle { padding: 5px 0; font-size: 14px; font-weight: 600; }
+    .toggle input { appearance: none; width: 38px; flex: 0 0 38px; height: 22px; margin: 0; padding: 3px; border-radius: 14px; background: #7a8996; cursor: pointer; }
+    .toggle input::before { content: ""; display: block; width: 16px; height: 16px; background: #fff; border-radius: 50%; }
+    .toggle input:checked { background: var(--rose); }
+    .toggle input:checked::before { transform: translateX(16px); }
+    fieldset:disabled input, fieldset:disabled label { cursor: default; }
+    #error { color: var(--error); font-size: 14px; margin-top: 12px; }
+    #debug { margin-top: 18px; padding: 14px 18px; font-size: 14px; }
+    #debug summary { color: var(--rose); font-weight: 600; }
+    dl { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 6px 16px; padding-top: 12px; }
+    dd, small, p, input, #status { overflow-wrap: anywhere; }
+    .mobile { display: none; }
+    @media (max-width: 920px) {
+      main { grid-template-columns: minmax(0,1fr) 315px; gap: 14px; }
+      .paper, aside { padding: 16px; }
+      .report { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 780px) {
+      main { grid-template-columns: minmax(0,1fr); padding-top: 14px; }
+      .mobile { display: inline-block; }
+      .wrap { width: calc(100% - 26px); }
+      .report { margin-top: 12px; gap: 12px; }
+      .marks { gap: 6px; }
+      .marks button { padding: 4px 7px; }
+      #panel { max-width: 100%; }
+      #panel.floating { max-width: calc(100vw - 24px); }
+      .controls .actions, .controls .actions button { flex: 1 1 auto; }
+    }
+    @media (max-width: 460px) {
+      .brand small { display: none; }
+      h1 { font-size: 18px; }
+      .logo { width: 32px; height: 32px; border-radius: 10px; }
+      header .wrap { gap: 6px; }
+      .brand, .actions { gap: 6px; }
+      .badge { font-size: 12px; padding-inline: 7px; }
+      .paper, aside { padding: 14px; }
+      .marks { width: 100%; }
+      .marks button { flex: 1 0 30px; min-width: 0; }
+      .question { margin: 16px 0; }
+      .choice { min-height: 48px; }
+    }
+    @media (forced-colors: active) {
+      .toggle input { appearance: auto; }
+      .toggle input::before { display: none; }
+      .segments :checked + span { outline: 2px solid Highlight; }
+    }
+  </style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/><path d="m5 11 1.6 1.6L10 9"/></svg></span>
+      <div><h1>模拟试题</h1><small>超星学习助手 · 脚本交互练习</small></div>
+    </div>
+    <div class="actions">
+      <span class="badge" id="source">离线样题</span>
+      <button class="quiet mobile" id="toSettings">设置</button>
+      <button class="quiet" id="homePanel">面板归位</button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <div class="stage">
+    <section class="card paper" id="paper" aria-label="模拟试题" tabindex="-1">
+      <div class="row">
+        <div class="actions"><span class="pill">单选题</span><span id="number" class="muted"></span></div>
+        <nav class="marks" id="marks" aria-label="查看题目"></nav>
+      </div>
+      <h2 id="question" class="question"></h2>
+      <div class="choices" id="choices" role="group" aria-labelledby="question"></div>
+      <p id="feedback" role="status"></p>
+      <div class="row controls">
+        <div class="status" aria-live="polite">
+          <strong id="status">准备就绪</strong>
+          <p id="message" class="muted"></p>
+        </div>
+        <div class="actions">
+          <button id="batch" hidden>答下一批</button>
+          <button class="primary" id="start">开始测试</button>
+        </div>
+      </div>
+    </section>
+    <div class="report">
+      <div id="dock">
+        <div id="dockHint" hidden></div>
+        <section id="panel" aria-label="答题悬浮面板">
+          <div id="grip" tabindex="0" role="group" aria-label="拖动悬浮面板，方向键移动，Home 键归位" title="拖动移动，也可用方向键微调，Home 键归位">
+            <svg viewBox="0 0 12 16" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3" r="1.3"/><circle cx="9" cy="3" r="1.3"/><circle cx="3" cy="8" r="1.3"/><circle cx="9" cy="8" r="1.3"/><circle cx="3" cy="13" r="1.3"/><circle cx="9" cy="13" r="1.3"/></svg>
+            答题面板 <small>按住此处拖动</small>
+          </div>
+          <div class="progress-content">
+            <div class="progress-head"><strong id="progressTitle">作答进度</strong><span id="progress">0 / 6</span></div>
+            <div class="track" aria-hidden="true"><div id="bar"></div></div>
+            <div class="scores">
+              <span>正确 <b id="correct">0</b></span><span>错误 <b id="wrong">0</b></span><span>失败 <b id="failed">0</b></span>
+            </div>
+          </div>
+        </section>
+      </div>
+      <section class="card activity">
+        <h2>按键反馈</h2>
+        <p id="keyFeedback" aria-live="polite">等待按键</p>
+        <p id="keyHelp"></p>
+      </section>
+    </div>
+    <details class="card" id="debug" hidden>
+      <summary>调试信息</summary>
+      <dl>
+        <dt>参数状态</dt><dd id="debugState"></dd>
+        <dt>作答方式</dt><dd id="debugModeText"></dd>
+        <dt>题目进度</dt><dd id="debugProgress"></dd>
+        <dt>悬浮面板</dt><dd id="debugPanel"></dd>
+        <dt>深度思考</dt><dd id="debugDeep"></dd>
+        <dt>按键反馈</dt><dd id="debugKey"></dd>
+      </dl>
+    </details>
+  </div>
+  <aside class="card" id="settings" aria-labelledby="settingsTitle">
+    <div class="row"><h2 id="settingsTitle" tabindex="-1">脚本交互设置</h2><button class="quiet" id="reset">重置练习</button></div>
+    <fieldset id="config">
+      <fieldset class="group">
+        <legend>答题模式</legend>
+        <div class="segments">
+          <label><input type="radio" name="answerMode" value="auto" checked><span>自动答题</span></label>
+          <label><input type="radio" name="answerMode" value="manual"><span>手动答题</span></label>
+        </div>
+      </fieldset>
+      <div id="manualFields" class="group" hidden>
+        <div class="manual">
+          <div>
+            <label for="answerKey" class="field-title">答题按键</label>
+            <div class="key"><input id="answerKey" data-shortcut readonly autocomplete="off" placeholder="点击录制" aria-describedby="recordHelp"></div>
+          </div>
+          <label class="field-title">一次答几题
+            <input id="manualAnswerCount" type="number" inputmode="numeric" min="1" max="9007199254740991" step="1" value="1">
+          </label>
+        </div>
+      </div>
+      <div class="group">
+        <label for="exitKey" class="field-title">自毁按键 <span class="muted">（可选）</span></label>
+        <div class="key">
+          <input id="exitKey" data-shortcut readonly autocomplete="off" placeholder="点击录制" aria-describedby="recordHelp">
+          <button class="quiet" id="clearExit">清空</button>
+        </div>
+        <small>仅提示按键命中，不退出程序或删除文件。</small>
+      </div>
+      <fieldset class="group">
+        <legend>面板显示模式</legend>
+        <div class="segments">
+          <label><input type="radio" name="panelMode" value="always" checked><span>一直显示</span></label>
+          <label><input type="radio" name="panelMode" value="hold"><span>按住显示</span></label>
+          <label><input type="radio" name="panelMode" value="never"><span>一直不显示</span></label>
+        </div>
+        <div id="panelFields" hidden>
+          <label class="field-title" for="panelKey">显示面板按键</label>
+          <div class="key"><input id="panelKey" data-shortcut readonly autocomplete="off" placeholder="点击录制" aria-describedby="recordHelp"></div>
+          <small>按住整组键显示，松开任一键即收起。</small>
+        </div>
+      </fieldset>
+      <p id="recordHelp" class="muted" role="status">组合键先按修饰键，再按主键。仅在此页生效。</p>
+      <div class="group toggles">
+        <label class="toggle">深度思考<input id="deepThinking" type="checkbox" role="switch" checked></label>
+        <small id="deepHint">离线使用固定答案，此选项仅在题库联测时传递。</small>
+        <label class="toggle">调试模式<input id="debugMode" type="checkbox" role="switch"></label>
+        <small>可展开查看本轮参数、作答进度和按键反馈。</small>
+        <section id="host" hidden>
+          <label class="toggle">题库联测<input id="linked" type="checkbox" role="switch"></label>
+          <small>首次开始联测，请回到 EXE 确认。每次确认最多 6 题，可能计费。联测将固定样题和深度思考设置发送给已配置的本机或局域网题库。</small>
+        </section>
+        <small><a class="sample-file" id="samples" download="本地联测样题.json">下载 6 道联测样题（JSON）</a></small>
+      </div>
+    </fieldset>
+    <p id="error" role="alert" hidden></p>
+    <button class="mobile primary group" id="startMobile">开始测试</button>
+  </aside>
+</main>
+<noscript>请在支持 JavaScript 的浏览器中打开本地模拟试题。</noscript>
+<script>
+(function () {
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const write = (id, text) => { byId(id).textContent = text; };
+  const questions = [
+    ['下列哪个数是质数？', ['9', '11', '15'], 1, '11 只有 1 和 11 两个正因数。'],
+    ['一小时等于多少分钟？', ['60', '90', '100'], 0, '一小时有 60 分钟。'],
+    ['水的化学式是什么？', ['CO2', 'O2', 'H2O'], 2, '一个水分子由两个氢原子和一个氧原子组成。'],
+    ['7 × 8 等于多少？', ['48', '54', '56'], 2, '7 个 8 相加等于 56。'],
+    ['地球的天然卫星是哪一个？', ['月球', '火星', '太阳'], 0, '月球绕地球运行。'],
+    ['一个三角形有几条边？', ['2', '3', '4'], 1, '三条线段首尾相连构成三角形。']
+  ];
+  const letters = 'ABC';
+  const offline = ['11', '60', 'H2O', String(7 * 8), '月球', '3'];
+  const total = questions.length;
+  // Only the built-in examples go into the optional question import file.
+  const importRows = questions.map(([question, options, correct]) => ({
+    question, type: 0, options, answer: [options[correct]], source_name: '本地模拟联测',
+  }));
+  byId('samples').href = 'data:application/json;charset=utf-8,' +
+    encodeURIComponent(JSON.stringify(importRows, null, 2));
+  const source = window.practiceSource;
+  const canLink = !!source && typeof source.answer === 'function';
+  const initial = (source && source.settings) || {};
+  const recordHint = byId('recordHelp').textContent;
+  const modifiers = ['Ctrl', 'Alt', 'Shift'];
+  const names = ['Space', 'Enter', 'Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+
+  // Match the script editor's shortcut vocabulary and canonical modifier order.
+  function normalize(value) {
+    if (typeof value !== 'string' || !value) return '';
+    const used = new Set();
+    let base = '';
+    for (const key of value.split('+')) {
+      const modifier = modifiers.find(item => item.toLowerCase() === key.toLowerCase());
+      if (modifier) {
+        if (used.has(modifier)) return '';
+        used.add(modifier);
+        continue;
+      }
+      if (base) return '';
+      const alias = /^(up|down|left|right)$/i.test(key) ? 'arrow' + key : key;
+      if (/^([A-Z0-9]|F([1-9]|1[0-9]|2[0-4]))$/i.test(key)) base = key.toUpperCase();
+      else base = key === ' ' ? 'Space' : names.find(item => item.toLowerCase() === alias.toLowerCase());
+      if (!base) return '';
+    }
+    if (!base || (used.has('Ctrl') && base === 'W') ||
+      (used.has('Alt') && (base === 'Space' || /^F\d+$/.test(base)))) return '';
+    return modifiers.filter(item => used.has(item)).concat(base).join('+');
+  }
+
+  const modifierKeys = event => [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift'].filter(Boolean);
+  function chord(event) {
+    if (event.metaKey || event.getModifierState('AltGraph')) return '';
+    const digit = /^Digit(\d)$/.exec(event.code);
+    return normalize(modifierKeys(event).concat(digit ? digit[1] : event.key).join('+'));
+  }
+
+  const checked = name => document.querySelector('input[name="' + name + '"]:checked').value;
+  function settings() {
+    const manual = checked('answerMode') === 'manual';
+    const panelMode = checked('panelMode');
+    return {
+      manual,
+      answerKey: manual ? normalize(byId('answerKey').value) : '',
+      count: manual ? Number(byId('manualAnswerCount').value) : 1,
+      exitKey: normalize(byId('exitKey').value),
+      panelMode,
+      panelKey: panelMode === 'hold' ? normalize(byId('panelKey').value) : '',
+      deep: byId('deepThinking').checked,
+      debug: byId('debugMode').checked,
+      linked: canLink && byId('linked').checked
+    };
+  }
+
+  function validate(cfg) {
+    if (cfg.manual && (!Number.isSafeInteger(cfg.count) || cfg.count < 1)) return ['manualAnswerCount', '一次答几题必须填写正整数。'];
+    const used = new Map();
+    for (const [field, label, required] of [
+      ['answerKey', '答题按键', cfg.manual], ['exitKey', '自毁按键', false], ['panelKey', '显示面板按键', cfg.panelMode === 'hold']
+    ]) {
+      const key = cfg[field];
+      if (!key && required) return [field, '请录制' + label + '。'];
+      if (!key) continue;
+      if (used.has(key)) return [field, label + '不能与' + used.get(key) + '相同。'];
+      used.set(key, label);
+    }
+    return null;
+  }
+
+  let run = null;
+  let pending = false;
+  let blocked = false;
+  let edited = false;
+  let current = 0;
+  let results = [];
+  let recording = null;
+  let recordingError = false;
+  let held = null;
+  const pressed = new Set();
+  const running = () => !!run && run.state === 'running';
+  const activeSettings = () => running() ? run.cfg : settings();
+  const marks = questions.map((item, i) => {
+    const button = document.createElement('button');
+    button.textContent = String(i + 1);
+    button.addEventListener('click', () => {
+      if (running() && (run.busy || !results[i])) return;
+      current = i;
+      drawQuestion();
+      debug();
+    });
+    byId('marks').append(button);
+    return button;
+  });
+  const choices = Array.from(letters, (letter, i) => {
+    const button = document.createElement('button');
+    button.className = 'choice';
+    for (const cls of ['letter', 'option', 'annotation']) {
+      const span = document.createElement('span');
+      span.className = cls;
+      button.append(span);
+    }
+    button.children[0].textContent = letter;
+    button.addEventListener('click', () => {
+      if (run || results[current]) return;
+      grade(current, i);
+      render();
+    });
+    byId('choices').append(button);
+    return button;
+  });
+
+  function grade(index, option) {
+    const valid = Number.isInteger(option) && option >= 0 && option < questions[index][1].length;
+    results[index] = {
+      selected: valid ? option : null,
+      state: !valid ? 'failed' : option === questions[index][2] ? 'correct' : 'wrong'
+    };
+  }
+
+  function drawQuestion() {
+    const [text, options, correct, explanation] = questions[current];
+    const result = results[current];
+    write('number', '第 ' + (current + 1) + ' / ' + total + ' 题');
+    write('question', text);
+    marks.forEach((button, i) => {
+      const state = results[i] && results[i].state;
+      const label = { correct: '正确', wrong: '错误', failed: '失败' }[state] || '未答';
+      button.setAttribute('aria-label', '第 ' + (i + 1) + ' 题，' + label);
+      button.setAttribute('aria-current', String(i === current));
+      button.className = state || '';
+      button.disabled = running() && (run.busy || !results[i]);
+    });
+    choices.forEach((button, i) => {
+      const actual = result && result.selected === i;
+      const expected = result && result.state !== 'failed' && i === correct;
+      button.disabled = !!run || !!result;
+      button.className = 'choice' + (expected ? ' correct' : actual ? ' wrong' : '');
+      button.children[1].textContent = options[i];
+      button.children[2].textContent = expected ? (actual ? '选中 · 正确' : '正确答案') : actual ? '选中 · 错误' : '';
+    });
+    byId('feedback').className = result ? result.state : '';
+    if (result) {
+      if (result.state === 'failed') write('feedback', '本题失败，未收到可用的答案。');
+      else write('feedback', (result.state === 'correct' ? '回答正确。' : '回答错误，正确选项为 ' + letters[correct] + '。') + explanation);
+    } else if (running()) {
+      write('feedback', run.busy ? (run.cfg.linked ? '正在等待题库返回选项…' : '正在核对离线答案…') : '等待答题按键，也可以点击下方按钮开始本批。');
+    } else {
+      write('feedback', run ? '本题未作答。重新测试可从第 1 题开始。' : '点击选项可单题自测。开始测试后，将从第 1 题按设置作答。');
+    }
+  }
+
+  function debug() {
+    const cfg = activeSettings();
+    byId('debug').hidden = !cfg.debug;
+    if (!cfg.debug) return;
+    write('debugState', running() ? '设置已生效' : !run || edited ? '待开始测试' : '本轮已结束');
+    write('debugModeText', cfg.manual ? '手动 · ' + (cfg.answerKey || '未录制') + ' · 每次 ' + cfg.count + ' 题' : '自动答题');
+    write('debugProgress', '第 ' + (current + 1) + ' 题 · 已处理 ' + results.filter(Boolean).length + ' / ' + total);
+    write('debugPanel', (byId('panel').hidden ? '已隐藏' : '可见') + (cfg.panelKey ? ' · ' + cfg.panelKey : ''));
+    write('debugDeep', (cfg.deep ? '开启' : '关闭') + (cfg.linked ? ' · 联测参数 deepThinking=' + cfg.deep : ' · 离线不调用题库'));
+    write('debugKey', byId('keyFeedback').textContent);
+  }
+
+  function notify(message) {
+    write('keyFeedback', message);
+    debug();
+  }
+
+  function render() {
+    const cfg = activeSettings();
+    const busy = running() && run.busy;
+    const count = results.filter(Boolean).length;
+    for (const state of ['correct', 'wrong', 'failed']) {
+      write(state, results.filter(item => item.state === state).length);
+    }
+    const score = count + ' / ' + total;
+    write('progress', score);
+    byId('bar').style.width = (100 * count / total) + '%';
+    write('progressTitle', running() ? (cfg.manual ? '手动答题' : '自动答题') : run ? (run.cfg.linked ? '联测结果' : '离线结果') : '作答进度');
+    byId('config').disabled = running();
+    byId('manualFields').hidden = !cfg.manual;
+    byId('panelFields').hidden = cfg.panelMode !== 'hold';
+    byId('clearExit').disabled = !cfg.exitKey;
+    byId('batch').hidden = !running() || !cfg.manual;
+    byId('batch').disabled = !!busy;
+    write('batch', busy ? '作答中…' : '答 ' + Math.min(cfg.count, total - count) + ' 题');
+    byId('source').classList.toggle('linked', cfg.linked);
+    write('source', !cfg.linked ? '离线样题' : blocked ? '联测已停止' : run && run.cfg.linked ? '题库联测' : '联测待开始');
+    write('deepHint', cfg.linked ? '联测会传递此选项，实际处理方式由题库决定。' : '离线使用固定答案，此选项仅在题库联测时传递。');
+    write('keyHelp', (cfg.panelMode === 'hold' ? '按住 ' + (cfg.panelKey || '已录制的组合键') + ' 显示面板。' :
+      cfg.panelMode === 'never' ? '面板已隐藏，可在此查看状态。' : '拖动面板标题可调整位置。') +
+      (cfg.exitKey ? '按 ' + cfg.exitKey + ' 测试自毁按键提示。' : ''));
+    let title = '准备就绪';
+    let message = cfg.manual ? '开始后按答题键分批作答。' : '点击开始，按顺序完成 6 道题。';
+    if (running()) {
+      title = (busy ? '正在作答' : '等待按键') + ' · ' + score;
+      message = cfg.manual ? (busy ? '本批处理中，重复按键不会排队。' :
+        '按 ' + cfg.answerKey + ' 从第 ' + (run.next + 1) + ' 题开始，每次处理 ' + cfg.count + ' 题。') : '自动答题中，可随时停止。';
+    } else if (blocked && cfg.linked) {
+      title = '题库联测已停止';
+      message = '请返回 EXE 重新核验，再打开模拟试题页。';
+    } else if (pending && cfg.linked) {
+      title = '等待上一次联测结束';
+      message = '上次结果不会计入新一轮。';
+    } else if (run) {
+      title = (run.state === 'done' ? '测试完成' : '测试已停止') + ' · ' + score;
+      message = '正确 ' + byId('correct').textContent + ' 题，错误 ' + byId('wrong').textContent + ' 题，失败 ' + byId('failed').textContent + ' 题。';
+    } else if (count) {
+      title = '单题自测 · ' + score;
+      message = '选择其他题号可继续自测。';
+    }
+    write('status', title);
+    write('message', message);
+    for (const id of ['start', 'startMobile']) {
+      write(id, running() ? '停止测试' : run ? '重新测试' : '开始测试');
+      byId(id).disabled = !running() && cfg.linked && (blocked || pending);
+    }
+    drawQuestion();
+    panelVisibility();
+    debug();
+  }
+
+  // The only host call is gated by a fresh explicit start and this run's
+  // source selection. A stopped batch never schedules its remaining questions.
+  async function answerBatch() {
+    if (!running() || run.busy) return;
+    const task = run;
+    const { cfg } = task;
+    const end = Math.min(total, task.next + (cfg.manual ? cfg.count : total));
+    task.busy = true;
+    while (task.next < end) {
+      current = task.next;
+      render();
+      let option;
+      let expired = false;
+      if (cfg.linked) {
+        pending = true;
+        try {
+          option = await source.answer(current, cfg.deep);
+        } catch (error) {
+          expired = !!error && (error.message === 'expired' || error.message === 'unavailable');
+        } finally {
+          pending = false;
+        }
+        if (run !== task || !running()) {
+          render();
+          return;
+        }
+      } else {
+        option = questions[current][1].indexOf(offline[current]);
+      }
+      if (!expired) await new Promise(resolve => setTimeout(resolve, 180));
+      if (run !== task || !running()) return;
+      grade(task.next++, option);
+      if (expired) {
+        task.state = 'blocked';
+        blocked = true;
+        break;
+      }
+      if (task.next < end) {
+        render();
+        await new Promise(resolve => setTimeout(resolve, cfg.manual ? 170 : 500));
+        if (run !== task || !running()) return;
+      }
+    }
+    if (task.next === total && task.state === 'running') task.state = 'done';
+    task.busy = false;
+    render();
+  }
+
+  function startOrStop() {
+    clearKeys();
+    if (running()) {
+      run.state = 'stopped';
+      render();
+      return;
+    }
+    const cfg = settings();
+    const invalid = validate(cfg);
+    if (invalid) {
+      write('error', invalid[1]);
+      byId('error').hidden = false;
+      byId(invalid[0]).focus();
+      return;
+    }
+    if (cfg.linked && (blocked || pending)) return;
+    current = 0;
+    results = [];
+    edited = false;
+    run = { state: 'running', busy: false, next: 0, cfg };
+    notify(cfg.manual ? '等待 ' + cfg.answerKey : '自动模式无需答题按键');
+    render();
+    byId('paper').focus({ preventScroll: true });
+    if (window.innerWidth <= 780) byId('paper').scrollIntoView({ block: 'start' });
+    if (!cfg.manual) answerBatch();
+  }
+
+  const panel = byId('panel');
+  const grip = byId('grip');
+  let position = null;
+  let drag = null;
+  function movePanel(x, y) {
+    panel.classList.add('floating');
+    const rect = panel.getBoundingClientRect();
+    const left = Math.max(8, Math.min(x, innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(y, innerHeight - rect.height - 8));
+    panel.style.left = left + 'px';
+    panel.style.top = top + 'px';
+    position = { left, top };
+    byId('dockHint').hidden = false;
+    write('dockHint', '面板已移出。点击右上方「面板归位」可恢复位置。');
+  }
+
+  function panelVisibility() {
+    const { panelMode, panelKey } = activeSettings();
+    const visible = panelMode === 'always' || (panelMode === 'hold' && !!held);
+    panel.hidden = !visible;
+    byId('dockHint').hidden = visible && !position;
+    if (!visible) {
+      drag = null;
+      write('dockHint', panelMode === 'never' ? '面板已隐藏。作答状态和按键反馈仍会更新。' :
+        panelKey ? '按住 ' + panelKey + ' 显示面板，松开任一键即收起。' : '请先录制显示面板按键。');
+    } else if (innerWidth <= 24 || innerHeight <= 16) {
+      // A minimized viewport cannot fit the panel margins. Preserve its position.
+      return;
+    } else if (position) {
+      movePanel(position.left, position.top);
+    } else if (held) {
+      const rect = panel.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > innerHeight) {
+        panel.style.width = Math.min(rect.width, innerWidth - 24) + 'px';
+        movePanel(rect.left, innerHeight - rect.height - 16);
+      }
+    }
+  }
+
+  function homePanel() {
+    drag = position = null;
+    panel.classList.remove('floating');
+    panel.removeAttribute('style');
+    panelVisibility();
+  }
+
+  grip.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    const rect = panel.getBoundingClientRect();
+    drag = { id: event.pointerId, x: event.clientX - rect.left, y: event.clientY - rect.top };
+    panel.style.width = rect.width + 'px';
+    grip.setPointerCapture(event.pointerId);
+  });
+  grip.addEventListener('pointermove', event => {
+    if (drag && drag.id === event.pointerId) movePanel(event.clientX - drag.x, event.clientY - drag.y);
+  });
+  grip.addEventListener('lostpointercapture', () => { drag = null; });
+  grip.addEventListener('keydown', event => {
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    const delta = { ArrowLeft: [-12, 0], ArrowRight: [12, 0], ArrowUp: [0, -12], ArrowDown: [0, 12] }[event.key];
+    if (!delta && event.key !== 'Home') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!delta) return homePanel();
+    const rect = panel.getBoundingClientRect();
+    panel.style.width = rect.width + 'px';
+    movePanel(rect.left + delta[0], rect.top + delta[1]);
+  });
+  window.addEventListener('resize', panelVisibility);
+  byId('homePanel').addEventListener('click', homePanel);
+
+  function stopRecording() {
+    if (recording) {
+      recording.classList.remove('recording');
+      recording = null;
+    }
+    recordingError = false;
+    write('recordHelp', recordHint);
+  }
+
+  function clearKeys() {
+    pressed.clear();
+    held = drag = null;
+    stopRecording();
+    panelVisibility();
+  }
+
+  function changed() {
+    if (running()) return;
+    edited = true;
+    byId('error').hidden = true;
+    clearKeys();
+    render();
+  }
+
+  function record(input) {
+    if (running()) return;
+    clearKeys();
+    recording = input;
+    recording.classList.add('recording');
+    write('recordHelp', '正在录制，按下快捷键。按 Esc 取消。');
+  }
+  for (const input of document.querySelectorAll('[data-shortcut]')) {
+    input.addEventListener('click', () => record(input));
+    input.addEventListener('blur', () => { if (recording === input) stopRecording(); });
+    input.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.isComposing) return;
+      if (event.key === 'Tab') return stopRecording();
+      if (!recording) {
+        if ((event.key === 'Enter' || event.key === ' ') && !event.repeat) {
+          event.preventDefault();
+          record(input);
+        }
+        return;
+      }
+      event.preventDefault();
+      if (event.repeat) return;
+      if (event.key === 'Escape') return stopRecording();
+      if (['Control', 'Alt', 'Shift'].includes(event.key) && !event.getModifierState('AltGraph')) {
+        recordingError = false;
+        write('recordHelp', '已按住 ' + modifierKeys(event).join(' + ') + '，请继续按主键。按 Esc 取消。');
+        return;
+      }
+      const key = chord(event);
+      if (!key) {
+        recordingError = true;
+        write('recordHelp', '此快捷键不受支持，请重试或按 Esc 取消。');
+        return;
+      }
+      input.value = key;
+      changed();
+      notify('已录制 ' + key);
+      input.blur();
+    });
+    input.addEventListener('keyup', event => {
+      if (!recording || recordingError) return;
+      const keys = modifierKeys(event).join(' + ');
+      write('recordHelp', keys ? '已按住 ' + keys + '，请继续按主键。' : '正在录制，按下快捷键。按 Esc 取消。');
+    });
+  }
+
+  function releasePanel() {
+    held = null;
+    panelVisibility();
+    notify('已松开按键，面板收起');
+  }
+
+  window.addEventListener('keydown', event => {
+    if (event.defaultPrevented || event.isComposing || recording) return;
+    if (held && (modifierKeys(event).join('+') !== held.modifiers || event.metaKey)) releasePanel();
+    if (event.target instanceof HTMLInputElement) return;
+    if (event.target.closest && event.target.closest('button,summary') && (event.key === 'Enter' || event.key === ' ')) return;
+    const key = chord(event);
+    if (!key) return;
+    const code = event.code || event.key;
+    const cfg = activeSettings();
+    if (event.repeat || pressed.has(code)) {
+      if (pressed.has(code)) event.preventDefault();
+      return;
+    }
+    if (key !== cfg.panelKey && key !== cfg.exitKey && key !== cfg.answerKey) return;
+    event.preventDefault();
+    pressed.add(code);
+    if (key === cfg.exitKey) {
+      notify('自毁按键命中 ' + key + '，仅作提示。');
+    } else if (key === cfg.panelKey) {
+      held = { code, modifiers: modifierKeys(event).join('+') };
+      panelVisibility();
+      notify('已按住 ' + key + '，面板显示');
+    } else if (!running()) {
+      notify('答题按键命中 ' + key + '，请先开始测试。');
+    } else if (run.busy) {
+      notify('本批处理中，已忽略重复按键。');
+    } else {
+      notify('答题按键命中 ' + key);
+      answerBatch();
+    }
+  });
+  window.addEventListener('keyup', event => {
+    const code = event.code || event.key;
+    pressed.delete(code);
+    if (held && (code === held.code || modifierKeys(event).join('+') !== held.modifiers)) releasePanel();
+  });
+  function lostFocus() {
+    if (held) releasePanel();
+    clearKeys();
+  }
+  window.addEventListener('blur', lostFocus);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) lostFocus(); });
+  window.addEventListener('pagehide', () => {
+    if (running()) run.state = 'stopped';
+    lostFocus();
+    render();
+  });
+
+  function reset() {
+    run = null;
+    edited = false;
+    current = 0;
+    results = [];
+    clearKeys();
+    const answer = initial.answerMode === 'manual' ? 'manual' : 'auto';
+    const mode = ['always', 'hold', 'never'].includes(initial.panelMode) ? initial.panelMode : 'always';
+    for (const field of document.querySelectorAll('input[type=radio]')) {
+      field.checked = field.value === (field.name === 'panelMode' ? mode : answer);
+    }
+    for (const id of ['answerKey', 'exitKey', 'panelKey']) byId(id).value = normalize(initial[id]);
+    const count = initial.manualAnswerCount;
+    byId('manualAnswerCount').value = count === undefined ? '1' : Number.isSafeInteger(count) && count > 0 ? count : '';
+    byId('deepThinking').checked = initial.deepThinking !== false;
+    byId('debugMode').checked = byId('debug').open = initial.debugMode === true;
+    byId('linked').checked = false;
+    byId('host').hidden = !canLink;
+    byId('error').hidden = true;
+    write('keyFeedback', '等待按键');
+    homePanel();
+    render();
+  }
+  byId('config').addEventListener('change', event => {
+    if (event.target.id === 'debugMode') byId('debug').open = event.target.checked;
+    changed();
+  });
+  byId('clearExit').addEventListener('click', () => { byId('exitKey').value = ''; changed(); });
+  byId('start').addEventListener('click', startOrStop);
+  byId('startMobile').addEventListener('click', startOrStop);
+  byId('batch').addEventListener('click', () => {
+    notify('已点击答题按钮');
+    answerBatch();
+  });
+  byId('reset').addEventListener('click', reset);
+  byId('toSettings').addEventListener('click', () => {
+    byId('settingsTitle').focus();
+    byId('settings').scrollIntoView({ block: 'start' });
+  });
+  reset();
+})();
+</script>
+</body>
+</html>

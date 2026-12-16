@@ -158,6 +158,20 @@ try {
         'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary D04 bounded observation and actor fence' (Join-Path $scratch.FullName 'ordinary-d04-inspection.exe') @()
 
+    # The picker sees only files in its private fixture. The exercise server
+    # binds loopback, uses the real static page and never contacts a provider.
+    Build-OwnedFixture 'practice-picker' @('tests/practice-picker-tests.c') @('shell32.lib', 'comdlg32.lib')
+    Invoke-Checked 'owned installation chooser and scan cancellation' (Join-Path $scratch.FullName 'practice-picker.exe') @()
+    $practiceHtml = (Get-Item -LiteralPath (Join-Path $repo 'windows/share-file/practice.html')).FullName.Replace('\', '\\')
+    $practiceRc = Join-Path $scratch.FullName 'practice.rc'
+    $practiceRes = Join-Path $scratch.FullName 'practice.res'
+    @('#include "resource.h"', ('CX_RESOURCE_PRACTICE_PAGE RCDATA "' + $practiceHtml + '"')) |
+        Set-Content -LiteralPath $practiceRc -Encoding Unicode
+    $rc = (Get-Command rc.exe -CommandType Application -ErrorAction Stop).Source
+    Invoke-Checked 'embed the exercise page' $rc @('/nologo', ('/i' + $src), ('/fo' + $practiceRes), $practiceRc)
+    Build-OwnedFixture 'practice-page' @('tests/practice-page-tests.c') @('ws2_32.lib', $practiceRes)
+    Invoke-Checked 'offline and linked practice page' (Join-Path $scratch.FullName 'practice-page.exe') @()
+
     Build-OwnedFixture 'ordinary-home-layout' @(
         'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
         'device-quota.c', 'adapter-account.c', 'script-lease.c'

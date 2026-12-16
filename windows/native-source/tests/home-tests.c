@@ -1594,6 +1594,9 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
             check(!state->localExam, "local practice remains hidden before the fifth click");
             SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_SCRIPT_HEADING,STN_CLICKED),(LPARAM)heading);
         }
+        check(GetDlgItem(home,HOME_SAMPLE_PAGE) && GetDlgItem(home,HOME_SAMPLE_CLIENT)
+            && GetDlgItem(home,HOME_SAMPLE_SETUP) && !state->practicePage,
+            "entering local tests does not start a listener, scan or launch a program");
         check(state->localExam && !IsWindowEnabled(GetDlgItem(home,HOME_SAMPLE_QUERY)) &&
             !(GetWindowLongW(GetDlgItem(home,HOME_EXAM_START),GWL_STYLE)&WS_VISIBLE),
             "practice uses no script and refuses public or unsigned test searches");
@@ -1607,12 +1610,19 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
         check(state->sampleIndex==1 && !state->worker && networkCalls==before && !examCalled,
             "hidden controls cannot start an exam or contact the configured service");
         sample.status=200; sample.body="{\"answer\":{\"bestAnswer\":[\"60\"]}}";sample.length=lstrlenA(sample.body);
-        check(home_sample_result(&sample,result,ARRAYSIZE(result))&&!lstrcmpW(result,L"题库返回的答案为 60"),
+        check(home_sample_result(&sample,result,ARRAYSIZE(result),&home_samples[1],NULL)&&!lstrcmpW(result,L"题库返回的答案为 60"),
             "practice shows only the structured answer");
+        {
+            int choice;
+            check(home_sample_result(&sample, result, ARRAYSIZE(result), &home_samples[1], &choice)
+                && choice == 0, "only the answer index goes to the local page");
+            check(!home_sample_result(&sample, result, ARRAYSIZE(result), &home_samples[0], &choice)
+                && choice == CX_PRACTICE_MISS, "a mismatched answer is never guessed");
+        }
         sample.status=403;
-        check(!home_sample_result(&sample,result,ARRAYSIZE(result)),"a rejected answer is never displayed");
+        check(!home_sample_result(&sample,result,ARRAYSIZE(result),&home_samples[1],NULL),"a rejected answer is never displayed");
         SendDlgItemMessageW(home,HOME_SAMPLE_LEAVE,BM_CLICK,0,0);
-        check(!state->localExam&&!GetDlgItem(home,HOME_SAMPLE_CLIENT)&&!cx_script_lease_active(),
+        check(!state->localExam&&!GetDlgItem(home,HOME_SAMPLE_CLIENT)&&!GetDlgItem(home,HOME_SAMPLE_PAGE)&&!cx_script_lease_active(),
             "leaving practice restores the original authorization page without a grant");
     }
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
