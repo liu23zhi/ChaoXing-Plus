@@ -3822,20 +3822,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     }
     if (!cx_options_load_default(&h_base_options, h_exe_path, h_main_error, HOST_ERROR_CAP)) { LocalFree(argv); return 2; }
     /* A double-click must allow choosing a client even when defaults name one. */
-    h_default_gui = TRUE;
-    for (argument = 1; !ordinaryExportCli && argument < argc; ++argument) {
-        /* Console/debug presentation flags must not turn the homepage into a
-           direct client-selection launch. Other arguments still opt into the
-           explicit client workflow. */
-        if (!h_equal(argv[argument], L"--elevate-on-start")
-            && !h_equal(argv[argument], L"--elevated")
-            && !h_equal(argv[argument], L"--console")
-            && !h_equal(argv[argument], L"--show-inject-reasons")
-            && !h_equal(argv[argument], L"--ui")
-            && !h_equal(argv[argument], L"gui")) {
-            h_default_gui = FALSE; break;
-        }
-    }
+    h_default_gui = ordinaryExportCli || cx_options_is_home_cli(argc - 1, argv + 1);
     LocalFree(argv);
     if (h_cli_options.configPathSet && !cx_options_load_file(&h_config_options, h_cli_options.configPath, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (!h_load_script_bootstrap(&h_json_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }

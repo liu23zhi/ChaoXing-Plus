@@ -78,7 +78,7 @@ int wmain(int argc, WCHAR **argv) {
     int status = 1, broker;
     if (cx_ordinary_channel_broker(&broker)) return broker;
     if (argc != 8) return 2;
-    if (!cx_ordinary_channel_open(argv[6], argv[4], argv[5], own_result, NULL, NULL, &channel)) {
+    if (!cx_ordinary_channel_open(argv[6], argv[4], argv[5], own_result, NULL, NULL, &channel, error, ARRAYSIZE(error))) {
         fprintf(stderr, "cannot open ordinary result-only channel, system=%lu\n", GetLastError()); goto done;
     }
     cfg.hostName = cx_ordinary_channel_name(channel); cfg.instance = argv[6]; cfg.attach = own_attach; cfg.context = channel;

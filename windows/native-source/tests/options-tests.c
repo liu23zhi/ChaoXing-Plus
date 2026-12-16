@@ -50,6 +50,22 @@ static BOOL apply(const char *json) {
     return cx_options_apply_json_utf8(&baseOptions, json, text_length(json), errorText, 512);
 }
 
+static void test_home_data_directory(void) {
+    WCHAR *custom[] = { L"--data-dir", L"D:\\普通资料\\data", L"--console", L"--ui", L"gui" };
+    WCHAR *inlineDir[] = { L"--data-dir=./custom profile", L"--ui=gui" };
+    WCHAR *direct[] = { L"--data-dir", L"local", L"--list-clients" };
+    WCHAR *console[] = { L"--data-dir=local", L"--ui", L"cli" };
+    reset();
+    check(cx_options_is_home_cli(0, NULL) && cx_options_is_home_cli(2, custom) &&
+        cx_options_is_home_cli(ARRAYSIZE(custom), custom), "setting a profile directory still opens the ordinary home");
+    check(cx_options_is_home_cli(ARRAYSIZE(inlineDir), inlineDir) &&
+        cx_options_parse_cli(&cliOptions, ARRAYSIZE(inlineDir), inlineDir, errorText, ARRAYSIZE(errorText))
+        && cliOptions.dataDirSet && !lstrcmpW(cliOptions.dataDir, L"./custom profile"),
+        "inline data root is parsed as the same ordinary shortcut");
+    check(!cx_options_is_home_cli(1, custom) && !cx_options_is_home_cli(ARRAYSIZE(direct), direct) &&
+        !cx_options_is_home_cli(ARRAYSIZE(console), console), "an incomplete directory or explicit workflow is not a home shortcut");
+}
+
 static void test_layer_priority(void) {
     WCHAR *arguments[] = {
         L"--answer-threads", L"4", L"--panel-width", L"600",
@@ -624,6 +640,7 @@ static void test_silent_script_settings_override_defaults(void) {
 }
 
 void WINAPI WinMainCRTStartup(void) {
+    test_home_data_directory();
     test_layer_priority(); test_strings_and_no_disk_write(); test_shared_settings(); test_diagnostic_switches(); test_bounded_shared_merges(); test_shortcuts();
     test_startup_provider_layers();
     test_ordinary_answer_mode();

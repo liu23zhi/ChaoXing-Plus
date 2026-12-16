@@ -28,7 +28,7 @@ static void test_fail(int line) {
 }
 #define CHECK(value) do { if (!(value)) test_fail(__LINE__); } while (0)
 
-#define TEST_OUTBOX L"ordinary-receipts.v1.outbox"
+#define TEST_OUTBOX L"diagnostics\\ordinary-receipts.v1.outbox"
 #define TEST_KEY L"synthetic-ordinary-api-key"
 #define TEST_AUTH L"Bearer synthetic-ordinary-api-key"
 #define TEST_PROOF L"agd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -409,7 +409,7 @@ static void test_local_controls(const WCHAR *dir) {
     test_cold_process(dir, L"--off");
     CHECK(cx_ordinary_receipts_set_local_enabled(dir, TRUE) && cx_ordinary_receipts_local_enabled(dir));
     CHECK(!test_run(dir, FALSE) && testGets == gets && testPosts == posts); /* no resurrection */
-    wsprintfW(markerPath, L"%s\\%s", dir, CX_OR_OPT_OUT);
+    wsprintfW(markerPath, L"%s\\diagnostics\\%s", dir, CX_OR_OPT_OUT);
     CHECK(CreateDirectoryW(markerPath, NULL));
     CHECK(!cx_ordinary_receipts_local_enabled(dir) && !cx_ordinary_receipts_set_local_enabled(dir, TRUE));
     CHECK(!test_run(dir, TRUE) && testGets == gets && testPosts == posts);
@@ -486,7 +486,7 @@ static void test_required_notice(const WCHAR *dir) {
         CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, generation));
         CHECK(!test_generation(dir, generation, TRUE, TRUE, FALSE, NULL));
     }
-    wsprintfW(marker, L"%s\\%s", dir, CX_OR_OPT_OUT);
+    wsprintfW(marker, L"%s\\diagnostics\\%s", dir, CX_OR_OPT_OUT);
     CHECK(CreateDirectoryW(marker, NULL));
     CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, testRequired));
     CHECK(!test_generation(dir, testRequired, TRUE, TRUE, FALSE, NULL));
@@ -736,6 +736,13 @@ static void test_native_browser_export(const WCHAR *dir) {
 }
 #endif
 
+static BOOL test_remove_empty_dir(const WCHAR *dir) {
+    WCHAR folder[MAX_PATH];
+    wsprintfW(folder, L"%s\\diagnostics", dir);
+    if (!RemoveDirectoryW(folder) && !cx_ordinary_missing(GetLastError())) return FALSE;
+    return RemoveDirectoryW(dir);
+}
+
 void WINAPI OrdinaryReceiptsTestMain(void) {
     WCHAR temp[MAX_PATH], dir[MAX_PATH];
     WCHAR **argv;
@@ -798,21 +805,27 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
     CHECK(GetTempPathW(ARRAYSIZE(temp), temp) > 0 && lstrlenW(temp) < MAX_PATH - 64);
     wsprintfW(dir, L"%sCX-ordinary-receipts-fixture-%u-%u", temp, GetCurrentProcessId(), GetTickCount());
     CHECK(CreateDirectoryW(dir, NULL));
+    {
+        WCHAR folder[MAX_PATH];
+        wsprintfW(folder, L"%s\\diagnostics", dir);
+        CHECK(cx_ordinary_receipts_local_enabled(dir) && cx_ordinary_receipts_discard(dir));
+        CHECK(GetFileAttributesW(folder) == INVALID_FILE_ATTRIBUTES);
+    }
 #ifdef CX_OWNED_NATIVE_BROWSER_EXPORT
     if (testNativeBrowserExport) {
         test_native_browser_export(dir);
-        CHECK(RemoveDirectoryW(dir));
+        CHECK(test_remove_empty_dir(dir));
         ExitProcess(0);
     }
 #endif
     if (readyClockOnly) {
         test_ready_clock(dir);
-        CHECK(RemoveDirectoryW(dir));
+        CHECK(test_remove_empty_dir(dir));
         ExitProcess(0);
     }
     if (policyHTTPOnly) {
         test_policy_http(dir);
-        CHECK(RemoveDirectoryW(dir));
+        CHECK(test_remove_empty_dir(dir));
         ExitProcess(0);
     }
 
@@ -910,7 +923,7 @@ void WINAPI OrdinaryReceiptsTestMain(void) {
     test_required_notice(dir);
     test_ready_clock(dir);
     test_policy_http(dir);
-    CHECK(RemoveDirectoryW(dir));
+    CHECK(test_remove_empty_dir(dir));
     test_text("ordinary native receipts: policy, fixed safe data, exact receipts, cold retry, denial, scope, 24h and cap passed\r\n");
     ExitProcess(0);
 }

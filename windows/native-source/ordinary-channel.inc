@@ -28,7 +28,7 @@ struct CX_ORDINARY_CHANNEL {
     CX_OC_REQUEST expected;
     WCHAR name[CX_OC_NAME], pipeName[CX_OC_PIPE], key[128];
     WCHAR directory[MAX_PATH + CX_OC_UUID + 32], manifest[MAX_PATH + CX_OC_UUID + 64];
-    HANDLE stop, pipe, worker, job;
+    HANDLE stop, pipe, connected, worker, job;
     SRWLOCK jobLock;
     HKEY registration;
     BOOL registeredValue, manifestOwned, directoryOwned;
@@ -177,11 +177,9 @@ static HANDLE cx_oc_job_peer(CX_ORDINARY_CHANNEL *channel) {
 
 static DWORD WINAPI cx_oc_serve(void *opaque) {
     CX_ORDINARY_CHANNEL *channel = (CX_ORDINARY_CHANNEL *)opaque;
-    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!event) return 1;
     while (WaitForSingleObject(channel->stop, 0) == WAIT_TIMEOUT) {
         HANDLE peer;
-        if (!cx_oc_connect(channel->pipe, channel->stop, event)) break;
+        if (!cx_oc_connect(channel->pipe, channel->stop, channel->connected)) break;
         peer = cx_oc_job_peer(channel);
         if (peer) {
             CX_OC_REQUEST request;
@@ -209,22 +207,31 @@ static DWORD WINAPI cx_oc_serve(void *opaque) {
         }
         DisconnectNamedPipe(channel->pipe);
     }
-    CloseHandle(event);
     return 0;
+}
+
+/* The manifest and registry steps use ERROR_SUCCESS as their only success
+   value. A failed API call must never become success when its code is unset. */
+static DWORD cx_oc_failure(void) {
+    DWORD code = GetLastError();
+    return code ? code : ERROR_GEN_FAILURE;
 }
 
 static HANDLE cx_oc_create_pipe(const WCHAR *name) {
     union { TOKEN_GROUPS groups; BYTE bytes[256]; } logon;
     union { ACL acl; BYTE bytes[256]; } access;
     HANDLE token, pipe = INVALID_HANDLE_VALUE;
-    DWORD size;
+    DWORD size, failure;
     SECURITY_DESCRIPTOR sd;
     SECURITY_ATTRIBUTES sa = {sizeof(sa), &sd, FALSE};
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return INVALID_HANDLE_VALUE;
-    if (GetTokenInformation(token, TokenLogonSid, &logon, sizeof(logon), &size) &&
-        logon.groups.GroupCount == 1 && IsValidSid(logon.groups.Groups[0].Sid) &&
-        (logon.groups.Groups[0].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID &&
-        InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+    if (!GetTokenInformation(token, TokenLogonSid, &logon, sizeof(logon), &size)) goto done;
+    if (logon.groups.GroupCount != 1 || !IsValidSid(logon.groups.Groups[0].Sid) ||
+        (logon.groups.Groups[0].Attributes & SE_GROUP_LOGON_ID) != SE_GROUP_LOGON_ID) {
+        SetLastError(ERROR_NO_SUCH_LOGON_SESSION);
+        goto done;
+    }
+    if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
         InitializeAcl(&access.acl, sizeof(access), ACL_REVISION) &&
         AddAccessAllowedAce(&access.acl, ACL_REVISION, CX_OC_PIPE_CLIENT_RIGHTS, logon.groups.Groups[0].Sid) &&
         SetSecurityDescriptorDacl(&sd, TRUE, &access.acl, FALSE)) {
@@ -232,17 +239,24 @@ static HANDLE cx_oc_create_pipe(const WCHAR *name) {
                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
                                1, 256, 256, CX_OC_IO_MS, &sa);
     }
+done:
+    failure = cx_oc_failure();
     CloseHandle(token);
+    if (pipe == INVALID_HANDLE_VALUE) SetLastError(failure);
     return pipe;
 }
 
 static CX_ORDINARY_CHANNEL *cx_oc_start(const WCHAR *instance, const WCHAR *extension,
                                         CX_ORDINARY_RESULT verify, void *context) {
     CX_ORDINARY_CHANNEL *channel;
+    DWORD failure;
     int i, at;
-    if (!verify || !cx_oc_uuid(instance) || !extension || !cx_oc_extension(extension, (DWORD)lstrlenW(extension))) return NULL;
+    if (!verify || !cx_oc_uuid(instance) || !extension || !cx_oc_extension(extension, (DWORD)lstrlenW(extension))) {
+        SetLastError(ERROR_INVALID_DATA);
+        return NULL;
+    }
     channel = (CX_ORDINARY_CHANNEL *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*channel));
-    if (!channel) return NULL;
+    if (!channel) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     channel->expected.version = 1;
     for (i = 0; i < CX_OC_UUID; ++i) channel->expected.instance[i] = (char)instance[i];
     for (i = 0; i < CX_OC_EXTENSION; ++i) channel->expected.extension[i] = (char)extension[i];
@@ -255,12 +269,15 @@ static CX_ORDINARY_CHANNEL *cx_oc_start(const WCHAR *instance, const WCHAR *exte
         for (i = 0; i < CX_OC_UUID; ++i) if (instance[i] != L'-') channel->name[at++] = instance[i];
         channel->name[at] = 0;
         channel->pipe = cx_oc_create_pipe(channel->pipeName);
-        channel->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
-        if (channel->pipe != INVALID_HANDLE_VALUE && channel->stop)
+        if (channel->pipe != INVALID_HANDLE_VALUE) channel->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (channel->stop) channel->connected = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (channel->connected)
             channel->worker = CreateThread(NULL, 0, cx_oc_serve, channel, 0, NULL);
-    }
+    } else SetLastError(ERROR_INSUFFICIENT_BUFFER);
     if (channel->worker) return channel;
+    failure = cx_oc_failure();
     cx_ordinary_channel_close(channel);
+    SetLastError(failure);
     return NULL;
 }
 
@@ -274,32 +291,37 @@ static void cx_oc_text(char **out, const char *value) {
     while (*value) *(*out)++ = *value++;
 }
 
-static BOOL cx_oc_manifest(CX_ORDINARY_CHANNEL *channel, const WCHAR *instance) {
-    WCHAR appData[MAX_PATH];
+static DWORD cx_oc_manifest(CX_ORDINARY_CHANNEL *channel, const WCHAR *instance) {
+    WCHAR appData[MAX_PATH] = {0};
     CX_OC_MANIFEST_JSON *data = NULL;
     HANDLE file = INVALID_HANDLE_VALUE;
-    BOOL ok = FALSE;
-    DWORD size, written;
+    DWORD size, written, failure = ERROR_SUCCESS;
     char *out, *p;
     int i;
-    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, appData)) ||
-        !cx_oc_wappend(channel->directory, ARRAYSIZE(channel->directory), appData) ||
-        !cx_oc_wappend(channel->directory, ARRAYSIZE(channel->directory), L"\\CXPlus-ordinary-") ||
-        !cx_oc_wappend(channel->directory, ARRAYSIZE(channel->directory), instance) ||
-        !cx_oc_wappend(channel->manifest, ARRAYSIZE(channel->manifest), channel->directory) ||
-        !cx_oc_wappend(channel->manifest, ARRAYSIZE(channel->manifest), L"\\native-host.json")) return FALSE;
+    HRESULT hr = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, SHGFP_TYPE_CURRENT, appData);
+    if (hr != S_OK || !appData[0]) return HRESULT_FACILITY(hr) == FACILITY_WIN32
+        ? HRESULT_CODE(hr) : FAILED(hr) ? (DWORD)hr : ERROR_PATH_NOT_FOUND;
+    /* Keep the path usable by both the host and the browser on systems with
+       MAX_PATH limits. Keep the full per-session UUID even for long profiles. */
+    if (!cx_oc_wappend(channel->directory, MAX_PATH - 12, appData) ||
+        !cx_oc_wappend(channel->directory, MAX_PATH - 12, L"\\CXPlus-") ||
+        !cx_oc_wappend(channel->directory, MAX_PATH - 12, instance) ||
+        !cx_oc_wappend(channel->manifest, MAX_PATH, channel->directory) ||
+        !cx_oc_wappend(channel->manifest, MAX_PATH, L"\\host.json")) return ERROR_FILENAME_EXCED_RANGE;
     data = (CX_OC_MANIFEST_JSON *)HeapAlloc(GetProcessHeap(), 0, sizeof(*data));
-    if (!data) return FALSE;
+    if (!data) return ERROR_NOT_ENOUGH_MEMORY;
     size = GetModuleFileNameW(NULL, data->exe, ARRAYSIZE(data->exe));
-    if (!size || size >= ARRAYSIZE(data->exe) ||
-        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data->exe, -1, data->utf8, sizeof(data->utf8), NULL, NULL))
-        goto done;
+    if (!size) { failure = cx_oc_failure(); goto done; }
+    if (size >= ARRAYSIZE(data->exe)) { failure = ERROR_FILENAME_EXCED_RANGE; goto done; }
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data->exe, -1, data->utf8, sizeof(data->utf8), NULL, NULL)) {
+        failure = cx_oc_failure(); goto done;
+    }
     out = data->json;
     cx_oc_text(&out, "{\"name\":\"");
     for (i = 0; channel->name[i]; ++i) *out++ = (char)channel->name[i];
     cx_oc_text(&out, "\",\"description\":\"CXPlus ordinary authorization result\",\"path\":\"");
     for (p = data->utf8; *p; ++p) {
-        if ((BYTE)*p < 0x20) goto done;
+        if ((BYTE)*p < 0x20) { failure = ERROR_INVALID_NAME; goto done; }
         if (*p == '"' || *p == '\\') *out++ = '\\';
         *out++ = *p;
     }
@@ -307,74 +329,102 @@ static BOOL cx_oc_manifest(CX_ORDINARY_CHANNEL *channel, const WCHAR *instance) 
     for (i = 0; i < CX_OC_EXTENSION; ++i) *out++ = channel->expected.extension[i];
     cx_oc_text(&out, "/\"]}");
     size = (DWORD)(out - data->json);
-    if (!CreateDirectoryW(channel->directory, NULL)) goto done;
+    if (!CreateDirectoryW(channel->directory, NULL)) { failure = cx_oc_failure(); goto done; }
     channel->directoryOwned = TRUE;
     file = CreateFileW(channel->manifest, GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE, 0, NULL, CREATE_NEW,
                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (file == INVALID_HANDLE_VALUE) goto done;
+    if (file == INVALID_HANDLE_VALUE) { failure = cx_oc_failure(); goto done; }
     if (!GetFileInformationByHandle(file, &channel->manifestId)) {
         FILE_DISPOSITION_INFO discard = {TRUE};
+        failure = cx_oc_failure();
         SetFileInformationByHandle(file, FileDispositionInfo, &discard, sizeof(discard));
         goto done;
     }
     channel->manifestOwned = TRUE;
-    ok = WriteFile(file, data->json, size, &written, NULL) && written == size;
+    if (!WriteFile(file, data->json, size, &written, NULL)) failure = cx_oc_failure();
+    else if (written != size) failure = ERROR_WRITE_FAULT;
 done:
-    if (file != INVALID_HANDLE_VALUE && !CloseHandle(file)) ok = FALSE;
+    if (file != INVALID_HANDLE_VALUE && !CloseHandle(file) && !failure) failure = cx_oc_failure();
     HeapFree(GetProcessHeap(), 0, data);
-    return ok;
+    return failure;
 }
 
-static BOOL cx_oc_register(CX_ORDINARY_CHANNEL *channel, const WCHAR *base) {
+static DWORD cx_oc_register(CX_ORDINARY_CHANNEL *channel, const WCHAR *base) {
     DWORD disposition;
     HKEY parent = NULL, key = NULL;
     LONG status;
     if (!cx_oc_wappend(channel->key, ARRAYSIZE(channel->key), base) ||
         !cx_oc_wappend(channel->key, ARRAYSIZE(channel->key), L"\\") ||
-        !cx_oc_wappend(channel->key, ARRAYSIZE(channel->key), channel->name)) return FALSE;
+        !cx_oc_wappend(channel->key, ARRAYSIZE(channel->key), channel->name)) return ERROR_INSUFFICIENT_BUFFER;
     status = RegOpenKeyExW(HKEY_CURRENT_USER, channel->key, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
     if (key) RegCloseKey(key);
-    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return FALSE;
+    if (status == ERROR_SUCCESS) return ERROR_ALREADY_EXISTS;
+    if (status != ERROR_FILE_NOT_FOUND && status != ERROR_PATH_NOT_FOUND) return status;
     key = NULL;
     /* On first use create missing standard containers as nonvolatile so other
      * installers can use them. They hold no settings; never remove shared containers.
      * Only our uniquely named leaf is volatile and belongs to this instance. */
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, base, 0, NULL, REG_OPTION_NON_VOLATILE,
-                        KEY_CREATE_SUB_KEY | KEY_WOW64_32KEY, NULL, &parent, NULL) != ERROR_SUCCESS) return FALSE;
+    status = RegCreateKeyExW(HKEY_CURRENT_USER, base, 0, NULL, REG_OPTION_NON_VOLATILE,
+                             KEY_CREATE_SUB_KEY | KEY_WOW64_32KEY, NULL, &parent, NULL);
+    /* A temporary user hive requires newly created descendants to be
+       temporary too. No retry on permission errors or registry policies. */
+    if (status == ERROR_CHILD_MUST_BE_VOLATILE)
+        status = RegCreateKeyExW(HKEY_CURRENT_USER, base, 0, NULL, REG_OPTION_VOLATILE,
+                                 KEY_CREATE_SUB_KEY | KEY_WOW64_32KEY, NULL, &parent, NULL);
+    if (status != ERROR_SUCCESS) return status;
     status = RegCreateKeyExW(parent, channel->name, 0, NULL, REG_OPTION_VOLATILE,
                              KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_32KEY, NULL, &key, &disposition);
     RegCloseKey(parent);
-    if (status != ERROR_SUCCESS) return FALSE;
+    if (status != ERROR_SUCCESS) return status;
     if (disposition != REG_CREATED_NEW_KEY) {
         RegCloseKey(key);
-        return FALSE;
+        return ERROR_ALREADY_EXISTS;
     }
     channel->registration = key;
-    channel->registeredValue = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)channel->manifest,
-                                              ((DWORD)lstrlenW(channel->manifest) + 1) * sizeof(WCHAR)) == ERROR_SUCCESS;
-    return channel->registeredValue;
+    status = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)channel->manifest,
+                            ((DWORD)lstrlenW(channel->manifest) + 1) * sizeof(WCHAR));
+    channel->registeredValue = status == ERROR_SUCCESS;
+    return status;
 }
 
 BOOL cx_ordinary_channel_open(const WCHAR *instance, const WCHAR *extensionId, const WCHAR *browserKind,
-                              CX_ORDINARY_RESULT verify, CX_ORDINARY_CACHE cache, void *context, CX_ORDINARY_CHANNEL **out) {
-    const WCHAR *base;
-    CX_ORDINARY_CHANNEL *channel;
-    if (!out) return FALSE;
+                              CX_ORDINARY_RESULT verify, CX_ORDINARY_CACHE cache, void *context, CX_ORDINARY_CHANNEL **out,
+                              WCHAR *error, DWORD errorCap) {
+    const WCHAR *base, *stage = L"浏览器类型无效";
+    CX_ORDINARY_CHANNEL *channel = NULL;
+    DWORD status = ERROR_INVALID_PARAMETER;
+    if (!out) goto failed;
     *out = NULL;
-    if (!browserKind) return FALSE;
+    if (!browserKind) goto failed;
     if (CompareStringOrdinal(browserKind, -1, L"chrome", -1, TRUE) == CSTR_EQUAL) base = cx_oc_chrome_key;
     else if (CompareStringOrdinal(browserKind, -1, L"edge", -1, TRUE) == CSTR_EQUAL) base = cx_oc_edge_key;
-    else return FALSE;
+    else goto failed;
+    stage = L"无法建立本机授权管道";
     channel = cx_oc_start(instance, extensionId, verify, context);
-    if (!channel) return FALSE;
+    if (!channel) {
+        status = cx_oc_failure();
+        if (status == ERROR_INVALID_DATA) stage = L"会话或扩展标识无效";
+        goto failed;
+    }
     /* Published before the owned job is attached. */
     channel->cache = cache;
-    if (!cx_oc_manifest(channel, instance) || !cx_oc_register(channel, base)) {
-        cx_ordinary_channel_close(channel);
-        return FALSE;
-    }
+    stage = L"无法创建本机授权清单";
+    status = cx_oc_manifest(channel, instance);
+    if (status != ERROR_SUCCESS) goto failed;
+    stage = base == cx_oc_chrome_key ? L"无法注册 Chrome 授权通道" : L"无法注册 Edge 授权通道";
+    status = cx_oc_register(channel, base);
+    if (status != ERROR_SUCCESS) goto failed;
     *out = channel;
     return TRUE;
+failed:
+    cx_ordinary_channel_close(channel);
+    if (error && errorCap) {
+        WCHAR message[128];
+        wsprintfW(message, L"%s（Windows 错误 %lu）。", stage, status);
+        lstrcpynW(error, message, (int)errorCap);
+    }
+    SetLastError(status);
+    return FALSE;
 }
 
 const WCHAR *cx_ordinary_channel_name(const CX_ORDINARY_CHANNEL *channel) {
@@ -443,6 +493,7 @@ void cx_ordinary_channel_close(CX_ORDINARY_CHANNEL *channel) {
         CloseHandle(channel->worker);
     }
     if (channel->pipe && channel->pipe != INVALID_HANDLE_VALUE) CloseHandle(channel->pipe);
+    if (channel->connected) CloseHandle(channel->connected);
     if (channel->stop) CloseHandle(channel->stop);
     if (channel->job) CloseHandle(channel->job);
     cx_oc_unregister(channel);

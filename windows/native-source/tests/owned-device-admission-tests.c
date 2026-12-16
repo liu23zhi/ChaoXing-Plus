@@ -265,15 +265,15 @@ static int firstLaunchDirectory(void) {
     WCHAR path[1024], id[CX_DEVICE_ID_CAP], out[CX_DEVICE_ID_CAP], error[128];
     phase(ACCEPT);
     CHECK(CreateDirectoryW(L"owned-empty-host", NULL) && SetCurrentDirectoryW(L"owned-empty-host"));
-    CHECK(cx_device_config_path(NULL, NULL, path, ARRAYSIZE(path)));
+    CHECK(cx_device_config_path(L"fresh-profile", FALSE, path, ARRAYSIZE(path)));
     CHECK(!cx_device_host_admit(path, resource, fixtureKey, CX_DEVICE_HOST_ORDINARY, TRUE,
         4000, ownedConsent, NULL, NO_D04_OPS out, ARRAYSIZE(out), error, ARRAYSIZE(error)));
-    CHECK(GetFileAttributesW(L"windows") == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(L".data") == INVALID_FILE_ATTRIBUTES);
+    CHECK(GetFileAttributesW(L"windows") == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(L"fresh-profile") == INVALID_FILE_ATTRIBUTES);
     CHECK(cx_device_host_agreement_id(path, id, ARRAYSIZE(id)));
-    CHECK(cx_device_host_agreement_id(L".\\.data\\chaoxing\\config.json", out, ARRAYSIZE(out)) && !lstrcmpW(id, out));
+    CHECK(cx_device_host_agreement_id(L".\\fresh-profile\\device\\identity.json", out, ARRAYSIZE(out)) && !lstrcmpW(id, out));
     CHECK(!requests && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
-    CHECK(DeleteFileW(L".data\\chaoxing\\config.json.device-agreement-id"));
-    CHECK(RemoveDirectoryW(L".data\\chaoxing") && RemoveDirectoryW(L".data"));
+    CHECK(DeleteFileW(L"fresh-profile\\device\\identity.json.device-agreement-id"));
+    CHECK(RemoveDirectoryW(L"fresh-profile\\device") && RemoveDirectoryW(L"fresh-profile"));
     CHECK(SetCurrentDirectoryW(L"..") && RemoveDirectoryW(L"owned-empty-host"));
     puts("fresh host: private identity before config exists, no directories in diskless mode");
     return 0;
@@ -684,7 +684,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--d04")) return d04Admission();
     CHECK(argc == 1);
     CHECK(firstLaunchDirectory() == 0);
-    CHECK(deviceStorageMigration() == 0);
+    CHECK(deviceStorageLayout() == 0);
     CHECK(agreementCandidates() == 0);
     CHECK(d04Admission() == 0);
     CHECK(transportPolicy() == 0);

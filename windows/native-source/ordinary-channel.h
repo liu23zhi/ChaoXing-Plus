@@ -10,7 +10,8 @@ typedef BOOL (*CX_ORDINARY_RESULT)(void *context);
 
 /* One app-owned Chrome/Edge instance, exact extension ID, canonical lowercase UUID. */
 BOOL cx_ordinary_channel_open(const WCHAR *instance, const WCHAR *extensionId, const WCHAR *browserKind,
-                              CX_ORDINARY_RESULT verify, CX_ORDINARY_CACHE cache, void *context, CX_ORDINARY_CHANNEL **out);
+                              CX_ORDINARY_RESULT verify, CX_ORDINARY_CACHE cache, void *context, CX_ORDINARY_CHANNEL **out,
+                              WCHAR *error, DWORD errorCap);
 const WCHAR *cx_ordinary_channel_name(const CX_ORDINARY_CHANNEL *channel);
 /* One immutable binding. Close the channel before disposing of the browser session. */
 BOOL cx_ordinary_channel_attach_job(CX_ORDINARY_CHANNEL *channel, HANDLE ownedBrowserJob);

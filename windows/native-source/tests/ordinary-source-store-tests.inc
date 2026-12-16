@@ -14,6 +14,7 @@ static BOOL ordinary_source_test_write(const WCHAR *path, const char *bytes, DWO
 static void ordinary_source_store_tests(void) {
     static CX_OPTIONS options;
     static CX_HOME_CONFIG config;
+    static CX_ORDINARY_SOURCE_FILE address;
     static const WCHAR local[] = L"http://127.0.0.1:18060";
     static const WCHAR remote[] = L"https://owned.example.invalid/sub";
     static const char line[] = "http://127.0.0.1:18060\n";
@@ -32,6 +33,13 @@ static void ordinary_source_store_tests(void) {
     DWORD n, i;
     HANDLE file;
     BOOL ok;
+    cx_options_init(&options);
+    n = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+    if (!n || n >= ARRAYSIZE(path) - 64) ExitProcess(7);
+    while (n && path[n-1] != L'\\') --n;
+    lstrcpyW(path + n, L"chaoxing_plus_data\\settings\\server.txt");
+    check(n && cx_ordinary_source_path(&options, &address, FALSE) && !lstrcmpiW(path, address.path),
+        "even before the home opens, address storage uses the EXE directory by default");
     n = GetTempPathW(ARRAYSIZE(temp), temp);
     if (!n || n >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxs", 0, dir) ||
         !DeleteFileW(dir) || !CreateDirectoryW(dir, NULL)) {
@@ -39,11 +47,11 @@ static void ordinary_source_store_tests(void) {
         return;
     }
     lstrcpyW(folder, dir);
-    lstrcatW(folder, L"\\" CX_HOST_DATA_SUBDIR);
+    lstrcatW(folder, L"\\settings");
     lstrcpyW(path, folder);
-    lstrcatW(path, L"\\ordinary-source.txt");
+    lstrcatW(path, L"\\server.txt");
     cx_options_init(&options);
-    lstrcpyW(options.dataDir, dir);
+    options.dataDirSet = TRUE; lstrcpyW(options.dataDir, dir);
     ZeroMemory(&config, sizeof(config));
     lstrcpyW(config.adapterBaseUrl, CX_HOME_DEFAULT_URL);
     check(!cx_ordinary_source_load(&options, &config) && GetFileAttributesW(folder) == INVALID_FILE_ATTRIBUTES,
@@ -64,14 +72,14 @@ static void ordinary_source_store_tests(void) {
     ZeroMemory(&config, sizeof(config));
     for (i = 0; i < ARRAYSIZE(overrides); ++i) {
         cx_options_init(&options);
-        lstrcpyW(options.dataDir, dir);
+        options.dataDirSet = TRUE; lstrcpyW(options.dataDir, dir);
         lstrcpyW(config.adapterBaseUrl, CX_HOME_DEFAULT_URL);
         check(cx_options_apply_json_utf8(&options, overrides[i], lstrlenA(overrides[i]), error, ARRAYSIZE(error))
             && !cx_ordinary_source_load(&options, &config) && !lstrcmpW(config.adapterBaseUrl, CX_HOME_DEFAULT_URL),
             "startup provider or token settings take precedence, including explicitly empty values");
     }
     cx_options_init(&options);
-    lstrcpyW(options.dataDir, dir);
+    options.dataDirSet = TRUE; lstrcpyW(options.dataDir, dir);
     check(cx_options_apply_json_utf8(&options, unrelated, sizeof(unrelated) - 1, error, ARRAYSIZE(error))
         && cx_ordinary_source_load(&options, &config) && !lstrcmpW(config.adapterBaseUrl, local) && !config.apiKey[0],
         "a fresh ordinary configuration restores the address without credentials");

@@ -109,7 +109,7 @@ static BOOL test_extension_fetch_cached(const WCHAR *base, const WCHAR *source, 
     if (test) ZeroMemory(test,sizeof(*test));
     ++cachedFetches; if (forceRefresh) ++forcedFetches;
     lastCacheNoDiskWrite = noDiskWrite;
-    lastCachePathMatched = cacheDir && !lstrcmpiW(cacheDir, L".data\\chaoxing\\extension-cache");
+    lastCachePathMatched = cacheDir && noDiskWrite && !*cacheDir;
     if (mockCachePackage) {
         *data = (BYTE *)HeapAlloc(GetProcessHeap(), 0, 1); *size = 1;
         if (!*data) return FALSE;
@@ -141,7 +141,9 @@ static const WCHAR *test_browser_id(const CX_BROWSER_SESSION *session) {
 }
 static const WCHAR *test_browser_version(const CX_BROWSER_SESSION *session) { (void)session; return L"2.0.0"; }
 static BOOL test_channel_open(const WCHAR *instance, const WCHAR *id, const WCHAR *kind,
-    CX_ORDINARY_RESULT verify, CX_ORDINARY_CACHE cache, void *context, CX_ORDINARY_CHANNEL **out) {
+    CX_ORDINARY_RESULT verify, CX_ORDINARY_CACHE cache, void *context, CX_ORDINARY_CHANNEL **out,
+    WCHAR *error, DWORD errorCap) {
+    (void)error; (void)errorCap;
     (void)instance; (void)id; (void)kind; (void)verify; (void)cache; (void)context; *out = NULL; return TRUE;
 }
 static BOOL test_channel_attach(CX_ORDINARY_CHANNEL *channel, HANDLE job) { (void)channel; (void)job; return FALSE; }
@@ -1015,19 +1017,18 @@ static void device_key_tests(void) {
 /* 链接是 /NODEFAULTLIB（无 CRT），wcsstr 不可用；这里手写一个窄宽的宽字串查找。 */
 static void device_config_path_tests(void) {
     WCHAR path[CX_HOME_EXTENSION_PATH_CAP], expected[CX_HOME_EXTENSION_PATH_CAP];
-    DWORD n;
-    check(cx_device_config_path(L"D:\\custom\\my.json", L".data", path, ARRAYSIZE(path))
-        && !lstrcmpW(path, L"D:\\custom\\my.json"),
-        "an explicit --config path wins for the device id location");
-    n = GetFullPathNameW(L".data\\chaoxing\\config.json", ARRAYSIZE(expected), expected, NULL);
-    check(n && n < ARRAYSIZE(expected) && cx_device_config_path(NULL, NULL, path, ARRAYSIZE(path))
-        && !lstrcmpiW(path, expected), "ordinary device state defaults to the host data directory");
-    check(cx_device_config_path(NULL, L"custom data/", path, ARRAYSIZE(path))
-        && GetFullPathNameW(L"custom data\\chaoxing\\config.json", ARRAYSIZE(expected), expected, NULL)
+    DWORD n = GetModuleFileNameW(NULL, expected, ARRAYSIZE(expected));
+    if (!n || n >= ARRAYSIZE(expected) - 64) ExitProcess(7);
+    while (n && expected[n-1] != L'\\') --n;
+    lstrcpyW(expected + n, L"chaoxing_plus_data\\device\\identity.json");
+    check(n && cx_device_config_path(NULL, FALSE, path, ARRAYSIZE(path))
+        && !lstrcmpiW(path, expected), "ordinary device state defaults to the executable's own data directory");
+    check(cx_device_config_path(L"custom data/", FALSE, path, ARRAYSIZE(path))
+        && GetFullPathNameW(L"custom data\\device\\identity.json", ARRAYSIZE(expected), expected, NULL)
         && !lstrcmpiW(path, expected), "an explicit data directory also owns the device settings");
     n = (DWORD)lstrlenW(expected);
-    check(!cx_device_config_path(NULL, L"custom data", path, n) && !path[0]
-        && cx_device_config_path(NULL, L"custom data", path, n + 1) && !lstrcmpiW(path, expected),
+    check(!cx_device_config_path(L"custom data", FALSE, path, n) && !path[0]
+        && cx_device_config_path(L"custom data", FALSE, path, n + 1) && !lstrcmpiW(path, expected),
         "device config path reserves exactly one trailing NUL");
 }
 
@@ -2336,7 +2337,7 @@ void HomeTestMain(void) {
     if (!fetchEntered || !fetchRelease) ExitProcess(2);
     cx_options_init(&testOptions); cx_home_config_init(&shared);
     /* 测试跑在仓库里，绝不能让 cx_home_run 的启动登记段真的写出
-       .data/chaoxing/config.json —— 那会在 git status 里留下未跟踪文件。
+       chaoxing_plus_data/device/identity.json —— 那会在 git status 里留下未跟踪文件。
        noDiskWrite 同时保持了「设备 id 只在内存里」的语义，正好也是要验的一条。
        注意：worker_tests() 内部会把 testOptions.noDiskWrite 复位成 FALSE（它要验
        「缓存遵守磁盘写开关」的正反两态），所以这里必须在 cx_home_run 之前再置一次。 */
@@ -3005,7 +3006,7 @@ static void ready_owner_unknown_tests(void) {
         || !DeleteFileW(path) || !CreateDirectoryW(path, NULL)) ExitProcess(7);
     home_copy(before, ARRAYSIZE(before), testOptions.dataDir);
     home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), path);
-    if (!cx_or_locate(path, &storage)) ExitProcess(7);
+    if (!cx_or_locate(path, &storage, TRUE)) ExitProcess(7);
     GetSystemTime(&utc);
     if (!SystemTimeToFileTime(&utc, &observed)) ExitProcess(7);
     state = ready_unknown_fixture(observed);
@@ -3136,7 +3137,7 @@ static void ready_owner_unknown_tests(void) {
         ready_unknown_close(state);
         if (i == 2 && !cx_ordinary_receipts_set_local_enabled(path, TRUE)) ExitProcess(7);
     }
-    check(cx_ordinary_receipts_discard(path) && RemoveDirectoryW(path), "owned temporary outbox directory cleaned");
+    check(cx_ordinary_receipts_discard(path) && RemoveDirectoryW(storage.root) && RemoveDirectoryW(path), "owned temporary outbox directory cleaned");
     check(browserStarts == browserBefore && networkCalls == networkBefore,
         "diagnostic retry fixtures never start a browser or fetch an extension");
     home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), before);
@@ -3272,7 +3273,7 @@ static void exit_diag_cold_child(const WCHAR *path) {
     leaf = path + n;
     if (CompareStringOrdinal(leaf, 3, L"cxe", 3, TRUE) != CSTR_EQUAL) ExitProcess(7);
     for (; *leaf; ++leaf) if (*leaf == L'\\' || *leaf == L'/' || *leaf == L':') ExitProcess(7);
-    if (!cx_or_locate(path, &exitDiagLocation)) ExitProcess(7);
+    if (!cx_or_locate(path, &exitDiagLocation, TRUE)) ExitProcess(7);
     length = exit_diag_snapshot(exitDiagBefore, sizeof(exitDiagBefore));
     if (!exit_diag_saved_wire(exitDiagBefore, length, exitDiagColdWire)) ExitProcess(7);
     exitDiagCold = TRUE;
@@ -3357,7 +3358,8 @@ void HomeExitDiagnosticTestMain(void) {
     if (!GetTempPathW(ARRAYSIZE(temp), temp) || !GetTempFileNameW(temp, L"cxe", 0, path) ||
         !DeleteFileW(path) || !CreateDirectoryW(path, NULL)) ExitProcess(7);
     home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), path);
-    if (!cx_or_locate(path, &exitDiagLocation)) ExitProcess(7);
+    testOptions.dataDirSet = TRUE;
+    if (!cx_or_locate(path, &exitDiagLocation, TRUE)) ExitProcess(7);
     exitDiagPostEntered = CreateEventW(NULL, TRUE, FALSE, NULL);
     exitDiagReleasePost = CreateEventW(NULL, TRUE, FALSE, NULL);
     exitDiagCloseRequested = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -3390,7 +3392,7 @@ void HomeExitDiagnosticTestMain(void) {
     check(preserved && exit_diag_saved_wire(exitDiagAfter, afterLen, original) && !lstrcmpA(original, readyTestPacket) &&
         exit_diag_replay_after_close(path), "preserved disk packet was the original POST, and the cold child drained it");
     readyDecisionFixture = NULL;
-    if (!cx_ordinary_receipts_discard(path) || !RemoveDirectoryW(path)) ExitProcess(7);
+    if (!cx_ordinary_receipts_discard(path) || !RemoveDirectoryW(exitDiagLocation.root) || !RemoveDirectoryW(path)) ExitProcess(7);
     CloseHandle(rescue);
     CloseHandle(exitDiagPostEntered); CloseHandle(exitDiagReleasePost);
     CloseHandle(exitDiagCloseRequested); CloseHandle(exitDiagHomeReturned); CloseHandle(exitDiagPostReturned);

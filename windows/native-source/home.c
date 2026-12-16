@@ -1426,17 +1426,14 @@ static int home_open_sessions(const HOME_STATE *state) {
     return count;
 }
 
-/* Cold startup can read the old location without migrating or creating
-   files. Only an explicit operation may migrate program-owned state. */
+/* Startup reads only the current ordinary profile. No lookup/migration
+   from the working directory, option file or an earlier installation. */
 static BOOL home_device_read_config_path(const HOME_STATE *state, WCHAR *out, DWORD cap) {
-    const CX_OPTIONS *o = state->options;
-    return cx_device_resolve_config_path(o->configPathSet ? o->configPath : NULL, o->dataDir, TRUE, out, cap);
+    return cx_device_config_path(cx_ordinary_configured_root(state->options), FALSE, out, cap);
 }
-
 static BOOL home_device_config_path(const HOME_STATE *state, WCHAR *out, DWORD cap) {
     const CX_OPTIONS *o = state->options;
-    return cx_device_resolve_config_path(o->configPathSet ? o->configPath : NULL, o->dataDir,
-        o->noDiskWrite || o->executionModeMemory, out, cap);
+    return cx_device_config_path(cx_ordinary_configured_root(o), !o->noDiskWrite && !o->executionModeMemory, out, cap);
 }
 
 /* 状态栏文案：设备行 + （可能有的）宿主提示。 */
@@ -2149,10 +2146,11 @@ static DWORD WINAPI home_work(LPVOID context) {
     cacheDir = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_HOME_EXTENSION_PATH_CAP * sizeof(WCHAR));
     settings = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_OPTIONS_JSON_CAP);
     if (!browserPath || !cacheDir || !settings) goto done;
-    home_copy(cacheDir, CX_HOME_EXTENSION_PATH_CAP, state->options->dataDir);
-    if (cacheDir[0] && cacheDir[lstrlenW(cacheDir) - 1] != L'\\' && cacheDir[lstrlenW(cacheDir) - 1] != L'/')
-        home_append(cacheDir, CX_HOME_EXTENSION_PATH_CAP, L"\\");
-    home_append(cacheDir, CX_HOME_EXTENSION_PATH_CAP, L"chaoxing\\extension-cache");
+    if (!ha_memory_only(state) && !cx_ordinary_child(cx_ordinary_configured_root(state->options), CX_ORDINARY_EXTENSIONS,
+        cacheDir, CX_HOME_EXTENSION_PATH_CAP, TRUE, FALSE)) {
+        home_copy(state->error, ARRAYSIZE(state->error), L"无法访问扩展缓存，请检查数据目录和文件夹权限。");
+        goto done;
+    }
     if (state->operation != HOME_UPDATE && lstrcmpiW(state->pendingBrowser, L"auto") == 0) {
         if (!home_find_default_browser(home_find_browser, state->pendingBrowser, 16,
             browserPath, CX_HOME_EXTENSION_PATH_CAP)) {
@@ -2167,7 +2165,7 @@ static DWORD WINAPI home_work(LPVOID context) {
        A configured API suffix is not part of the package source. */
     packageBase = state->operation == HOME_UPDATE ? state->admittedOwner.base : state->pendingOwner.base;
     if (home_notice_changed(state) || !cx_adapter_extension_fetch_cached(packageBase, L"edge", cacheDir,
-        state->options->noDiskWrite, state->operation == HOME_UPDATE,
+        ha_memory_only(state), state->operation == HOME_UPDATE,
         HOME_ORDINARY_EXTENSION_ID, cx_browser_extension_verify_ordinary, &state->testPackage,
         &data, &size, state->extensionVersion, ARRAYSIZE(state->extensionVersion),
         state->error, ARRAYSIZE(state->error))) goto done;
@@ -2198,9 +2196,8 @@ static DWORD WINAPI home_work(LPVOID context) {
     scope->generation = home_diagnostic_scope(state) + !home_ready_same_scope(&state->admittedOwner,&state->pendingOwner);
     CopyMemory(&scope->owner, &state->pendingOwner, sizeof(scope->owner));
     if (!cx_ordinary_channel_open(state->injectInstance, extensionID, state->pendingBrowser,
-        home_ordinary_verify_channel, home_question_cache, scope, &scope->channel)) {
-        home_copy(state->error, ARRAYSIZE(state->error), L"无法启动独立的 Windows 授权通道。"); goto done;
-    }
+        home_ordinary_verify_channel, home_question_cache, scope, &scope->channel,
+        state->error, ARRAYSIZE(state->error))) goto done;
     native.hostName = cx_ordinary_channel_name(scope->channel);
     native.instance = state->injectInstance;
     native.attach = home_ordinary_attach_channel;
@@ -3399,6 +3396,15 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     if (!state) return FALSE;
     state->options = options; state->config = config; state->examRun = examRun;
     state->ordinaryLayout = examRun && !config->examTestPage && !config->autoStartExam && !cx_script_lease_active();
+    if (state->ordinaryLayout) {
+        WCHAR root[CX_OPTIONS_PATH_CAP];
+        if (!cx_ordinary_root(cx_ordinary_configured_root(options), root, ARRAYSIZE(root))) {
+            home_copy(error, errorCap, L"无法确定多浏览器数据目录，请检查程序位置或指定的数据目录。");
+            HeapFree(GetProcessHeap(), 0, state);
+            return FALSE;
+        }
+        home_copy(options->dataDir, ARRAYSIZE(options->dataDir), root);
+    }
     home_instance = GetModuleHandleW(NULL);
     user32 = GetModuleHandleW(L"user32.dll"); getDpi = (HOME_GET_DPI)GetProcAddress(user32, "GetDpiForSystem");
     home_dpi = getDpi ? getDpi() : 0;
@@ -3472,9 +3478,6 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     if (state->ordinaryLayout) home_control(0, L"BUTTON", L"查看本地缓存",
         WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0, 0, 0, window, HOME_CACHE);
     home_control(0, L"BUTTON", L"检查扩展更新", WS_CHILD | WS_VISIBLE, 185, 435, 150, 30, window, HOME_UPDATE);
-    if (!options->noDiskWrite && !config->examTestPage && options->dataDir[0]
-        && GetFileAttributesW(options->dataDir) == INVALID_FILE_ATTRIBUTES)
-        (void)CreateDirectoryW(options->dataDir, NULL);
     if (state->ordinaryLayout && CX_D04_PROVIDER_ORIGIN[0]) home_control(0, L"BUTTON", L"检查诊断状态",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 0, 0, window, HOME_D04_INSPECT);
     if (state->ordinaryLayout) home_control(0, L"BUTTON", L"查看用户协议",

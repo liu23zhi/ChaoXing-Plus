@@ -39,7 +39,20 @@ static BOOL wait_focus(HWND target) {
     return FALSE;
 }
 /* Exercise the production COM call without activating the user's browser. */
-static DWORD desktopCalls;
+static DWORD desktopCalls, shortcutCalls;
+static BOOL WINAPI test_shortcut(SHELLEXECUTEINFOW *action) {
+    check(action && action->cbSize == sizeof(*action) && action->hwnd == found
+        && action->lpFile && !lstrcmpW(action->lpFile, expectedSite)
+        && !action->lpVerb && !action->lpParameters && !action->lpDirectory && !action->lpClass
+        && action->fMask == (SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI) && action->nShow == SW_SHOWNORMAL,
+        "default URL action uses the owner's window and just the canonical site");
+    ++shortcutCalls;
+    if (shortcutCalls == 1 && is_case(L"website-local")) {
+        SetLastError(ERROR_NO_ASSOCIATION);
+        return FALSE;
+    }
+    return TRUE;
+}
 static HRESULT STDMETHODCALLTYPE test_desktop_execute(IShellDispatch2 *shell, BSTR url,
     VARIANT args, VARIANT directory, VARIANT verb, VARIANT show) {
     check(shell && url && !lstrcmpW(url, expectedSite) && SysStringLen(url) == (UINT)lstrlenW(expectedSite)
@@ -64,6 +77,12 @@ static void check_desktop_request(void) {
         "explicit URL action is delivered once through the desktop");
     check(!cx_desktop_open_home(&shell, expectedSite) && desktopCalls == 2,
         "desktop failure is returned without a second attempt");
+    check(!cx_user_open_home(NULL, L"file:///example", test_shortcut)
+        && !cx_user_open_home(NULL, L"http://remote.invalid/", test_shortcut)
+        && !cx_user_open_home(NULL, L"https://name@invalid.test/", test_shortcut)
+        && !cx_user_open_home(NULL, L"https://example.invalid/api/", test_shortcut)
+        && !cx_user_open_home(NULL, L"https://example.invalid/?key=sentinel", test_shortcut)
+        && !shortcutCalls, "shortcut validation cannot dispatch a custom scheme, credentials or path");
 }
 
 /* Intercept the exact argument to the system browser. No real URL handler
@@ -71,7 +90,7 @@ static void check_desktop_request(void) {
 static BOOL record_site(HWND window, const WCHAR *url) {
     check(window == found && expectedSite[0] && !lstrcmpW(expectedSite, url), "only saved origin and slash passed to browser");
     InterlockedIncrement(&opened);
-    return TRUE;
+    return cx_user_open_home(window, url, test_shortcut);
 }
 static void confirm_delete(HWND button, int choice) {
     HWND prompt = NULL;
@@ -266,7 +285,16 @@ static DWORD WINAPI inspect_window(LPVOID unused) {
             check(!opened, "malformed saved address is not sent to the browser");
         } else {
             SendMessageW(site, BM_CLICK, 0, 0);
-            check(opened == 1 && IsWindow(found), "one explicit website action keeps the editor open");
+            check(opened == 1 && shortcutCalls == 1 && IsWindow(found), "one explicit website action keeps the editor open");
+            if (is_case(L"website-local")) {
+                check(GetDlgItemTextW(found, 1609, text, ARRAYSIZE(text))
+                    && !lstrcmpW(text, L"无法打开网站，请在 Windows 中设置默认浏览器。"),
+                    "missing association is reported with no second automatic dispatch");
+                check_feedback_color(TRUE);
+                SendMessageW(site, BM_CLICK, 0, 0);
+                check(opened == 2 && shortcutCalls == 2 && IsWindow(found), "explicit retry dispatches the same loopback origin once");
+                check_feedback_color(FALSE);
+            }
         }
         SendMessageW(cancel, BM_CLICK, 0, 0);
     } else if (is_case(L"invalid")) {

@@ -2,6 +2,7 @@
 #define CX_ORDINARY_SOURCE_STORE_H
 
 #include "ordinary-source.h"
+#include "ordinary-data.h"
 #include "config-store.h"
 
 /* A single UTF-8 line under the ordinary data directory. A missing final LF
@@ -44,32 +45,12 @@ static BOOL cx_ordinary_source_unspecified(const CX_OPTIONS *options) {
 
 static BOOL cx_ordinary_data_path(const CX_OPTIONS *options, WCHAR *path, DWORD cap,
     const WCHAR *suffix, BOOL create) {
-    DWORD i, length, attributes, extra = (DWORD)lstrlenW(suffix);
-    if (extra + 2 >= cap) return FALSE;
-    if (!options->dataDir[0]) return FALSE;
-    length = GetFullPathNameW(options->dataDir, cap, path, NULL);
-    if (length < 3 || length > cap - extra - 2 ||
-        path[1] != L':' || path[2] != L'\\') return FALSE;
-    if (path[length - 1] != L'\\') path[length++] = L'\\';
-    lstrcpyW(path + length, suffix);
-    /* A read must not create directories. Never follow a directory link. */
-    for (i = 3; path[i]; ++i) if (path[i] == L'\\') {
-        path[i] = 0;
-        attributes = GetFileAttributesW(path);
-        if (create && attributes == INVALID_FILE_ATTRIBUTES) {
-            if (!CreateDirectoryW(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return FALSE;
-            attributes = GetFileAttributesW(path);
-        }
-        path[i] = L'\\';
-        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)
-            || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
-    }
-    return TRUE;
+    return cx_ordinary_child(cx_ordinary_configured_root(options), suffix, path, cap, FALSE, create);
 }
 
 static BOOL cx_ordinary_source_path(const CX_OPTIONS *options, CX_ORDINARY_SOURCE_FILE *record, BOOL create) {
     return cx_ordinary_data_path(options, record->path, ARRAYSIZE(record->path),
-        CX_HOST_DATA_SUBDIR L"\\ordinary-source.txt", create);
+        CX_ORDINARY_PROVIDER, create);
 }
 
 /* Return TRUE only if a valid saved address replaced the built-in default. */
@@ -90,7 +71,7 @@ static BOOL cx_ordinary_source_load(const CX_OPTIONS *options, CX_HOME_CONFIG *c
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (file == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file, &info)
         || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
-        || info.nFileSizeHigh || info.nFileSizeLow < 10 || info.nFileSizeLow > sizeof(record->line)
+        || info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow < 10 || info.nFileSizeLow > sizeof(record->line)
         || !ReadFile(file, record->line, info.nFileSizeLow, &size, NULL) || size != info.nFileSizeLow
         || record->line[size - 1] != '\n') goto done;
     chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, record->line, (int)size - 1,

@@ -39,7 +39,7 @@
   <header>
     <h1>原生 EXE 参数生成器</h1>
     <p>只生成普通 Windows 会话的原生 CLI 文本和 JSON。页面不会启动程序、执行命令或记住输入。</p>
-    <p class="muted">CLI 是 Win32 参数文本，不是 Shell 脚本。相对数据目录由实际宿主的工作目录解析；页面不改变工作目录。</p>
+    <p class="muted">CLI 使用 Win32 参数格式，请勿作为 Shell 脚本运行。页面不会改变工作目录。</p>
     <p class="muted">JSON 使用原生宿主同目录的默认配置文件名 chaoxing-plus.json；此页面不会写入宿主配置。</p>
   </header>
   <main class="layout">
@@ -67,8 +67,9 @@
       </label>
       <p class="muted">生成 CLI 时需要填写；仅导出含进阶选项的 JSON 时可留空。</p>
       <label class="field">数据目录
-        <input id="dataDir" type="text" autocomplete="off" maxlength="1023" value=".data">
+        <input id="dataDir" type="text" autocomplete="off" maxlength="1023" value="chaoxing_plus_data" aria-describedby="dataDirHelp">
       </label>
+      <p id="dataDirHelp" class="muted">默认目录 <code>chaoxing_plus_data</code> 位于 EXE 同级。可指定本机盘符绝对路径，其他相对路径以启动时的工作目录为准。数据目录不支持网络共享路径。</p>
       <label class="field"><input id="panelEnabled" type="checkbox" checked> 显示面板</label>
       <label class="field"><input id="panelCollapsed" type="checkbox" checked> 面板初始折叠</label>
       <div class="row">
@@ -140,6 +141,7 @@
       throw new Error(label + '无效：最多 1023 个 UTF-16 单元，不允许控制符或 Shell 扩展字符。');
     }
     const backslash = text.replace(/\//g, '\\');
+    if (!isExe && backslash.startsWith('\\\\')) throw new Error('数据目录不支持网络共享路径，请使用本机目录。');
     const driveRoot = /^[A-Za-z]:\\/u.test(backslash);
     const unc = /^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$/u.exec(backslash);
     const uncRoot = Boolean(unc && !['.', '..'].includes(unc[1]) && !['.', '..', 'pipe', 'mailslot'].includes(unc[2].toLowerCase()));
@@ -176,6 +178,11 @@
 
   function exportsForForm() {
     const dataDir = winPath(byId('dataDir').value, '数据目录', false);
+    const nativePath = byId('nativePath').value;
+    if (dataDir.toLowerCase() === byId('dataDir').defaultValue && /^[\\/]{2}/u.test(nativePath)) {
+      winPath(nativePath, '原生 EXE 路径', true);
+      throw new Error('EXE 位于网络共享目录，请另外指定本机数据目录。');
+    }
     const panelEnabled = byId('panelEnabled').checked;
     const panelCollapsed = byId('panelCollapsed').checked;
     const panelTop = numberField('panelTop', '顶部距离', 0, 10000);
@@ -190,7 +197,7 @@
     }));
     const jsonOnly = Object.keys(advanced).length > 0;
     const cli = jsonOnly ? '' : [
-      quoteWindowsArgument(winPath(byId('nativePath').value, '原生 EXE 路径', true)), '--data-dir', quoteWindowsArgument(dataDir),
+      quoteWindowsArgument(winPath(nativePath, '原生 EXE 路径', true)), '--data-dir', quoteWindowsArgument(dataDir),
       panelEnabled ? '--panel' : '--no-panel', panelCollapsed ? '--panel-collapsed' : '--panel-expanded',
       '--panel-top', panelTop, '--panel-right', panelRight, '--panel-width', panelWidth, '--panel-theme', panelTheme
     ].join(' ');

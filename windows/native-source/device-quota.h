@@ -106,16 +106,9 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
 /* 每个浏览器会话一个新的实例标识（141 §4.3：不持久化，用于区分「同 id 不同实例」）。 */
 BOOL cx_device_instance_new(WCHAR *out, DWORD cap);
 
-/* Pure path calculation. Explicit --config wins. Otherwise use the same
-   <data-dir>\chaoxing root as the other ordinary host preferences. */
-BOOL cx_device_config_path(const WCHAR *configPath, const WCHAR *dataDir,
-    WCHAR *out, DWORD cap);
-
-/* A read-only lookup may use the complete old profile directly and never
-   creates directories, files or locks. A writable lookup imports only
-   recognized legacy device files without replacing any different data. */
-BOOL cx_device_resolve_config_path(const WCHAR *configPath, const WCHAR *dataDir,
-    BOOL readOnly, WCHAR *out, DWORD cap);
+/* The ordinary business identity always belongs to the data root, independent
+   of the startup options file. Cold reads do not create any profile files. */
+BOOL cx_device_config_path(const WCHAR *dataDir, BOOL create, WCHAR *out, DWORD cap);
 
 /* 会话数与服务端单个设备的非负 INT 字段一致。 */
 int cx_device_sessions_clamp(int count);

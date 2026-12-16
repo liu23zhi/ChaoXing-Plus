@@ -323,36 +323,37 @@ static BOOL ha_submit_decision(const WCHAR *base, const WCHAR *auth, const WCHAR
 }
 
 #define HA_PATH_CAP (CX_HOME_EXTENSION_PATH_CAP + 180)
-static BOOL ha_record_path(const WCHAR *backing, const WCHAR *scope, const char *token, WCHAR *out) {
-    out[0] = 0;
-    home_copy(out, HA_PATH_CAP, backing);
-    home_append(out, HA_PATH_CAP, L".agreement-");
-    home_append(out, HA_PATH_CAP, scope);
-    if (token) {
-        WCHAR w[65];
-        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, token, -1, w, ARRAYSIZE(w))) return FALSE;
-        home_append(out, HA_PATH_CAP, L"-"); home_append(out, HA_PATH_CAP, w);
-    }
-    return lstrlenW(out) < HA_PATH_CAP - 25;
+static BOOL ha_record_path(const HOME_STATE *home, const WCHAR *scope, const char *slot,
+    WCHAR *out, BOOL create) {
+    WCHAR relative[168];
+    DWORD i;
+    if (!home || !home->options || !scope || lstrlenW(scope) != 64) return FALSE;
+    for (i = 0; i < 64; ++i)
+        if (scope[i] > 127 || !ha_hex((char)scope[i])) return FALSE;
+    if (!slot) slot = "anchor";
+    else if (lstrcmpA(slot, "device") && !ha_digest(slot)) return FALSE;
+    wsprintfW(relative, CX_ORDINARY_AGREEMENTS L"\\%s-%S.dpapi", scope, slot);
+    return cx_ordinary_child(cx_ordinary_configured_root(home->options), relative, out, HA_PATH_CAP - 25, FALSE, create);
 }
-static BOOL ha_path(HOME_STATE *home, const WCHAR *scope, const char *token, WCHAR *out) {
-    WCHAR backing[CX_HOME_EXTENSION_PATH_CAP];
-    return home_device_config_path(home, backing, ARRAYSIZE(backing))
-        && ha_record_path(backing, scope, token, out);
+static BOOL ha_path(HOME_STATE *home, const WCHAR *scope, const char *slot, WCHAR *out) {
+    return ha_record_path(home, scope, slot, out, TRUE);
 }
 /* Protected to this Windows user and scope; failed reads never imply missing consent. */
 static BOOL ha_load(const WCHAR *path, const WCHAR *scope, HA_RECORD *out, BOOL *exists) {
     HMODULE crypt; HA_UNPROTECT unprotect; HANDLE f; DWORD n = 0, got; BOOL ok = FALSE;
     DATA_BLOB input = {0}, clear = {0}, entropy = {128, (BYTE *)scope};
+    BY_HANDLE_FILE_INFORMATION info;
     *exists = TRUE;
-    f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (f == INVALID_HANDLE_VALUE) {
         if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) {
             *exists = FALSE; return TRUE;
         }
         return FALSE;
     }
-    n = GetFileSize(f, NULL);
+    if (!GetFileInformationByHandle(f, &info) || info.nNumberOfLinks != 1 || info.nFileSizeHigh
+        || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) goto done;
+    n = info.nFileSizeLow;
     if (!n || n > sizeof(*out) + 2048) goto done;
     input.cbData = n; input.pbData = (BYTE *)HeapAlloc(GetProcessHeap(), 0, n);
     if (!input.pbData || !ReadFile(f, input.pbData, n, &got, NULL) || got != n) goto done;
@@ -840,12 +841,12 @@ static void ha_restore_local(HOME_STATE *home) {
     work = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*work));
     record = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*record));
     if (!work || !record || !ha_scope(work, home->config->adapterBaseUrl, candidate)
-        || !ha_record_path(path, work->scope, "device", work->deviceCache)
+        || !ha_record_path(home, work->scope, "device", work->deviceCache, FALSE)
         || !ha_load(work->deviceCache, work->scope, record, &exists)) goto done;
     if (!exists) {
         /* A previous account-bound cache must be rechecked with its own
            credentials. Never import it as a device-only signature. */
-        if (ha_record_path(path, work->scope, NULL, work->anchor) && ha_load(work->anchor, work->scope, record, &exists))
+        if (ha_record_path(home, work->scope, NULL, work->anchor, FALSE) && ha_load(work->anchor, work->scope, record, &exists))
             home->agreementNeedsCheck = exists;
         goto done;
     }

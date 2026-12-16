@@ -9,6 +9,7 @@ windows/node-build/
 .tmp-native-discovery/
 windows/native-source/build/
 windows/data/
+chaoxing_plus_data/
 /windows/local-features.json
 *.log
 .DS_Store

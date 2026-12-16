@@ -224,6 +224,8 @@ BOOL cx_options_apply_pending_json(CX_OPTIONS *options,
 BOOL cx_options_merge(CX_OPTIONS *destination, const CX_OPTIONS *layer,
                       WCHAR *error, DWORD errorCap);
 BOOL cx_options_finalize(CX_OPTIONS *options, WCHAR *error, DWORD errorCap);
+/* After CLI validation: presentation options and a data root still open the home window. */
+BOOL cx_options_is_home_cli(int argc, WCHAR **argv);
 /* Exact, non-privileged argument sequence emitted by the offline ordinary exporter. */
 BOOL cx_options_is_ordinary_export_cli(int argc, WCHAR **argv);
 BOOL cx_options_ordinary_export_config_ok(const CX_OPTIONS *options);

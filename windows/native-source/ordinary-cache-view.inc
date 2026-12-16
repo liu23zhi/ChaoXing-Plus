@@ -69,11 +69,7 @@ static BOOL qc_view_load(HOME_STATE *home, QC_VIEW_DATA *data) {
     BOOL ok = FALSE;
     if (!qc_view_verified(home) || !qc_view_preference(home) || !home_cache_binding(&home->admittedOwner, suffix, NULL))
         return FALSE;
-    SetLastError(ERROR_SUCCESS);
-    if (!cx_ordinary_data_path(home->options, path, ARRAYSIZE(path), suffix, FALSE)) {
-        DWORD error = GetLastError();
-        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
-    }
+    if (!cx_ordinary_data_path(home->options, path, ARRAYSIZE(path), suffix, FALSE)) return FALSE;
     packet = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*packet));
     if (!packet) return FALSE;
     lstrcpyA(packet->revision, CX_QC_EMPTY);

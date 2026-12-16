@@ -178,9 +178,11 @@ static BOOL fixture_matrix_admit(const WCHAR *path, const WCHAR *base, const WCH
     CX_DEVICE_HOST_MODE mode, BOOL diskless, DWORD timeout, CX_DEVICE_HOST_CONSENT verify,
     void *context, const CX_DEVICE_D04_OPS *d04, WCHAR *out, DWORD cap, WCHAR *error, DWORD errorCap) {
     HOME_STATE *home = (HOME_STATE *)context;
+    WCHAR expected[CX_OPTIONS_PATH_CAP];
     if (!matrixActive) return cx_device_host_admit(path,base,key,mode,diskless,timeout,verify,context,d04,out,cap,error,errorCap);
     if (mode != CX_DEVICE_HOST_ORDINARY || diskless || !verify || cap < ARRAYSIZE(matrixDevice)
-        || lstrcmpW(path, testOptions.configPath) || !verify(matrixDevice, context)
+        || !cx_device_config_path(testOptions.dataDir, FALSE, expected, ARRAYSIZE(expected))
+        || lstrcmpW(path, expected) || !lstrcmpiW(path, testOptions.configPath) || !verify(matrixDevice, context)
         || lstrcmpW(home->pendingOwner.base, base) || lstrcmpW(home->pendingOwner.key, key)
         || lstrcmpW(home->pendingOwner.device, matrixDevice)) return FALSE;
     ++matrixAdmissions;
@@ -349,12 +351,13 @@ void HomeOwnedAgreementMatrixMain(void) {
     fetchRelease = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!fetchEntered || !fetchRelease) ExitProcess(2);
     cx_options_init(&testOptions); cx_home_config_init(&shared);
-    testOptions.configPathSet = TRUE;
-    GetCurrentDirectoryW(CX_OPTIONS_PATH_CAP, testOptions.configPath);
+    testOptions.configPathSet = testOptions.dataDirSet = TRUE;
+    lstrcpyW(testOptions.configPath, L"startup-only.json");
     {
-        WCHAR name[80];
-        wsprintfW(name, L"\\fixture-matrix-%08lx-%08lx.json", GetCurrentProcessId(), GetTickCount());
-        home_append(testOptions.configPath, CX_OPTIONS_PATH_CAP, name);
+        WCHAR temp[MAX_PATH];
+        DWORD n = GetTempPathW(ARRAYSIZE(temp), temp);
+        if (!n || n >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxm", 0, testOptions.dataDir)
+            || !DeleteFileW(testOptions.dataDir) || !CreateDirectoryW(testOptions.dataDir, NULL)) ExitProcess(2);
     }
     home_copy(shared.adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://127.0.0.1:1/");
     home_copy(shared.apiKey, CX_HOME_API_KEY_CAP, L"owned-a");
@@ -503,18 +506,18 @@ static DWORD WINAPI owned_release_cache_lock(void *file) {
 }
 static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candidate, HA_NATIVE_OWNER *owner) {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP], input[CX_HOME_ADAPTER_URL_CAP + CX_DEVICE_ID_CAP + 2];
-    WCHAR scope[65], path[HA_PATH_CAP] = {0}, anchor[HA_PATH_CAP] = {0}, temp[MAX_PATH];
+    WCHAR scope[65], path[HA_PATH_CAP] = {0}, anchor[HA_PATH_CAP] = {0}, temp[MAX_PATH], device[CX_OPTIONS_PATH_CAP];
     char hash[65];
     DWORD len, begin;
     HANDLE file, thread;
     int oldPrompts, oldSubmits;
     testOptions.noDiskWrite = FALSE;
-    testOptions.configPathSet = TRUE;
-    /* Attach to a unique short temp file: deep runner working directories plus
-     * two full cache hashes can exceed the Win32 file path limit. */
+    testOptions.dataDirSet = TRUE;
     len = GetTempPathW(ARRAYSIZE(temp), temp);
-    if (!len || len >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxA", 0, testOptions.configPath)) {
-        check(FALSE, "owned cache temporary config path"); return;
+    if (!len || len >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxA", 0, testOptions.dataDir)
+        || !DeleteFileW(testOptions.dataDir) || !CreateDirectoryW(testOptions.dataDir, NULL)
+        || !cx_device_config_path(testOptions.dataDir, TRUE, device, ARRAYSIZE(device))) {
+        check(FALSE, "owned cache temporary profile"); return;
     }
     if (!cx_adapter_agreement_base(state->pendingConfig.adapterBaseUrl, base, ARRAYSIZE(base))) {
         check(FALSE, "owned disk cache base"); goto done;
@@ -532,7 +535,7 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
         char seed[160];
         DWORD written = 0;
         DWORD bytes = wsprintfA(seed, "{\"settings\":{\"common.settings.device-id\":\"%S\"}}", candidate);
-        file = CreateFileW(testOptions.configPath, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        file = CreateFileW(device, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         if (file == INVALID_HANDLE_VALUE) { check(FALSE, "owned startup settings file"); goto done; }
         if (!WriteFile(file, seed, bytes, &written, NULL) || written != bytes) {
             CloseHandle(file); check(FALSE, "owned startup settings seed"); goto done;
@@ -570,7 +573,10 @@ static void owned_agreement_cache_backoff(HOME_STATE *state, const WCHAR *candid
 done:
     if (path[0]) DeleteFileW(path);
     if (anchor[0]) DeleteFileW(anchor);
-    DeleteFileW(testOptions.configPath);
+    DeleteFileW(device);
+    wsprintfW(device, L"%s\\device", testOptions.dataDir); RemoveDirectoryW(device);
+    wsprintfW(device, L"%s\\agreements", testOptions.dataDir); RemoveDirectoryW(device);
+    RemoveDirectoryW(testOptions.dataDir);
 }
 
 /* Use the real agreement reader path and mock only its provider and

@@ -15,7 +15,7 @@ static BOOL home_cache_read(const WCHAR *path, CX_QUESTION_CACHE *out) {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     BOOL ok;
-    if (f == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    if (f == INVALID_HANDLE_VALUE) return cx_ordinary_missing(GetLastError());
     ok = GetFileInformationByHandle(f, &info) && info.nNumberOfLinks == 1
         && !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
         && !info.nFileSizeHigh && info.nFileSizeLow && info.nFileSizeLow <= CX_QC_MAX
@@ -47,7 +47,7 @@ static BOOL home_cache_binding(const HA_NATIVE_OWNER *owner, WCHAR *suffix, WCHA
     char binding[65];
     if (!cx_or_hash(parts, ARRAYSIZE(parts), binding)) return FALSE;
     if (name) wsprintfW(name, L"Local\\CXQuestionCache-%S", binding);
-    wsprintfW(suffix, CX_HOST_DATA_SUBDIR L"\\question-cache\\%S.v1", binding);
+    wsprintfW(suffix, CX_ORDINARY_QUESTIONS L"\\%S.v1", binding);
     return TRUE;
 }
 
@@ -65,12 +65,7 @@ static BOOL home_question_cache(void *context, const CX_QUESTION_CACHE *request,
     if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) { CloseHandle(mutex); return FALSE; }
     reply->length = 0;
     lstrcpyA(reply->revision, CX_QC_EMPTY);
-    SetLastError(ERROR_SUCCESS);
-    if (!cx_ordinary_data_path(scope->home->options, path, ARRAYSIZE(path), suffix, request->length != 0)) {
-        DWORD error = GetLastError();
-        ok = !request->length && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
-        goto done;
-    }
+    if (!cx_ordinary_data_path(scope->home->options, path, ARRAYSIZE(path), suffix, request->length != 0)) goto done;
     if (!home_cache_read(path, reply)) goto done;
     /* On a concurrent write return the latest snapshot to the worker.
        It merges just its new entries, and never restores a cleared generation. */

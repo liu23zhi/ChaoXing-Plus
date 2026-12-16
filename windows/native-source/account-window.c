@@ -162,9 +162,11 @@ static void aw_visit(ACCOUNT_WINDOW *state) {
         aw_feedback(state, L"请先保存有效的服务地址。", state->base);
         return;
     }
-    if (!state->openSite(state->window, state->address))
-        aw_feedback(state, L"无法打开网站，请检查默认浏览器设置。", GetDlgItem(state->window, ACCOUNT_SITE));
-    else aw_feedback(state, tokenHint, NULL);
+    if (!state->openSite(state->window, state->address)) {
+        WCHAR failure[128];
+        cx_website_failure(failure, GetLastError());
+        aw_feedback(state, failure, GetDlgItem(state->window, ACCOUNT_SITE));
+    } else aw_feedback(state, tokenHint, NULL);
 }
 
 static void aw_apply(ACCOUNT_WINDOW *state) {
@@ -244,16 +246,24 @@ static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM
 }
 
 BOOL cx_ordinary_open_website(HWND owner, const WCHAR *homePage) {
-    IShellDispatch2 *shell;
+    IShellDispatch2 *shell = NULL;
     HRESULT init;
     BOOL opened;
-    if (!IsWindow(owner)) return FALSE;
+    DWORD failure;
+    if (!IsWindow(owner)) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(init) && init != RPC_E_CHANGED_MODE) return FALSE;
-    shell = cx_desktop_shell();
-    opened = cx_desktop_open_home(shell, homePage);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) { SetLastError((DWORD)init); return FALSE; }
+    /* Select exactly one handler before dispatch. Never retry a rejected or
+       cancelled action with a different security context. */
+    if (cx_user_shell_context()) opened = cx_user_open_home(owner, homePage, ShellExecuteExW);
+    else {
+        shell = cx_desktop_shell();
+        opened = shell && cx_desktop_open_home(shell, homePage);
+    }
+    failure = GetLastError();
     if (shell) shell->lpVtbl->Release(shell);
     if (SUCCEEDED(init)) CoUninitialize();
+    if (!opened) SetLastError(failure);
     return opened;
 }
 

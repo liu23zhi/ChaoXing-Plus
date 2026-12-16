@@ -1,5 +1,6 @@
 /* Ordinary host, receipt-v1; only the host's own ready event can enter this outbox. */
 #include "ordinary-receipts.h"
+#include "ordinary-data.h"
 #include "ordinary-network.h"
 #include "diagnostic-notice.h"
 #include "native-d04.h"
@@ -205,7 +206,7 @@ done:
     return ok;
 }
 static BOOL cx_or_drop(const WCHAR *path) {
-    return DeleteFileW(path) || GetLastError() == ERROR_FILE_NOT_FOUND;
+    return DeleteFileW(path) || cx_ordinary_missing(GetLastError());
 }
 static BOOL cx_or_write_bytes(HANDLE file, const char *bytes, DWORD size) {
     DWORD count = 0;
@@ -240,7 +241,7 @@ static BOOL cx_or_load(const WCHAR *path, const WCHAR *temp, const char *binding
     char header[sizeof(CX_OR_HEADER) + 66], *text;
     CX_OR_FIELDS fields;
     BOOL ok, changed = FALSE;
-    if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    if (file == INVALID_HANDLE_VALUE) return cx_ordinary_missing(GetLastError());
     if (!GetFileInformationByHandle(file, &info)) { CloseHandle(file); return FALSE; }
     if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
         || info.nFileSizeHigh || info.nFileSizeLow >= CX_OR_DISK_CAP) {
@@ -338,20 +339,12 @@ typedef struct CX_OR_LOCATION {
     BOOL mandatory;
 } CX_OR_LOCATION;
 
-static BOOL cx_or_locate(const WCHAR *dir, CX_OR_LOCATION *location) {
-    DWORD n, attrs;
-    const WCHAR *separator;
-    if (!dir || !*dir) return FALSE;
-    n = GetFullPathNameW(dir, ARRAYSIZE(location->root), location->root, NULL);
-    if (!n || n >= ARRAYSIZE(location->root) - ARRAYSIZE(CX_OR_FILE) - 6) return FALSE;
-    while (n > 3 && location->root[n - 1] == L'\\') location->root[--n] = 0;
-    attrs = GetFileAttributesW(location->root);
-    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)
-        || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
-    separator = location->root[n - 1] == L'\\' ? L"" : L"\\";
-    wsprintfW(location->path, L"%s%s%s", location->root, separator, CX_OR_FILE);
+static BOOL cx_or_locate(const WCHAR *dir, CX_OR_LOCATION *location, BOOL create) {
+    if (!dir || !*dir || !cx_ordinary_child(dir, CX_ORDINARY_DIAGNOSTICS, location->root,
+        ARRAYSIZE(location->root) - ARRAYSIZE(CX_OR_FILE) - 6, TRUE, create)) return FALSE;
+    wsprintfW(location->path, L"%s\\%s", location->root, CX_OR_FILE);
     wsprintfW(location->temp, L"%s.tmp", location->path);
-    wsprintfW(location->optOut, L"%s%s%s", location->root, separator, CX_OR_OPT_OUT);
+    wsprintfW(location->optOut, L"%s\\%s", location->root, CX_OR_OPT_OUT);
     location->mutex = NULL;
     location->mandatory = FALSE;
     return TRUE;
@@ -400,7 +393,7 @@ typedef enum CX_OR_MODE { CX_OR_MODE_UNREADABLE, CX_OR_MODE_ON, CX_OR_MODE_OFF }
 static CX_OR_MODE cx_or_local_mode(const CX_OR_LOCATION *location) {
     WIN32_FILE_ATTRIBUTE_DATA data;
     if (!GetFileAttributesExW(location->optOut, GetFileExInfoStandard, &data))
-        return GetLastError() == ERROR_FILE_NOT_FOUND ? CX_OR_MODE_ON : CX_OR_MODE_UNREADABLE;
+        return cx_ordinary_missing(GetLastError()) ? CX_OR_MODE_ON : CX_OR_MODE_UNREADABLE;
     return !(data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
         && !data.nFileSizeHigh && !data.nFileSizeLow ? CX_OR_MODE_OFF : CX_OR_MODE_UNREADABLE;
 }
@@ -441,20 +434,20 @@ static void cx_or_try_off_cleanup(CX_OR_LOCATION *location) {
 
 BOOL cx_ordinary_receipts_enabled_for_generation(const WCHAR *dir, const WCHAR *consentGeneration) {
     CX_OR_LOCATION location;
-    return cx_or_locate(dir, &location) && cx_or_bind_generation(&location, consentGeneration)
+    return cx_or_locate(dir, &location, FALSE) && cx_or_bind_generation(&location, consentGeneration)
         && cx_or_locally_allowed(&location);
 }
 
 BOOL cx_ordinary_receipts_local_enabled(const WCHAR *dir) {
     CX_OR_LOCATION location;
-    return cx_or_locate(dir, &location) && cx_or_local_mode(&location) == CX_OR_MODE_ON;
+    return cx_or_locate(dir, &location, FALSE) && cx_or_local_mode(&location) == CX_OR_MODE_ON;
 }
 
 BOOL cx_ordinary_receipts_set_local_enabled(const WCHAR *dir, BOOL enabled) {
     CX_OR_LOCATION location;
     CX_OR_MODE mode;
     BOOL ok;
-    if (!cx_or_locate(dir, &location)) return FALSE;
+    if (!cx_or_locate(dir, &location, !enabled)) return FALSE;
     if (!enabled) {
         HANDLE marker = CreateFileW(location.optOut, GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_NEW,
@@ -483,7 +476,7 @@ BOOL cx_ordinary_receipts_set_local_enabled(const WCHAR *dir, BOOL enabled) {
 BOOL cx_ordinary_receipts_discard(const WCHAR *dir) {
     CX_OR_LOCATION location;
     BOOL removed;
-    if (!cx_or_locate(dir, &location) || !cx_or_lock(&location, 1500)) return FALSE;
+    if (!cx_or_locate(dir, &location, FALSE) || !cx_or_lock(&location, 1500)) return FALSE;
     removed = cx_or_purge(&location);
     cx_or_unlock(&location);
     return removed;
@@ -494,7 +487,7 @@ static BOOL cx_or_running(const CX_OR_LOCATION *location, BOOL (*keep)(void *), 
 }
 
 static BOOL cx_or_absent(const WCHAR *path) {
-    return GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+    return GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && cx_ordinary_missing(GetLastError());
 }
 
 /* The caller holds the outbox lock. Every packet is one committed batch.
@@ -544,7 +537,7 @@ BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, co
         || !cx_or_ascii(device, deviceId, sizeof(deviceId)) || !cx_or_identifier(deviceId)
         || (recordReady && (!cx_or_ascii(browser, browserId, sizeof(browserId)) || !cx_or_identifier(browserId)
             || !cx_or_ascii(version, release, sizeof(release)) || !cx_or_version(release)))) return FALSE;
-    if (!cx_or_locate(dir, &location)
+    if (!cx_or_locate(dir, &location, TRUE)
         || (consentGeneration && (!cx_or_bind_generation(&location, consentGeneration) || (location.mandatory && !keep)))
         || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts) - (consentGeneration ? 0 : 1), binding)
         || !cx_or_lock_until(&location, 1500, stop)) return FALSE;

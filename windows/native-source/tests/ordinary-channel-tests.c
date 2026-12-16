@@ -4,7 +4,31 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <shellapi.h>
+#include <shlobj.h>
+
+/* No registry override affects the system or even the rest of this process.
+   Only the included channel code sees this private, file-backed hive. */
+static HKEY privateHive;
+static WCHAR privateData[MAX_PATH];
+static BOOL refuseValue;
+static HRESULT WINAPI owned_folder(HWND owner, int id, HANDLE token, DWORD flags, LPWSTR out) {
+    if (id != CSIDL_LOCAL_APPDATA || owner || token || flags != SHGFP_TYPE_CURRENT) return E_INVALIDARG;
+    if (!privateData[0]) return S_FALSE;
+    lstrcpyW(out, privateData);
+    return S_OK;
+}
+static LONG WINAPI owned_write(HKEY key, LPCWSTR name, DWORD reserved, DWORD type, const BYTE *bytes, DWORD count) {
+    if (refuseValue) return ERROR_ACCESS_DENIED;
+    return RegSetValueExW(key, name, reserved, type, bytes, count);
+}
+#undef HKEY_CURRENT_USER
+#define HKEY_CURRENT_USER privateHive
+#define SHGetFolderPathW owned_folder
+#define RegSetValueExW owned_write
 #include "../ordinary-channel.inc"
+#undef RegSetValueExW
+#undef SHGetFolderPathW
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "line %d: %s (win32=%lu)\n", __LINE__, #expr, GetLastError()); return 1; \
@@ -261,6 +285,83 @@ static int check_cache_channel(HANDLE job, HANDLE otherJob, const WCHAR *instanc
     return 0;
 }
 
+static int registration_tests(HANDLE job, const WCHAR *instance, const char *valid) {
+    const WCHAR *kinds[] = {L"edge", L"chrome"};
+    const WCHAR *ids[] = {extension, L"lcmeenlnjihhjcjoakekikoaldigonac"};
+    WCHAR root[MAX_PATH], path[MAX_PATH], value[MAX_PATH], key[128], error[128], origin[96];
+    HKEY software, registered;
+    FIXTURE fixture = {0, 1};
+    CX_ORDINARY_CHANNEL *channel, *second;
+    DWORD n = GetTempPathW(ARRAYSIZE(root), root), i;
+    CHECK(n && n + 64 < ARRAYSIZE(root));
+    CHECK(swprintf_s(root + n, ARRAYSIZE(root) - n, L"cx-owned-%ls", instance) > 0);
+    CHECK(CreateDirectoryW(root, NULL));
+    CHECK(swprintf_s(path, ARRAYSIZE(path), L"%ls\\hive", root) > 0);
+    CHECK(RegLoadAppKeyW(path, &privateHive, KEY_ALL_ACCESS, REG_PROCESS_APPKEY, 0) == ERROR_SUCCESS);
+    CHECK(RegCreateKeyExW(privateHive, L"Software", 0, NULL, REG_OPTION_VOLATILE,
+        KEY_ALL_ACCESS, NULL, &software, NULL) == ERROR_SUCCESS);
+    RegCloseKey(software);
+    CHECK(RegCreateKeyExW(privateHive, cx_oc_edge_key, 0, NULL, REG_OPTION_NON_VOLATILE,
+        KEY_CREATE_SUB_KEY | KEY_WOW64_32KEY, NULL, &software, NULL) == ERROR_CHILD_MUST_BE_VOLATILE);
+    CHECK(!cx_ordinary_channel_open(instance, L"abc", L"edge", evaluate, NULL, &fixture, &channel, error, ARRAYSIZE(error)));
+    CHECK(GetLastError() == ERROR_INVALID_DATA && !channel && wcsstr(error, L"标识"));
+    CHECK(!cx_ordinary_channel_open(instance, extension, L"edge", evaluate, NULL, &fixture, &channel, error, ARRAYSIZE(error)));
+    CHECK(GetLastError() == ERROR_PATH_NOT_FOUND && !channel && wcsstr(error, L"清单"));
+    lstrcpyW(privateData, root);
+    /* Exercise a profile where the old manifest path would exceed MAX_PATH. */
+    n = (DWORD)lstrlenW(privateData);
+    CHECK(n < 196);
+    privateData[n++] = L'\\';
+    while (n < 196) privateData[n++] = L'测';
+    privateData[n] = 0;
+    CHECK(CreateDirectoryW(privateData, NULL));
+    refuseValue = TRUE;
+    CHECK(!cx_ordinary_channel_open(instance, extension, L"edge", evaluate, NULL, &fixture, &channel, error, ARRAYSIZE(error)));
+    CHECK(GetLastError() == ERROR_ACCESS_DENIED && !channel && wcsstr(error, L"Edge") && wcsstr(error, L"5")
+        && !wcsstr(error, privateData) && !wcsstr(error, instance) && !wcsstr(error, extension));
+    refuseValue = FALSE;
+    for (i = 0; i < 4; ++i) {
+        const WCHAR *id = ids[i / 2];
+        HANDLE file;
+        char contents[4096], expected[128];
+        WCHAR otherOrigin[96];
+        DWORD size = sizeof(value), type, bytes;
+        CHECK(cx_ordinary_channel_open(instance, id, kinds[i % 2], evaluate, NULL, &fixture, &channel, error, ARRAYSIZE(error)));
+        CHECK(!cx_ordinary_channel_open(instance, id, kinds[i % 2], evaluate, NULL, &fixture, &second, error, ARRAYSIZE(error)));
+        CHECK(GetLastError() != ERROR_SUCCESS && !second && wcsstr(error, L"管道"));
+        lstrcpyW(key, channel->key);
+        CHECK(RegOpenKeyExW(privateHive, key, 0, KEY_QUERY_VALUE | KEY_WOW64_32KEY, &registered) == ERROR_SUCCESS);
+        CHECK(RegQueryValueExW(registered, NULL, NULL, &type, (BYTE *)value, &size) == ERROR_SUCCESS
+            && type == REG_SZ && !lstrcmpW(value, channel->manifest));
+        RegCloseKey(registered);
+        file = CreateFileW(value, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(file != INVALID_HANDLE_VALUE && ReadFile(file, contents, sizeof(contents) - 1, &bytes, NULL));
+        CloseHandle(file);
+        contents[bytes] = 0;
+        CHECK(swprintf_s(origin, ARRAYSIZE(origin), L"chrome-extension://%ls/", id) > 0);
+        CHECK(sprintf_s(expected, sizeof(expected), "\"allowed_origins\":[\"%ls\"]}", origin) > 0);
+        CHECK(strstr(contents, expected) && cx_ordinary_channel_attach_job(channel, job));
+        CHECK(native_message(job, wrongOrigin, L"--parent-window=0", valid, (DWORD)strlen(valid), DENIED));
+        CHECK(swprintf_s(otherOrigin, ARRAYSIZE(otherOrigin), L"chrome-extension://%ls/", ids[1 - i / 2]) > 0);
+        CHECK(native_message(job, otherOrigin, L"--parent-window=0", valid, (DWORD)strlen(valid), DENIED));
+        CHECK(native_message(job, origin, L"--parent-window=0", valid, (DWORD)strlen(valid), ALLOWED));
+        cx_ordinary_channel_close(channel);
+        CHECK(GetFileAttributesW(value) == INVALID_FILE_ATTRIBUTES);
+        CHECK(RegOpenKeyExW(privateHive, key, 0, KEY_QUERY_VALUE | KEY_WOW64_32KEY, &registered) == ERROR_FILE_NOT_FOUND);
+    }
+    CHECK(fixture.calls == 4 && RemoveDirectoryW(privateData));
+    RegCloseKey(privateHive);
+    privateHive = NULL;
+    DeleteFileW(path);
+    lstrcatW(path, L".LOG1");
+    DeleteFileW(path);
+    path[lstrlenW(path) - 1] = L'2';
+    DeleteFileW(path);
+    RemoveDirectoryW(root);
+    puts("PASS private volatile parent, long path, denied registration and retry, Edge/Chrome exact test and store IDs");
+    return 0;
+}
+
 int wmain(void) {
     int brokerExit = 2;
     FIXTURE fixture = {0, 1};
@@ -324,6 +425,7 @@ int wmain(void) {
     CHECK(native_message(job, validOrigin, L"--parent-window=0", valid, (DWORD)strlen(valid), DENIED));
     CHECK(fixture.calls == 3);
     CHECK(check_cache_channel(job, otherJob, instance, valid) == 0);
+    CHECK(registration_tests(job, instance, valid) == 0);
     CloseHandle(otherJob);
     CloseHandle(job);
     puts("PASS ordinary result channel: trusted x86 process/job, strict allow/deny, wrong job/origin/frame rejected, scoped close");

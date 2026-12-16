@@ -15,7 +15,7 @@ typedef struct QC_TEST_HOST {
 static void qc_test_init(QC_TEST_HOST *host, const WCHAR *dir) {
     SecureZeroMemory(host, sizeof(*host));
     cx_options_init(&host->options);
-    lstrcpyW(host->options.dataDir, dir);
+    host->options.dataDirSet = TRUE; lstrcpyW(host->options.dataDir, dir);
     host->home.options = &host->options;
     host->home.ordinaryLayout = TRUE;
     host->scope.home = &host->home;
@@ -30,7 +30,7 @@ static BOOL qc_test_path(const QC_TEST_HOST *host, WCHAR *path) {
     char binding[65];
     WCHAR suffix[128];
     if (!cx_or_hash(parts, ARRAYSIZE(parts), binding)) return FALSE;
-    wsprintfW(suffix, CX_HOST_DATA_SUBDIR L"\\question-cache\\%S.v1", binding);
+    wsprintfW(suffix, L"cache\\questions\\%S.v1", binding);
     return cx_ordinary_data_path(&host->options, path, CX_OPTIONS_PATH_CAP, suffix, FALSE);
 }
 
@@ -162,11 +162,11 @@ static void owned_question_cache_tests(void) {
         ExitProcess(35);
     check(qc_test_denied(first, pair, CX_QC_EMPTY) && qc_test_bytes(path, "broken"),
         "corrupt storage is neither returned nor silently replaced");
-    lstrcpyW(folder, dir); lstrcatW(folder, L"\\" CX_HOST_DATA_SUBDIR L"\\question-cache");
+    lstrcpyW(folder, dir); lstrcatW(folder, L"\\cache\\questions");
     if (!DeleteFileW(path)) ExitProcess(36);
     owned_cache_view_tests(dir,path,pair);
     ok = RemoveDirectoryW(folder);
-    lstrcpyW(folder, dir); lstrcatW(folder, L"\\" CX_HOST_DATA_SUBDIR);
+    lstrcpyW(folder, dir); lstrcatW(folder, L"\\cache");
     check(ok && RemoveDirectoryW(folder) && RemoveDirectoryW(dir) && RemoveDirectoryW(root),
         "only hashed cache paths were created and no temporary files remain");
     SecureZeroMemory(first, sizeof(*first)); SecureZeroMemory(other, sizeof(*other));

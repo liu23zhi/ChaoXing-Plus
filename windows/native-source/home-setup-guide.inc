@@ -289,9 +289,13 @@ static LRESULT CALLBACK home_guide_proc(HWND hwnd, UINT message, WPARAM wParam, 
         if (id == HOME_GUIDE_WEBSITE && home->guideStep == 2 && home_signed_here(home)) {
             WCHAR url[CX_HOME_ADAPTER_URL_CAP];
             if (GetWindowTextLengthW(GetDlgItem(hwnd, HOME_GUIDE_INPUT))) return 0;
-            if (!cx_ordinary_home_page(home->config->adapterBaseUrl, url, ARRAYSIZE(url))
-                || !cx_ordinary_open_website(hwnd, url))
-                home_guide_render(home, L"无法打开题库网站，请检查默认浏览器设置。");
+            if (!cx_ordinary_home_page(home->config->adapterBaseUrl, url, ARRAYSIZE(url)))
+                home_guide_render(home, L"请先保存有效的服务地址。");
+            else if (!cx_ordinary_open_website(hwnd, url)) {
+                WCHAR failure[128];
+                cx_website_failure(failure, GetLastError());
+                home_guide_render(home, failure);
+            } else if (home->guideError) home_guide_render(home, NULL);
             return 0;
         }
         if (id == HOME_GUIDE_BACK && home->guideStep > 1) --home->guideStep;

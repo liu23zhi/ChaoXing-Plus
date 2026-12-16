@@ -317,6 +317,24 @@ static BOOL cx_take_value(const WCHAR *inlineValue, int argc, WCHAR **argv, int 
     return cx_next_arg(argc, argv, i, raw, error, errorCap);
 }
 
+/* Use the parser's spelling and value rules so a directory is never
+   mistaken for a request to start the direct client selection workflow. */
+BOOL cx_options_is_home_cli(int argc, WCHAR **argv) {
+    int i;
+    if (argc < 0 || (argc && !argv)) return FALSE;
+    for (i = 0; i < argc; ++i) {
+        WCHAR name[64];
+        const WCHAR *inlineValue, *value;
+        if (!argv[i] || !cx_normalize_option(argv[i], name, ARRAYSIZE(name), &inlineValue)) return FALSE;
+        if (cx_streq(name, L"--data-dir") || cx_streq(name, L"--ui")) {
+            if (!cx_take_value(inlineValue, argc, argv, &i, &value, NULL, 0) || !*value) return FALSE;
+            if (cx_streq(name, L"--ui") && !cx_streq(value, L"gui")) return FALSE;
+        } else if (!cx_streq(name, L"--elevate-on-start") && !cx_streq(name, L"--elevated") &&
+            !cx_streq(name, L"--console") && !cx_streq(name, L"--show-inject-reasons")) return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOL cx_export_path_sep(WCHAR ch) { return ch == L'\\' || ch == L'/'; }
 
 static BOOL cx_export_data_directory(const WCHAR *value) {

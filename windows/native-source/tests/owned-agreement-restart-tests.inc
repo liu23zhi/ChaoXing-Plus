@@ -48,10 +48,10 @@ static void owned_agreement_restart_tests(void) {
     if (!scope || !r || !GetTempPathW(ARRAYSIZE(temp), temp) ||
         !GetTempFileNameW(temp, L"rst", 0, dir) || !DeleteFileW(dir) || !CreateDirectoryW(dir, NULL)) ExitProcess(11);
     cx_options_init(&testOptions);
-    testOptions.configPathSet = TRUE;
+    testOptions.dataDirSet = testOptions.configPathSet = TRUE;
     lstrcpyW(testOptions.dataDir, dir);
-    lstrcpyW(testOptions.configPath, dir); lstrcatW(testOptions.configPath, L"\\owned.json");
-    lstrcpyW(seed, testOptions.configPath); lstrcatW(seed, L".device-agreement-id");
+    lstrcpyW(testOptions.configPath, L"startup-only.json");
+    wsprintfW(seed, L"%s\\device\\identity.json.device-agreement-id", dir);
     cx_home_config_init(&shared);
     lstrcpyW(shared.adapterBaseUrl, service);
     state = restart_agreement_home();
@@ -157,6 +157,9 @@ static void owned_agreement_restart_tests(void) {
     check(state->agreementNeedsCheck && !home_signed_here(state) && !home_guide_on_start(state),
         "a damaged encrypted record requires an explicit check and grants no access");
     free_home(state);
-    DeleteFileW(scope->deviceCache); DeleteFileW(seed); RemoveDirectoryW(dir);
+    DeleteFileW(scope->deviceCache); DeleteFileW(seed);
+    wsprintfW(seed, L"%s\\device", dir); RemoveDirectoryW(seed);
+    wsprintfW(seed, L"%s\\agreements", dir); RemoveDirectoryW(seed);
+    check(RemoveDirectoryW(dir), "cold restart uses only device and agreements under the explicit data root");
     ha_free_record(r); HeapFree(GetProcessHeap(), 0, scope);
 }

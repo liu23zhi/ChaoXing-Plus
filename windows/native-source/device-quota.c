@@ -2,6 +2,7 @@
 #include "adapter-account.h"
 #include "config-store.h"
 #include "options.h"
+#include "ordinary-data.h"
 #include "json.h"
 #include <limits.h>
 #include "ordinary-network.h"
@@ -111,6 +112,7 @@ static BOOL cx_config_device_id(const char *text, DWORD length, WCHAR *out, DWOR
 
 static BOOL cx_config_read_file(const WCHAR *path, char **text, DWORD *length, BOOL *missing) {
     HANDLE file;
+    BY_HANDLE_FILE_INFORMATION info;
     DWORD size, got, i;
     char *buffer;
     if (text) *text = NULL;
@@ -118,14 +120,19 @@ static BOOL cx_config_read_file(const WCHAR *path, char **text, DWORD *length, B
     if (missing) *missing = FALSE;
     if (!path || !path[0] || !text || !length) return FALSE;
     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (file == INVALID_HANDLE_VALUE) {
         DWORD code = GetLastError();
         if (missing) *missing = code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
         return FALSE;
     }
-    size = GetFileSize(file, NULL);
-    if (size == INVALID_FILE_SIZE || size >= CX_CONFIG_JSON_CAP) { CloseHandle(file); return FALSE; }
+    if (!GetFileInformationByHandle(file, &info) || GetFileType(file) != FILE_TYPE_DISK ||
+        info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow >= CX_CONFIG_JSON_CAP ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(file);
+        return FALSE;
+    }
+    size = info.nFileSizeLow;
     buffer = (char *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size + 3);
     if (!buffer) { CloseHandle(file); return FALSE; }
     if (!ReadFile(file, buffer, size, &got, NULL) || got != size) {
@@ -150,23 +157,8 @@ static BOOL cx_config_read_file(const WCHAR *path, char **text, DWORD *length, B
 
 /* ---- 路径 ----------------------------------------------------------------- */
 
-BOOL cx_device_config_path(const WCHAR *explicitConfigPath, const WCHAR *dataDir,
-                           WCHAR *out, DWORD cap) {
-    static const WCHAR suffix[] = CX_HOST_DATA_SUBDIR L"\\config.json";
-    DWORD length;
-    if (!out || cap < 2) return FALSE;
-    out[0] = 0;
-    if (explicitConfigPath && explicitConfigPath[0]) {
-        if ((DWORD)lstrlenW(explicitConfigPath) >= cap) return FALSE;
-        lstrcpyW(out, explicitConfigPath);
-        return TRUE;
-    }
-    length = GetFullPathNameW(dataDir && dataDir[0] ? dataDir : L".data", cap, out, NULL);
-    if (!length || length >= cap) { out[0] = 0; return FALSE; }
-    if (out[length - 1] != L'\\' && out[length - 1] != L'/') out[length++] = L'\\';
-    if (cap - length < ARRAYSIZE(suffix)) { out[0] = 0; return FALSE; }
-    CopyMemory(out + length, suffix, sizeof(suffix));
-    return TRUE;
+BOOL cx_device_config_path(const WCHAR *dataDir, BOOL create, WCHAR *out, DWORD cap) {
+    return cx_ordinary_child(dataDir, CX_ORDINARY_DEVICE, out, cap, FALSE, create);
 }
 
 /* ---- device_id ------------------------------------------------------------ */
@@ -732,8 +724,6 @@ done:
     HeapFree(GetProcessHeap(), 0, text);
     return ok;
 }
-
-#include "device-storage.inc"
 
 BOOL cx_device_host_read_agreement_id(const WCHAR *configPath, WCHAR *out, DWORD cap) {
     CX_ADMISSION_PENDING candidate = {0};
