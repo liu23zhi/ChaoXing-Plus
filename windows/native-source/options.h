@@ -235,6 +235,9 @@ BOOL cx_options_merge_ordinary_browser_settings(const CX_OPTIONS *options,
 BOOL cx_options_effective_settings_json_utf8(const CX_OPTIONS *options,
                                              char *out, DWORD capacity,
                                              DWORD *length);
+/* One printable base key plus optional Ctrl/Alt/Shift, and not swallowed by
+   the exam client's low-level keyboard hook. Used by the direct-test UI. */
+BOOL cx_options_shortcut_allowed(const WCHAR *value);
 
 #endif
 

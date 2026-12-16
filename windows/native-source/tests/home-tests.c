@@ -616,6 +616,32 @@ static DWORD count_occurrences(const char *text, const char *needle) {
     }
     return count;
 }
+static int directCaptureMode;
+static BOOL directCaptureOk;
+static WCHAR directCaptureClient[MAX_PATH];
+static BOOL test_direct_capture(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
+    (void)error; (void)cap;
+    directCaptureOk = received && received->clientPathSet
+        && !lstrcmpW(received->clientPath, directCaptureClient)
+        && received->injectModeSet && !lstrcmpW(received->injectMode, L"auto")
+        && received->stopClientOnExit;
+    if (!directCaptureOk) return TRUE;
+    if (directCaptureMode == 0) {
+        directCaptureOk = received->answerModeAuto && !received->autoSubmit
+            && contains(received->sharedSettingsJson, "\"cx.new.study.enableAnswer\":false")
+            && contains(received->sharedSettingsJson, "\"cx.new.study.upload\":\"save\"")
+            && contains(received->sharedSettingsJson, "\"cx.new.study.mode\":\"manually\"")
+            && contains(received->sharedSettingsJson, "\"common.settings.windows-manual-answer-count\":3")
+            && !contains(received->sharedSettingsJson, "tk_fixture_direct");
+    } else {
+        directCaptureOk = !received->answerModeAuto
+            && contains(received->sharedSettingsJson, "\"common.settings.windows-manual-answer-count\":3")
+            && contains(received->sharedSettingsJson, "\"script.ui.panelMode\":\"hold\"")
+            && contains(received->sharedSettingsJson, "tk_fixture_direct")
+            && !contains(received->sharedSettingsJson, "\"cx.new.study.enableAnswer\":false");
+    }
+    return TRUE;
+}
 static BOOL CALLBACK find_window(HWND window, LPARAM parameter) {
     struct { const WCHAR *name; HWND found; } *search = (void *)parameter;
     DWORD pid; WCHAR name[80];
@@ -1549,6 +1575,15 @@ static void test_title_expansion(HWND window) {
     check(GetDlgItem(window, HOME_EXAM) && !state->examPage && !GetDlgItem(window, HOME_SCRIPT_URL)
         && !state->worker, "five title clicks reveal only the button");
 }
+static BOOL script_text_contains(const WCHAR *text, const WCHAR *part);
+static BOOL local_window_shows_text(HWND window, const WCHAR *needle) {
+    HWND child; WCHAR text[512];
+    for (child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(child)) continue;
+        if (GetWindowTextW(child, text, ARRAYSIZE(text)) > 0 && script_text_contains(text, needle)) return TRUE;
+    }
+    return FALSE;
+}
 static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD time) {
     HWND home = owned_window(HOME_CLASS); HWND edge; LOGFONTW font; HICON icon; DWORD i;
     const int ids[] = { HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE };
@@ -1585,44 +1620,187 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     check(!cx_script_lease_active(), "local exam test starts without manufacturing a script lease");
     {
         HWND heading=GetDlgItem(home,HOME_SCRIPT_HEADING);
-        DWORD before=networkCalls;
         WCHAR result[160];
-        CX_ADAPTER_REPLY sample={0};
         SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_SCRIPT_HEADING,STN_CLICKED),0);
         check(heading && !state->titleClicks,"a menu command cannot select local practice");
         for (i=0;i<HOME_TITLE_CLICKS;++i) {
             check(!state->localExam, "local practice remains hidden before the fifth click");
             SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_SCRIPT_HEADING,STN_CLICKED),(LPARAM)heading);
         }
-        check(GetDlgItem(home,HOME_SAMPLE_PAGE) && GetDlgItem(home,HOME_SAMPLE_CLIENT)
-            && GetDlgItem(home,HOME_SAMPLE_SETUP) && !state->practicePage,
-            "entering local tests does not start a listener, scan or launch a program");
-        check(state->localExam && !IsWindowEnabled(GetDlgItem(home,HOME_SAMPLE_QUERY)) &&
-            !(GetWindowLongW(GetDlgItem(home,HOME_EXAM_START),GWL_STYLE)&WS_VISIBLE),
-            "practice uses no script and refuses public or unsigned test searches");
-        SendDlgItemMessageW(home,HOME_SAMPLE_FIRST+1,BM_CLICK,0,0);
-        SendDlgItemMessageW(home,HOME_SAMPLE_CHECK,BM_CLICK,0,0);
-        GetWindowTextW(state->status,result,ARRAYSIZE(result));
-        check(!lstrcmpW(result,L"答对了！可以继续下一题。"),"the local sample can be graded offline");
-        SendDlgItemMessageW(home,HOME_SAMPLE_NEXT,BM_CLICK,0,0);
-        SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_EXAM_START,BN_CLICKED),(LPARAM)GetDlgItem(home,HOME_EXAM_START));
-        SendMessageW(home,WM_COMMAND,MAKEWPARAM(HOME_SAMPLE_QUERY,BN_CLICKED),(LPARAM)GetDlgItem(home,HOME_SAMPLE_QUERY));
-        check(state->sampleIndex==1 && !state->worker && networkCalls==before && !examCalled,
-            "hidden controls cannot start an exam or contact the configured service");
-        sample.status=200; sample.body="{\"answer\":{\"bestAnswer\":[\"60\"]}}";sample.length=lstrlenA(sample.body);
-        check(home_sample_result(&sample,result,ARRAYSIZE(result),&home_samples[1],NULL)&&!lstrcmpW(result,L"题库返回的答案为 60"),
-            "practice shows only the structured answer");
+        check(GetDlgItem(home,HOME_SAMPLE_PAGE) && GetDlgItem(home,HOME_SAMPLE_SCAN)
+            && GetDlgItem(home,HOME_SAMPLE_CONFIGURE) && GetDlgItem(home,HOME_SAMPLE_LAUNCH)
+            && GetDlgItem(home,HOME_SAMPLE_LEAVE) && !state->practicePage && !state->practiceWindow && !state->simPrepare,
+            "entering local tests shows simulation and direct-launch modes without starting a listener, scan or launch");
+        check(state->localExam && !(GetWindowLongW(GetDlgItem(home,HOME_EXAM_START),GWL_STYLE)&WS_VISIBLE)
+            && !local_window_shows_text(home,L"令牌") && !local_window_shows_text(home,L"本地回环") && !local_window_shows_text(home,L"局域网"),
+            "local tests hide the script form and do not display token settings or private-address hints");
+        check(state->directPracticeReady && !state->directPractice.manual
+            && !lstrcmpW(state->directPractice.answerKey,L"F8") && state->directPractice.count==1
+            && state->directPractice.panelMode==CX_PRACTICE_PANEL_ALWAYS
+            && !lstrcmpW(state->directPractice.panelKey,L"Ctrl+Shift+A") && state->directPractice.deep,
+            "direct launch starts from bounded interaction defaults");
+        check(cx_wv2_version_ok(L"158.0.4370.61") && !cx_wv2_version_ok(L"0.0.0.0")
+            && !cx_wv2_version_ok(L"158..1") && !cx_wv2_version_ok(L""),
+            "WebView2 Runtime detection accepts only a non-zero dotted version");
+        {
+            static WCHAR savedBase[CX_HOME_ADAPTER_URL_CAP];
+            static WCHAR savedKey[CX_HOME_API_KEY_CAP];
+            static CX_HOME_CONFIG *prepared;
+            static CX_OPTIONS *preparedOptions;
+            static char *preparedSettings;
+            CX_PRACTICE_INTERACTION io;
+            char patch[1536];
+            DWORD patchLength = 0, settingsLength = 0;
+            lstrcpynW(savedBase, shared.adapterBaseUrl, ARRAYSIZE(savedBase));
+            lstrcpynW(savedKey, shared.apiKey, ARRAYSIZE(savedKey));
+            lstrcpyW(shared.adapterBaseUrl, L"http://127.0.0.1:8060");
+            lstrcpyW(shared.apiKey, L"tk_fixture_direct");
+            check(home_direct_credential(state)==1
+                && home_direct_token_allowed(L"http://192.168.1.5:8060", L"tk_fixture_direct")
+                && home_direct_token_allowed(L"http://10.0.0.9:8060", L"tk_fixture_direct")
+                && !home_direct_token_allowed(L"https://fixture.invalid/", L"tk_fixture_direct")
+                && !home_direct_token_allowed(L"http://10.0.0.9:8060", L"sr_fixture")
+                && !home_direct_token_allowed(L"http://127.0.0.1:8060", L""),
+                "local and LAN addresses reuse the configured personal token without exchange; public addresses and script tokens do not");
+            io = state->directPractice;
+            io.manual = TRUE; io.answerKey[0] = 0; io.count = 2;
+            check(!home_direct_interaction_validate(&io, result, ARRAYSIZE(result)),
+                "manual direct testing rejects a missing answer key");
+            lstrcpyW(io.answerKey, L"F8"); io.count = 0;
+            check(!home_direct_interaction_validate(&io, result, ARRAYSIZE(result)),
+                "manual direct testing rejects a non-positive question count");
+            io.count = 3; io.panelMode = CX_PRACTICE_PANEL_HOLD; lstrcpyW(io.panelKey, L"F8");
+            check(!home_direct_interaction_validate(&io, result, ARRAYSIZE(result)),
+                "direct testing rejects one shortcut serving both answer and panel actions");
+            lstrcpyW(io.panelKey, L"Ctrl+W");
+            check(!home_direct_interaction_validate(&io, result, ARRAYSIZE(result)),
+                "direct testing rejects shortcuts swallowed by the exam client keyboard hook");
+            lstrcpyW(io.panelKey, L"Ctrl+Shift+A");
+            check(home_direct_interaction_validate(&io, result, ARRAYSIZE(result))
+                && home_direct_interaction_patch(&io, FALSE, patch, sizeof(patch), &patchLength)
+                && contains(patch, "\"common.settings.windows-answer-mode\":\"manual\"")
+                && contains(patch, "\"common.settings.windows-answer-key\":\"F8\"")
+                && contains(patch, "\"common.settings.windows-manual-answer-count\":3")
+                && contains(patch, "\"common.settings.windows-panel-enabled\":true")
+                && contains(patch, "\"script.ui.panelMode\":\"hold\"")
+                && contains(patch, "\"script.ui.panelShortcut\":\"Ctrl+Shift+A\""),
+                "valid interaction settings serialize to the production page keys");
+            check(home_direct_interaction_patch(&io, TRUE, patch, sizeof(patch), &patchLength)
+                && contains(patch, "\"common.settings.windows-answer-mode\":\"auto\"")
+                && contains(patch, "\"common.settings.windows-auto-submit\":false")
+                && contains(patch, "\"cx.new.study.enableAnswer\":false")
+                && contains(patch, "\"cx.new.study.enableChapterTest\":false")
+                && contains(patch, "\"cx.new.study.enableAIFallbackAnswer\":false")
+                && contains(patch, "\"cx.new.study.enableExamAutoSubmit\":false")
+                && contains(patch, "\"cx.new.study.upload\":\"save\"")
+                && contains(patch, "\"cx.new.study.mode\":\"manually\""),
+                "injection-only testing freezes auto answer, manual trigger and submission");
+            prepared = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*prepared));
+            preparedOptions = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*preparedOptions));
+            preparedSettings = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_OPTIONS_JSON_CAP);
+            if (!prepared || !preparedOptions || !preparedSettings) ExitProcess(8);
+        check(home_direct_prepare(state, &io, L"C:\\fixture\\CXExam.exe", prepared, preparedOptions,
+                    result, ARRAYSIZE(result)) == 1
+                && !prepared->scriptIdentity[0] && !prepared->verifiedExam.token[0]
+                && !lstrcmpW(prepared->apiKey, L"tk_fixture_direct")
+                && preparedOptions->clientPathSet && !lstrcmpW(preparedOptions->clientPath, L"C:\\fixture\\CXExam.exe")
+                && !preparedOptions->selectClient && !preparedOptions->scanClients && !preparedOptions->silentScenario
+                && preparedOptions->injectModeSet && !lstrcmpW(preparedOptions->injectMode, L"auto")
+                && preparedOptions->stopClientOnExit,
+                "direct prepare selects the local personal token path and pins the scanned client");
+            check(home_build_settings(state, prepared, preparedSettings, CX_OPTIONS_JSON_CAP, &settingsLength,
+                    result, ARRAYSIZE(result))
+                && contains(preparedSettings, "\"common.settings.windows-answer-mode\":\"manual\"")
+                && contains(preparedSettings, "\"common.settings.windows-manual-answer-count\":3")
+                && contains(preparedSettings, "\"script.ui.panelMode\":\"hold\"")
+                && contains(preparedSettings, "\"common.settings.tiku-adapter.key\":\"tk_fixture_direct\"")
+                && !contains(preparedSettings, "script-identity"),
+                "direct interaction overrides and the personal token reach injected page settings");
+            SecureZeroMemory(prepared, sizeof(*prepared)); SecureZeroMemory(preparedOptions, sizeof(*preparedOptions));
+            SecureZeroMemory(preparedSettings, CX_OPTIONS_JSON_CAP);
+            HeapFree(GetProcessHeap(), 0, prepared); HeapFree(GetProcessHeap(), 0, preparedOptions);
+            HeapFree(GetProcessHeap(), 0, preparedSettings);
+            lstrcpyW(shared.adapterBaseUrl, L"https://fixture.invalid/");
+            prepared = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*prepared));
+            preparedOptions = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*preparedOptions));
+            preparedSettings = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_OPTIONS_JSON_CAP);
+            if (!prepared || !preparedOptions || !preparedSettings) ExitProcess(8);
+            check(home_direct_credential(state) == 0
+                && home_direct_prepare(state, &io, L"C:\\fixture\\CXExam.exe", prepared, preparedOptions,
+                    result, ARRAYSIZE(result)) == 0
+                && !prepared->apiKey[0] && !prepared->scriptIdentity[0] && !prepared->verifiedExam.token[0]
+                && preparedOptions->clientPathSet && preparedOptions->injectModeSet
+                && home_build_settings(state, prepared, preparedSettings, CX_OPTIONS_JSON_CAP, &settingsLength,
+                    result, ARRAYSIZE(result))
+                && contains(preparedSettings, "\"cx.new.study.enableAnswer\":false")
+                && contains(preparedSettings, "\"common.settings.windows-answer-mode\":\"auto\"")
+                && contains(preparedSettings, "\"common.settings.windows-auto-submit\":false")
+                && contains(preparedSettings, "\"script.ui.panelMode\":\"hold\"")
+                && !contains(preparedSettings, "tk_fixture_direct")
+                && !contains(preparedSettings, "script-identity"),
+                "public and tokenless direct testing still prepares a frozen injection test without leaking the personal token");
+            SecureZeroMemory(prepared, sizeof(*prepared)); SecureZeroMemory(preparedOptions, sizeof(*preparedOptions));
+            SecureZeroMemory(preparedSettings, CX_OPTIONS_JSON_CAP);
+            HeapFree(GetProcessHeap(), 0, prepared); HeapFree(GetProcessHeap(), 0, preparedOptions);
+            HeapFree(GetProcessHeap(), 0, preparedSettings);
+            {
+                CX_HOME_EXAM_RUN savedRun = state->examRun;
+                WCHAR dummy[MAX_PATH];
+                HANDLE file;
+                DWORD tempLen = GetTempPathW(MAX_PATH - 16, dummy);
+                if (!tempLen || tempLen + 16 >= ARRAYSIZE(dummy)) ExitProcess(9);
+                lstrcatW(dummy, L"CXExam.exe");
+                file = CreateFileW(dummy, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (file == INVALID_HANDLE_VALUE) ExitProcess(9);
+                CloseHandle(file);
+                lstrcpynW(state->directClientPath, dummy, ARRAYSIZE(state->directClientPath));
+                lstrcpynW(directCaptureClient, dummy, ARRAYSIZE(directCaptureClient));
+                state->directPractice.manual = TRUE;
+                state->directPractice.count = 3;
+                state->directPractice.panelMode = CX_PRACTICE_PANEL_HOLD;
+                lstrcpyW(state->directPractice.answerKey, L"F8");
+                lstrcpyW(state->directPractice.panelKey, L"Ctrl+Shift+A");
+                state->directPractice.deep = FALSE;
+                state->examRun = test_direct_capture;
+                directCaptureMode = 0; directCaptureOk = FALSE;
+                home_direct_launch(state);
+                check(directCaptureOk && state->localExam,
+                    "frozen direct launch starts the real exam callback with answering disabled and no personal token");
+                lstrcpyW(shared.adapterBaseUrl, L"http://127.0.0.1:8060");
+                lstrcpyW(shared.apiKey, L"tk_fixture_direct");
+                directCaptureMode = 1; directCaptureOk = FALSE;
+                home_direct_launch(state);
+                check(directCaptureOk && state->localExam,
+                    "local direct launch starts the real exam callback with the personal token and answering enabled");
+                state->examRun = savedRun;
+                state->directClientPath[0] = 0;
+                DeleteFileW(dummy);
+            }
+            lstrcpynW(shared.adapterBaseUrl, savedBase, ARRAYSIZE(savedBase));
+            lstrcpynW(shared.apiKey, savedKey, ARRAYSIZE(savedKey));
+        }
+        {
+            CX_ADAPTER_REPLY sample={0};
+            sample.status=200; sample.body="{\"answer\":{\"bestAnswer\":[\"60\"]}}";sample.length=lstrlenA(sample.body);
+            check(home_sample_result(&sample,result,ARRAYSIZE(result),&home_samples[1],NULL)&&!lstrcmpW(result,L"题库返回的答案为 60"),
+                "practice shows only the structured answer");
+        }
         {
             int choice;
+            CX_ADAPTER_REPLY sample={0};
+            sample.status=200; sample.body="{\"answer\":{\"bestAnswer\":[\"60\"]}}";sample.length=lstrlenA(sample.body);
             check(home_sample_result(&sample, result, ARRAYSIZE(result), &home_samples[1], &choice)
                 && choice == 0, "only the answer index goes to the local page");
             check(!home_sample_result(&sample, result, ARRAYSIZE(result), &home_samples[0], &choice)
                 && choice == CX_PRACTICE_MISS, "a mismatched answer is never guessed");
         }
-        sample.status=403;
-        check(!home_sample_result(&sample,result,ARRAYSIZE(result),&home_samples[1],NULL),"a rejected answer is never displayed");
+        {
+            CX_ADAPTER_REPLY sample={0};
+            sample.status=403;
+            check(!home_sample_result(&sample,result,ARRAYSIZE(result),&home_samples[1],NULL),"a rejected answer is never displayed");
+        }
         SendDlgItemMessageW(home,HOME_SAMPLE_LEAVE,BM_CLICK,0,0);
-        check(!state->localExam&&!GetDlgItem(home,HOME_SAMPLE_CLIENT)&&!GetDlgItem(home,HOME_SAMPLE_PAGE)&&!cx_script_lease_active(),
+        check(!state->localExam&&!GetDlgItem(home,HOME_SAMPLE_SCAN)&&!GetDlgItem(home,HOME_SAMPLE_PAGE)&&!cx_script_lease_active(),
             "leaving practice restores the original authorization page without a grant");
     }
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
@@ -1644,9 +1822,13 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
     home_copy(shared.settingsJson, CX_HOME_SETTINGS_CAP, separate.settingsJson);
     check(cx_script_lease_start(shared.adapterBaseUrl, L"/heartbeat", shared.apiKey, shared.scriptIdentity,
         L"2099-01-01T00:00:00Z", errorText, 512), "start the synthetic matching lease");
+    check(home_direct_credential(state) == 2,
+        "non-local direct testing requires and uses the live short-lived script grant");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);
     check(examCalled, "a matching private grant and live lease authorize the owned callback");
     cx_script_lease_stop();
+    check(home_direct_credential(state) == 0,
+        "an expired or stopped script grant cannot authorize non-local direct testing");
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_BACK, BN_CLICKED), 0);
     check(!state->examPage && !GetDlgItem(home, HOME_SCRIPT_URL)
         && IsWindowVisible(GetDlgItem(home, HOME_EDGE)) == showWindows,

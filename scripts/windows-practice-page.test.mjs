@@ -76,8 +76,34 @@ test('practice is a self-contained file with one optional host slot', async () =
   for (const file of ['assets.rc.in', 'multi-assets.rc.in']) {
     const resources = await readFile(new URL('../windows/native-source/' + file, import.meta.url), 'utf8');
     assert.match(resources, /CX_RESOURCE_PRACTICE_PAGE RCDATA "@PRACTICE_PAGE@"/);
+    assert.match(resources, /CX_RESOURCE_WEBVIEW2_LOADER RCDATA "@WEBVIEW2_LOADER@"/);
   }
   assert.doesNotMatch(html, /https?:\/\/|<script[^>]+src=|<iframe|<form\b|localStorage|sessionStorage|indexedDB|document\.cookie|XMLHttpRequest|fetch\(|WebSocket|sendBeacon|postMessage|window\.(?:open|close)\(/i);
+});
+
+test('native local test uses on-demand WebView2, keeps direct launch native, and shows no token settings', async () => {
+  const local = await readFile(new URL('../windows/native-source/home-local-exam.inc', import.meta.url), 'utf8');
+  const webview = await readFile(new URL('../windows/native-source/practice-webview2.inc', import.meta.url), 'utf8');
+  const direct = await readFile(new URL('../windows/native-source/practice-direct.inc', import.meta.url), 'utf8');
+  const home = await readFile(new URL('../windows/native-source/home.c', import.meta.url), 'utf8');
+  assert.doesNotMatch(local, /cx_ordinary_open_website|Default browser|默认浏览器/);
+  assert.match(local, /cx_wv2_runtime_installed\(\)/);
+  assert.match(local, /cx_wv2_ensure_runtime\(/);
+  assert.match(local, /home_direct_settings_dialog\(/);
+  assert.match(local, /home_direct_scan\(/);
+  assert.doesNotMatch(local, /HOME_SAMPLE_SETUP|服务与令牌/);
+  assert.match(webview, /CreateCoreWebView2EnvironmentWithOptions/);
+  assert.match(webview, /createEnvironment\(NULL, sim->userData/);
+  assert.ok(webview.includes('{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'));
+  assert.ok(webview.includes('LinkId=2124703'));
+  assert.ok(webview.includes('EdgeUpdate'));
+  assert.ok(webview.includes('Clients'));
+  assert.equal((webview.match(/CreateFileW\(/g) || []).length >= 2, true);
+  assert.match(direct, /home_direct_token_allowed/);
+  assert.match(direct, /cx_test_network\(base\) != CX_PUBLIC/);
+  assert.match(direct, /cx_script_lease_current_grant/);
+  assert.match(home, /#define HOME_SIM_PREPARE_DONE/);
+  assert.match(home, /#define HOME_SIM_WINDOW_CLOSED/);
 });
 
 test('direct self-check and automatic mode grade actual choices against all six local answers', async () => {
@@ -206,7 +232,7 @@ test('hold is a live combination, releasing any key or leaving the window hides 
 test('manual linked batches ignore repeats and busy presses, apply deepThinking and stop at the remaining count', async () => {
   await practice(async page => {
     assert.equal(await page.$eval('#linked', el => el.checked), false);
-    assert.match(await text(page, '#host'), /回到 EXE 确认.*最多 6 题.*可能计费/);
+    assert.match(await text(page, '#host'), /确认框中确认.*最多 6 题.*可能计费/);
     await page.click('#linked');
     await page.keyboard.press('F8');
     assert.deepEqual(await calls(page), []);
@@ -259,7 +285,7 @@ for (const failure of ['expired', 'unavailable']) {
       await resultCount(page, 2);
       assert.deepEqual(await calls(page), [[0, true, 2], [1, true, 2]]);
       assert.equal(await text(page, '#failed'), '1');
-      assert.match(await text(page, '#message'), /返回 EXE 重新核验/);
+      assert.match(await text(page, '#message'), /关闭模拟页后重新打开/);
       assert.equal(await page.$eval('#start', el => el.disabled), true);
       await page.click('#linked');
       await page.click('[value=manual]');

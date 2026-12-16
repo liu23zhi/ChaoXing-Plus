@@ -16,6 +16,7 @@
 #include "resource.h"
 #include "script-lease.h"
 #include "diagnostic-notice.h"
+#include "practice-interaction.h"
 #include "ordinary-channel.h"
 #include "ordinary-receipts.inc"
 
@@ -75,8 +76,11 @@
 #define HOME_REFLOW_STYLE (WS_THICKFRAME | WS_VSCROLL | WS_CLIPCHILDREN)
 #define HOME_ORDINARY_EXTENSION_ID L"lcmeenlnjihhjcjoakekikoaldigonac"
 #define HOME_OPERATION_DONE (WM_APP + 24)
+#define HOME_SAMPLE_QUERY 1465
 #define HOME_CONFIRM_TEST_EXTENSION (WM_APP + 29)
 #define HOME_NOTICE_CHANGED (WM_APP + 30)
+#define HOME_SIM_PREPARE_DONE (WM_APP + 32)
+#define HOME_SIM_WINDOW_CLOSED (WM_APP + 33)
 /* 设备线程完成一次配额查询/会话上报后回到 UI 线程的唯一通道：
    所有 state->quota 的读取都发生在 UI 线程，与设备线程之间只经这条消息交接。 */
 #define HOME_DEVICE_DONE (WM_APP + 25)
@@ -194,6 +198,11 @@ typedef struct HOME_STATE {
     BOOL examPage, localExam;
     DWORD sampleIndex;
     struct CX_PRACTICE_PAGE *practicePage;
+    HWND practiceWindow;
+    struct HOME_SIM_PREPARE *simPrepare;
+    WCHAR directClientPath[MAX_PATH];
+    CX_PRACTICE_INTERACTION directPractice;
+    BOOL directPracticeReady;
     BOOL pageQuery, pageDeep, pagePrompt;
     DWORD pageIndex;
     int pageAnswer;
@@ -2277,8 +2286,8 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     EnableWindow(GetDlgItem(state->window, HOME_UPDATE), ready);
     home_cache_button(state, ready, TRUE);
     if (state->localExam) {
-        for (i=HOME_SAMPLE_FIRST;i<=HOME_SAMPLE_SETUP;++i) EnableWindow(GetDlgItem(state->window,i),enabled);
-        EnableWindow(GetDlgItem(state->window,HOME_SAMPLE_QUERY),enabled && home_local_sample_ready(state));
+        static const int localButtons[] = { HOME_SAMPLE_PAGE, HOME_SAMPLE_SCAN, HOME_SAMPLE_CONFIGURE, HOME_SAMPLE_LAUNCH, HOME_SAMPLE_LEAVE };
+        for (i = 0; i < ARRAYSIZE(localButtons); ++i) EnableWindow(GetDlgItem(state->window, localButtons[i]), enabled);
     }
     home_stage(state, enabled, signedHere, ready);
     EnableWindow(GetDlgItem(state->window, HOME_D04_INSPECT),
@@ -2892,9 +2901,9 @@ static void home_practice_request(HOME_STATE *state, LONG id) {
     if (!page->remaining) {
         int choice;
         state->pagePrompt = TRUE;
-        choice = MessageBoxW(state->window,
+        choice = MessageBoxW(state->practiceWindow ? state->practiceWindow : state->window,
             L"允许模拟页使用当前题库查询最多 6 道内置示例题？\r\n\r\n"
-            L"请求使用已验证的个人访问令牌，可能产生查询费用。浏览器只接收选项序号。",
+            L"请求使用已验证的个人访问令牌，可能产生查询费用。模拟页只接收选项序号。",
             L"确认模拟页题库联测", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND);
         state->pagePrompt = FALSE;
         if (state->practicePage != page || page->id != id) return;
@@ -2927,6 +2936,14 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         home_practice_request(state, (LONG)wParam);
         return 0;
     }
+    if (message == HOME_SIM_PREPARE_DONE) {
+        home_sim_prepare_done(state, wParam != 0);
+        return 0;
+    }
+    if (message == HOME_SIM_WINDOW_CLOSED) {
+        home_sim_window_closed(state, (LONG)wParam);
+        return 0;
+    }
     if (message == WM_CTLCOLORSTATIC) {
         int id = GetDlgCtrlID((HWND)lParam);
         COLORREF color = id == HOME_STATUS || id == HOME_SCRIPT_NOTICE || id == HOME_SCRIPT_DESCRIPTION ? CX_UI_MUTED : CX_UI_TEXT;
@@ -2952,28 +2969,9 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
                 !IsWindowEnabled((HWND)lParam)) return 0;
             if (id==HOME_SAMPLE_LEAVE) home_set_local_exam(state,FALSE);
             else if (id==HOME_SAMPLE_PAGE) home_open_practice_page(state);
-            else if (id==HOME_SAMPLE_CLIENT) home_local_open_client(state);
-            else if (id==HOME_SAMPLE_SETUP) {
-                BOOL verify = home_sample_can_verify(state);
-                home_show_main(state);
-                if (verify) home_initialize_device(state);
-                else home_edit_source(state, TRUE);
-            }
-            else if (id==HOME_SAMPLE_NEXT) {
-                state->sampleIndex=(state->sampleIndex+1)%ARRAYSIZE(home_samples);
-                home_sample_render(state);
-            } else if (id==HOME_SAMPLE_CHECK) {
-                const HOME_SAMPLE *sample=&home_samples[state->sampleIndex];
-                int choice=0;
-                while (choice<3 && !IsDlgButtonChecked(window,HOME_SAMPLE_FIRST+choice)) ++choice;
-                home_status(state,choice==3 ? L"请先选择一个答案。" : choice==sample->correct ?
-                    L"答对了！可以继续下一题。" : L"回答错误，请再试一次。");
-                home_reveal_control(window,&state->scriptView,state->status);
-            } else if (id==HOME_SAMPLE_QUERY && home_local_sample_ready(state)) {
-                if (MessageBoxW(window,L"只用当前服务的本地题库查询这道示例题？可能产生查询费用。",
-                    L"确认题库答题测试",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)==IDYES)
-                    home_begin(state,HOME_SAMPLE_QUERY,NULL,state->config);
-            }
+            else if (id==HOME_SAMPLE_SCAN) home_direct_scan(state);
+            else if (id==HOME_SAMPLE_CONFIGURE) home_direct_configure(state);
+            else if (id==HOME_SAMPLE_LAUNCH) home_direct_launch(state);
             return 0;
         }
     }
@@ -3288,7 +3286,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         }
     }
     if (message == WM_CLOSE) {
-        cx_practice_stop(&state->practicePage);
+        home_practice_close(state);
         if (state->guide) DestroyWindow(state->guide);
         home_device_stop_diagnostics(state);
         InterlockedIncrement(&state->statusGeneration);
@@ -3430,7 +3428,7 @@ static void home_show_exam(HOME_STATE *state) {
 }
 static void home_show_main(HOME_STATE *state) {
     if (!state || !state->examPage) return;
-    cx_practice_stop(&state->practicePage);
+    home_practice_close(state);
     state->scriptInspectionShown = FALSE;
     state->titleClicks=0; state->localExam=FALSE;
     EnumChildWindows(state->window, home_restore_main_control, 0); state->examPage = FALSE;
@@ -3573,7 +3571,7 @@ message_loop:
         else home_dispatch(window, state->examPage || !state->examRun ? &state->scriptView
             : state->ordinaryLayout ? &state->view : NULL, &message);
     }
-    cx_practice_stop(&state->practicePage);
+    home_practice_close(state);
     home_device_stop_diagnostics(state);
     if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
     if (state->guide) DestroyWindow(state->guide);

@@ -203,6 +203,10 @@ static BOOL cx_shortcut_blocked(const WCHAR *value) {
     return FALSE;
 }
 
+BOOL cx_options_shortcut_allowed(const WCHAR *value) {
+    return cx_shortcut(value) && !cx_shortcut_blocked(value);
+}
+
 void cx_options_init(CX_OPTIONS *o) {
     int i;
     if (!o) return;

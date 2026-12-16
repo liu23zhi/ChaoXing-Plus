@@ -87,7 +87,8 @@ $iconSource = Join-Path $root 'windows\share-file\assets\app-icon.ico'
 if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) { throw "Missing application icon: $iconSource" }
 $iconResourcePath = (Resolve-Path -LiteralPath $iconSource).Path.Replace('\', '\\')
 $practicePage = (Resolve-Path -LiteralPath (Join-Path $root 'windows\share-file\practice.html')).Path.Replace('\', '\\')
-$resourceSource = $resourceSource.Replace('@APP_ICON@', $iconResourcePath).Replace('@PRACTICE_PAGE@', $practicePage)
+$webview2Loader = (Resolve-Path -LiteralPath (Join-Path $sourceRoot 'webview2\WebView2Loader.x86.dll')).Path.Replace('\', '\\')
+$resourceSource = $resourceSource.Replace('@APP_ICON@', $iconResourcePath).Replace('@PRACTICE_PAGE@', $practicePage).Replace('@WEBVIEW2_LOADER@', $webview2Loader)
 $resourceFile = Join-Path $build 'assets.rc'
 $resourceObject = Join-Path $build 'assets.res'
 $resourceSource | Set-Content -LiteralPath $resourceFile -Encoding Unicode
@@ -95,7 +96,7 @@ $resourceSource | Set-Content -LiteralPath $resourceFile -Encoding Unicode
 if ($LASTEXITCODE -ne 0) { throw 'Native resource compilation failed.' }
 $multiResourceFile = Join-Path $build 'multi-assets.rc'
 $multiResourceObject = Join-Path $build 'multi-assets.res'
-$multiResourceSource = (Get-Content -LiteralPath (Join-Path $sourceRoot 'multi-assets.rc.in') -Raw -Encoding UTF8).Replace('@APP_ICON@', $iconResourcePath).Replace('@PRACTICE_PAGE@', $practicePage)
+$multiResourceSource = (Get-Content -LiteralPath (Join-Path $sourceRoot 'multi-assets.rc.in') -Raw -Encoding UTF8).Replace('@APP_ICON@', $iconResourcePath).Replace('@PRACTICE_PAGE@', $practicePage).Replace('@WEBVIEW2_LOADER@', $webview2Loader)
 $multiResourceSource | Set-Content -LiteralPath $multiResourceFile -Encoding Unicode
 & $resourceCompiler /nologo ('/i' + $sourceRoot) ('/fo' + $multiResourceObject) $multiResourceFile
 if ($LASTEXITCODE -ne 0) { throw 'Multi-file icon compilation failed.' }

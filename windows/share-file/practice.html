@@ -295,7 +295,7 @@
         <small>可展开查看本轮参数、作答进度和按键反馈。</small>
         <section id="host" hidden>
           <label class="toggle">题库联测<input id="linked" type="checkbox" role="switch"></label>
-          <small>首次开始联测，请回到 EXE 确认。每次确认最多 6 题，可能计费。联测将固定样题和深度思考设置发送给已配置的本机或局域网题库。</small>
+          <small>首次开始联测，请在确认框中确认。每次确认最多 6 题，可能计费。联测会将固定样题和深度思考设置发送给已配置的题库。</small>
         </section>
         <small><a class="sample-file" id="samples" download="本地联测样题.json">下载 6 道联测样题（JSON）</a></small>
       </div>
@@ -304,7 +304,7 @@
     <button class="mobile primary group" id="startMobile">开始测试</button>
   </aside>
 </main>
-<noscript>请在支持 JavaScript 的浏览器中打开本地模拟试题。</noscript>
+<noscript>请在支持 JavaScript 的环境中打开本地模拟试题。</noscript>
 <script>
 (function () {
   'use strict';
@@ -527,7 +527,7 @@
         '按 ' + cfg.answerKey + ' 从第 ' + (run.next + 1) + ' 题开始，每次处理 ' + cfg.count + ' 题。') : '自动答题中，可随时停止。';
     } else if (blocked && cfg.linked) {
       title = '题库联测已停止';
-      message = '请返回 EXE 重新核验，再打开模拟试题页。';
+      message = '请关闭模拟页后重新打开，以重新核验。';
     } else if (pending && cfg.linked) {
       title = '等待上一次联测结束';
       message = '上次结果不会计入新一轮。';
