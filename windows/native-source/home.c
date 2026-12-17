@@ -2288,6 +2288,7 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     if (state->localExam) {
         static const int localButtons[] = { HOME_SAMPLE_PAGE, HOME_SAMPLE_SCAN, HOME_SAMPLE_CONFIGURE, HOME_SAMPLE_LAUNCH, HOME_SAMPLE_LEAVE };
         for (i = 0; i < ARRAYSIZE(localButtons); ++i) EnableWindow(GetDlgItem(state->window, localButtons[i]), enabled);
+        EnableWindow(GetDlgItem(state->window, HOME_SAMPLE_OPEN), enabled && state->directClientPath[0]);
     }
     home_stage(state, enabled, signedHere, ready);
     EnableWindow(GetDlgItem(state->window, HOME_D04_INSPECT),
@@ -2971,6 +2972,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             else if (id==HOME_SAMPLE_PAGE) home_open_practice_page(state);
             else if (id==HOME_SAMPLE_SCAN) home_direct_scan(state, FALSE);
             else if (id==HOME_SAMPLE_CONFIGURE) home_direct_configure(state);
+            else if (id==HOME_SAMPLE_OPEN) home_open_selected_client(state);
             else if (id==HOME_SAMPLE_LAUNCH) home_direct_launch(state);
             return 0;
         }

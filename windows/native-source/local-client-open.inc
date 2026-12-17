@@ -34,13 +34,52 @@ static CX_SELECTION_STATUS local_choose(CX_DISCOVERY_RESULT *found, const CX_DIS
     }
 }
 
-static int local_open_client(int argc, WCHAR **argv) {
-    CX_DISCOVERY_OPTIONS search = {0};
-    CX_DISCOVERY_RESULT found = {0}, checked = {0};
+BOOL cx_open_local_client_file(HWND owner, const WCHAR *path, WCHAR *error, DWORD errorCap) {
+    CX_DISCOVERY_RESULT checked = {0};
     SYSTEM_INFO info;
     SHELLEXECUTEINFOW request = {0};
+    BOOL opened = FALSE;
+    WCHAR *directory = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_DISCOVERY_MAX_PATH * sizeof(WCHAR));
+    if (!directory) {
+        h_error(error, errorCap, L"内存不足，未打开客户端。");
+        return FALSE;
+    }
+    GetNativeSystemInfo(&info);
+    if (!cx_selection_local_drive(path)
+        || !cx_discovery_resolve_client(path, info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL,
+            &checked, error, errorCap)
+        || checked.count != 1 || !h_same(checked.items[0].path, path)
+        || !h_parent_dir(path, directory, CX_DISCOVERY_MAX_PATH)) {
+        h_error(error, errorCap, L"所选客户端已失效或不是本机可用的 CXExam.exe。");
+        goto done;
+    }
+    if (!directory[2]) directory[2] = L'\\'; /* root of a drive */
+    request.cbSize = sizeof(request);
+    request.hwnd = owner;
+    request.fMask = SEE_MASK_NOASYNC;
+    request.lpVerb = L"open";
+    request.lpFile = path;
+    request.lpDirectory = directory;
+    request.nShow = SW_SHOWNORMAL;
+    opened = ShellExecuteExW(&request);
+    if (!opened) {
+        DWORD reason = GetLastError();
+        WCHAR message[96];
+        wsprintfW(message, L"Windows 未能打开客户端，错误码 %lu。", reason);
+        h_error(error, errorCap, reason == ERROR_CANCELLED ? L"已取消打开客户端。" : message);
+    }
+done:
+    cx_discovery_free(&checked);
+    HeapFree(GetProcessHeap(), 0, directory);
+    return opened;
+}
+
+static int local_open_client(int argc, WCHAR **argv) {
+    CX_DISCOVERY_OPTIONS search = {0};
+    CX_DISCOVERY_RESULT found = {0};
+    SYSTEM_INFO info;
     WCHAR error[512] = {0};
-    WCHAR *path, *directory;
+    WCHAR *path;
     BOOL choose, common, debug = argc == 2 && h_same(argv[1], L"--console");
     int code = 4;
     if (argc != 1 && !debug) return 2;
@@ -48,9 +87,8 @@ static int local_open_client(int argc, WCHAR **argv) {
     common = h_same(argv[0], L"common");
     if (!choose && !common && !h_same(argv[0], L"auto")) return 2;
 
-    path = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 2 * CX_DISCOVERY_MAX_PATH * sizeof(WCHAR));
+    path = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_DISCOVERY_MAX_PATH * sizeof(WCHAR));
     if (!path) return 4;
-    directory = path + CX_DISCOVERY_MAX_PATH;
     GetNativeSystemInfo(&info);
     search.hostIs32Bit = info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL;
     search.mode = choose || common ? CX_DISCOVERY_SCAN_COMMON : CX_DISCOVERY_SCAN_FALLBACK_ALL;
@@ -80,27 +118,8 @@ static int local_open_client(int argc, WCHAR **argv) {
         if (!h_copy(path, CX_DISCOVERY_MAX_PATH, found.items[found.recommendedIndex].path)) goto done;
     }
 
-    /* Revalidate the exact file, even if it was found automatically. */
-    if (!cx_selection_local_drive(path)
-        || !cx_discovery_resolve_client(path, search.hostIs32Bit, &checked, error, ARRAYSIZE(error))
-        || checked.count != 1 || !h_same(checked.items[0].path, path)
-        || !h_parent_dir(path, directory, CX_DISCOVERY_MAX_PATH)) {
-        h_error(error, ARRAYSIZE(error), L"所选客户端已失效或不是本机可用的 CXExam.exe。");
-        goto done;
-    }
-    if (!directory[2]) directory[2] = L'\\'; /* root of a drive */
     if (debug) { h_print(L"正在打开 "); h_print(path); h_print(L"\r\n"); }
-    request.cbSize = sizeof(request);
-    request.fMask = SEE_MASK_NOASYNC;
-    request.lpVerb = L"open";
-    request.lpFile = path;
-    request.lpDirectory = directory;
-    request.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&request)) {
-        DWORD reason = GetLastError();
-        wsprintfW(error, L"Windows 未能打开客户端，错误码 %lu。", reason);
-        goto done;
-    }
+    if (!cx_open_local_client_file(NULL, path, error, ARRAYSIZE(error))) goto done;
     code = 0;
     if (debug) h_print(L"Windows 已接受打开请求。\r\n");
 done:
@@ -108,7 +127,6 @@ done:
         h_print(error[0] ? error : L"未能打开客户端。");
         h_print(L"\r\n");
     }
-    cx_discovery_free(&checked);
     cx_discovery_free(&found);
     HeapFree(GetProcessHeap(), 0, path);
     return code;

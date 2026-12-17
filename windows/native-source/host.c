@@ -3666,7 +3666,7 @@ static BOOL h_home_restart_result(BOOL restarted, DWORD childCode, BOOL localTes
     if (!childCode) return TRUE;
     if (childCode == HOST_EXIT_INCOMPLETE_RESTART) {
         h_error(error, cap, localTest
-            ? L"切换权限后未能继续本地测试。客户端未启动，已保留所选路径和交互设置。"
+            ? L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。可点「正常打开」单独打开客户端。"
             : L"切换权限后未能继续本次启动，客户端未启动。");
     } else {
         h_error(error, cap, L"管理员进程返回错误，本次启动未完成。");

@@ -32,6 +32,13 @@ static void require(BOOL ok, const char *stage) {
     if (!ok) ExitProcess(1);
 }
 
+/* This fixture never opens external applications. */
+BOOL cx_open_local_client_file(HWND owner, const WCHAR *path, WCHAR *error, DWORD cap) {
+    (void)owner; (void)path; (void)error; (void)cap;
+    require(FALSE, "unexpected request to open a local client");
+    return FALSE;
+}
+
 /* Negative-specific read-only observer; a dead listener or a generic network
  * error must never pass as distrust. Also exercise the actual product probe. */
 static void CALLBACK observe_tls(HINTERNET request, DWORD_PTR context, DWORD status, void *value, DWORD size) {
@@ -137,6 +144,7 @@ static void prepare_dir(const WCHAR *dir) {
     }
     require(empty, "fresh profile contains no existing local agreement or registration");
     home_copy(ci_options.dataDir, ARRAYSIZE(ci_options.dataDir), full);
+    ci_options.dataDirSet = TRUE;
     wsprintfW(ci_options.configPath, L"%s\\c.json", full);
     ci_options.configPathSet = TRUE;
 }
@@ -245,7 +253,7 @@ static void probe(const WCHAR *dir) {
     ci_scope.home = &ci_home; ci_scope.owner = ci_home.admittedOwner;
     lstrcpyW(ci_home.deviceId, ci_home.admittedOwner.device); ci_home.deviceInitialized = TRUE;
     ci_home.pendingAdmitted = FALSE; SecureZeroMemory(&ci_home.pendingOwner, sizeof(ci_home.pendingOwner));
-    require(cx_or_locate(dir, &location) && cx_or_absent(location.path) && cx_or_absent(location.temp), "clean atomic outbox");
+    require(cx_or_locate(ci_options.dataDir, &location, TRUE) && cx_or_absent(location.path) && cx_or_absent(location.temp), "clean atomic outbox");
     work(FALSE, TRUE);
     work(TRUE, FALSE);
     require(outbox_one(&location, firstDevice), "unknown first receipt retained exactly one complete native packet and no staging file");

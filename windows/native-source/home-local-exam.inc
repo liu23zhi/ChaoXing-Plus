@@ -1,7 +1,5 @@
-/* Local practice is a separate screen. It offers two explicit test modes:
-   1. an in-app WebView2 simulation page (prepared on demand), and
-   2. direct launch of a scanned CXExam.exe with injected interaction settings.
-   It never manufactures an exam lease or passes a credential to another app. */
+/* Local practice provides a simulation and a client test. The independent
+   Windows open action takes just the selected file and applies no settings. */
 #ifndef CX_HOME_LOCAL_EXAM_INC
 #define CX_HOME_LOCAL_EXAM_INC
 
@@ -19,6 +17,7 @@
 #define HOME_SAMPLE_DIRECT_HEADING 1464
 #define HOME_SAMPLE_CLIENT_TEXT 1465
 #define HOME_SAMPLE_CONFIG_TEXT 1469
+#define HOME_SAMPLE_OPEN 1470
 
 typedef struct HOME_SAMPLE {
     const WCHAR *question, *choices[3];
@@ -198,6 +197,9 @@ static void home_local_layout(HOME_STATE *home, int margin, int width) {
     static const HOME_CELL directActions[] = {
         {HOME_SAMPLE_SCAN, 0, 0, 1, FALSE}, {HOME_SAMPLE_CONFIGURE, 0, 0, 1, FALSE}
     };
+    static const HOME_CELL launchActions[] = {
+        {HOME_SAMPLE_LAUNCH, 0, 0, 1, FALSE}, {HOME_SAMPLE_OPEN, 0, 0, 1, FALSE}
+    };
     int y, button;
     y = home_view_text(window, view, HOME_SCRIPT_HEADING, margin, margin, width, home_px(32)) + home_px(6);
     y = home_view_text(window, view, HOME_SCRIPT_DESCRIPTION, margin, y, width, home_px(34)) + home_px(12);
@@ -210,9 +212,8 @@ static void home_local_layout(HOME_STATE *home, int margin, int width) {
     y = home_view_text(window, view, HOME_SAMPLE_CLIENT_TEXT, margin, y, width, home_px(30)) + home_px(4);
     y = home_view_grid(window, view, margin, y, width, width >= home_px(400) ? 2 : 1, home_px(38), directActions, ARRAYSIZE(directActions)) + home_px(2);
     y = home_view_text(window, view, HOME_SAMPLE_CONFIG_TEXT, margin, y, width, home_px(38)) + home_px(4);
-    button = min(width, home_px(180));
-    home_place(window, view, HOME_SAMPLE_LAUNCH, margin, y, button, home_px(40));
-    y += home_px(50);
+    y = home_view_grid(window, view, margin, y, min(width, home_px(368)), width >= home_px(320) ? 2 : 1,
+        home_px(40), launchActions, ARRAYSIZE(launchActions)) + home_px(2);
     y = home_view_text(window, view, HOME_EXAM_STATUS, margin, y, width, home_px(38)) + home_px(6);
     y = home_view_text(window, view, HOME_SCRIPT_NOTICE, margin, y, width, home_px(34)) + home_px(10);
     button = min(width, home_px(150));
@@ -225,6 +226,7 @@ static void home_local_layout(HOME_STATE *home, int margin, int width) {
 static void home_local_refresh(HOME_STATE *state) {
     WCHAR line[640], summary[320];
     if (!state || !state->localExam) return;
+    EnableWindow(GetDlgItem(state->window, HOME_SAMPLE_OPEN), state->directClientPath[0] && !state->worker && !state->closing);
     if (state->directClientPath[0]) {
         wsprintfW(line, L"客户端：%s", state->directClientPath);
         SetDlgItemTextW(state->window, HOME_SAMPLE_CLIENT_TEXT, line);
@@ -254,6 +256,7 @@ static void home_local_create(HOME_STATE *state) {
         {HOME_SAMPLE_SCAN, L"扫描 CXExam.exe", CX_UI_SECONDARY},
         {HOME_SAMPLE_CONFIGURE, L"修改交互设置…", CX_UI_SECONDARY},
         {HOME_SAMPLE_LAUNCH, L"注入并启动", CX_UI_PRIMARY},
+        {HOME_SAMPLE_OPEN, L"正常打开（不注入）", CX_UI_SECONDARY},
         {HOME_SAMPLE_LEAVE, L"返回脚本授权", CX_UI_SECONDARY}
     };
     home_local_static(state, L"模拟页", SS_NOPREFIX, HOME_SAMPLE_SIM_HEADING, TRUE);
@@ -273,7 +276,7 @@ static void home_local_destroy(HOME_STATE *state) {
     static const int ids[] = {
         HOME_SAMPLE_SIM_HEADING, HOME_SAMPLE_SIM_DESC, HOME_SAMPLE_DIRECT_HEADING,
         HOME_SAMPLE_CLIENT_TEXT, HOME_SAMPLE_CONFIG_TEXT, HOME_SAMPLE_PAGE,
-        HOME_SAMPLE_SCAN, HOME_SAMPLE_CONFIGURE, HOME_SAMPLE_LAUNCH, HOME_SAMPLE_LEAVE
+        HOME_SAMPLE_SCAN, HOME_SAMPLE_CONFIGURE, HOME_SAMPLE_LAUNCH, HOME_SAMPLE_OPEN, HOME_SAMPLE_LEAVE
     };
     DWORD i;
     for (i = 0; i < ARRAYSIZE(ids); ++i) {
@@ -381,8 +384,23 @@ static void home_direct_scan(HOME_STATE *state, BOOL forLaunch) {
         return;
     }
     home_copy(state->directClientPath, ARRAYSIZE(state->directClientPath), path);
-    if (!forLaunch) home_status(state, L"已选择客户端，可修改交互设置或点击「注入并启动」。");
+    if (!forLaunch) home_status(state, L"已选择客户端。「正常打开」仅打开所选程序，不应用交互设置。");
     home_local_refresh(state);
+}
+
+static void home_open_selected_client(HOME_STATE *state) {
+    WCHAR error[256] = {0};
+    if (!state->localExam || state->closing || state->worker || state->pagePrompt || !state->directClientPath[0]) return;
+    if (!home_practice_client_path(state->directClientPath)) {
+        state->directClientPath[0] = 0;
+        home_status(state, L"所选客户端已不可用，请重新扫描 CXExam.exe。");
+        home_local_refresh(state);
+        return;
+    }
+    if (cx_open_local_client_file(state->window, state->directClientPath, error, ARRAYSIZE(error)))
+        home_status(state, L"已请求 Windows 打开所选客户端，未应用交互设置。");
+    else
+        home_status(state, error[0] ? error : L"未能打开所选客户端。");
 }
 
 static void home_direct_configure(HOME_STATE *state) {

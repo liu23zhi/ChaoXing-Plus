@@ -27,6 +27,9 @@ typedef struct CX_HOME_CONFIG {
 
 typedef BOOL (*CX_HOME_EXAM_RUN)(CX_OPTIONS *options, WCHAR *error, DWORD errorCap);
 
+/* Plain Windows open of one explicitly selected file. Never scans for a replacement. */
+BOOL cx_open_local_client_file(HWND owner, const WCHAR *path, WCHAR *error, DWORD errorCap);
+
 void cx_home_config_init(CX_HOME_CONFIG *config);
 BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options,
     WCHAR *error, DWORD errorCap);

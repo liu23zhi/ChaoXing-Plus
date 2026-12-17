@@ -571,7 +571,13 @@ static void local_shortcut_tests(void) {
     reset(); commandLineFixture = L"host.exe --open-local-client choose --version";
     check(HostWinMain(NULL, NULL, NULL, 0) == 2 && !scans && !homeCalls && !defaultLoads && localOpens == 5,
         "mixed shortcut actions are rejected before discovery");
+    check(cx_open_local_client_file(NULL, localFile, h_main_error, HOST_ERROR_CAP) && localOpens == 6
+        && !scans && localChoices == 2 && !launches && !restartCalls,
+        "an already selected local file goes directly to the same Windows open request");
     if (!DeleteFileW(localFile) || !RemoveDirectoryW(root)) ExitProcess(86);
+    check(!cx_open_local_client_file(NULL, localFile, h_main_error, HOST_ERROR_CAP)
+        && localOpens == 6 && !scans && localChoices == 2,
+        "a stale exact path cannot trigger another scan or open request");
     localRoots = NULL;
 }
 static void script_address_diagnostics_tests(void) {
@@ -584,7 +590,7 @@ static void script_address_diagnostics_tests(void) {
         && !scans && !selections && !launches && !restartCalls && !reports,
         "an internal restart without a launch context returns failure instead of opening empty diagnostics");
     check(!h_home_restart_result(TRUE, childCode, TRUE, h_main_error, HOST_ERROR_CAP)
-        && h_same(h_main_error, L"切换权限后未能继续本地测试。客户端未启动，已保留所选路径和交互设置。"),
+        && h_same(h_main_error, L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。可点「正常打开」单独打开客户端。"),
         "the waiting practice page gets an incomplete restart result with no script address request");
     check(!h_home_restart_result(FALSE, 3, TRUE, h_main_error, HOST_ERROR_CAP)
         && h_same(h_main_error, L"已取消管理员权限请求，客户端未启动。"),
