@@ -206,6 +206,7 @@ static int home_direct_prepare(const HOME_STATE *state, const CX_PRACTICE_INTERA
     CopyMemory(launchOptions, state->options, sizeof(*launchOptions));
     home_copy(launchOptions->clientPath, CX_OPTIONS_PATH_CAP, clientPath);
     launchOptions->clientPathSet = TRUE;
+    launchOptions->practiceClientPicked = TRUE;
     launchOptions->clientFirstSet = FALSE;
     launchOptions->clientFirst = FALSE;
     launchOptions->scanClientsSet = FALSE;

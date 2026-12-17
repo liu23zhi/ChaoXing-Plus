@@ -368,11 +368,11 @@ static void home_sim_window_closed(HOME_STATE *state, LONG pageId) {
     }
 }
 
-static void home_direct_scan(HOME_STATE *state) {
-    WCHAR path[MAX_PATH], line[640];
+static void home_direct_scan(HOME_STATE *state, BOOL forLaunch) {
+    WCHAR path[MAX_PATH];
     if (!state->localExam || state->closing || state->worker || state->pagePrompt) return;
-    if (!home_practice_picker(state->window, path, ARRAYSIZE(path))) {
-        home_status(state, L"未选择客户端，可随时重新扫描。");
+    if (!home_practice_picker(state->window, path, ARRAYSIZE(path), forLaunch)) {
+        home_status(state, state->directClientPath[0] ? L"已取消，保留原先选择的客户端。" : L"未选择客户端，可随时重新扫描。");
         return;
     }
     if (!state->localExam || state->closing) return;
@@ -381,8 +381,7 @@ static void home_direct_scan(HOME_STATE *state) {
         return;
     }
     home_copy(state->directClientPath, ARRAYSIZE(state->directClientPath), path);
-    wsprintfW(line, L"已选择客户端：%s", path);
-    home_status(state, line);
+    if (!forLaunch) home_status(state, L"已选择客户端，可修改交互设置或点击「注入并启动」。");
     home_local_refresh(state);
 }
 
@@ -438,7 +437,7 @@ static void home_direct_launch(HOME_STATE *state) {
     int credential;
     if (!state->localExam || state->closing || state->worker || state->pagePrompt) return;
     if (!state->directClientPath[0]) {
-        home_direct_scan(state);
+        home_direct_scan(state, TRUE);
         if (!state->directClientPath[0] || state->closing || !state->localExam) return;
     }
     if (!home_practice_client_path(state->directClientPath)) {

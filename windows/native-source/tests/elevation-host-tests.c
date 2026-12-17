@@ -448,6 +448,38 @@ static void reset(void) {
     launchEnvironmentOK = TRUE; homeFreshOptions = homeSelectedOptions = FALSE;
     h_needs_elevation = FALSE; h_exit_code = 0;
 }
+static void practice_selection_tests(void) {
+    /* Stop at the process check. The ordinary picker would cancel if opened. */
+    reset();
+    h_default_gui = TRUE;
+    testOptions.selectClient = FALSE;
+    testOptions.clientPathSet = testOptions.practiceClientPicked = TRUE;
+    h_copy(testOptions.clientPath, CX_OPTIONS_PATH_CAP, L"D:\\本地测试 第二项\\CXExam.exe");
+    selectionCancelled = TRUE;
+    inspectionAllowed = FALSE;
+    h_selected_path[0] = 0;
+    check(!h_home_exam(&testOptions, h_main_error, HOST_ERROR_CAP)
+        && scans == 1 && !scannedFullCandidates && !selections && !modeGetterCalls && !carrierGetterCalls
+        && h_same(h_selected_path, testOptions.clientPath) && processChecks == 1 && !launches,
+        "local practice revalidates only the confirmed path without a second client picker");
+
+    emptyCandidates = TRUE;
+    check(!h_home_exam(&testOptions, h_main_error, HOST_ERROR_CAP)
+        && scans == 2 && !scannedFullCandidates && !selections && processChecks == 1 && !launches,
+        "local practice stops when the selected client disappears without reopening selection");
+
+    testOptions.clientPathSet = FALSE;
+    check(!h_home_exam(&testOptions, h_main_error, HOST_ERROR_CAP)
+        && scans == 2 && !selections && processChecks == 1 && !launches,
+        "an incomplete practice selection cannot fall back to the default scan");
+
+    emptyCandidates = FALSE;
+    testOptions.clientPathSet = TRUE;
+    testOptions.practiceClientPicked = FALSE;
+    check(h_home_exam(&testOptions, h_main_error, HOST_ERROR_CAP)
+        && scans == 3 && scannedFullCandidates && selections == 1 && !launches,
+        "ordinary home still opens the picker with a configured path after practice");
+}
 static BOOL script_address_no_operations(void) {
     return !homeExamCalls && !resolveCalls && !httpCalls && !scans && !selections &&
         !launches && !tokenQueries && !restartCalls && !reports;
@@ -527,6 +559,7 @@ static void test_diagnostics_cleanup(void) {
 void __stdcall ElevationHostTestMain(void) {
     BOOL result;
     GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
+    practice_selection_tests();
     reset(); commandLineFixture = L"host.exe --version";
     check(!h_should_attach_parent_console(INVALID_HANDLE_VALUE),
         "normal startup leaves the parent PowerShell console unattached");

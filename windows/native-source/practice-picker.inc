@@ -298,7 +298,7 @@ static void pp_browse(PP_WINDOW *p) {
         pp_notice(p, L"请选择本机固定盘安装目录中的 CXExam.exe，不能使用链接。", TRUE);
         return;
     }
-    if (pp_row(p, chosen, TRUE)) pp_notice(p, L"请核对所选程序的安装目录，再确认打开。", FALSE);
+    if (pp_row(p, chosen, TRUE)) pp_notice(p, L"请核对所选程序的安装目录后再确认。", FALSE);
     else pp_notice(p, L"无法选中该文件，请重新浏览安装目录。", TRUE);
 }
 
@@ -336,7 +336,7 @@ static HWND pp_control(PP_WINDOW *p, const WCHAR *type, const WCHAR *text, DWORD
     return item;
 }
 
-static BOOL pp_controls(PP_WINDOW *p) {
+static BOOL pp_controls(PP_WINDOW *p, BOOL forLaunch) {
     p->heading = cx_ui_font(p->dpi, 21, TRUE);
     p->normal = cx_ui_font(p->dpi, 15, FALSE);
     if (!p->heading || !p->normal) return FALSE;
@@ -344,13 +344,15 @@ static BOOL pp_controls(PP_WINDOW *p) {
         LBS_NOINTEGRALHEIGHT | LBS_NOTIFY, 24, 86, 632, 170, PP_RESULTS, 0);
     return p->list &&
         pp_control(p, L"STATIC", L"选择已安装的客户端", SS_CENTERIMAGE, 24, 16, 632, 32, PP_TITLE, 0) &&
-        pp_control(p, L"STATIC", L"仅查找本机的 CXExam.exe。请核对安装目录，确认后打开所选程序。",
+        pp_control(p, L"STATIC", forLaunch
+            ? L"请核对 CXExam.exe 的安装目录。确认后将按本地测试页的交互设置启动。"
+            : L"请核对 CXExam.exe 的安装目录。确认后返回本地测试页，不会立即启动。",
             SS_NOPREFIX, 24, 52, 632, 26, PP_DESCRIPTION, 0) &&
         pp_control(p, L"STATIC", L"", SS_NOPREFIX, 24, 270, 632, 42, PP_PROGRESS, 0) &&
         pp_control(p, L"BUTTON", L"手动浏览…", WS_TABSTOP, 24, 320, 118, 38, PP_BROWSE, CX_UI_SECONDARY) &&
         pp_control(p, L"BUTTON", L"全盘扫描", WS_TABSTOP, 154, 320, 118, 38, PP_SCAN, CX_UI_SECONDARY) &&
         pp_control(p, L"BUTTON", L"取消", WS_TABSTOP, 430, 320, 88, 38, IDCANCEL, CX_UI_QUIET) &&
-        pp_control(p, L"BUTTON", L"确认打开", WS_TABSTOP | WS_DISABLED, 530, 320, 126, 38, IDOK, CX_UI_PRIMARY);
+        pp_control(p, L"BUTTON", forLaunch ? L"确认并启动" : L"确认选择", WS_TABSTOP | WS_DISABLED, 530, 320, 126, 38, IDOK, CX_UI_PRIMARY);
 }
 
 static LRESULT CALLBACK pp_window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
@@ -397,7 +399,7 @@ static LRESULT CALLBACK pp_window_proc(HWND hwnd, UINT message, WPARAM wp, LPARA
     return DefWindowProcW(hwnd, message, wp, lp);
 }
 
-static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots) {
+static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots, BOOL forLaunch) {
     PP_WINDOW p = {0};
     WNDCLASSW wc = {0};
     MONITORINFO monitor = {0};
@@ -434,9 +436,9 @@ static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots) {
     } while (TRUE);
     left = max(monitor.rcWork.left, min(monitor.rcWork.right - width, (anchor.left + anchor.right - width) / 2));
     top = max(monitor.rcWork.top, min(monitor.rcWork.bottom - height, (anchor.top + anchor.bottom - height) / 2));
-    if (!CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"打开本机客户端", style,
+    if (!CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"选择本机客户端", style,
         left, top, width, height, owner, NULL, wc.hInstance, &p)) return FALSE;
-    if (pp_controls(&p)) {
+    if (pp_controls(&p, forLaunch)) {
         EnableWindow(owner, FALSE);
         ShowWindow(p.window, SW_SHOW);
         SetFocus(p.list);
@@ -457,7 +459,7 @@ static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots) {
     return p.accepted;
 }
 
-static BOOL home_practice_picker(HWND owner, WCHAR *path, DWORD cap) {
-    return pp_choose(owner, path, cap, pp_local_roots);
+static BOOL home_practice_picker(HWND owner, WCHAR *path, DWORD cap, BOOL forLaunch) {
+    return pp_choose(owner, path, cap, pp_local_roots, forLaunch);
 }
 #endif

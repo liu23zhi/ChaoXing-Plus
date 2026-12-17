@@ -429,10 +429,24 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
     return FALSE;
 }
 
+static WCHAR directCaptureClient[MAX_PATH];
+static DWORD practicePickers, directCallbacks;
+static int practiceChoice = IDCANCEL;
+static void empty_practice_roots(PP_SEARCH *search) { (void)search; }
+
 static HANDLE WINAPI test_create_thread(LPSECURITY_ATTRIBUTES attributes, SIZE_T stack,
     LPTHREAD_START_ROUTINE start, LPVOID argument, DWORD flags, LPDWORD threadId) {
     BOOL observed = readyThreadFixture && readyThreadFixture == argument && start == home_device_work;
     HANDLE thread;
+    if (start == pp_search_worker) {
+        /* Drive the real modal with an owned file, never scan the desktop. */
+        PP_WINDOW *picker = (PP_WINDOW *)argument;
+        HWND button = GetDlgItem(picker->window, practiceChoice);
+        picker->roots = empty_practice_roots;
+        ++practicePickers;
+        if (practiceChoice == IDOK && !pp_row(picker, directCaptureClient, TRUE)) ExitProcess(9);
+        if (!button || !PostMessageW(button, BM_CLICK, 0, 0)) ExitProcess(9);
+    }
     if (observed && failReadyThread) {
         failReadyThread = FALSE;
         ++readyThreadFailures;
@@ -618,10 +632,10 @@ static DWORD count_occurrences(const char *text, const char *needle) {
 }
 static int directCaptureMode;
 static BOOL directCaptureOk;
-static WCHAR directCaptureClient[MAX_PATH];
 static BOOL test_direct_capture(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
     (void)error; (void)cap;
-    directCaptureOk = received && received->clientPathSet
+    ++directCallbacks;
+    directCaptureOk = received && received->practiceClientPicked && received->clientPathSet
         && !lstrcmpW(received->clientPath, directCaptureClient)
         && received->injectModeSet && !lstrcmpW(received->injectMode, L"auto")
         && received->stopClientOnExit;
@@ -1703,6 +1717,7 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
                     result, ARRAYSIZE(result)) == 1
                 && !prepared->scriptIdentity[0] && !prepared->verifiedExam.token[0]
                 && !lstrcmpW(prepared->apiKey, L"tk_fixture_direct")
+                && preparedOptions->practiceClientPicked && !state->options->practiceClientPicked
                 && preparedOptions->clientPathSet && !lstrcmpW(preparedOptions->clientPath, L"C:\\fixture\\CXExam.exe")
                 && !preparedOptions->selectClient && !preparedOptions->scanClients && !preparedOptions->silentScenario
                 && preparedOptions->injectModeSet && !lstrcmpW(preparedOptions->injectMode, L"auto")
@@ -1745,16 +1760,16 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
             HeapFree(GetProcessHeap(), 0, preparedSettings);
             {
                 CX_HOME_EXAM_RUN savedRun = state->examRun;
-                WCHAR dummy[MAX_PATH];
+                WCHAR temp[MAX_PATH], directory[MAX_PATH];
                 HANDLE file;
-                DWORD tempLen = GetTempPathW(MAX_PATH - 16, dummy);
-                if (!tempLen || tempLen + 16 >= ARRAYSIZE(dummy)) ExitProcess(9);
-                lstrcatW(dummy, L"CXExam.exe");
-                file = CreateFileW(dummy, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                DWORD tempLen = GetTempPathW(ARRAYSIZE(temp), temp);
+                if (!tempLen || tempLen >= ARRAYSIZE(temp) || !GetTempFileNameW(temp, L"cxp", 0, directory)
+                    || !DeleteFileW(directory) || lstrlenW(directory) + 12 >= MAX_PATH || !CreateDirectoryW(directory, NULL)) ExitProcess(9);
+                lstrcpyW(directCaptureClient, directory);
+                lstrcatW(directCaptureClient, L"\\CXExam.exe");
+                file = CreateFileW(directCaptureClient, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
                 if (file == INVALID_HANDLE_VALUE) ExitProcess(9);
                 CloseHandle(file);
-                lstrcpynW(state->directClientPath, dummy, ARRAYSIZE(state->directClientPath));
-                lstrcpynW(directCaptureClient, dummy, ARRAYSIZE(directCaptureClient));
                 state->directPractice.manual = TRUE;
                 state->directPractice.count = 3;
                 state->directPractice.panelMode = CX_PRACTICE_PANEL_HOLD;
@@ -1762,19 +1777,35 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
                 lstrcpyW(state->directPractice.panelKey, L"Ctrl+Shift+A");
                 state->directPractice.deep = FALSE;
                 state->examRun = test_direct_capture;
+                practiceChoice = IDCANCEL;
+                SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
+                check(practicePickers == 1 && !directCallbacks && !state->directClientPath[0],
+                    "cancelling the initial practice picker keeps the home page idle");
+                practiceChoice = IDOK;
+                SendDlgItemMessageW(home, HOME_SAMPLE_SCAN, BM_CLICK, 0, 0);
+                check(practicePickers == 2 && !directCallbacks && !lstrcmpW(state->directClientPath, directCaptureClient),
+                    "scanning confirms a path on the practice page without launching");
+                practiceChoice = IDCANCEL;
+                SendDlgItemMessageW(home, HOME_SAMPLE_SCAN, BM_CLICK, 0, 0);
+                check(practicePickers == 3 && !directCallbacks && !lstrcmpW(state->directClientPath, directCaptureClient),
+                    "cancelling a new scan preserves the visible practice selection");
                 directCaptureMode = 0; directCaptureOk = FALSE;
-                home_direct_launch(state);
-                check(directCaptureOk && state->localExam,
-                    "frozen direct launch starts the real exam callback with answering disabled and no personal token");
+                SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
+                check(directCaptureOk && state->localExam && practicePickers == 3 && directCallbacks == 1,
+                    "frozen direct launch reuses the confirmed client with answering disabled and no personal token");
                 lstrcpyW(shared.adapterBaseUrl, L"http://127.0.0.1:8060");
                 lstrcpyW(shared.apiKey, L"tk_fixture_direct");
                 directCaptureMode = 1; directCaptureOk = FALSE;
-                home_direct_launch(state);
-                check(directCaptureOk && state->localExam,
-                    "local direct launch starts the real exam callback with the personal token and answering enabled");
-                state->examRun = savedRun;
                 state->directClientPath[0] = 0;
-                DeleteFileW(dummy);
+                practiceChoice = IDOK;
+                SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
+                check(directCaptureOk && state->localExam && practicePickers == 4 && directCallbacks == 2,
+                    "local direct launch without a path asks once and passes the personal token with answering enabled");
+                if (!DeleteFileW(directCaptureClient) || !RemoveDirectoryW(directory)) ExitProcess(9);
+                SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
+                check(!state->directClientPath[0] && practicePickers == 4 && directCallbacks == 2,
+                    "a removed client clears the practice selection without prompting or launching");
+                state->examRun = savedRun;
             }
             lstrcpynW(shared.adapterBaseUrl, savedBase, ARRAYSIZE(savedBase));
             lstrcpynW(shared.apiKey, savedKey, ARRAYSIZE(savedKey));
@@ -1800,7 +1831,8 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
             check(!home_sample_result(&sample,result,ARRAYSIZE(result),&home_samples[1],NULL),"a rejected answer is never displayed");
         }
         SendDlgItemMessageW(home,HOME_SAMPLE_LEAVE,BM_CLICK,0,0);
-        check(!state->localExam&&!GetDlgItem(home,HOME_SAMPLE_SCAN)&&!GetDlgItem(home,HOME_SAMPLE_PAGE)&&!cx_script_lease_active(),
+        check(!state->localExam && !state->options->practiceClientPicked && !GetDlgItem(home,HOME_SAMPLE_SCAN)
+            && !GetDlgItem(home,HOME_SAMPLE_PAGE) && !cx_script_lease_active(),
             "leaving practice restores the original authorization page without a grant");
     }
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);

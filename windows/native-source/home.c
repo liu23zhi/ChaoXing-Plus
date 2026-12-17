@@ -2969,7 +2969,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
                 !IsWindowEnabled((HWND)lParam)) return 0;
             if (id==HOME_SAMPLE_LEAVE) home_set_local_exam(state,FALSE);
             else if (id==HOME_SAMPLE_PAGE) home_open_practice_page(state);
-            else if (id==HOME_SAMPLE_SCAN) home_direct_scan(state);
+            else if (id==HOME_SAMPLE_SCAN) home_direct_scan(state, FALSE);
             else if (id==HOME_SAMPLE_CONFIGURE) home_direct_configure(state);
             else if (id==HOME_SAMPLE_LAUNCH) home_direct_launch(state);
             return 0;

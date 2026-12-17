@@ -3326,10 +3326,16 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_audit_event("info", "delete-suspend", "Program cleanup will start after the client launches");
     }
     if (!options->attachPortSet) {
+        /* Only a choice made in the local test UI replaces the ordinary home
+           picker. A path from the default configuration is not a user choice. */
+        BOOL practicePick = options->practiceClientPicked && !options->elevatedClientSet;
         discover.mode = h_default_gui && !options->elevatedClientSet ? CX_DISCOVERY_SCAN_COMMON
             : (h_equal(options->scanMode, L"common") ? CX_DISCOVERY_SCAN_COMMON : (h_equal(options->scanMode, L"all") ? CX_DISCOVERY_SCAN_ALL : CX_DISCOVERY_SCAN_FALLBACK_ALL));
         discover.clientPath = options->elevatedClientSet ? options->elevatedClientPath
-            : (!h_default_gui && options->clientPathSet ? options->clientPath : NULL);
+            : ((!h_default_gui || practicePick) && options->clientPathSet ? options->clientPath : NULL);
+        if (practicePick && (!discover.clientPath || !discover.clientPath[0])) {
+            h_error(error, errorCap, L"请重新选择本机 CXExam.exe。"); goto done;
+        }
         if (options->elevatedClientSet) {
             const WCHAR *path = options->elevatedClientPath;
             DWORD attributes = GetFileAttributesW(path);
@@ -3339,7 +3345,8 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
                 h_error(error, errorCap, L"Internal elevated client must be an accessible absolute executable path"); goto done;
             }
         }
-        discover.enumerateAll = h_default_gui || options->listClients || options->selectClient || options->clientIndexSet || h_equal(options->ui, L"gui") || (!options->clientFirst && !options->quiet);
+        discover.enumerateAll = !practicePick && (h_default_gui || options->listClients || options->selectClient
+            || options->clientIndexSet || h_equal(options->ui, L"gui") || (!options->clientFirst && !options->quiet));
         h_copy(h_scan_cache_path, sizeof(h_scan_cache_path) / sizeof(WCHAR), options->dataDir);
         {
             DWORD length = (DWORD)h_wlen(h_scan_cache_path);
@@ -3358,7 +3365,12 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         }
         if (!result.count && !h_default_gui && options->quiet && options->clientFirst) { h_report.stopReason = "no-client"; ok = TRUE; goto done; }
         h_report.stopReason = "selection-failed";
-        if (options->elevatedClientSet) {
+        if (practicePick) {
+            if (result.count != 1 || !h_same(result.items[0].path, discover.clientPath)
+                || !h_copy(h_selected_path, HOST_PATH_CAP, discover.clientPath)) {
+                h_error(error, errorCap, L"所选客户端已不可用，请重新扫描 CXExam.exe。"); goto done;
+            }
+        } else if (options->elevatedClientSet) {
             if (result.count != 1 || !h_copy(h_selected_path, HOST_PATH_CAP, result.items[0].path)) {
                 h_error(error, errorCap, L"Cannot resolve the selected elevated client"); goto done;
             }

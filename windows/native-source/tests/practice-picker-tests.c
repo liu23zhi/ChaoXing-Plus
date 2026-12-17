@@ -147,6 +147,8 @@ static DWORD WINAPI inspect(LPVOID ignored) {
     CHECK(window && !IsWindowEnabled(ownedParent));
     list = GetDlgItem(window, PP_RESULTS);
     wait_for_text(window, PP_PROGRESS, L"常用位置查找完成");
+    CHECK(GetDlgItemTextW(window, IDOK, actual, ARRAYSIZE(actual))
+        && !lstrcmpW(actual, scenario == PICK ? L"确认并启动" : L"确认选择"));
     CHECK(fullRuns == before && SendMessageW(list, LB_GETCOUNT, 0, 0) == 1);
     CHECK(SendMessageW(list, LB_GETTEXT, 0, (LPARAM)actual) > 0 && !lstrcmpW(actual, quick));
     CHECK(!IsWindowEnabled(GetDlgItem(window, IDOK)) && !returned[0]);
@@ -219,7 +221,7 @@ int wmain(void) {
     CHECK(!home_practice_client_path(longPath));
     FillMemory(longPath, sizeof(longPath), 'a'); longPath[MAX_PATH] = 0;
     CHECK(!home_practice_client_path(longPath));
-    CHECK(!home_practice_picker(NULL, returned, ARRAYSIZE(returned)) && !returned[0] && !enumerations);
+    CHECK(!home_practice_picker(NULL, returned, ARRAYSIZE(returned), FALSE) && !returned[0] && !enumerations);
     puts("PASS only fixed local exact paths; other files, links, dot segments, namespace and oversize rejected");
     ownedParent = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 900, 600, NULL, NULL, GetModuleHandleW(NULL), NULL);
     CHECK(ownedParent);
@@ -228,13 +230,22 @@ int wmain(void) {
         HANDLE worker = CreateThread(NULL, 0, inspect, NULL, 0, NULL);
         BOOL ok;
         CHECK(worker);
-        ok = pp_choose(ownedParent, returned, scenario == SMALL_BUFFER ? 4 : ARRAYSIZE(returned), fixture_roots);
+        ok = pp_choose(ownedParent, returned, scenario == SMALL_BUFFER ? 4 : ARRAYSIZE(returned), fixture_roots, scenario == PICK);
         CHECK(WaitForSingleObject(worker, 3000) == WAIT_OBJECT_0);
         CloseHandle(worker);
         CHECK(ok == (scenario == PICK) && !active && IsWindowEnabled(ownedParent));
         CHECK(ok ? !lstrcmpW(returned, manual) : !returned[0]);
         if (scenario == QUIT_SCAN) {
-            CHECK(PeekMessageW(&event, NULL, WM_QUIT, WM_QUIT, PM_REMOVE) && event.message == WM_QUIT && event.wParam == 19);
+            /* PostQuitMessage can leave earlier posted window messages ahead
+               of WM_QUIT. Pump them in the same order as the owner. */
+            DWORD start = GetTickCount();
+            for (;;) {
+                CHECK(GetTickCount() - start < 3000 && PeekMessageW(&event, NULL, 0, 0, PM_REMOVE));
+                if (event.message == WM_QUIT) break;
+                TranslateMessage(&event);
+                DispatchMessageW(&event);
+            }
+            CHECK(event.wParam == 19);
         }
     }
     CHECK(browseCalls == 5 && fullRuns == 4 && enumerations > 0 && rootChecks == 20 && fixedChecks == 8);
