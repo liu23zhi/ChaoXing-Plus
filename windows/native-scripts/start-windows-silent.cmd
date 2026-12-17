@@ -16,11 +16,6 @@ if /i not "%CXPLUS_NO_PAUSE%"=="1" pause
 exit /b 0
 
 :local_client
-rem Use the normal Windows open action and preserve its result.
-"%CXPLUS_EXE%" --open-local-client auto
-set "EXIT_CODE=%ERRORLEVEL%"
-if "%EXIT_CODE%"=="0" exit /b 0
-if "%EXIT_CODE%"=="1" echo [windows] No matching CXExam.exe found. 1>&2
-if not "%EXIT_CODE%"=="1" echo [windows] Cannot open the selected client. Exit code %EXIT_CODE%. 1>&2
-if /i not "%CXPLUS_NO_PAUSE%"=="1" pause
-exit /b %EXIT_CODE%
+rem Return as soon as the independent GUI starts.
+start "" "%CXPLUS_EXE%" --open-local-client auto
+exit /b %ERRORLEVEL%

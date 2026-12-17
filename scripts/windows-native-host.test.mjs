@@ -54,7 +54,7 @@ test('the interactive CMD pair uses the local picker before loading a profile, w
     fs.readFile(path.join(root, 'windows', 'native-scripts', 'start-windows.cmd'), 'utf8'),
     fs.readFile(path.join(root, 'windows', 'native-scripts', 'start-windows-debug.cmd'), 'utf8')
   ]);
-  assert.match(normal, /^"%CXPLUS_EXE%" --open-local-client choose$/mu);
+  assert.match(normal, /^start "" "%CXPLUS_EXE%" --open-local-client choose$/mu);
   assert.match(debug, /^"%CXPLUS_EXE%" --open-local-client choose --console$/mu);
   const main = host.slice(host.indexOf('int WINAPI WinMain('));
   const choice = main.indexOf('local_open_client(');

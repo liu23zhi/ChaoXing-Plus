@@ -37,7 +37,7 @@ test('原生入口直接运行 chaoxing_plus.exe，不依赖 Node/PowerShell', a
   assert.doesNotMatch(noFull, /fallback-all/u, '不完整扫描入口不得回退全盘');
 });
 
-test('原生启动脚本只负责启动参数并在启动后保留窗口', async () => {
+test('带参数入口保留原参数，调试版在原窗口查看结果', async () => {
   const nativeLaunchers = [
     'start-windows.cmd',
     'start-windows-debug.cmd',
@@ -47,7 +47,7 @@ test('原生启动脚本只负责启动参数并在启动后保留窗口', async
   ];
   for (const name of nativeLaunchers) {
     const source = await readFile(launcherSource(name), 'utf8');
-    assert.match(source, /pause/u, `${name} 启动后必须保留窗口`);
+    if (name.endsWith('-debug.cmd')) assert.match(source, /pause/u, name);
     assert.doesNotMatch(source, /echo \[(?:windows|silent-debug)\] (?:Silent mode|If the client|simulate mode|Task Manager|not a release layout)/u,
       `${name} 正常启动路径不应输出额外说明`);
     assert.match(source, /(?:chaoxing_plus\.exe[^\r\n]*|CXPLUS_EXE[^\r\n]*)%\*/u,

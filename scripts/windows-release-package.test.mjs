@@ -97,8 +97,9 @@ test('发布包保留 GUI 主程序、Console 辅助入口和明确列出的多�
     assert.match(source, debug ? /chaoxing_plus\.com/u : /chaoxing_plus\.exe/u,
       `${name} 必须指向${debug ? ' Console 辅助' : ' GUI'}入口`);
     assert.doesNotMatch(source, debug ? /chaoxing_plus\.exe/u : /chaoxing_plus\.com/u, `${name} 不得混用入口`);
-    const command = '"%CXPLUS_EXE%" --open-local-client ' + mode + (debug ? ' --console' : '');
-    assert.ok(source.split(/\r?\n/u).includes(command), name);
+    const command = '"%CXPLUS_EXE%" --open-local-client ' + mode;
+    assert.ok(source.split(/\r?\n/u).includes(debug ? command + ' --console' : 'start "" ' + command), name);
+    if (!debug) assert.doesNotMatch(source.split(/^:local_client\r?$/mu).at(-1), /\bpause\b/iu, name);
     assert.doesNotMatch(source, /--(?:stage-boot|silent-scenario|self-destruct)/u, name);
     if (mode !== 'choose') assert.doesNotMatch(source, /%\*|CXPLUS_SCRIPT_BOOTSTRAP/u, name);
   }
