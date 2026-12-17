@@ -8,6 +8,11 @@ import path from 'node:path';
 
 const root = path.resolve('.');
 const packageScript = path.join(root, 'windows', 'share-file', 'package-windows.mjs');
+const multiShortcuts = [
+  ['start-windows', 'choose'],
+  ['start-windows-silent', 'auto'],
+  ['start-windows-silent-no-full-scan', 'common'],
+].flatMap(([stem, mode]) => [[stem + '.cmd', mode], [stem + '-debug.cmd', mode]]);
 const multiRuntimeFiles = [
   'chaoxing_plus.exe', 'chaoxing_plus.com',
   'assets/windows-bootstrap.js', 'assets/chaoxing-plus.windows.js', 'assets/trampoline.js',
@@ -86,16 +91,16 @@ test('发布包保留 GUI 主程序、Console 辅助入口和明确列出的多�
   }
   await assert.rejects(fs.access(path.join(packageRoot, 'multi-file', 'debug-test.exe')));
   await assert.rejects(fs.access(path.join(packageRoot, 'multi-file', 'package-to-single', 'stale-wrapper.exe')));
-  for (const name of ['start-windows.cmd', 'start-windows-debug.cmd']) {
+  for (const [name, mode] of multiShortcuts) {
     const source = await fs.readFile(path.join(packageRoot, 'multi-file', name), 'utf8');
     const debug = name.includes('debug');
     assert.match(source, debug ? /chaoxing_plus\.com/u : /chaoxing_plus\.exe/u,
       `${name} 必须指向${debug ? ' Console 辅助' : ' GUI'}入口`);
     assert.doesNotMatch(source, debug ? /chaoxing_plus\.exe/u : /chaoxing_plus\.com/u, `${name} 不得混用入口`);
-  }
-  for (const name of ['start-windows-silent.cmd', 'start-windows-silent-debug.cmd', 'start-windows-silent-no-full-scan-debug.cmd']) {
-    await assert.rejects(fs.access(path.join(packageRoot, 'multi-file', name)), { code: 'ENOENT' },
-      '多文件变体不发布会触发不支持清理行为的静默入口');
+    const command = '"%CXPLUS_EXE%" --open-local-client ' + mode + (debug ? ' --console' : '');
+    assert.ok(source.split(/\r?\n/u).includes(command), name);
+    assert.doesNotMatch(source, /--(?:stage-boot|silent-scenario|self-destruct)/u, name);
+    if (mode !== 'choose') assert.doesNotMatch(source, /%\*|CXPLUS_SCRIPT_BOOTSTRAP/u, name);
   }
   const info = JSON.parse(await fs.readFile(path.join(packageRoot, 'release-info.json'), 'utf8'));
   assert.deepEqual(info.variants, {
@@ -306,9 +311,8 @@ test('原生发布只生成运行目录并清理旧文档和 ZIP，保留其他�
   for (const expected of ['single-file/chaoxing_plus.exe', ...multiRuntimeFiles.map((relative) => `multi-file/${relative}`), 'verify-release.mjs', 'release-info.json', 'SHA256SUMS.txt', 'multi-file/windows/share-file/config.example.json', 'multi-file/start-windows.cmd', 'multi-file/start-windows-debug.cmd', 'multi-file/verify-release.mjs', 'multi-file/SHA256SUMS.txt']) {
     assert.equal(files.includes(expected), true, `默认包缺少 ${expected}`);
   }
-  assert.deepEqual(files.filter((name) => name.startsWith('multi-file/') && name.endsWith('.cmd')).sort(), [
-    'multi-file/start-windows-debug.cmd', 'multi-file/start-windows.cmd'
-  ], '多文件变体只发布可用的普通与调试两个启动入口');
+  assert.deepEqual(files.filter((name) => name.startsWith('multi-file/') && name.endsWith('.cmd')).sort(),
+    multiShortcuts.map(([name]) => 'multi-file/' + name).sort(), '多文件变体应包含三组本机启动入口');
   assert.deepEqual(await fs.readdir(path.join(packageRoot, 'single-file')), ['chaoxing_plus.exe']);
   assert.equal(files.includes('chaoxing_plus.exe'), false, '原生发布根目录不再放兼容 EXE');
   for (const forbidden of ['start-windows-node.cmd', 'start-windows-node-silent.cmd', 'runtime/node.exe']) {

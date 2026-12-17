@@ -279,18 +279,80 @@ static VOID CALLBACK choose_row(HWND owner, UINT message, UINT_PTR timer, DWORD 
     SendMessageW(window, WM_COMMAND, MAKEWPARAM(requestFullScan ? 1004 : IDOK, BN_CLICKED), 0);
 }
 
+static int localAction;
+static BOOL CALLBACK inspect_local_window(HWND window, LPARAM unused) {
+    WCHAR text[100];
+    HWND list;
+    (void)unused;
+    if (!GetClassNameW(window, text, ARRAYSIZE(text)) || lstrcmpW(text, L"CXPlusNativeClientSelection")) return TRUE;
+    list = GetDlgItem(window, 1001);
+    check(GetWindowTextW(window, text, ARRAYSIZE(text)) && !lstrcmpW(text, L"超星学习通 - 选择考试客户端")
+        && IsWindowVisible(window) && IsWindowVisible(list), "ordinary launcher opens the local client list");
+    check(IsWindowEnabled(GetDlgItem(window, 1002)) && IsWindowEnabled(GetDlgItem(window, 1004))
+        && !GetDlgItem(window, 1005) && !GetDlgItem(window, 1006),
+        "local picker keeps browse and scan actions without advanced controls");
+    if (localAction == IDOK) {
+        check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 2
+            && SendMessageW(list, LB_SETCURSEL, 1, 0) == 1,
+            "a second installation can be selected");
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(1001, LBN_SELCHANGE), (LPARAM)list);
+    } else {
+        check(!IsWindowEnabled(GetDlgItem(window, IDOK)), "an empty local list cannot be confirmed");
+    }
+    SendDlgItemMessageW(window, localAction, BM_CLICK, 0, 0);
+    return FALSE;
+}
+
+static VOID CALLBACK inspect_local_picker(HWND owner, UINT message, UINT_PTR timer, DWORD tick) {
+    (void)owner; (void)message; (void)tick;
+    KillTimer(NULL, timer);
+    chooseTimer = 0;
+    EnumThreadWindows(GetCurrentThreadId(), inspect_local_window, 0);
+}
+
+/* Exercise only the dialog. The fixture is a copy of this test image named CXExam.exe. */
+static void local_picker_tests(void) {
+    static const int actions[] = { IDCANCEL, 1004, IDOK };
+    static const CX_SELECTION_STATUS expected[] = { CX_SELECTION_CANCELLED, CX_SELECTION_SCAN_ALL, CX_SELECTION_SELECTED };
+    CX_DISCOVERY_RESULT candidates = {0};
+    CX_CLIENT_CANDIDATE items[2] = {0};
+    DWORD i;
+    items[0].path = L"C:\\First\\CXExam.exe";
+    items[1].path = fixturePath;
+    items[0].machine = items[1].machine = CX_DISCOVERY_MACHINE_X86;
+    candidates.items = items;
+    SetEnvironmentVariableW(L"CXPLUS_NATIVE_SELECTION_AUTO_CLOSE_MS", L"3000");
+    for (i = 0; i < ARRAYSIZE(actions); ++i) {
+        CX_SELECTION_STATUS status;
+        localAction = actions[i];
+        candidates.count = localAction == IDOK ? 2 : 0;
+        lstrcpyW(selectedPath, L"must be cleared");
+        chooseTimer = SetTimer(NULL, 0, 80, inspect_local_picker);
+        if (!chooseTimer) { check(FALSE, "local picker timer is available"); return; }
+        status = cx_select_local_client(&candidates, FALSE, NULL, selectedPath, ARRAYSIZE(selectedPath),
+            errorText, ARRAYSIZE(errorText));
+        if (chooseTimer) KillTimer(NULL, chooseTimer);
+        check(!chooseTimer && status == expected[i] && !errorText[0]
+            && (localAction == IDOK ? !lstrcmpW(selectedPath, fixturePath) : !selectedPath[0]),
+            "local picker returns a verified path only on confirmation");
+    }
+}
+
 void WINAPI SelectionTestMain(void) {
     int argc;
     WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     BOOL visible = argv && argc == 2 && lstrcmpW(argv[1], L"--show-cancel") == 0;
     BOOL progressMode = argv && argc == 2 && lstrcmpW(argv[1], L"--scan-progress") == 0;
     BOOL choose = argv && argc == 3 && lstrcmpW(argv[1], L"--choose") == 0;
+    BOOL localPicker = argv && argc == 3 && lstrcmpW(argv[1], L"--local-picker") == 0;
     BOOL capsMode = argv && argc == 3 && lstrcmpW(argv[1], L"--caps") == 0;
     requestFullScan = argv && argc == 2 && lstrcmpW(argv[1], L"--request-scan-all") == 0;
-    if (choose) lstrcpynW(fixturePath, argv[2], CX_DISCOVERY_MAX_PATH);
+    if (choose || localPicker) lstrcpynW(fixturePath, argv[2], CX_DISCOVERY_MAX_PATH);
     if (capsMode) lstrcpynW(capsPath, argv[2], CX_DISCOVERY_MAX_PATH);
     if (argv) LocalFree(argv);
-    if (capsMode) {
+    if (localPicker) {
+        local_picker_tests();
+    } else if (capsMode) {
         DWORD inject = 0, carrier = 0, reasons = 0;
         DWORD index, written = 0;
         char line[256];

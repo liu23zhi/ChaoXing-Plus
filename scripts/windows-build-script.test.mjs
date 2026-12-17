@@ -69,7 +69,7 @@ test('原生 PowerShell、CMD、Bash 与 npm 构建入口统一使用 build-wind
   assert.match(ps, /package-multi-payload\.mjs/u);
   assert.match(packageJson.scripts['build:native'], /windows\/native-source\/build-windows\.ps1/u);
 
-  const launchers = await Promise.all(['start-windows.cmd', 'start-windows-debug.cmd', 'start-windows-silent.cmd', 'start-windows-silent-debug.cmd', 'start-windows-silent-no-full-scan-debug.cmd']
+  const launchers = await Promise.all(['start-windows.cmd', 'start-windows-debug.cmd', 'start-windows-silent.cmd', 'start-windows-silent-debug.cmd', 'start-windows-silent-no-full-scan.cmd', 'start-windows-silent-no-full-scan-debug.cmd']
     .map((name) => readFile(path.join(root, 'windows', 'native-scripts', name), 'utf8')));
   for (const source of launchers) assert.match(source, /native-source\\build-windows\.ps1/u);
 });

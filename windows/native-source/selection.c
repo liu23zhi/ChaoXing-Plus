@@ -14,6 +14,7 @@
 
 static const WCHAR selectionClass[] = L"CXPlusNativeClientSelection";
 static const WCHAR selectionTitle[] = L"超星学习助手 - 选择考试客户端";
+static const WCHAR localSelectionTitle[] = L"超星学习通 - 选择考试客户端";
 static const WCHAR selectionHeadingDefault[] = L"请选择考试客户端；全盘扫描后将重新打开并刷新列表，也可手动浏览。";
 
 static HICON selection_app_icon(void) {
@@ -30,6 +31,7 @@ static void selection_window_icon(HWND window) {
 typedef struct SELECTION_WINDOW {
     const CX_DISCOVERY_RESULT *candidates;
     BOOL hostIs32Bit;
+    BOOL localFileOnly;
     WCHAR *out;
     DWORD outCap;
     WCHAR *error;
@@ -48,6 +50,10 @@ typedef struct SELECTION_WINDOW {
     int lastInjectIndex;
     int lastCarrierIndex;
 } SELECTION_WINDOW;
+
+static const WCHAR *selection_title(const SELECTION_WINDOW *state) {
+    return state->localFileOnly ? localSelectionTitle : selectionTitle;
+}
 
 static WCHAR selection_last_inject_mode[16] = L"auto";
 static WCHAR selection_last_carrier[16] = L"auto";
@@ -532,12 +538,13 @@ static void selection_layout(SELECTION_WINDOW *state) {
     GetClientRect(state->window, &rect); width = rect.right; height = rect.bottom;
     int margin = selection_scale(18), gap = selection_scale(20), top = selection_scale(16);
     int headingHeight = selection_scale(26), columnsTop = selection_scale(52), columnsHeight = selection_scale(22);
-    int listTop = selection_scale(78), bottomOffset = selection_scale(200), buttonTop = height - selection_scale(52);
+    int listTop = selection_scale(78), buttonTop = height - selection_scale(52);
+    int listHeight = state->localFileOnly ? buttonTop - selection_scale(12) - listTop : height - selection_scale(200);
     int buttonHeight = selection_scale(32), buttonWidth = selection_scale(138), chooseWidth = selection_scale(102);
     MoveWindow(state->heading, margin, top, width - selection_scale(36), headingHeight, TRUE);
     MoveWindow(state->columns, gap, columnsTop, width - selection_scale(40), columnsHeight, TRUE);
-    MoveWindow(state->list, margin, listTop, width - selection_scale(36), height - bottomOffset, TRUE);
-    {
+    MoveWindow(state->list, margin, listTop, width - selection_scale(36), listHeight, TRUE);
+    if (!state->localFileOnly) {
         int injectTop = buttonTop - selection_scale(44);
         MoveWindow(state->status, margin, injectTop - selection_scale(24), width - selection_scale(36), selection_scale(20), TRUE);
         MoveWindow(state->injectLabel, margin, injectTop + selection_scale(6), selection_scale(96), selection_scale(24), TRUE);
@@ -631,10 +638,24 @@ static void selection_apply_caps(SELECTION_WINDOW *state) {
         }
     }
 }
+BOOL cx_selection_local_drive(const WCHAR *path) {
+    WCHAR root[] = L"A:\\";
+    UINT type;
+    if (!path || !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'))
+        || path[1] != L':' || path[2] != L'\\') return FALSE;
+    root[0] = path[0];
+    type = GetDriveTypeW(root);
+    return type == DRIVE_FIXED || type == DRIVE_REMOVABLE || type == DRIVE_CDROM || type == DRIVE_RAMDISK;
+}
+
 static BOOL selection_accept(SELECTION_WINDOW *state, const WCHAR *path) {
     CX_DISCOVERY_RESULT checked;
     DWORD attributes;
     BOOL valid;
+    if (state->localFileOnly && !cx_selection_local_drive(path)) {
+        MessageBoxW(state->window, L"请选择本机磁盘上的 CXExam.exe。", selection_title(state), MB_OK | MB_ICONERROR);
+        return FALSE;
+    }
     cx_discovery_init(&checked);
     attributes = path ? GetFileAttributesW(path) : INVALID_FILE_ATTRIBUTES;
     valid = attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY)
@@ -647,11 +668,13 @@ static BOOL selection_accept(SELECTION_WINDOW *state, const WCHAR *path) {
     if (!valid) {
         if (!state->error || !state->errorCap || !state->error[0]) selection_error(state, L"请选择有效且架构兼容的 CXExam.exe 文件。");
         MessageBoxW(state->window, state->error && state->errorCap && state->error[0] ? state->error : L"无法使用该客户端。",
-            selectionTitle, MB_OK | MB_ICONERROR);
+            selection_title(state), MB_OK | MB_ICONERROR);
         return FALSE;
     }
-    lstrcpynW(selection_last_inject_mode, state->injectMode[0] ? state->injectMode : L"auto", 16);
-    lstrcpynW(selection_last_carrier, state->proxyCarrier[0] ? state->proxyCarrier : L"auto", 16);
+    if (!state->localFileOnly) {
+        lstrcpynW(selection_last_inject_mode, state->injectMode[0] ? state->injectMode : L"auto", 16);
+        lstrcpynW(selection_last_carrier, state->proxyCarrier[0] ? state->proxyCarrier : L"auto", 16);
+    }
     state->result = CX_SELECTION_SELECTED;
     if (state->error && state->errorCap) state->error[0] = 0;
     DestroyWindow(state->window);
@@ -668,11 +691,12 @@ static void selection_browse(SELECTION_WINDOW *state) {
     dialog.lpstrFile = path; dialog.nMaxFile = CX_DISCOVERY_MAX_PATH;
     dialog.lpstrTitle = L"选择 CXExam.exe";
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_HIDEREADONLY;
+    if (state->localFileOnly) dialog.Flags |= OFN_NONETWORKBUTTON | OFN_NODEREFERENCELINKS | OFN_DONTADDTORECENT;
     if (GetOpenFileNameW(&dialog)) selection_accept(state, path);
     else if (CommDlgExtendedError()) {
         selection_error(state, L"系统文件选择窗口无法打开。");
         MessageBoxW(state->window, state->error && state->errorCap && state->error[0] ? state->error : L"系统文件选择窗口无法打开。",
-            selectionTitle, MB_OK | MB_ICONERROR);
+            selection_title(state), MB_OK | MB_ICONERROR);
     }
     HeapFree(GetProcessHeap(), 0, path);
 }
@@ -697,6 +721,7 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
         state->cancel = selection_control(state, WS_TABSTOP | BS_PUSHBUTTON, L"BUTTON", L"取消", IDCANCEL);
         if (!state->heading || !state->columns || !state->list || !state->browse || !state->scanAll || !state->choose || !state->cancel
             || !selection_fill(state)) { selection_error(state, L"无法创建原生客户端选择控件。"); return -1; }
+        if (state->localFileOnly) { selection_layout(state); return 0; }
         state->injectLabel = selection_control(state, SS_LEFT, L"STATIC", L"注入方式：", -1);
         state->injectCombo = selection_control(state, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL, L"COMBOBOX", L"", SELECTION_INJECT);
         if (state->injectLabel && state->injectCombo) {
@@ -759,7 +784,7 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
         int command = LOWORD(wParam);
         if (command == IDCANCEL) { DestroyWindow(window); return 0; }
         if (command == SELECTION_BROWSE) { selection_browse(state); return 0; }
-        if (command == SELECTION_INJECT && HIWORD(wParam) == CBN_SELCHANGE) {
+        if (state->injectCombo && command == SELECTION_INJECT && HIWORD(wParam) == CBN_SELCHANGE) {
             LRESULT pick = SendMessageW(state->injectCombo, CB_GETCURSEL, 0, 0);
             if (pick > 0 && (state->injectDisabledMask & (1u << pick))) {
                 MessageBeep(MB_ICONWARNING);
@@ -773,7 +798,7 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
             EnableWindow(state->carrierCombo, pick == 2);
             return 0;
         }
-        if (command == SELECTION_CARRIER && HIWORD(wParam) == CBN_SELCHANGE) {
+        if (state->carrierCombo && command == SELECTION_CARRIER && HIWORD(wParam) == CBN_SELCHANGE) {
             LRESULT pick = SendMessageW(state->carrierCombo, CB_GETCURSEL, 0, 0);
             if (pick < 0 || pick > selection_carrier_count) pick = 0;
             if (state->carrierDisabledMask & (1u << pick)) {
@@ -785,7 +810,10 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
             lstrcpynW(state->proxyCarrier, pick == 0 ? L"auto" : selection_carrier_names[pick - 1], 16);
             return 0;
         }
-        if (command == SELECTION_LIST && HIWORD(wParam) == LBN_SELCHANGE) { selection_apply_caps(state); return 0; }
+        if (command == SELECTION_LIST && HIWORD(wParam) == LBN_SELCHANGE) {
+            if (!state->localFileOnly) selection_apply_caps(state);
+            return 0;
+        }
         if (command == SELECTION_SCAN_ALL) {
             state->result = CX_SELECTION_SCAN_ALL; DestroyWindow(window); return 0;
         }
@@ -803,10 +831,10 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
 }
 
 static BOOL selection_create(SELECTION_WINDOW *state) {
-    selection_ensure_carriers();
     WNDCLASSEXW windowClass;
     RECT work;
     int width = selection_scale(960), height = selection_scale(510);
+    if (!state->localFileOnly) selection_ensure_carriers();
     ZeroMemory(&windowClass, sizeof(windowClass));
     windowClass.cbSize = sizeof(windowClass); windowClass.lpfnWndProc = selection_proc;
     windowClass.hInstance = GetModuleHandleW(NULL); windowClass.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -822,7 +850,7 @@ static BOOL selection_create(SELECTION_WINDOW *state) {
     if (height > work.bottom - work.top) height = work.bottom - work.top;
     state->font = CreateFontW(-selection_scale(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    state->window = CreateWindowExW(WS_EX_CONTROLPARENT, selectionClass, selectionTitle,
+    state->window = CreateWindowExW(WS_EX_CONTROLPARENT, selectionClass, selection_title(state),
         WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
         work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,
         width, height, NULL, NULL, GetModuleHandleW(NULL), state);
@@ -843,11 +871,11 @@ static DWORD selection_auto_close(void) {
     return value >= 50 && value <= 60000 ? value : 0;
 }
 
-CX_SELECTION_STATUS cx_select_client(const CX_DISCOVERY_RESULT *candidates,
-                                     BOOL hostIs32Bit, const WCHAR *notice,
-                                     BOOL explainReasons,
-                                     WCHAR *out, DWORD outCap,
-                                     WCHAR *error, DWORD errorCap) {
+static CX_SELECTION_STATUS selection_show(const CX_DISCOVERY_RESULT *candidates,
+                                          BOOL hostIs32Bit, const WCHAR *notice,
+                                          BOOL localFileOnly, BOOL explainReasons,
+                                          WCHAR *out, DWORD outCap,
+                                          WCHAR *error, DWORD errorCap) {
     SELECTION_WINDOW state;
     MSG message;
     DWORD closeMs;
@@ -862,6 +890,7 @@ CX_SELECTION_STATUS cx_select_client(const CX_DISCOVERY_RESULT *candidates,
         selection_error(&state, L"客户端选择参数无效。"); return CX_SELECTION_ERROR;
     }
     state.candidates = candidates; state.hostIs32Bit = hostIs32Bit; state.notice = notice;
+    state.localFileOnly = localFileOnly;
     state.explainReasons = explainReasons ? TRUE : FALSE;
     state.out = out; state.outCap = outCap;
     GetNativeSystemInfo(&system);
@@ -886,6 +915,21 @@ CX_SELECTION_STATUS cx_select_client(const CX_DISCOVERY_RESULT *candidates,
     if (state.font) DeleteObject(state.font);
     if (state.result == CX_SELECTION_CANCELLED && error && errorCap) error[0] = 0;
     return state.result;
+}
+
+CX_SELECTION_STATUS cx_select_client(const CX_DISCOVERY_RESULT *candidates,
+                                     BOOL hostIs32Bit, const WCHAR *notice,
+                                     BOOL explainReasons,
+                                     WCHAR *out, DWORD outCap,
+                                     WCHAR *error, DWORD errorCap) {
+    return selection_show(candidates, hostIs32Bit, notice, FALSE, explainReasons, out, outCap, error, errorCap);
+}
+
+CX_SELECTION_STATUS cx_select_local_client(const CX_DISCOVERY_RESULT *candidates,
+                                           BOOL hostIs32Bit, const WCHAR *notice,
+                                           WCHAR *out, DWORD outCap,
+                                           WCHAR *error, DWORD errorCap) {
+    return selection_show(candidates, hostIs32Bit, notice, TRUE, FALSE, out, outCap, error, errorCap);
 }
 
 BOOL cx_selection_probe(const CX_DISCOVERY_RESULT *candidates, BOOL hostIs32Bit,

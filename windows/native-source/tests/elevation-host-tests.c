@@ -1,6 +1,10 @@
 /* Exercise the real host launch/cleanup path without launching a client or UAC. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
+#include "../discovery.h"
+BOOL test_discovery_scan(const CX_DISCOVERY_OPTIONS *, CX_DISCOVERY_RESULT *, WCHAR *, DWORD);
+static BOOL WINAPI test_shell_open(SHELLEXECUTEINFOW *request);
 DWORD WINAPI test_attributes(LPCWSTR path);
 LPWSTR WINAPI test_command_line(void);
 BOOL test_restart_with_bootstrap(const WCHAR *executable, int argc, WCHAR *const *argv,
@@ -14,6 +18,8 @@ int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT typ
 #define AllocConsole test_alloc_console
 #define MessageBoxW test_message_box
 #define cx_discovery_scan test_discovery_scan
+#define cx_select_local_client test_local_choice
+#define ShellExecuteExW test_shell_open
 #define proc_check_instances test_check_instances
 #define proc_launch test_launch
 #define proc_launch_env test_launch_env
@@ -48,6 +54,8 @@ int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT typ
 #include "../host.c"
 #undef WinMain
 #undef WinMainCRTStartup
+#undef cx_discovery_scan
+#undef ShellExecuteExW
 #undef Sleep
 #undef AllocConsole
 
@@ -64,6 +72,10 @@ static BOOL h_contains_text(const char *haystack, const char *needle) {
 
 static CX_OPTIONS testOptions;
 static DWORD scans, selections, launches, reports, failures;
+static const CX_DISCOVERY_ROOTS *localRoots;
+static DWORD localChoices, localOpens;
+static BOOL localCancelled, localFull, localRejected;
+static WCHAR localFile[MAX_PATH], localFolder[MAX_PATH];
 static DWORD launchFailure = ERROR_ELEVATION_REQUIRED;
 static WCHAR launchedPath[32768];
 static WCHAR *commandLineFixture;
@@ -319,12 +331,38 @@ BOOL test_read_bootstrap_pipe(const WCHAR *pipeName, WCHAR *bootstrap,
 }
 
 DWORD WINAPI test_attributes(LPCWSTR path) { (void)path; return FILE_ATTRIBUTE_NORMAL; }
+static BOOL WINAPI test_shell_open(SHELLEXECUTEINFOW *request) {
+    ++localOpens;
+    if (!localRoots || !h_same(request->lpFile, localFile) || !h_same(request->lpDirectory, localFolder)
+        || !h_same(request->lpVerb, L"open") || request->lpParameters || request->nShow != SW_SHOWNORMAL) ExitProcess(80);
+    if (localRejected) { SetLastError(ERROR_ACCESS_DENIED); return FALSE; }
+    return TRUE;
+}
+
+CX_SELECTION_STATUS test_local_choice(const CX_DISCOVERY_RESULT *result, BOOL hostIs32Bit, const WCHAR *notice,
+    WCHAR *out, DWORD outCap, WCHAR *error, DWORD cap) {
+    (void)hostIs32Bit; (void)notice; (void)error; (void)cap;
+    ++localChoices;
+    if (localCancelled) return CX_SELECTION_CANCELLED;
+    if (result->count != 1 || !h_copy(out, outCap, result->items[0].path)) return CX_SELECTION_ERROR;
+    return CX_SELECTION_SELECTED;
+}
+
 BOOL test_discovery_scan(const CX_DISCOVERY_OPTIONS *options, CX_DISCOVERY_RESULT *result,
                          WCHAR *error, DWORD cap) {
     const WCHAR *path = options->clientPath ? options->clientPath : L"C:\\candidate\\CXExam.exe";
     (void)error; (void)cap; ++scans;
     if (scans == 1) firstScanMode = options->mode;
     lastScanMode = options->mode;
+    if (localRoots) {
+        CX_DISCOVERY_OPTIONS isolated = *options;
+        BOOL ok;
+        isolated.roots = localRoots;
+        if (!isolated.noDiskWrite || !isolated.noScanCache) ExitProcess(81);
+        ok = cx_discovery_scan(&isolated, result, error, cap);
+        localFull = result->fallbackScanned;
+        return ok;
+    }
     if (scans > 1 && requestScanAll) {
         explicitFullScanPolicies = options->mode == CX_DISCOVERY_SCAN_ALL && options->enumerateAll
             && options->rescan && options->noScanCache && !options->clientPath
@@ -484,6 +522,58 @@ static BOOL script_address_no_operations(void) {
     return !homeExamCalls && !resolveCalls && !httpCalls && !scans && !selections &&
         !launches && !tokenQueries && !restartCalls && !reports;
 }
+/* Real discovery in a private directory. ShellExecuteExW only records the request. */
+static void local_shortcut_tests(void) {
+    WCHAR temp[MAX_PATH], root[MAX_PATH], child[MAX_PATH], self[MAX_PATH];
+    const WCHAR *folders[] = {root};
+    CX_DISCOVERY_ROOTS roots = {folders, 1, folders, 1};
+    DWORD n = GetTempPathW(ARRAYSIZE(temp), temp);
+    if (!n || n >= MAX_PATH - 64 || !GetModuleFileNameW(NULL, self, MAX_PATH)
+        || !GetTempFileNameW(temp, L"cxo", 0, root) || !DeleteFileW(root) || !CreateDirectoryW(root, NULL)) ExitProcess(82);
+    wsprintfW(child, L"%s\\deep", root);
+    wsprintfW(localFolder, L"%s\\测试 目录", child);
+    wsprintfW(localFile, L"%s\\CXExam.exe", localFolder);
+    if (!CreateDirectoryW(child, NULL) || !CreateDirectoryW(localFolder, NULL)
+        || !CopyFileW(self, localFile, TRUE)) ExitProcess(83);
+    localRoots = &roots;
+    localChoices = localOpens = 0;
+    reset(); commandLineFixture = L"host.exe --open-local-client common";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && scans == 1 && !localFull && !localChoices && !localOpens,
+        "common-only mode never reaches a client below the shallow search");
+    reset(); commandLineFixture = L"host.exe --open-local-client auto --console";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && scans == 1 && localFull && !localChoices && localOpens == 1
+        && !homeCalls && !defaultLoads && !launches && !tokenQueries && !restartCalls && !httpCalls,
+        "automatic shortcuts fall back to a deep search and request one plain Windows open");
+    if (!DeleteFileW(localFile) || !RemoveDirectoryW(localFolder) || !RemoveDirectoryW(child)) ExitProcess(84);
+    h_copy(localFolder, MAX_PATH, root);
+    wsprintfW(localFile, L"%s\\CXExam.exe", root);
+    if (!CopyFileW(self, localFile, TRUE)) ExitProcess(85);
+    reset(); commandLineFixture = L"host.exe --open-local-client auto";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && !localFull && !localChoices && localOpens == 2,
+        "an ordinary match avoids the automatic full scan");
+    reset(); commandLineFixture = L"host.exe --open-local-client common --console";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && !localFull && !localChoices && localOpens == 3,
+        "common-only debug opens a shallow match directly");
+    reset(); commandLineFixture = L"host.exe --open-local-client choose";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && !localFull && localChoices == 1 && localOpens == 4
+        && !selections && !homeCalls && !defaultLoads && !launches && !tokenQueries && !restartCalls && !httpCalls,
+        "interactive shortcuts go straight to one local chooser without opening the homepage");
+    reset(); commandLineFixture = L"host.exe --open-local-client choose --console";
+    localCancelled = TRUE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 3 && localChoices == 2 && localOpens == 4,
+        "cancelling the local chooser never opens a file");
+    localCancelled = FALSE;
+    reset(); commandLineFixture = L"host.exe --open-local-client common";
+    localRejected = TRUE;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 4 && localOpens == 5 && !restartCalls,
+        "a rejected open fails without a second attempt");
+    localRejected = FALSE;
+    reset(); commandLineFixture = L"host.exe --open-local-client choose --version";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 2 && !scans && !homeCalls && !defaultLoads && localOpens == 5,
+        "mixed shortcut actions are rejected before discovery");
+    if (!DeleteFileW(localFile) || !RemoveDirectoryW(root)) ExitProcess(86);
+    localRoots = NULL;
+}
 static void script_address_diagnostics_tests(void) {
     int childCode;
     reset(); commandLineFixture = L"host.exe --elevated --elevated-client \"C:\\fixture\\CXExam.exe\" --quiet";
@@ -536,6 +626,7 @@ static void script_address_diagnostics_tests(void) {
         "mixing a status selector with read-only URL diagnostics is rejected before either action");
 }
 void __stdcall ElevationScriptInputTestMain(void) {
+    local_shortcut_tests();
     script_address_diagnostics_tests();
     ExitProcess(failures ? 1 : 0);
 }
@@ -580,6 +671,7 @@ static void test_diagnostics_cleanup(void) {
 void __stdcall ElevationHostTestMain(void) {
     BOOL result;
     GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
+    local_shortcut_tests();
     practice_selection_tests();
     reset(); commandLineFixture = L"host.exe --version";
     check(!h_should_attach_parent_console(INVALID_HANDLE_VALUE),

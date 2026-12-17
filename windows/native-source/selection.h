@@ -54,6 +54,13 @@ CX_SELECTION_STATUS cx_select_client(const CX_DISCOVERY_RESULT *candidates,
                                      WCHAR *out, DWORD outCap,
                                      WCHAR *error, DWORD errorCap);
 
+/* Plain Windows file selection. Only returns a verified path or a UI action. */
+BOOL cx_selection_local_drive(const WCHAR *path);
+CX_SELECTION_STATUS cx_select_local_client(const CX_DISCOVERY_RESULT *candidates,
+                                           BOOL hostIs32Bit, const WCHAR *notice,
+                                           WCHAR *out, DWORD outCap,
+                                           WCHAR *error, DWORD errorCap);
+
 /* 选择窗口里用户挑的注入方式：auto / cdp-port / dll-proxy。 */
 const WCHAR *cx_selection_inject_mode(void);
 const WCHAR *cx_selection_proxy_carrier(void);

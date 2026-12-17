@@ -23,7 +23,10 @@ test('real silent-debug CMD creates no exam-test HWND before or after client-exi
     } })).toString('base64');
     for (const scenario of ['unsigned', 'client-exit', 'no-client', 'launch-failure']) {
       const output = join(directory, `${scenario}.json`);
-      const result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `""${launcher}""`], {
+      // Keep the unsigned denial case on the explicit command path. A bare
+      // double-click is now the independent Windows application shortcut.
+      const command = `""${launcher}"${scenario === 'unsigned' ? ' --no-disk-write' : ''}"`;
+      const result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', command], {
         cwd: directory, encoding: 'utf8', timeout: 5000, windowsHide: true, windowsVerbatimArguments: true,
         env: { ...process.env, CXPLUS_SCRIPT_BOOTSTRAP_B64: scenario === 'unsigned' ? '' : ticket, CXPLUS_NO_PAUSE: '1', CX_SILENT_ENTRY_RESULT: output, CX_SILENT_ENTRY_SCENARIO: scenario }
       });

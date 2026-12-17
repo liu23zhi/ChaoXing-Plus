@@ -3070,6 +3070,8 @@ static void h_print_candidates(const CX_DISCOVERY_RESULT *result) {
         h_print(L"\r\n");
     }
 }
+#include "local-client-open.inc"
+
 static BOOL h_selection_space(WCHAR value) {
     return value == L' ' || value == L'\t' || value == L'\r' || value == L'\n';
 }
@@ -3791,6 +3793,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     h_zero(h_main_error, sizeof(h_main_error)); h_zero(h_exe_path, sizeof(h_exe_path)); GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
     cx_options_init(&h_base_options); cx_options_init(&h_cli_options); cx_options_init(&h_config_options); cx_options_init(&h_json_options);
     argv = CommandLineToArgvW(GetCommandLineW(), &argc); if (!argv) return 2;
+    if (argc >= 2 && h_same(argv[1], L"--open-local-client")) {
+        int result = local_open_client(argc - 2, argv + 2);
+        LocalFree(argv);
+        return result;
+    }
     ordinaryExportCli = cx_options_is_ordinary_export_cli(argc - 1, argv + 1);
     /* UI-only switches are stripped before the ordinary options parser. URL
        input is one argv value, never a shell expression to execute. */

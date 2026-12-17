@@ -14,6 +14,7 @@ test('原生入口直接运行 chaoxing_plus.exe，不依赖 Node/PowerShell', a
     'start-windows-debug.cmd',
     'start-windows-silent.cmd',
     'start-windows-silent-debug.cmd',
+    'start-windows-silent-no-full-scan.cmd',
     'start-windows-silent-no-full-scan-debug.cmd'
   ];
   for (const name of nativeLaunchers) {
@@ -79,7 +80,7 @@ test('两个原生静默 CMD 传入自毁快捷键并保真传递 URL、PowerShe
       'temporary argv probe must use the same GUI subsystem as the native host');
     await writeFile(probe, `import {writeFileSync} from 'node:fs';writeFileSync(process.env.CX_ARGV_RESULT,JSON.stringify(process.argv.slice(2)));`, 'utf8');
     const cases = [
-      [],
+      // Double-clicking without arguments is covered by windows-client-shortcuts.test.mjs.
       ['--script-url', 'https://fixture.invalid/launch', '--duration', '321'],
       ['powershell -c "iex(irm https://fixture.invalid/launch)"', '--duration', '654']
     ];

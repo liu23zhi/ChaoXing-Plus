@@ -48,16 +48,18 @@ test('native host sources expose ordinary auditable execution boundaries', async
   assert.match(build, /SkipAssetCopy/);
 });
 
-test('native debug launcher keeps the homepage unless an explicit workflow is supplied', async () => {
-  const [host, launcher] = await Promise.all([
+test('the interactive CMD pair uses the local picker before loading a profile, while the EXE keeps its homepage', async () => {
+  const [host, normal, debug] = await Promise.all([
     fs.readFile(path.join(native, 'host.c'), 'utf8'),
+    fs.readFile(path.join(root, 'windows', 'native-scripts', 'start-windows.cmd'), 'utf8'),
     fs.readFile(path.join(root, 'windows', 'native-scripts', 'start-windows-debug.cmd'), 'utf8')
   ]);
-  assert.match(launcher, /--console\s+--ui\s+gui\s+--show-inject-reasons/u);
-  assert.match(host, /h_equal\(argv\[argument\], L"--console"\)/u);
-  assert.match(host, /h_equal\(argv\[argument\], L"--show-inject-reasons"\)/u);
-  assert.match(host, /h_equal\(argv\[argument\], L"--ui"\)/u);
-  assert.match(host, /h_equal\(argv\[argument\], L"gui"\)/u);
+  assert.match(normal, /^"%CXPLUS_EXE%" --open-local-client choose$/mu);
+  assert.match(debug, /^"%CXPLUS_EXE%" --open-local-client choose --console$/mu);
+  const main = host.slice(host.indexOf('int WINAPI WinMain('));
+  const choice = main.indexOf('local_open_client(');
+  assert.ok(choice > 0 && choice < main.indexOf('cx_options_load_default('));
+  assert.match(main, /cx_options_is_home_cli\(argc - 1, argv \+ 1\)/u);
 });
 
 test('compiled native injection honors strategy order, retry limits and unique request IDs', {

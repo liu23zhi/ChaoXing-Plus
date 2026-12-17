@@ -108,6 +108,30 @@ function parseArgs(argv) {
   return options;
 }
 
+async function multiLaunchers() {
+  const launchers = new Map();
+  for (const stem of ['start-windows', 'start-windows-silent', 'start-windows-silent-no-full-scan']) {
+    for (const debug of [false, true]) {
+      const name = stem + (debug ? '-debug.cmd' : '.cmd');
+      let text = await fs.readFile(path.join(repoRoot, 'windows', 'native-scripts', name), 'utf8');
+      if (stem.includes('-silent')) {
+        // Only ship the ordinary Windows open action. The multi-file build
+        // does not support the development scripts' staged execution path.
+        const body = text.split(/^:local_client\r?$/mu);
+        if (body.length !== 2 || !body[1].includes('--open-local-client ') ||
+            /--(?:silent-scenario|stage-boot|self-destruct)|%\*/u.test(body[1])) fail(`本机启动入口无效 ${name}`);
+        text = [
+          '@echo off', 'setlocal', 'set "CXPLUS_EXE=%~dp0chaoxing_plus.exe"',
+          'if not exist "%CXPLUS_EXE%" (echo [windows] chaoxing_plus.exe is missing. 1>&2& exit /b 9009)',
+          'if not "%~1"=="" (echo [windows] This local shortcut takes no arguments. 1>&2& exit /b 2)',
+        ].join('\n') + body[1];
+      }
+      launchers.set(name, debug ? text.replaceAll('chaoxing_plus.exe', 'chaoxing_plus.com') : text);
+    }
+  }
+  return launchers;
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const packageJson = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8'));
@@ -160,6 +184,8 @@ async function main() {
     }
   }
 
+  const launchers = includeMulti ? await multiLaunchers() : null;
+
   // Native --out is the final directory, so refuse to replace source trees or
   // unrelated files instead of treating an arbitrary parent as staging space.
   const inputs = [repoRoot, options.distDir, options.exe, options.multiDir, options.configExample, options.verifier];
@@ -191,10 +217,6 @@ async function main() {
 
   await fs.copyFile(options.verifier, path.join(packageRoot, 'verify-release.mjs'));
   // 两种变体均以 GUI EXE 为主入口；multi-file 另带同名 Console .com 辅助入口。
-  const multiLauncherNames = [
-    'start-windows.cmd',
-    'start-windows-debug.cmd'
-  ];
   const variants = {};
   const singleDirectory = path.join(packageRoot, 'single-file');
   await fs.mkdir(singleDirectory, { recursive: true });
@@ -212,13 +234,8 @@ async function main() {
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.copyFile(path.join(options.multiDir, relative), target);
     }
-    for (const launcherName of multiLauncherNames) {
-      const source = path.join(repoRoot, 'windows', 'native-scripts', launcherName);
-      const launcher = await fs.readFile(source, 'utf8');
-      const rewritten = launcherName.includes('debug')
-        ? launcher.replaceAll('chaoxing_plus.exe', 'chaoxing_plus.com')
-        : launcher;
-      await fs.writeFile(path.join(multiDirectory, launcherName), rewritten, 'utf8');
+    for (const [launcherName, text] of launchers) {
+      await fs.writeFile(path.join(multiDirectory, launcherName), text, 'utf8');
     }
     await fs.mkdir(path.join(multiDirectory, 'windows', 'share-file'), { recursive: true });
     await fs.copyFile(options.configExample, path.join(multiDirectory, 'windows', 'share-file', 'config.example.json'));

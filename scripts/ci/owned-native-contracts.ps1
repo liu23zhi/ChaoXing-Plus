@@ -194,7 +194,16 @@ try {
     ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
         'shell32.lib', 'comdlg32.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib'
     ) @('/GS-', '/Gs9999999', '/Zl')
-    Invoke-Checked 'standalone read-only script URL dispatch (no network or launch)' (Join-Path $scratch.FullName 'owned-read-only-script-url.exe') @()
+    Invoke-Checked 'read-only script URL and local shortcuts (private roots and recorded open requests)' (Join-Path $scratch.FullName 'owned-read-only-script-url.exe') @()
+    Invoke-Checked 'six no-argument Windows shortcuts (owned argv probe)' $node @('--test', (Join-Path $repo 'scripts/windows-client-shortcuts.test.mjs'))
+    Build-OwnedFixture 'local-client-picker' @(
+        'tests/selection-tests.c', 'memory.c', 'process.c', 'discovery.c', 'selection.c', 'assets.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:SelectionTestMain', 'kernel32.lib', 'shell32.lib',
+        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+    $picker = Join-Path $scratch.FullName 'local-client-picker.exe'
+    $sampleClient = Join-Path $scratch.FullName 'CXExam.exe'
+    Copy-Item -LiteralPath $picker -Destination $sampleClient
+    Invoke-Checked 'ordinary local chooser (confirm, cancel and request a scan)' $picker @('--local-picker', $sampleClient)
 
     if ($env:GITHUB_ACTIONS -ceq 'true') {
         if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {

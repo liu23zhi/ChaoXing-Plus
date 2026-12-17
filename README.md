@@ -53,6 +53,18 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 
 四类内置协议均从 `v1.0` 开始。旧正文的签收不会自动授予新增的回传权限。
 
+## 双击 Windows 启动脚本
+
+直接打开 `chaoxing_plus.exe` 仍进入多浏览器主页。无参数双击 [windows/native-scripts](windows/native-scripts/) 或多文件包里的 CMD，可直接用 Windows 打开本机考试客户端。调试版会在原 CMD 输出查找范围、候选路径和打开结果。
+
+| 普通版 | 调试版 | 双击行为 |
+| --- | --- | --- |
+| `start-windows.cmd` | `start-windows-debug.cmd` | 打开「超星学习通 - 选择考试客户端」，选好再启动 |
+| `start-windows-silent.cmd` | `start-windows-silent-debug.cmd` | 自动打开推荐客户端，常用目录未命中才全盘查找 |
+| `start-windows-silent-no-full-scan.cmd` | `start-windows-silent-no-full-scan-debug.cmd` | 只查常用目录，无匹配项就提示并返回失败 |
+
+以上无参入口无需脚本地址，不注入或自动答题。静默表示跳过选择窗口，客户端仍正常显示。多份安装需要指定版本时请使用第一组。脚本需要同一版本的原生程序。
+
 ## 在内网测试
 
 1. 使用 `./build-browser.sh` 生成浏览器扩展 ZIP，或准备相同扩展的已签名 CRX。在题库的「扩展更新」管理页上传，核对下发包摘要并启用测试模式。替换文件后需要重新启用。
