@@ -396,6 +396,7 @@ static void home_direct_configure(HOME_STATE *state) {
 static void home_direct_execute(HOME_STATE *state, CX_HOME_CONFIG *launchConfig, CX_OPTIONS *launchOptions, int credential) {
     char *settings;
     DWORD length = 0;
+    BOOL completed;
     if (!state->examRun || state->closing) return;
     if (credential == 2 && !cx_script_lease_valid()) {
         home_status(state, L"脚本短期授权已失效，请返回脚本授权重新获取。");
@@ -417,14 +418,14 @@ static void home_direct_execute(HOME_STATE *state, CX_HOME_CONFIG *launchConfig,
         goto done;
     }
     ShowWindow(state->window, SW_HIDE);
-    (void)state->examRun(launchOptions, state->error, 512);
+    completed = state->examRun(launchOptions, state->error, 512);
     if (launchOptions->selfDestructCompleted) {
         SendMessageW(state->window, WM_CLOSE, 0, 0);
         goto done;
     }
     ShowWindow(state->window, SW_SHOW);
     SetForegroundWindow(state->window);
-    home_status(state, state->error[0] ? state->error : L"实机测试已结束。");
+    home_status(state, state->error[0] ? state->error : completed ? L"实机测试已结束。" : L"实机测试未完成。");
     if (state->localExam) home_local_refresh(state);
 done:
     if (settings) { SecureZeroMemory(settings, CX_OPTIONS_JSON_CAP); HeapFree(GetProcessHeap(), 0, settings); }

@@ -32,6 +32,7 @@ static BOOL h_build_page_config(const CX_OPTIONS *options, const char *style, DW
 
 #define HOST_PATH_CAP 32768
 #define HOST_ERROR_CAP 512
+#define HOST_EXIT_INCOMPLETE_RESTART 5
 #define HOST_URL_CAP 2048
 #define HOST_SOURCE_CAP (8UL * 1024UL * 1024UL)
 #define HOST_COMMAND_CAP (8UL * 1024UL * 1024UL)
@@ -3655,6 +3656,21 @@ done:
 
     return ok;
 }
+static BOOL h_home_restart_result(BOOL restarted, DWORD childCode, BOOL localTest, WCHAR *error, DWORD cap) {
+    if (!restarted) {
+        if (childCode == 3) h_error(error, cap, L"已取消管理员权限请求，客户端未启动。");
+        return FALSE;
+    }
+    if (!childCode) return TRUE;
+    if (childCode == HOST_EXIT_INCOMPLETE_RESTART) {
+        h_error(error, cap, localTest
+            ? L"切换权限后未能继续本地测试。客户端未启动，已保留所选路径和交互设置。"
+            : L"切换权限后未能继续本次启动，客户端未启动。");
+    } else {
+        h_error(error, cap, L"管理员进程返回错误，本次启动未完成。");
+    }
+    return FALSE;
+}
 static BOOL h_home_exam(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     BOOL ok = h_run(options, error, errorCap);
     WCHAR **original = NULL, **arguments = NULL, *jsonWide = NULL;
@@ -3688,7 +3704,7 @@ static BOOL h_home_exam(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     arguments[argc + 1] = L"--proxy-target"; arguments[argc + 2] = options->proxyTarget[0] ? options->proxyTarget : L"auto";
     ok = h_restart_elevated(h_silent_parked[0] ? h_silent_parked : h_exe_path,
         argc + 3, arguments, h_selected_path, &childCode, error, errorCap);
-    if (ok && childCode) { h_error(error, errorCap, L"Administrator examination process exited with an error"); ok = FALSE; }
+    ok = h_home_restart_result(ok, childCode, options->practiceClientPicked, error, errorCap);
 done:
     if (original) LocalFree(original);
     if (arguments) HeapFree(GetProcessHeap(), 0, arguments);
@@ -4026,8 +4042,12 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     /* A direct invocation stays open for diagnostics. It never consumes a
        bootstrap ticket or reaches h_run's client-launch path. */
     if (!h_default_gui && !h_base_options.listClients && !h_exam_test && !h_script_bootstrap_present
-        && !h_base_options.silentScenario)
+        && !h_base_options.silentScenario) {
+        /* The waiting home window owns this result. Closing a fresh diagnostics
+           window would report success even though no client was started. */
+        if (h_base_options.elevatedClientSet) return HOST_EXIT_INCOMPLETE_RESTART;
         return h_script_address_diagnostics(NULL);
+    }
     if (h_base_options.silentScenario && !h_base_options.listClients && !h_script_bootstrap_present && !h_script_test_input[0]) {
         if (!h_base_options.quiet) h_print(L"考试模式需要已签收协议的脚本授权。");
         return 1;

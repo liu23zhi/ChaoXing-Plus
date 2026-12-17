@@ -632,6 +632,12 @@ static DWORD count_occurrences(const char *text, const char *needle) {
 }
 static int directCaptureMode;
 static BOOL directCaptureOk;
+static const WCHAR *directFailureText;
+static BOOL test_direct_failed(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
+    (void)received;
+    home_copy(error, cap, directFailureText);
+    return FALSE;
+}
 static BOOL test_direct_capture(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
     (void)error; (void)cap;
     ++directCallbacks;
@@ -1799,8 +1805,24 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
                 state->directClientPath[0] = 0;
                 practiceChoice = IDOK;
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
-                check(directCaptureOk && state->localExam && practicePickers == 4 && directCallbacks == 2,
+                check(directCaptureOk && state->localExam && practicePickers == 4 && directCallbacks == 2
+                    && GetDlgItemTextW(home, HOME_EXAM_STATUS, result, ARRAYSIZE(result))
+                    && !lstrcmpW(result, L"实机测试已结束。"),
                     "local direct launch without a path asks once and passes the personal token with answering enabled");
+                state->examRun = test_direct_failed;
+                directFailureText = L"切换权限后未能继续本地测试。客户端未启动，已保留所选路径和交互设置。";
+                SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
+                check(state->localExam && practicePickers == 4 && !lstrcmpW(state->directClientPath, directCaptureClient)
+                    && state->directPractice.manual && state->directPractice.count == 3
+                    && GetDlgItemTextW(home, HOME_EXAM_STATUS, result, ARRAYSIZE(result)) && !lstrcmpW(result, directFailureText),
+                    "the original practice page shows the restart error and keeps its client and settings");
+                directFailureText = L"";
+                SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
+                check(state->localExam && practicePickers == 4 && !lstrcmpW(state->directClientPath, directCaptureClient)
+                    && GetDlgItemTextW(home, HOME_EXAM_STATUS, result, ARRAYSIZE(result))
+                    && !lstrcmpW(result, L"实机测试未完成。"),
+                    "a failed callback keeps the local selection and cannot report a completed practice run");
+                state->examRun = test_direct_capture;
                 if (!DeleteFileW(directCaptureClient) || !RemoveDirectoryW(directory)) ExitProcess(9);
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
                 check(!state->directClientPath[0] && practicePickers == 4 && directCallbacks == 2,

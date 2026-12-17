@@ -485,6 +485,27 @@ static BOOL script_address_no_operations(void) {
         !launches && !tokenQueries && !restartCalls && !reports;
 }
 static void script_address_diagnostics_tests(void) {
+    int childCode;
+    reset(); commandLineFixture = L"host.exe --elevated --elevated-client \"C:\\fixture\\CXExam.exe\" --quiet";
+    tokenElevated = TRUE;
+    childCode = HostWinMain(NULL, NULL, NULL, 0);
+    check(childCode == HOST_EXIT_INCOMPLETE_RESTART && tokenQueries == 1
+        && !homeCalls && !messageBoxCalls && !homeExamCalls && !resolveCalls && !httpCalls
+        && !scans && !selections && !launches && !restartCalls && !reports,
+        "an internal restart without a launch context returns failure instead of opening empty diagnostics");
+    check(!h_home_restart_result(TRUE, childCode, TRUE, h_main_error, HOST_ERROR_CAP)
+        && h_same(h_main_error, L"切换权限后未能继续本地测试。客户端未启动，已保留所选路径和交互设置。"),
+        "the waiting practice page gets an incomplete restart result with no script address request");
+    check(!h_home_restart_result(FALSE, 3, TRUE, h_main_error, HOST_ERROR_CAP)
+        && h_same(h_main_error, L"已取消管理员权限请求，客户端未启动。"),
+        "cancelling permission has a separate result on the original page");
+    reset(); commandLineFixture = L"host.exe --elevated --elevated-client C:\\fixture\\CXExam.exe --quiet";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 2 && tokenQueries == 1
+        && !homeCalls && !messageBoxCalls && !scans && !selections && !launches && !restartCalls,
+        "an unverified restart is rejected before any window is opened");
+    reset(); commandLineFixture = L"host.exe --client C:\\fixture\\CXExam.exe --quiet";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && !homeExamPage && script_address_no_operations(),
+        "ordinary legacy client arguments still open read-only diagnostics");
     reset(); commandLineFixture = L"host.exe --script-url https://fixture.invalid/script";
     expectedDiagnosticScriptInput = L"https://fixture.invalid/script";
     expectedDiagnosticAPIKey = L"tk_fixture";
