@@ -92,6 +92,7 @@ test('compiled native client selection builds its real hidden controls', { skip:
     /explained mode shows the injection reason line/,
     /auto injection mode keeps only the automatic carrier entry/,
     /dll-proxy mode expands the carrier list/,
+    /cdp-port mode expands and enables the carrier list/,
     /the winmm proxy DLL is embedded in the executable/,
     /the embedded proxy is a PE image/,
     /selection layout uses the active DPI scale/,

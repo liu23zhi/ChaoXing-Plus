@@ -627,7 +627,7 @@ static HWND selection_control(SELECTION_WINDOW *state, DWORD style, const WCHAR 
     return control;
 }
 
-/* 载体列表只有在显式选择 dll-proxy 时才展开；auto 由宿主按导入表自行解析。
+/* 载体列表在显式选择端口命令行（cdp-port）或 dll-proxy 时展开；auto 由宿主按导入表自行解析。
    includeCarriers 为 FALSE 时下拉只剩"自动（按导入表）"，与自动注入方式的语义一致。 */
 static void selection_fill_carriers(SELECTION_WINDOW *state, BOOL includeCarriers) {
     int i;
@@ -681,8 +681,8 @@ static void selection_apply_caps(SELECTION_WINDOW *state) {
         }
         SendMessageW(state->injectCombo, CB_SETCURSEL, (WPARAM)state->lastInjectIndex, 0);
     }
-    selection_fill_carriers(state, state->lastInjectIndex == 2);
-    EnableWindow(state->carrierCombo, state->lastInjectIndex == 2);
+    selection_fill_carriers(state, state->lastInjectIndex != 0);
+    EnableWindow(state->carrierCombo, state->lastInjectIndex != 0);
     InvalidateRect(state->injectCombo, NULL, TRUE);
     InvalidateRect(state->carrierCombo, NULL, TRUE);
     /* 原因提示行默认关闭：只有 --show-inject-reasons 才解释灰化原因。 */
@@ -852,9 +852,9 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
             }
             state->lastInjectIndex = (int)(pick >= 0 ? pick : 0);
             lstrcpynW(state->injectMode, pick == 1 ? L"cdp-port" : (pick == 2 ? L"dll-proxy" : L"auto"), 16);
-            /* 只有显式 dll-proxy 才展开载体列表；自动/端口模式下拉只保留"自动（按导入表）"。 */
-            selection_fill_carriers(state, pick == 2);
-            EnableWindow(state->carrierCombo, pick == 2);
+            /* 显式端口命令行与 DLL 代理都展开载体列表；自动模式下拉只保留"自动（按导入表）"。 */
+            selection_fill_carriers(state, pick != 0);
+            EnableWindow(state->carrierCombo, pick != 0);
             return 0;
         }
         if (state->carrierCombo && command == SELECTION_CARRIER && HIWORD(wParam) == CBN_SELCHANGE) {
@@ -1031,8 +1031,17 @@ BOOL cx_selection_probe(const CX_DISCOVERY_RESULT *candidates, BOOL hostIs32Bit,
     probe->statusShown = IsWindow(state.status) && (GetWindowLongW(state.status, GWL_STYLE) & WS_VISIBLE) != 0;
     probe->statusReasons = state.statusReasons;
     probe->carrierAutoOnly = probe->carrierOptionCount == 1;
+    if (IsWindow(state.carrierCombo) && IsWindow(state.injectCombo)) {
+        /* 通过真实切换路径核对端口命令行下载体下拉的项数与可用状态，随后恢复自动模式。 */
+        SendMessageW(state.injectCombo, CB_SETCURSEL, 1, 0);
+        SendMessageW(state.window, WM_COMMAND, MAKEWPARAM(SELECTION_INJECT, CBN_SELCHANGE), (LPARAM)state.injectCombo);
+        probe->carrierOptionCountForCdpPort = (DWORD)SendMessageW(state.carrierCombo, CB_GETCOUNT, 0, 0);
+        probe->carrierEnabledForCdpPort = IsWindowEnabled(state.carrierCombo) ? TRUE : FALSE;
+        SendMessageW(state.injectCombo, CB_SETCURSEL, 0, 0);
+        SendMessageW(state.window, WM_COMMAND, MAKEWPARAM(SELECTION_INJECT, CBN_SELCHANGE), (LPARAM)state.injectCombo);
+    }
     if (IsWindow(state.carrierCombo)) {
-        /* 显式 dll-proxy 才展开载体；这里直接重建控件内容取计数，不改动用户选择。 */
+        /* 这里直接重建控件内容取计数，不改动用户选择。 */
         selection_fill_carriers(&state, TRUE);
         probe->carrierOptionCountForProxy = (DWORD)SendMessageW(state.carrierCombo, CB_GETCOUNT, 0, 0);
         selection_fill_carriers(&state, FALSE);

@@ -41,6 +41,10 @@ typedef struct CX_SELECTION_PROBE {
     BOOL carrierAutoOnly;
     /** 切到显式 dll-proxy 时载体下拉的项数（应大于 carrierOptionCount）。 */
     DWORD carrierOptionCountForProxy;
+    /** 切到端口命令行（cdp-port）时载体下拉的项数（应大于 carrierOptionCount）。 */
+    DWORD carrierOptionCountForCdpPort;
+    /** 端口命令行下代理载体下拉是否可用。 */
+    BOOL carrierEnabledForCdpPort;
     /** 原因提示行当前是否可见（默认关闭，需要 --show-inject-reasons）。 */
     BOOL statusShown;
 } CX_SELECTION_PROBE;

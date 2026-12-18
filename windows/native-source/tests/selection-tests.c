@@ -104,6 +104,8 @@ static void probe_tests(void) {
           "auto injection mode keeps only the automatic carrier entry");
     check(probe.carrierOptionCountForProxy > probe.carrierOptionCount,
           "dll-proxy mode expands the carrier list");
+    check(probe.carrierOptionCountForCdpPort > probe.carrierOptionCount && probe.carrierEnabledForCdpPort,
+          "cdp-port mode expands and enables the carrier list");
     check(probe.statusControlPresent, "the injection hint control exists for greyed modes");
     check(!probe.statusShown, "injection reasons stay hidden unless --show-inject-reasons is passed");
     {
