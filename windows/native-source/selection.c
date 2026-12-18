@@ -390,6 +390,56 @@ static BOOL selection_dir_writable(const WCHAR *clientPath) {
     return TRUE;
 }
 
+/* 已安装且可复用的代理：目录里存在安装标记与对应载体 DLL，且客户端导入该载体。
+   客户端目录不可写时仍允许复用此代理，不应把 dll-proxy 误判为不可用。 */
+static int selection_installed_proxy_carrier(const WCHAR *clientPath) {
+    WCHAR dir[MAX_PATH], marker[MAX_PATH], dllPath[MAX_PATH], dllName[40], carrier[32];
+    HANDLE file;
+    char text[64];
+    DWORD cut = 0, i, got = 0;
+    int ci;
+    static const char key[] = "carrier=";
+    if (!clientPath || !*clientPath) return -1;
+    lstrcpynW(dir, clientPath, MAX_PATH);
+    for (i = 0; dir[i]; ++i) if (dir[i] == L'\\' || dir[i] == L'/') cut = i;
+    if (!cut || lstrlenW(dir) + 32 >= MAX_PATH) return -1;
+    dir[cut] = 0;
+    lstrcpynW(marker, dir, MAX_PATH);
+    lstrcatW(marker, L"\\cxhook-proxy.marker");
+    file = CreateFileW(marker, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    ZeroMemory(text, sizeof(text));
+    if (!ReadFile(file, text, (DWORD)sizeof(text) - 1, &got, NULL) || !got) { CloseHandle(file); return -1; }
+    CloseHandle(file);
+    text[got] = 0;
+    carrier[0] = 0;
+    for (i = 0; i + 8 <= got; ++i) {
+        int same = 1, k = 0;
+        while (key[k]) { if (text[i + k] != key[k]) { same = 0; break; } ++k; }
+        if (!same) continue;
+        i += 8; k = 0;
+        while (i < got && text[i] != '\r' && text[i] != '\n' && k < 31) carrier[k++] = (WCHAR)text[i++];
+        carrier[k] = 0;
+        break;
+    }
+    if (!carrier[0]) return -1;
+    for (ci = 0; ci < selection_carrier_count; ++ci) {
+        int k = 0;
+        if (lstrcmpiW(selection_carrier_names[ci], carrier) != 0) continue;
+        while (selection_carrier_names[ci][k] && k < 24) { dllName[k] = selection_carrier_names[ci][k]; ++k; }
+        dllName[k++] = L'.'; dllName[k++] = L'd'; dllName[k++] = L'l'; dllName[k++] = L'l'; dllName[k] = 0;
+        if (lstrlenW(dir) + lstrlenW(dllName) + 2 >= MAX_PATH) return -1;
+        lstrcpynW(dllPath, dir, MAX_PATH);
+        lstrcatW(dllPath, L"\\");
+        lstrcatW(dllPath, dllName);
+        if (GetFileAttributesW(dllPath) == INVALID_FILE_ATTRIBUTES) return -1;
+        if (!selection_pe_imports(clientPath, dllName)) return -1;
+        return ci;
+    }
+    return -1;
+}
+
 /* 代理 DLL 是 x86：客户端不是 x86 时无法侧加载。 */
 static BOOL selection_client_is_x86(const WCHAR *path) {
     HANDLE file;
@@ -459,7 +509,8 @@ static BOOL selection_pe_packed(const WCHAR *path, char *reason, int reasonCap) 
 }
 static SELECTION_CAPS selection_client_caps(const WCHAR *path) {
     SELECTION_CAPS caps;
-    int i;
+    int i, installed;
+    BOOL writable;
     ZeroMemory(&caps, sizeof(caps));
     caps.portOk = TRUE;
     if (!path || !*path) return caps;
@@ -467,7 +518,9 @@ static SELECTION_CAPS selection_client_caps(const WCHAR *path) {
     caps.portOk = !selection_pe_packed(path, NULL, 0);
     if (!caps.portOk) caps.reasons |= CX_SELECTION_REASON_PORT_PACKED;
     if (!selection_client_is_x86(path)) { caps.reasons |= CX_SELECTION_REASON_PROXY_ARCH; return caps; }
-    if (!selection_dir_writable(path)) { caps.reasons |= CX_SELECTION_REASON_PROXY_WRITABLE; return caps; }
+    installed = selection_installed_proxy_carrier(path);
+    writable = selection_dir_writable(path);
+    if (!writable && installed < 0) { caps.reasons |= CX_SELECTION_REASON_PROXY_WRITABLE; return caps; }
     {
         BOOL imported = FALSE, dllForImport = FALSE;
         for (i = 0; i < selection_carrier_count; ++i) {
@@ -477,12 +530,18 @@ static SELECTION_CAPS selection_client_caps(const WCHAR *path) {
             dll[k++] = L'.'; dll[k++] = L'd'; dll[k++] = L'l'; dll[k++] = L'l'; dll[k] = 0;
             if (!selection_pe_imports(path, dll)) continue;
             imported = TRUE;
-            if (!selection_proxy_source(i)) continue;
+            if (i == installed) {
+                /* 已安装的代理不需要写目录，也不依赖当前宿主目录里是否带资源。 */
+                caps.carrierMask |= (1u << i);
+                dllForImport = TRUE;
+                continue;
+            }
+            if (!writable || !selection_proxy_source(i)) continue;
             caps.carrierMask |= (1u << i);
             dllForImport = TRUE;
         }
         if (!imported) caps.reasons |= CX_SELECTION_REASON_PROXY_NO_IMPORT;
-        else if (!dllForImport) caps.reasons |= CX_SELECTION_REASON_PROXY_NO_DLL;
+        else if (!dllForImport) caps.reasons |= writable ? CX_SELECTION_REASON_PROXY_NO_DLL : CX_SELECTION_REASON_PROXY_WRITABLE;
     }
     return caps;
 }

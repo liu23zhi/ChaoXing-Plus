@@ -2288,7 +2288,6 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     if (state->localExam) {
         static const int localButtons[] = { HOME_SAMPLE_PAGE, HOME_SAMPLE_SCAN, HOME_SAMPLE_CONFIGURE, HOME_SAMPLE_LAUNCH, HOME_SAMPLE_LEAVE };
         for (i = 0; i < ARRAYSIZE(localButtons); ++i) EnableWindow(GetDlgItem(state->window, localButtons[i]), enabled);
-        EnableWindow(GetDlgItem(state->window, HOME_SAMPLE_OPEN), enabled && state->directClientPath[0]);
     }
     home_stage(state, enabled, signedHere, ready);
     EnableWindow(GetDlgItem(state->window, HOME_D04_INSPECT),
@@ -2789,7 +2788,8 @@ static void home_title_click(HOME_STATE *state, DWORD now) {
 }
 
 /* The service editor and the guide use the same validated configuration.
-   Inline token verification never writes an address or preferences to disk. */
+   Address changes write the saved provider; the guide only persists the
+   verified token, encrypted for this Windows user, and never writes settings. */
 static BOOL home_apply_source(HOME_STATE *state, const CX_HOME_CONFIG *candidate, BOOL saveAddress) {
     BOOL different, removed, verify;
     WCHAR error[256] = {0};
@@ -2799,10 +2799,16 @@ static BOOL home_apply_source(HOME_STATE *state, const CX_HOME_CONFIG *candidate
         || !cx_ordinary_personal_token(candidate->apiKey))) return FALSE;
     different = CompareStringOrdinal(state->config->adapterBaseUrl, -1, candidate->adapterBaseUrl, -1, FALSE) != CSTR_EQUAL;
     verify = !saveAddress || (candidate->apiKey[0] && lstrcmpW(state->config->apiKey, candidate->apiKey));
-    /* Removing the in-process token never depends on a writable preferences file. */
     removed = !different && state->config->apiKey[0] && !candidate->apiKey[0];
-    if (!removed && saveAddress && !cx_ordinary_source_save(state->options, candidate, error, ARRAYSIZE(error))) {
-        home_status(state, error[0] ? error : L"地址保存失败，原设置未变。");
+    if (saveAddress) {
+        if (!cx_ordinary_source_save(state->options, candidate, error, ARRAYSIZE(error))) {
+            home_status(state, error[0] ? error : L"设置保存失败，原设置未变。");
+            return FALSE;
+        }
+    } else if (candidate->apiKey[0]
+        && !cx_ordinary_credential_save(state->options, candidate->adapterBaseUrl, candidate->apiKey,
+            error, ARRAYSIZE(error))) {
+        home_status(state, error[0] ? error : L"访问令牌保存失败。");
         return FALSE;
     }
     if (different) {
@@ -2835,7 +2841,9 @@ static BOOL home_apply_source(HOME_STATE *state, const CX_HOME_CONFIG *candidate
     settings_copy(state->config, candidate);
     if (different) ha_restore_local(state);
     if (removed) {
-        home_status(state, L"已删除本次运行的访问令牌，网站上的令牌未撤销。");
+        home_status(state, (state->options->noDiskWrite || state->options->executionModeMemory)
+            ? L"已删除本次运行的访问令牌，网站上的令牌未撤销。"
+            : L"已删除本地保存的访问令牌，网站上的令牌未撤销。");
     } else if (!candidate->apiKey[0]) {
         home_status(state, state->options->noDiskWrite || state->options->executionModeMemory ? L"服务地址已应用，仅本次运行有效。"
             : L"服务地址已保存。");
@@ -2951,6 +2959,8 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         if (id == HOME_DEVICE && home_over_capacity(state)) color = CX_UI_ERROR;
         return (LRESULT)cx_ui_window_text((HDC)wParam, color, OPAQUE);
     }
+    if (state->localExam && message == WM_DRAWITEM && home_draw_local_panel(state, (DRAWITEMSTRUCT *)lParam))
+        return TRUE;
     if (state->examPage && state->ordinaryLayout && !state->worker && !state->closing && !state->pagePrompt) {
         if (message==WM_COMMAND && LOWORD(wParam)==HOME_SCRIPT_HEADING && lParam &&
             (HWND)lParam==GetDlgItem(window,HOME_SCRIPT_HEADING) &&
@@ -2972,7 +2982,6 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             else if (id==HOME_SAMPLE_PAGE) home_open_practice_page(state);
             else if (id==HOME_SAMPLE_SCAN) home_direct_scan(state, FALSE);
             else if (id==HOME_SAMPLE_CONFIGURE) home_direct_configure(state);
-            else if (id==HOME_SAMPLE_OPEN) home_open_selected_client(state);
             else if (id==HOME_SAMPLE_LAUNCH) home_direct_launch(state);
             return 0;
         }

@@ -92,7 +92,7 @@ static BOOL selectionCancelled, scannedFullCandidates, emptyCandidates;
 static BOOL requestScanAll, failFullScan, cancelFullScan, explicitFullScanPolicies;
 static CX_DISCOVERY_SCAN_MODE firstScanMode, lastScanMode;
 static DWORD expectedRestartArgc = 5;
-static BOOL earlyRestartExpected, silentRestartExpected, tokenElevated, tokenAvailable = TRUE;
+static BOOL earlyRestartExpected, silentRestartExpected, localRestartExpected, tokenElevated, tokenAvailable = TRUE;
 static DWORD tokenQueries;
 static DWORD homeCalls, homeExamCalls, defaultLoads, httpCalls;
 static BOOL homeInside, homeInvokesExam = TRUE, homeRepeatExam;
@@ -285,7 +285,9 @@ BOOL test_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
             json, CX_OPTIONS_JSON_CAP + 256, NULL, NULL)) ExitProcess(4);
         cx_options_init(&transferredOptions);
         homeSettingsPreserved = cx_options_apply_json_utf8(&transferredOptions, json,
-            h_len(json), error, cap) && lstrcmpW(transferredOptions.injectMode, homeExpectedMode) == 0;
+            h_len(json), error, cap) && lstrcmpW(transferredOptions.injectMode, homeExpectedMode) == 0
+            && transferredOptions.panelEnabledSet && transferredOptions.panelCollapsedSet
+            && transferredOptions.answerModeSet && transferredOptions.autoSubmitSet;
         cx_options_init(&transferredCliOptions);
         carrierArgs[0] = argv[argc - 2]; carrierArgs[1] = argv[argc - 1];
         homeSettingsPreserved = homeSettingsPreserved && cx_options_parse_cli(&transferredCliOptions, 2, carrierArgs, error, cap)
@@ -300,7 +302,7 @@ BOOL test_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
             static JT tokens[256]; char value[256]; int object;
             if (jparse(json, h_len(json), tokens, 256) <= 0) ExitProcess(4);
             object = jkey(json, tokens, 0, "settings");
-            homeSettingsPreserved = homeSettingsPreserved
+            homeSettingsPreserved = homeSettingsPreserved && !transferredOptions.panelCollapsed && !transferredOptions.autoSubmit
                 && jint(json, tokens, jkey(json, tokens, object, "cx.new.work.answer-retry"), -1) == 7
                 && jstr(json, tokens, jkey(json, tokens, object, "common.settings.tikuAdapterApiKey"), value, sizeof(value))
                 && lstrcmpA(value, "tk_quote\"slash\\中文") == 0;
@@ -308,6 +310,19 @@ BOOL test_restart(const WCHAR *executable, int argc, WCHAR *const *argv,
         SecureZeroMemory(json, CX_OPTIONS_JSON_CAP + 256); HeapFree(GetProcessHeap(), 0, json);
         if (!homeSettingsPreserved) ExitProcess(4);
         *exitCode = restartCancelled ? 3 : 0; return !restartCancelled;
+    }
+    if (localRestartExpected) {
+        WCHAR **original; int originalCount, i, base;
+        if (h_audit || h_config || h_diagnostics || reports || dpiActive || homeCalls
+            || launches != 1 || !client || lstrcmpW(client, localFile)) ExitProcess(4);
+        original = CommandLineToArgvW(commandLineFixture, &originalCount);
+        base = originalCount - 1;
+        if (!original || argc != base + 4) ExitProcess(4);
+        for (i = 1; i < originalCount; ++i) if (lstrcmpW(original[i], argv[i - 1])) ExitProcess(4);
+        if (lstrcmpW(argv[base], L"--inject-mode") || lstrcmpW(argv[base + 1], L"auto")
+            || lstrcmpW(argv[base + 2], L"--proxy-target") || lstrcmpW(argv[base + 3], L"auto")) ExitProcess(4);
+        LocalFree(original);
+        *exitCode = restartCancelled ? 3 : 37; return !restartCancelled;
     }
     if (h_audit || h_config || h_diagnostics || reports || dpiActive || argc != (int)expectedRestartArgc
         || (argc && (lstrcmpW(argv[0], L"--select-client") || lstrcmpW(argv[4], L"child-report.json")))
@@ -360,7 +375,7 @@ BOOL test_discovery_scan(const CX_DISCOVERY_OPTIONS *options, CX_DISCOVERY_RESUL
         isolated.roots = localRoots;
         if (!isolated.noDiskWrite || !isolated.noScanCache) ExitProcess(81);
         ok = cx_discovery_scan(&isolated, result, error, cap);
-        localFull = result->fallbackScanned;
+        localFull = localFull || result->fallbackScanned;
         return ok;
     }
     if (scans > 1 && requestScanAll) {
@@ -468,7 +483,7 @@ static void reset(void) {
     requestScanAll = failFullScan = cancelFullScan = explicitFullScanPolicies = FALSE; lastSelectionNotice = NULL;
     firstScanMode = lastScanMode = CX_DISCOVERY_SCAN_FALLBACK_ALL;
     h_default_gui = FALSE;
-    earlyRestartExpected = silentRestartExpected = tokenElevated = FALSE; tokenAvailable = TRUE; tokenQueries = 0;
+    earlyRestartExpected = silentRestartExpected = localRestartExpected = tokenElevated = FALSE; tokenAvailable = TRUE; tokenQueries = 0;
     homeCalls = homeExamCalls = defaultLoads = httpCalls = 0; homeInside = homeRepeatExam = FALSE; homeInvokesExam = TRUE;
     expectedDiagnosticScriptInput = NULL;
     expectedDiagnosticAPIKey = NULL;
@@ -524,12 +539,23 @@ static BOOL script_address_no_operations(void) {
 }
 /* Real discovery in a private directory. ShellExecuteExW only records the request. */
 static void local_shortcut_tests(void) {
+    static WCHAR elevatedCommand[2048];
     WCHAR temp[MAX_PATH], root[MAX_PATH], child[MAX_PATH], self[MAX_PATH];
     const WCHAR *folders[] = {root};
     CX_DISCOVERY_ROOTS roots = {folders, 1, folders, 1};
-    DWORD n = GetTempPathW(ARRAYSIZE(temp), temp);
-    if (!n || n >= MAX_PATH - 64 || !GetModuleFileNameW(NULL, self, MAX_PATH)
-        || !GetTempFileNameW(temp, L"cxo", 0, root) || !DeleteFileW(root) || !CreateDirectoryW(root, NULL)) ExitProcess(82);
+    DWORD slash = 0, at = 0, i, seps = 0;
+    (void)roots;
+    if (!GetModuleFileNameW(NULL, self, MAX_PATH)) ExitProcess(822);
+    for (i = (DWORD)lstrlenW(self); i > 0; --i) {
+        if (self[i - 1] == L'\\' || self[i - 1] == L'/') {
+            if (++seps == 4) { slash = i - 1; break; }
+        }
+    }
+    if (!slash || slash + 48 >= MAX_PATH) ExitProcess(821);
+    for (at = 0; at < slash; ++at) temp[at] = self[at];
+    temp[slash] = 0;
+    wsprintfW(root, L"%s\\cx-local-%lu", temp, (unsigned long)GetCurrentProcessId());
+    if (!CreateDirectoryW(root, NULL)) ExitProcess(10000u + GetLastError());
     wsprintfW(child, L"%s\\deep", root);
     wsprintfW(localFolder, L"%s\\测试 目录", child);
     wsprintfW(localFile, L"%s\\CXExam.exe", localFolder);
@@ -537,47 +563,101 @@ static void local_shortcut_tests(void) {
         || !CopyFileW(self, localFile, TRUE)) ExitProcess(83);
     localRoots = &roots;
     localChoices = localOpens = 0;
-    reset(); commandLineFixture = L"host.exe --open-local-client common";
-    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && scans == 1 && !localFull && !localChoices && !localOpens,
-        "common-only mode never reaches a client below the shallow search");
-    reset(); commandLineFixture = L"host.exe --open-local-client auto --console";
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && scans == 1 && localFull && !localChoices && localOpens == 1
-        && !homeCalls && !defaultLoads && !launches && !tokenQueries && !restartCalls && !httpCalls,
-        "automatic shortcuts fall back to a deep search and request one plain Windows open");
+    localCancelled = FALSE; localRejected = FALSE; localFull = FALSE;
+
+    reset(); launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE;
+    commandLineFixture = L"host.exe --open-local-client common";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && scans == 1 && !localFull && selections == 0 && localOpens == 0
+        && launches == 0 && !homeCalls && defaultLoads == 1,
+        "common-only shortcut never reaches a client below the shallow search and never opens it directly");
+
+    reset(); launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE; localFull = FALSE;
+    commandLineFixture = L"host.exe --open-local-client auto --console";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 4 && scans == 1 && localFull && selections == 0 && localOpens == 0
+        && launches == 1 && h_same(launchedPath, localFile) && !homeCalls && defaultLoads == 1
+        && h_base_options.panelEnabled && h_base_options.noDiskWrite && h_base_options.clientFirst
+        && h_base_options.scanModeSet && h_same(h_base_options.scanMode, L"fallback-all")
+        && clientLogClearCalls == 0,
+        "automatic shortcut falls back to a deep search and launches through host injection with panel settings");
+
     if (!DeleteFileW(localFile) || !RemoveDirectoryW(localFolder) || !RemoveDirectoryW(child)) ExitProcess(84);
     h_copy(localFolder, MAX_PATH, root);
     wsprintfW(localFile, L"%s\\CXExam.exe", root);
     if (!CopyFileW(self, localFile, TRUE)) ExitProcess(85);
-    reset(); commandLineFixture = L"host.exe --open-local-client auto";
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && !localFull && !localChoices && localOpens == 2,
-        "an ordinary match avoids the automatic full scan");
-    reset(); commandLineFixture = L"host.exe --open-local-client common --console";
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && !localFull && !localChoices && localOpens == 3,
-        "common-only debug opens a shallow match directly");
-    reset(); commandLineFixture = L"host.exe --open-local-client choose";
-    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && !localFull && localChoices == 1 && localOpens == 4
-        && !selections && !homeCalls && !defaultLoads && !launches && !tokenQueries && !restartCalls && !httpCalls,
-        "interactive shortcuts go straight to one local chooser without opening the homepage");
-    reset(); commandLineFixture = L"host.exe --open-local-client choose --console";
-    localCancelled = TRUE;
-    check(HostWinMain(NULL, NULL, NULL, 0) == 3 && localChoices == 2 && localOpens == 4,
-        "cancelling the local chooser never opens a file");
-    localCancelled = FALSE;
-    reset(); commandLineFixture = L"host.exe --open-local-client common";
-    localRejected = TRUE;
-    check(HostWinMain(NULL, NULL, NULL, 0) == 4 && localOpens == 5 && !restartCalls,
-        "a rejected open fails without a second attempt");
-    localRejected = FALSE;
+
+    reset(); launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE; localFull = FALSE;
+    commandLineFixture = L"host.exe --open-local-client auto";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 4 && scans == 1 && !localFull && selections == 0 && localOpens == 0
+        && launches == 1 && h_same(launchedPath, localFile)
+        && h_base_options.panelEnabled && h_base_options.noDiskWrite && h_base_options.clientFirst,
+        "a shallow match avoids the full scan and is injected with the loaded panel settings");
+
+    reset(); launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE; localFull = FALSE;
+    commandLineFixture = L"host.exe --open-local-client common --console";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 4 && scans == 1 && !localFull && selections == 0 && localOpens == 0
+        && launches == 1 && h_same(launchedPath, localFile) && h_base_options.noDiskWrite
+        && !h_base_options.quiet,
+        "common-only debug launches a shallow match through the injected host");
+
+    reset(); launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE;
+    selectionPaths[0] = localFile; selectionModes[0] = L"auto"; selectionCarriers[0] = L"auto";
+    commandLineFixture = L"host.exe --open-local-client choose";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 4 && scans == 1 && selections == 1 && localOpens == 0
+        && launches == 1 && h_same(launchedPath, localFile) && !homeCalls
+        && h_base_options.panelEnabled && h_base_options.noDiskWrite
+        && h_base_options.injectModeSet && h_same(h_base_options.injectMode, L"auto"),
+        "interactive shortcut uses the full selector and injects the selected client with its injection mode and panel settings");
+
+    reset(); launchFailure = ERROR_SUCCESS; selectionCancelled = TRUE;
+    commandLineFixture = L"host.exe --open-local-client choose --console";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 3 && scans == 1 && selections == 1 && localOpens == 0 && launches == 0,
+        "cancelling the full local selector never launches or opens a client");
+    selectionCancelled = FALSE;
+
+    reset(); launchFailure = ERROR_ACCESS_DENIED;
+    commandLineFixture = L"host.exe --open-local-client common";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 4 && scans == 1 && selections == 0 && localOpens == 0 && launches == 1
+        && restartCalls == 0,
+        "a rejected injected launch fails without a plain-open fallback or another UAC request");
+
+    reset(); localRestartExpected = TRUE; restartCancelled = TRUE;
+    selectionPaths[0] = localFile; selectionModes[0] = L"auto"; selectionCarriers[0] = L"auto";
+    commandLineFixture = L"host.exe --open-local-client choose --console";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 3 && scans == 1 && selections == 1 && launches == 1 && restartCalls == 1
+        && localOpens == 0, "shortcut launch preserves the shortcut arguments for the UAC handoff");
+    localRestartExpected = FALSE; restartCancelled = FALSE;
+
+    reset(); tokenElevated = TRUE; launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE;
+    wsprintfW(elevatedCommand, L"host.exe --open-local-client choose --console --inject-mode auto --proxy-target auto --elevated --elevated-client \"%s\"", localFile);
+    commandLineFixture = elevatedCommand;
+    check(HostWinMain(NULL, NULL, NULL, 0) == 4 && scans == 1 && selections == 0 && localOpens == 0
+        && launches == 1 && h_same(launchedPath, localFile) && tokenQueries == 1
+        && h_base_options.injectModeSet && h_same(h_base_options.injectMode, L"auto")
+        && h_base_options.proxyTargetSet && h_same(h_base_options.proxyTarget, L"auto"),
+        "elevated shortcut restart skips the selector and injects the elevated client with the preserved mode and carrier");
+
+    reset();
+    check(cx_open_local_client_file(NULL, localFile, h_main_error, HOST_ERROR_CAP) && localOpens == 1
+        && launches == 0 && !homeCalls,
+        "the local test page's plain open still uses ShellExecuteExW without injection");
+
     reset(); commandLineFixture = L"host.exe --open-local-client choose --version";
-    check(HostWinMain(NULL, NULL, NULL, 0) == 2 && !scans && !homeCalls && !defaultLoads && localOpens == 5,
-        "mixed shortcut actions are rejected before discovery");
-    check(cx_open_local_client_file(NULL, localFile, h_main_error, HOST_ERROR_CAP) && localOpens == 6
-        && !scans && localChoices == 2 && !launches && !restartCalls,
-        "an already selected local file goes directly to the same Windows open request");
+    check(HostWinMain(NULL, NULL, NULL, 0) == 2 && scans == 0 && defaultLoads == 0 && localOpens == 1
+        && !homeCalls, "mixed shortcut actions are rejected before loading configuration or discovery");
+
+    {
+        WCHAR *generator[] = { L"chaoxing_plus.exe", L"--data-dir", L"chaoxing_plus_data", L"--panel", L"--panel-collapsed",
+            L"--panel-top", L"16", L"--panel-right", L"16", L"--panel-width", L"460", L"--panel-theme", L"pink" };
+        WCHAR *staged[] = { L"chaoxing_plus.exe", L"--staged-boot", L"--console" };
+        int generatorArgc = (int)ARRAYSIZE(generator), stagedArgc = (int)ARRAYSIZE(staged);
+        check(h_local_open_parse(&generatorArgc, generator) == 0 && generatorArgc == (int)ARRAYSIZE(generator)
+            && h_local_open_parse(&stagedArgc, staged) == 0 && stagedArgc == (int)ARRAYSIZE(staged),
+            "ordinary generator CLI and script bootstrap launches are not intercepted by the local shortcut parser");
+    }
     if (!DeleteFileW(localFile) || !RemoveDirectoryW(root)) ExitProcess(86);
     check(!cx_open_local_client_file(NULL, localFile, h_main_error, HOST_ERROR_CAP)
-        && localOpens == 6 && !scans && localChoices == 2,
-        "a stale exact path cannot trigger another scan or open request");
+        && localOpens == 1 && launches == 0,
+        "a stale exact path cannot trigger another scan or plain open request");
     localRoots = NULL;
 }
 static void script_address_diagnostics_tests(void) {
@@ -590,7 +670,7 @@ static void script_address_diagnostics_tests(void) {
         && !scans && !selections && !launches && !restartCalls && !reports,
         "an internal restart without a launch context returns failure instead of opening empty diagnostics");
     check(!h_home_restart_result(TRUE, childCode, TRUE, h_main_error, HOST_ERROR_CAP)
-        && h_same(h_main_error, L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。可点「正常打开」单独打开客户端。"),
+        && h_same(h_main_error, L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。"),
         "the waiting practice page gets an incomplete restart result with no script address request");
     check(!h_home_restart_result(FALSE, 3, TRUE, h_main_error, HOST_ERROR_CAP)
         && h_same(h_main_error, L"已取消管理员权限请求，客户端未启动。"),
@@ -679,6 +759,7 @@ void __stdcall ElevationHostTestMain(void) {
     GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
     local_shortcut_tests();
     practice_selection_tests();
+    localRestartExpected = FALSE; earlyRestartExpected = silentRestartExpected = tokenElevated = FALSE; tokenAvailable = TRUE; tokenQueries = 0;
     reset(); commandLineFixture = L"host.exe --version";
     check(!h_should_attach_parent_console(INVALID_HANDLE_VALUE),
         "normal startup leaves the parent PowerShell console unattached");
@@ -897,7 +978,7 @@ void __stdcall ElevationHostTestMain(void) {
     SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
     reset(); defaultJson = "{\"quiet\":true,\"noDiskWrite\":true}";
     commandLineFixture = L"host.exe";
-    homeSettingsFixture = "{\"injectMode\":\"cdp-port\",\"settings\":{\"common.settings.tikuAdapterApiKey\":\"tk_quote\\\"slash\\\\中文\",\"cx.new.work.answer-retry\":7}}";
+    homeSettingsFixture = "{\"injectMode\":\"cdp-port\",\"settings\":{\"common.settings.tikuAdapterApiKey\":\"tk_quote\\\"slash\\\\中文\",\"cx.new.work.answer-retry\":7,\"common.settings.windows-panel-collapsed\":false,\"common.settings.windows-auto-submit\":false}}";
     check(HostWinMain(NULL, NULL, NULL, 0) == 0 && homeCalls == 1 && homeNoPreScan && homeExamResult
         && homeNoPendingElevation && homeSettingsPreserved && scans == 1 && selections == 1
         && launches == 1 && restartCalls == 1 && scannedFullCandidates
@@ -961,6 +1042,18 @@ void __stdcall ElevationHostTestMain(void) {
     check(!h_run(&transferredOptions, h_main_error, HOST_ERROR_CAP) && portLaunches == 2 && !proxyLaunches
         && !launchProxy[1] && !h_dll_proxy_mode && launchEnvironmentOK,
         "replaying the default port UAC handoff keeps cdp-port even when an installed proxy is present");
+    reset(); tokenElevated = TRUE; launchFailure = ERROR_ACCESS_DENIED;
+    commandLineFixture = L"host.exe --options-json \"{\\\"settings\\\":{\\\"common.settings.windows-panel-enabled\\\":false},\\\"injectMode\\\":\\\"auto\\\"}\" --proxy-target auto --elevated --elevated-client \"D:\\elevated\\CXExam.exe\" --quiet";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 1 && launches == 1 && !selections && !homeCalls
+        && h_base_options.elevatedClientSet && !h_base_options.panelEnabled
+        && h_same(h_base_options.injectMode, L"auto")
+        && h_same(launchedPath, L"D:\\elevated\\CXExam.exe"),
+        "verified elevated home continuation runs h_run with the transferred settings instead of an incomplete restart");
+    reset(); tokenElevated = TRUE; launchFailure = ERROR_SUCCESS; fixtureClientAlive = clientExitAfterPoll = TRUE;
+    commandLineFixture = L"host.exe --options-json \"{\\\"settings\\\":{},\\\"noDiskWrite\\\":true,\\\"quiet\\\":true}\" --proxy-target auto --elevated --elevated-client \"D:\\elevated\\CXExam.exe\"";
+    check(HostWinMain(NULL, NULL, NULL, 0) == 0 && launches == 1 && h_report.stopReason
+        && !lstrcmpA(h_report.stopReason, "client-exit"),
+        "closing the locally launched client after startup completes the elevated local test instead of reporting an administrator failure");
     reset(); commandLineFixture = L"host.exe --data-dir \"D:\\原参数 目录\\资料\" --answer-key Ctrl+F8 --quiet";
     homeInside = TRUE;
     check(h_home_exam(&testOptions, h_main_error, HOST_ERROR_CAP) && restartCalls == 1 && homeSettingsPreserved

@@ -15,9 +15,9 @@
 #define HOME_SAMPLE_SIM_HEADING 1461
 #define HOME_SAMPLE_SIM_DESC 1462
 #define HOME_SAMPLE_DIRECT_HEADING 1464
-#define HOME_SAMPLE_CLIENT_TEXT 1465
+#define HOME_SAMPLE_CLIENT_TEXT 1471
 #define HOME_SAMPLE_CONFIG_TEXT 1469
-#define HOME_SAMPLE_OPEN 1470
+#define HOME_SAMPLE_DIVIDER 1472
 
 typedef struct HOME_SAMPLE {
     const WCHAR *question, *choices[3];
@@ -191,34 +191,70 @@ static void home_practice_close(HOME_STATE *state) {
     }
 }
 
+static BOOL home_draw_local_panel(HOME_STATE *state, DRAWITEMSTRUCT *item) {
+    RECT bounds;
+    HDC dc;
+    int saved;
+    BOOL contrast;
+    if (!item || item->CtlType != ODT_STATIC) return FALSE;
+    if (item->CtlID != HOME_SAMPLE_CONFIG_TEXT && item->CtlID != HOME_SAMPLE_DIVIDER) return FALSE;
+    dc = item->hDC;
+    saved = SaveDC(dc);
+    bounds = item->rcItem;
+    contrast = cx_ui_contrast();
+    FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
+    if (item->CtlID == HOME_SAMPLE_CONFIG_TEXT) {
+        WCHAR text[640];
+        RECT line;
+        cx_ui_round(dc, &bounds, contrast ? GetSysColor(COLOR_WINDOW) : CX_UI_SOFT,
+            contrast ? CX_UI_TEXT : CX_UI_LINE, home_px(8));
+        GetWindowTextW(item->hwndItem, text, ARRAYSIZE(text));
+        if (state->font) SelectObject(dc, state->font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, contrast ? GetSysColor(COLOR_WINDOWTEXT) : CX_UI_TEXT);
+        line = bounds;
+        line.left += home_px(14);
+        line.right -= home_px(14);
+        DrawTextW(dc, text, -1, &line, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    } else {
+        RECT line = bounds;
+        line.top = (bounds.top + bounds.bottom - max(1, home_px(1))) / 2;
+        line.bottom = line.top + max(1, home_px(1));
+        cx_ui_fill(dc, &line, contrast ? GetSysColor(COLOR_GRAYTEXT) : CX_UI_LINE);
+    }
+    if (saved) RestoreDC(dc, saved);
+    return TRUE;
+}
+
 static void home_local_layout(HOME_STATE *home, int margin, int width) {
     HWND window = home->window;
     HOME_VIEW *view = &home->scriptView;
     static const HOME_CELL directActions[] = {
         {HOME_SAMPLE_SCAN, 0, 0, 1, FALSE}, {HOME_SAMPLE_CONFIGURE, 0, 0, 1, FALSE}
     };
-    static const HOME_CELL launchActions[] = {
-        {HOME_SAMPLE_LAUNCH, 0, 0, 1, FALSE}, {HOME_SAMPLE_OPEN, 0, 0, 1, FALSE}
-    };
-    int y, button;
+    int y, button, gap = home_px(10);
     y = home_view_text(window, view, HOME_SCRIPT_HEADING, margin, margin, width, home_px(32)) + home_px(6);
-    y = home_view_text(window, view, HOME_SCRIPT_DESCRIPTION, margin, y, width, home_px(34)) + home_px(12);
+    y = home_view_text(window, view, HOME_SCRIPT_DESCRIPTION, margin, y, width, home_px(34)) + home_px(16);
     y = home_view_text(window, view, HOME_SAMPLE_SIM_HEADING, margin, y, width, home_px(24)) + home_px(4);
-    y = home_view_text(window, view, HOME_SAMPLE_SIM_DESC, margin, y, width, home_px(36)) + home_px(6);
+    y = home_view_text(window, view, HOME_SAMPLE_SIM_DESC, margin, y, width, home_px(38)) + home_px(10);
     button = min(width, home_px(190));
-    home_place(window, view, HOME_SAMPLE_PAGE, margin, y, button, home_px(40));
-    y += home_px(52);
-    y = home_view_text(window, view, HOME_SAMPLE_DIRECT_HEADING, margin, y, width, home_px(24)) + home_px(4);
-    y = home_view_text(window, view, HOME_SAMPLE_CLIENT_TEXT, margin, y, width, home_px(30)) + home_px(4);
-    y = home_view_grid(window, view, margin, y, width, width >= home_px(400) ? 2 : 1, home_px(38), directActions, ARRAYSIZE(directActions)) + home_px(2);
-    y = home_view_text(window, view, HOME_SAMPLE_CONFIG_TEXT, margin, y, width, home_px(38)) + home_px(4);
-    y = home_view_grid(window, view, margin, y, min(width, home_px(368)), width >= home_px(320) ? 2 : 1,
-        home_px(40), launchActions, ARRAYSIZE(launchActions)) + home_px(2);
-    y = home_view_text(window, view, HOME_EXAM_STATUS, margin, y, width, home_px(38)) + home_px(6);
+    home_place(window, view, HOME_SAMPLE_PAGE, margin, y, button, home_px(42));
+    y += home_px(54);
+    y = home_view_text(window, view, HOME_SAMPLE_DIRECT_HEADING, margin, y, width, home_px(24)) + home_px(6);
+    y = home_view_text(window, view, HOME_SAMPLE_CLIENT_TEXT, margin, y, width, home_px(28)) + home_px(8);
+    y = home_view_grid(window, view, margin, y, width, width >= home_px(400) ? 2 : 1, home_px(40),
+        directActions, ARRAYSIZE(directActions)) + home_px(2);
+    y = home_view_text(window, view, HOME_SAMPLE_CONFIG_TEXT, margin, y, width, home_px(44)) + home_px(10);
+    button = min(width, home_px(150));
+    home_place(window, view, HOME_SAMPLE_LAUNCH, margin, y, button, home_px(42));
+    y += home_px(42) + gap;
+    y = home_view_text(window, view, HOME_EXAM_STATUS, margin, y, width, home_px(34)) + home_px(4);
+    home_place(window, view, HOME_SAMPLE_DIVIDER, margin, y, width, max(1, home_px(1)));
+    y += max(1, home_px(1)) + home_px(14);
     y = home_view_text(window, view, HOME_SCRIPT_NOTICE, margin, y, width, home_px(34)) + home_px(10);
     button = min(width, home_px(150));
-    home_place(window, view, HOME_SAMPLE_LEAVE, margin, y, button, home_px(36));
-    y += home_px(44);
+    home_place(window, view, HOME_SAMPLE_LEAVE, margin, y, button, home_px(38));
+    y += home_px(38) + gap;
     view->height = y + margin;
     home_scroll_to(window, view, view->offset);
 }
@@ -226,7 +262,6 @@ static void home_local_layout(HOME_STATE *home, int margin, int width) {
 static void home_local_refresh(HOME_STATE *state) {
     WCHAR line[640], summary[320];
     if (!state || !state->localExam) return;
-    EnableWindow(GetDlgItem(state->window, HOME_SAMPLE_OPEN), state->directClientPath[0] && !state->worker && !state->closing);
     if (state->directClientPath[0]) {
         wsprintfW(line, L"客户端：%s", state->directClientPath);
         SetDlgItemTextW(state->window, HOME_SAMPLE_CLIENT_TEXT, line);
@@ -238,6 +273,7 @@ static void home_local_refresh(HOME_STATE *state) {
         home_append(summary, ARRAYSIZE(summary), L" · 注入时冻结答题");
     wsprintfW(line, L"交互设置：%s", summary);
     SetDlgItemTextW(state->window, HOME_SAMPLE_CONFIG_TEXT, line);
+    InvalidateRect(GetDlgItem(state->window, HOME_SAMPLE_CONFIG_TEXT), NULL, TRUE);
     home_script_layout(state);
 }
 
@@ -256,7 +292,6 @@ static void home_local_create(HOME_STATE *state) {
         {HOME_SAMPLE_SCAN, L"扫描 CXExam.exe", CX_UI_SECONDARY},
         {HOME_SAMPLE_CONFIGURE, L"修改交互设置…", CX_UI_SECONDARY},
         {HOME_SAMPLE_LAUNCH, L"注入并启动", CX_UI_PRIMARY},
-        {HOME_SAMPLE_OPEN, L"正常打开（不注入）", CX_UI_SECONDARY},
         {HOME_SAMPLE_LEAVE, L"返回脚本授权", CX_UI_SECONDARY}
     };
     home_local_static(state, L"模拟页", SS_NOPREFIX, HOME_SAMPLE_SIM_HEADING, TRUE);
@@ -264,8 +299,9 @@ static void home_local_create(HOME_STATE *state) {
         SS_NOPREFIX, HOME_SAMPLE_SIM_DESC, FALSE);
     home_local_static(state, L"直接启动", SS_NOPREFIX, HOME_SAMPLE_DIRECT_HEADING, TRUE);
     home_local_static(state, L"客户端：尚未选择 CXExam.exe", SS_NOPREFIX, HOME_SAMPLE_CLIENT_TEXT, FALSE);
-    home_local_static(state, L"交互设置：自动答题 · 面板一直显示 · 深度思考开启",
-        SS_NOPREFIX, HOME_SAMPLE_CONFIG_TEXT, FALSE);
+    home_control(0, L"STATIC", L"交互设置：自动答题 · 面板一直显示 · 深度思考开启",
+        WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOPREFIX, 0, 0, 0, 0, window, HOME_SAMPLE_CONFIG_TEXT);
+    home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, window, HOME_SAMPLE_DIVIDER);
     for (i = 0; i < ARRAYSIZE(buttons); ++i) {
         button = home_control(0, L"BUTTON", buttons[i].text, WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, window, buttons[i].id);
         cx_ui_button(button, buttons[i].role);
@@ -275,8 +311,8 @@ static void home_local_create(HOME_STATE *state) {
 static void home_local_destroy(HOME_STATE *state) {
     static const int ids[] = {
         HOME_SAMPLE_SIM_HEADING, HOME_SAMPLE_SIM_DESC, HOME_SAMPLE_DIRECT_HEADING,
-        HOME_SAMPLE_CLIENT_TEXT, HOME_SAMPLE_CONFIG_TEXT, HOME_SAMPLE_PAGE,
-        HOME_SAMPLE_SCAN, HOME_SAMPLE_CONFIGURE, HOME_SAMPLE_LAUNCH, HOME_SAMPLE_OPEN, HOME_SAMPLE_LEAVE
+        HOME_SAMPLE_CLIENT_TEXT, HOME_SAMPLE_CONFIG_TEXT, HOME_SAMPLE_DIVIDER, HOME_SAMPLE_PAGE,
+        HOME_SAMPLE_SCAN, HOME_SAMPLE_CONFIGURE, HOME_SAMPLE_LAUNCH, HOME_SAMPLE_LEAVE
     };
     DWORD i;
     for (i = 0; i < ARRAYSIZE(ids); ++i) {
@@ -384,23 +420,8 @@ static void home_direct_scan(HOME_STATE *state, BOOL forLaunch) {
         return;
     }
     home_copy(state->directClientPath, ARRAYSIZE(state->directClientPath), path);
-    if (!forLaunch) home_status(state, L"已选择客户端。「正常打开」仅打开所选程序，不应用交互设置。");
+    if (!forLaunch) home_status(state, L"已选择客户端。");
     home_local_refresh(state);
-}
-
-static void home_open_selected_client(HOME_STATE *state) {
-    WCHAR error[256] = {0};
-    if (!state->localExam || state->closing || state->worker || state->pagePrompt || !state->directClientPath[0]) return;
-    if (!home_practice_client_path(state->directClientPath)) {
-        state->directClientPath[0] = 0;
-        home_status(state, L"所选客户端已不可用，请重新扫描 CXExam.exe。");
-        home_local_refresh(state);
-        return;
-    }
-    if (cx_open_local_client_file(state->window, state->directClientPath, error, ARRAYSIZE(error)))
-        home_status(state, L"已请求 Windows 打开所选客户端，未应用交互设置。");
-    else
-        home_status(state, error[0] ? error : L"未能打开所选客户端。");
 }
 
 static void home_direct_configure(HOME_STATE *state) {
@@ -513,7 +534,7 @@ static void home_set_local_exam(HOME_STATE *state, BOOL active) {
             L"在程序内打开模拟页验证悬浮面板和答题，或扫描本机 CXExam.exe 并注入交互设置进行实机测试。");
         SetDlgItemTextW(window, HOME_SCRIPT_NOTICE,
             L"模拟页关闭后即停止本地服务。直接启动的交互设置仅用于本次实机测试，不修改已保存的答题与面板设置。");
-        SetWindowPos(window, NULL, 0, 0, home_px(740), home_px(590), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(window, NULL, 0, 0, home_px(760), home_px(640), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         home_fit_work_area(window, NULL);
         home_local_create(state);
         home_local_refresh(state);

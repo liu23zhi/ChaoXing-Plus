@@ -8,6 +8,7 @@
    an individual read, write or asynchronous callback. */
 #define CX_ORDINARY_ROOT L"chaoxing_plus_data"
 #define CX_ORDINARY_PROVIDER L"settings\\server.txt"
+#define CX_ORDINARY_CREDENTIAL L"settings\\token.dpapi"
 #define CX_ORDINARY_DEVICE L"device\\identity.json"
 #define CX_ORDINARY_AGREEMENTS L"agreements"
 #define CX_ORDINARY_QUESTIONS L"cache\\questions"

@@ -1660,7 +1660,9 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
         }
         check(GetDlgItem(home,HOME_SAMPLE_PAGE) && GetDlgItem(home,HOME_SAMPLE_SCAN)
             && GetDlgItem(home,HOME_SAMPLE_CONFIGURE) && GetDlgItem(home,HOME_SAMPLE_LAUNCH)
-            && GetDlgItem(home,HOME_SAMPLE_OPEN) && !IsWindowEnabled(GetDlgItem(home,HOME_SAMPLE_OPEN))
+            && GetDlgItem(home,HOME_SAMPLE_CONFIG_TEXT) && GetDlgItem(home,HOME_SAMPLE_DIVIDER)
+            && (GetWindowLongW(GetDlgItem(home,HOME_SAMPLE_CONFIG_TEXT),GWL_STYLE)&SS_OWNERDRAW)
+            && !GetDlgItem(home,1470)
             && GetDlgItem(home,HOME_SAMPLE_LEAVE) && !state->practicePage && !state->practiceWindow && !state->simPrepare,
             "entering local tests shows simulation and direct-launch modes without starting a listener, scan or launch");
         check(state->localExam && !(GetWindowLongW(GetDlgItem(home,HOME_EXAM_START),GWL_STYLE)&WS_VISIBLE)
@@ -1822,23 +1824,12 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
                     && !lstrcmpW(result, L"实机测试已结束。"),
                     "local direct launch without a path asks once and passes the personal token with answering enabled");
                 state->examRun = test_direct_failed;
-                directFailureText = L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。可点「正常打开」单独打开客户端。";
+                directFailureText = L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。";
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
                 check(state->localExam && practicePickers == 4 && !plainOpenCalls && !lstrcmpW(state->directClientPath, directCaptureClient)
                     && state->directPractice.manual && state->directPractice.count == 3
                     && GetDlgItemTextW(home, HOME_EXAM_STATUS, result, ARRAYSIZE(result)) && !lstrcmpW(result, directFailureText),
                     "the original practice page shows the restart error and keeps its client and settings");
-                state->examRun = test_direct_capture;
-                SendDlgItemMessageW(home, HOME_SAMPLE_OPEN, BM_CLICK, 0, 0);
-                check(plainOpenCalls == 1 && practicePickers == 4 && directCallbacks == 2
-                    && GetDlgItemTextW(home, HOME_EXAM_STATUS, result, ARRAYSIZE(result))
-                    && !lstrcmpW(result, L"已取消打开客户端。") && IsWindowEnabled(GetDlgItem(home, HOME_SAMPLE_OPEN)),
-                    "ordinary open cancellation keeps the selection and allows a manual retry");
-                SendDlgItemMessageW(home, HOME_SAMPLE_OPEN, BM_CLICK, 0, 0);
-                check(plainOpenCalls == 2 && practicePickers == 4 && directCallbacks == 2
-                    && GetDlgItemTextW(home, HOME_EXAM_STATUS, result, ARRAYSIZE(result))
-                    && !lstrcmpW(result, L"已请求 Windows 打开所选客户端，未应用交互设置。"),
-                    "ordinary open uses no exam callback or additional client picker");
                 state->examRun = test_direct_failed;
                 directFailureText = L"";
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
@@ -1848,9 +1839,6 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
                     "a failed callback keeps the local selection and cannot report a completed practice run");
                 state->examRun = test_direct_capture;
                 if (!DeleteFileW(directCaptureClient) || !RemoveDirectoryW(directory)) ExitProcess(9);
-                SendDlgItemMessageW(home, HOME_SAMPLE_OPEN, BM_CLICK, 0, 0);
-                check(!state->directClientPath[0] && plainOpenCalls == 2 && !IsWindowEnabled(GetDlgItem(home, HOME_SAMPLE_OPEN)),
-                    "ordinary open rejects a removed file and never replaces it");
                 lstrcpyW(state->directClientPath, directCaptureClient);
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
                 check(!state->directClientPath[0] && practicePickers == 4 && directCallbacks == 2,
@@ -1882,7 +1870,7 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
         }
         SendDlgItemMessageW(home,HOME_SAMPLE_LEAVE,BM_CLICK,0,0);
         check(!state->localExam && !state->options->practiceClientPicked && !GetDlgItem(home,HOME_SAMPLE_SCAN)
-            && !GetDlgItem(home,HOME_SAMPLE_PAGE) && !GetDlgItem(home,HOME_SAMPLE_OPEN) && !cx_script_lease_active(),
+            && !GetDlgItem(home,HOME_SAMPLE_PAGE) && !GetDlgItem(home,1470) && !cx_script_lease_active(),
             "leaving practice restores the original authorization page without a grant");
     }
     SendMessageW(home, WM_COMMAND, MAKEWPARAM(HOME_EXAM_START, BN_CLICKED), 0);

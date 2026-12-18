@@ -118,6 +118,53 @@ test('standalone EXE lists the embedded carrier without any hook directory', { s
   }
 });
 
+test('an installed reusable proxy keeps dll-proxy available when the client directory is not writable', {
+  skip: process.platform !== 'win32' || !executable,
+}, async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'cxplus-reuse-'));
+  const hostDir = path.join(directory, 'host');
+  const clientDir = path.join(directory, 'client');
+  await fs.mkdir(path.join(hostDir, 'hook'), { recursive: true });
+  await fs.mkdir(clientDir, { recursive: true });
+  const probeHost = path.join(hostDir, 'probe-host.exe');
+  const client = path.join(clientDir, 'CXExam.exe');
+  await fs.copyFile(executable, probeHost);
+  await fs.copyFile(executable, client);
+  await fs.writeFile(path.join(hostDir, 'hook', 'version.dll'), 'placeholder');
+  await fs.writeFile(path.join(clientDir, 'version.dll'), 'placeholder');
+  const marker = path.join(clientDir, 'cxhook-proxy.marker');
+  await fs.writeFile(marker, 'cxhook-proxy\r\ncarrier=version\r\n');
+  const user = os.userInfo().username;
+  const acl = args => spawnSync('icacls', [clientDir, ...args], { encoding: 'utf8', windowsHide: true });
+  let denied = false;
+  try {
+    const readable = spawnSync(probeHost, ['--caps', client], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
+    assert.equal(readable.status, 0, readable.stdout + readable.stderr);
+    assert.equal(parseCaps(readable.stdout).injectMask & 0x4, 0, 'writable installed proxy is selectable');
+
+    const deny = acl(['/deny', `${user}:(OI)(CI)(WD,AD)`]);
+    assert.equal(deny.status, 0, deny.stderr);
+    denied = true;
+    await assert.rejects(fs.writeFile(path.join(clientDir, 'write-probe.tmp'), 'x'),
+      'the test directory must reject normal writes after the deny ACE');
+    const reused = spawnSync(probeHost, ['--caps', client], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
+    assert.equal(reused.status, 0, reused.stdout + reused.stderr);
+    const reusedCaps = parseCaps(reused.stdout);
+    assert.equal(reusedCaps.injectMask & 0x4, 0, 'an already installed usable proxy does not need directory writes');
+    assert.equal(reusedCaps.reasons & 0x4, 0, 'unwritable client directory is not reported when the installed proxy is reusable');
+
+    await fs.unlink(marker);
+    const missing = spawnSync(probeHost, ['--caps', client], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
+    assert.equal(missing.status, 0, missing.stdout + missing.stderr);
+    const missingCaps = parseCaps(missing.stdout);
+    assert.equal(missingCaps.injectMask & 0x4, 0x4, 'without a reusable proxy an unwritable client directory disables dll-proxy');
+    assert.equal(missingCaps.reasons & 0x4, 0x4, 'the unwritable directory reason is shown when no installed proxy can be reused');
+  } finally {
+    if (denied) acl(['/remove:d', user]);
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('native full-scan progress window is visible and cancellable', {
   skip: !executable || process.env.CX_TEST_NATIVE_WINDOW !== '1'
 }, () => {

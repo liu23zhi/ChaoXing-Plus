@@ -1,37 +1,93 @@
-/* The six double-click shortcuts only ask Windows to open a local application.
-   No launch profile, script, account, or exam session participates. */
+/* Local Windows launch helpers.
+   The six local shortcuts select an installed CXExam.exe and then start it
+   through the normal injected host so the exam page keeps the floating panel.
+   Selection uses the complete native client selector (injection mode and proxy
+   carrier controls included).  The plain Windows open action below stays
+   available for the local test page ("正常打开（不注入）") and is not part of
+   the shortcut launch path. */
 #ifndef CX_LOCAL_CLIENT_OPEN_INC
 #define CX_LOCAL_CLIENT_OPEN_INC
 
-static CX_SELECTION_STATUS local_choose(CX_DISCOVERY_RESULT *found, const CX_DISCOVERY_OPTIONS *initial,
-    WCHAR *path, WCHAR *error, DWORD cap, BOOL debug) {
-    const WCHAR *notice = NULL;
-    for (;;) {
-        CX_DISCOVERY_OPTIONS scan = *initial;
-        CX_DISCOVERY_RESULT refreshed = {0};
-        CX_SCAN_PROGRESS *progress = NULL;
-        BOOL ok, cancelled;
-        WCHAR progressError[256] = {0};
-        CX_SELECTION_STATUS selected = cx_select_local_client(found, initial->hostIs32Bit, notice,
-            path, CX_DISCOVERY_MAX_PATH, error, cap);
-        if (selected != CX_SELECTION_SCAN_ALL) return selected;
-        if (debug) h_print(L"正在按选择请求全盘查找客户端。\r\n");
-        if (!cx_scan_progress_begin(&progress, error, cap)) return CX_SELECTION_ERROR;
-        scan.mode = CX_DISCOVERY_SCAN_ALL;
-        cx_scan_progress_bind(&scan, progress);
-        ok = cx_discovery_scan(&scan, &refreshed, error, cap);
-        cancelled = cx_scan_progress_end(progress, progressError, ARRAYSIZE(progressError));
-        if (!ok || cancelled || refreshed.cancelled) {
-            cx_discovery_free(&refreshed);
-            if (!ok) return CX_SELECTION_ERROR;
-            notice = L"已取消全盘扫描，保留原来的列表。";
-            continue;
-        }
-        cx_discovery_free(found);
-        *found = refreshed;
-        notice = NULL;
-        if (debug) h_print_candidates(found);
+/* Parse "--open-local-client <choose|auto|common> [--console]". Elevated
+   restarts keep the original shortcut arguments and append
+   "--elevated --elevated-client <path>"; both are accepted here and left in
+   argv for the normal option parser. Returns -1 for malformed input. */
+static int h_local_open_parse(int *argcPtr, WCHAR **argv) {
+    int argc, i, mode;
+    if (!argcPtr || !argv || *argcPtr < 2 || !h_same(argv[1], L"--open-local-client")) return 0;
+    argc = *argcPtr;
+    if (argc < 3) return -1;
+    if (h_same(argv[2], L"choose")) mode = H_LOCAL_OPEN_CHOOSE;
+    else if (h_same(argv[2], L"auto")) mode = H_LOCAL_OPEN_AUTO;
+    else if (h_same(argv[2], L"common")) mode = H_LOCAL_OPEN_COMMON;
+    else return -1;
+    for (i = 3; i < argc; ++i) {
+        if (h_same(argv[i], L"--console")) { h_local_open_debug = TRUE; continue; }
+        if (h_same(argv[i], L"--elevated")) continue;
+        if (h_same(argv[i], L"--elevated-client") && i + 1 < argc) { ++i; continue; }
+        if ((h_same(argv[i], L"--inject-mode") || h_same(argv[i], L"--proxy-target")) && i + 1 < argc) { ++i; continue; }
+        return -1;
     }
+    for (i = 3; i < argc; ++i) argv[i - 2] = argv[i];
+    argv[argc - 2] = NULL;
+    *argcPtr = argc - 2;
+    return mode;
+}
+
+/* Apply shortcut-only defaults on top of the merged configuration.  The
+   original launch goes through h_run so bootstrap/bundle injection and the
+   floating panel are active, and the interactive mode keeps the full native
+   client selector (including injection mode / proxy carrier).  Saved panel
+   and answering settings retain their normal precedence; the selector owns
+   injection mode and proxy carrier for the interactive shortcut. */
+static BOOL h_local_apply_options(CX_OPTIONS *o, int mode, BOOL debug, WCHAR *error, DWORD errorCap) {
+    if (!o) {
+        if (error && errorCap) lstrcpynW(error, L"本地启动参数无效。", (int)errorCap);
+        return FALSE;
+    }
+    /* Always select a fresh client for this shortcut; never reuse a saved path. */
+    o->clientPathSet = FALSE; o->clientPath[0] = 0;
+    o->clientIndexSet = FALSE; o->clientIndex = 0;
+    o->listClientsSet = FALSE; o->listClients = FALSE;
+    o->scanClientsSet = FALSE; o->scanClients = FALSE;
+    o->selectClientSet = FALSE; o->selectClient = FALSE;
+    o->clientFirstSet = FALSE; o->clientFirst = FALSE;
+    o->scanAllSet = FALSE; o->scanAll = FALSE;
+    o->rescanSet = FALSE; o->rescan = FALSE;
+    o->uiSet = TRUE; lstrcpynW(o->ui, L"auto", CX_OPTIONS_SHORT_CAP);
+    if (!o->elevatedClientSet) {
+        if (mode == H_LOCAL_OPEN_CHOOSE) {
+            o->selectClient = TRUE; o->selectClientSet = TRUE;
+            lstrcpynW(o->scanMode, L"common", CX_OPTIONS_SHORT_CAP); o->scanModeSet = TRUE;
+            /* The complete selector owns these two choices for the interactive shortcut. */
+            o->injectModeSet = FALSE; o->proxyTargetSet = FALSE;
+        } else if (mode == H_LOCAL_OPEN_AUTO) {
+            o->clientFirst = TRUE; o->clientFirstSet = TRUE;
+            lstrcpynW(o->scanMode, L"fallback-all", CX_OPTIONS_SHORT_CAP); o->scanModeSet = TRUE;
+        } else {
+            o->clientFirst = TRUE; o->clientFirstSet = TRUE;
+            lstrcpynW(o->scanMode, L"common", CX_OPTIONS_SHORT_CAP); o->scanModeSet = TRUE;
+        }
+    }
+    /* These shortcuts only start an injected local client: never inherit
+       deletion, staging, attach or silent-script actions from a saved file. */
+    o->silentScenario = FALSE; o->silentScenarioSet = FALSE;
+    o->silentDeleteSimulate = FALSE;
+    o->stageRequest = FALSE; o->stagedBoot = FALSE;
+    o->deleteSuspend = FALSE; o->deleteSuspendSet = FALSE;
+    o->wipeOwnedFilesOnStart = FALSE; o->wipeOwnedFilesOnStartSet = FALSE;
+    o->selfDestructKeyCount = 0; o->selfDestructKeysSet = FALSE;
+    o->selfDestructFullscreenExit = FALSE; o->selfDestructFullscreenExitSet = FALSE;
+    o->deleteConfig = FALSE; o->deleteConfigSet = FALSE;
+    o->attachPortSet = FALSE; o->attachPort = 0;
+    /* The previous simple-open shortcuts wrote nothing; keep that behavior. */
+    o->noDiskWrite = TRUE; o->noDiskWriteSet = TRUE;
+    o->noScanCache = TRUE; o->noScanCacheSet = TRUE;
+    o->executionModeNormal = TRUE; o->executionModeMemory = FALSE; o->executionModeSet = TRUE;
+    o->quiet = debug ? FALSE : TRUE; o->quietSet = TRUE;
+    o->debugMode = FALSE; o->debugModeSet = TRUE;
+    if (debug) o->explainInject = TRUE;
+    return TRUE;
 }
 
 BOOL cx_open_local_client_file(HWND owner, const WCHAR *path, WCHAR *error, DWORD errorCap) {
@@ -72,63 +128,5 @@ done:
     cx_discovery_free(&checked);
     HeapFree(GetProcessHeap(), 0, directory);
     return opened;
-}
-
-static int local_open_client(int argc, WCHAR **argv) {
-    CX_DISCOVERY_OPTIONS search = {0};
-    CX_DISCOVERY_RESULT found = {0};
-    SYSTEM_INFO info;
-    WCHAR error[512] = {0};
-    WCHAR *path;
-    BOOL choose, common, debug = argc == 2 && h_same(argv[1], L"--console");
-    int code = 4;
-    if (argc != 1 && !debug) return 2;
-    choose = h_same(argv[0], L"choose");
-    common = h_same(argv[0], L"common");
-    if (!choose && !common && !h_same(argv[0], L"auto")) return 2;
-
-    path = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_DISCOVERY_MAX_PATH * sizeof(WCHAR));
-    if (!path) return 4;
-    GetNativeSystemInfo(&info);
-    search.hostIs32Bit = info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL;
-    search.mode = choose || common ? CX_DISCOVERY_SCAN_COMMON : CX_DISCOVERY_SCAN_FALLBACK_ALL;
-    search.enumerateAll = choose;
-    search.noScanCache = search.noDiskWrite = TRUE;
-    if (debug) h_print(choose ? L"正在查找本机考试客户端，请在窗口中选择。\r\n"
-        : common ? L"只检查常用目录，不进行全盘扫描。\r\n" : L"先检查常用目录，找不到时再全盘扫描。\r\n");
-    if (!cx_discovery_scan(&search, &found, error, ARRAYSIZE(error))) goto done;
-    if (debug) {
-        if (found.fallbackScanned) h_print(L"常用目录没有匹配项，已进行全盘查找。\r\n");
-        h_print_candidates(&found);
-    }
-    if (choose) {
-        CX_SELECTION_STATUS selected = local_choose(&found, &search, path, error, ARRAYSIZE(error), debug);
-        if (selected == CX_SELECTION_CANCELLED) {
-            code = 3;
-            if (debug) h_print(L"已取消选择，未启动客户端。\r\n");
-            goto done;
-        }
-        if (selected != CX_SELECTION_SELECTED) goto done;
-    } else {
-        if (!found.count || found.recommendedIndex >= found.count) {
-            code = 1;
-            if (debug) h_print(L"未找到匹配的 CXExam.exe，客户端未启动。\r\n");
-            goto done;
-        }
-        if (!h_copy(path, CX_DISCOVERY_MAX_PATH, found.items[found.recommendedIndex].path)) goto done;
-    }
-
-    if (debug) { h_print(L"正在打开 "); h_print(path); h_print(L"\r\n"); }
-    if (!cx_open_local_client_file(NULL, path, error, ARRAYSIZE(error))) goto done;
-    code = 0;
-    if (debug) h_print(L"Windows 已接受打开请求。\r\n");
-done:
-    if (code == 4 && debug) {
-        h_print(error[0] ? error : L"未能打开客户端。");
-        h_print(L"\r\n");
-    }
-    cx_discovery_free(&found);
-    HeapFree(GetProcessHeap(), 0, path);
-    return code;
 }
 #endif

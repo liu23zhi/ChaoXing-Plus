@@ -48,18 +48,24 @@ test('native host sources expose ordinary auditable execution boundaries', async
   assert.match(build, /SkipAssetCopy/);
 });
 
-test('the interactive CMD pair uses the local picker before loading a profile, while the EXE keeps its homepage', async () => {
-  const [host, normal, debug] = await Promise.all([
+test('the interactive CMD pair keeps the host-injected shortcut path while the EXE keeps its homepage', async () => {
+  const [host, local, normal, debug] = await Promise.all([
     fs.readFile(path.join(native, 'host.c'), 'utf8'),
+    fs.readFile(path.join(native, 'local-client-open.inc'), 'utf8'),
     fs.readFile(path.join(root, 'windows', 'native-scripts', 'start-windows.cmd'), 'utf8'),
     fs.readFile(path.join(root, 'windows', 'native-scripts', 'start-windows-debug.cmd'), 'utf8')
   ]);
   assert.match(normal, /^start "" "%CXPLUS_EXE%" --open-local-client choose$/mu);
   assert.match(debug, /^"%CXPLUS_EXE%" --open-local-client choose --console$/mu);
   const main = host.slice(host.indexOf('int WINAPI WinMain('));
-  const choice = main.indexOf('local_open_client(');
-  assert.ok(choice > 0 && choice < main.indexOf('cx_options_load_default('));
-  assert.match(main, /cx_options_is_home_cli\(argc - 1, argv \+ 1\)/u);
+  const parse = main.indexOf('h_local_open_parse(');
+  assert.ok(parse > 0 && parse < main.indexOf('cx_options_load_default('));
+  assert.match(main, /!h_local_open_mode && \(ordinaryExportCli \|\| cx_options_is_home_cli\(argc - 1, argv \+ 1\)\)/u);
+  assert.match(local, /o->selectClient = TRUE; o->selectClientSet = TRUE;/u,
+    'interactive shortcut must use the complete native selector');
+  assert.match(host, /cx_select_client\(shown, /u,
+    'the complete selector supplies injection mode and proxy carrier controls');
+  assert.match(host, /h_local_apply_options\(&h_base_options, h_local_open_mode, h_local_open_debug/u);
 });
 
 test('compiled native injection honors strategy order, retry limits and unique request IDs', {

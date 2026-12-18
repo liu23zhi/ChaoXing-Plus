@@ -120,6 +120,12 @@ static BOOL h_capture_console;
 static BOOL h_quiet;
 static BOOL h_needs_elevation;
 static BOOL h_default_gui;
+/* --open-local-client <choose|auto|common>: the six local shortcuts select a
+   local CXExam.exe and then start it through the normal injected host path.
+   Panel visibility follows the loaded panel settings (default: shown). */
+enum { H_LOCAL_OPEN_NONE = 0, H_LOCAL_OPEN_CHOOSE, H_LOCAL_OPEN_AUTO, H_LOCAL_OPEN_COMMON };
+static int h_local_open_mode = H_LOCAL_OPEN_NONE;
+static BOOL h_local_open_debug = FALSE;
 static void h_capture_window_diagnostics(void);
 typedef struct H_CONFIG H_CONFIG;
 static H_CONFIG *h_config;
@@ -3360,7 +3366,16 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         discover.rescan = options->rescan;
         discover.noScanCache = options->noScanCache || options->listClients;
         discover.noDiskWrite = options->noDiskWrite;
+        if (h_local_open_mode && h_local_open_debug) {
+            if (options->selectClient) h_print(L"正在查找本机考试客户端，请在窗口中选择。\r\n");
+            else if (discover.mode == CX_DISCOVERY_SCAN_COMMON) h_print(L"只检查常用目录，不进行全盘扫描。\r\n");
+            else h_print(L"先检查常用目录，找不到时再全盘扫描。\r\n");
+        }
         if (!cx_discovery_scan(&discover, &result, error, errorCap)) goto done;
+        if (h_local_open_mode && h_local_open_debug) {
+            if (result.fallbackScanned) h_print(L"常用目录没有匹配项，已进行全盘查找。\r\n");
+            h_print_candidates(&result);
+        }
         if (result.cacheHit) h_audit_event("info", "scan-cache", "Validated positive native scan cache hit");
         if (options->listClients) {
             h_print_candidates(&result);
@@ -3377,7 +3392,14 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
             if (result.count != 1 || !h_copy(h_selected_path, HOST_PATH_CAP, result.items[0].path)) {
                 h_error(error, errorCap, L"Cannot resolve the selected elevated client"); goto done;
             }
-        } else if (!h_pick_client(options, &result, error, errorCap)) { if (h_exit_code == 3) { h_report.stopReason = "cancelled"; ok = TRUE; } goto done; }
+        } else if (!h_pick_client(options, &result, error, errorCap)) {
+            if (h_exit_code == 3) { h_report.stopReason = "cancelled"; ok = TRUE; }
+            else if (h_local_open_mode && !result.count) h_report.stopReason = "no-client";
+            goto done;
+        }
+    }
+    if (h_local_open_mode && h_local_open_debug && h_selected_path[0]) {
+        h_print(L"正在注入并启动 "); h_print(h_selected_path); h_print(L"\r\n");
     }
     if (h_gui_mode_chosen) {
         if (!options->injectModeSet) {
@@ -3615,7 +3637,7 @@ done:
         cx_diagnostics_close(h_diagnostics);
         h_diagnostics = NULL;
     }
-    h_clear_client_log(options, FALSE);
+    if (!h_local_open_mode) h_clear_client_log(options, FALSE);
     h_config_close();
     h_report.success = ok && h_exit_code == 0 && !h_needs_elevation;
     if (!ok) { ++h_report.errors; h_audit_event("error", "stop", h_report.stopReason); }
@@ -3666,7 +3688,7 @@ static BOOL h_home_restart_result(BOOL restarted, DWORD childCode, BOOL localTes
     if (!childCode) return TRUE;
     if (childCode == HOST_EXIT_INCOMPLETE_RESTART) {
         h_error(error, cap, localTest
-            ? L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。可点「正常打开」单独打开客户端。"
+            ? L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。"
             : L"切换权限后未能继续本次启动，客户端未启动。");
     } else {
         h_error(error, cap, L"管理员进程返回错误，本次启动未完成。");
@@ -3690,15 +3712,27 @@ static BOOL h_home_exam(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     jsonWide = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (CX_OPTIONS_JSON_CAP + 256) * sizeof(WCHAR));
     if (!original || !arguments || !json || !jsonWide) { h_error(error, errorCap, L"Cannot prepare examination administrator handoff"); ok = FALSE; goto done; }
     length = 0;
-    CopyMemory(json, "{\"settings\":{", 13); length = 13;
-    CopyMemory(json + length, options->sharedSettingsJson, options->sharedSettingsLength); length += options->sharedSettingsLength;
-    CopyMemory(json + length, "},\"injectMode\":", 15); length += 15;
     {
-        const WCHAR *effectiveMode = options->injectModeSet ? options->injectMode : (h_dll_proxy_mode ? L"dll-proxy" : L"cdp-port");
-        char mode[128]; int n = WideCharToMultiByte(CP_UTF8, 0, effectiveMode, -1, mode, sizeof(mode), NULL, NULL);
-        if (!n || !h_json_quote(json, CX_OPTIONS_JSON_CAP + 256, &length, mode, (DWORD)n - 1)) { ok = FALSE; goto done; }
+        static const char prefix[] = "{\"settings\":";
+        static const char modeKey[] = ",\"injectMode\":";
+        static const char stopField[] = ",\"stopClientOnExit\":true";
+        DWORD settingsLength = 0;
+        CopyMemory(json, prefix, sizeof(prefix) - 1); length = (DWORD)(sizeof(prefix) - 1);
+        if (!cx_options_effective_settings_json_utf8(options, json + length, CX_OPTIONS_JSON_CAP - 256, &settingsLength)
+            || !settingsLength) { ok = FALSE; goto done; }
+        length += settingsLength;
+        CopyMemory(json + length, modeKey, sizeof(modeKey) - 1); length += (DWORD)(sizeof(modeKey) - 1);
+        {
+            const WCHAR *effectiveMode = options->injectModeSet ? options->injectMode : (h_dll_proxy_mode ? L"dll-proxy" : L"cdp-port");
+            char mode[128]; int n = WideCharToMultiByte(CP_UTF8, 0, effectiveMode, -1, mode, sizeof(mode), NULL, NULL);
+            if (!n || !h_json_quote(json, CX_OPTIONS_JSON_CAP + 256, &length, mode, (DWORD)n - 1)) { ok = FALSE; goto done; }
+        }
+        if (options->stopClientOnExit) {
+            CopyMemory(json + length, stopField, sizeof(stopField) - 1); length += (DWORD)(sizeof(stopField) - 1);
+        }
+        if (length + 2 > CX_OPTIONS_JSON_CAP) { ok = FALSE; goto done; }
+        json[length++] = '}'; json[length] = 0;
     }
-    json[length++] = '}'; json[length] = 0;
     converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, json, -1, jsonWide, CX_OPTIONS_JSON_CAP + 256);
     if (!converted) { h_error(error, errorCap, L"Cannot preserve examination settings for administrator restart"); ok = FALSE; goto done; }
     for (i = 1; i < argc; ++i) arguments[i - 1] = original[i];
@@ -3787,16 +3821,17 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             }
         }
     }
-    LPWSTR *argv; int argc, argument; BOOL ok, elevated = FALSE, ordinaryExportCli;
+    LPWSTR *argv; int argc, argument; BOOL ok, elevated = FALSE, ordinaryExportCli, homeHandoff;
     BOOL scriptUrlOption = FALSE, explicitExamTest = FALSE;
     WSADATA data; (void)instance; (void)previous; (void)commandLine; (void)show;
     h_zero(h_main_error, sizeof(h_main_error)); h_zero(h_exe_path, sizeof(h_exe_path)); GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
     cx_options_init(&h_base_options); cx_options_init(&h_cli_options); cx_options_init(&h_config_options); cx_options_init(&h_json_options);
+    h_local_open_mode = H_LOCAL_OPEN_NONE; h_local_open_debug = FALSE;
     argv = CommandLineToArgvW(GetCommandLineW(), &argc); if (!argv) return 2;
-    if (argc >= 2 && h_same(argv[1], L"--open-local-client")) {
-        int result = local_open_client(argc - 2, argv + 2);
-        LocalFree(argv);
-        return result;
+    {
+        int localMode = h_local_open_parse(&argc, argv);
+        if (localMode < 0) { LocalFree(argv); return 2; }
+        h_local_open_mode = localMode;
     }
     ordinaryExportCli = cx_options_is_ordinary_export_cli(argc - 1, argv + 1);
     /* UI-only switches are stripped before the ordinary options parser. URL
@@ -3857,12 +3892,14 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     }
     if (!cx_options_load_default(&h_base_options, h_exe_path, h_main_error, HOST_ERROR_CAP)) { LocalFree(argv); return 2; }
     /* A double-click must allow choosing a client even when defaults name one. */
-    h_default_gui = ordinaryExportCli || cx_options_is_home_cli(argc - 1, argv + 1);
+    h_default_gui = !h_local_open_mode && (ordinaryExportCli || cx_options_is_home_cli(argc - 1, argv + 1));
     LocalFree(argv);
     if (h_cli_options.configPathSet && !cx_options_load_file(&h_config_options, h_cli_options.configPath, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
-    if (!h_load_script_bootstrap(&h_json_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
+    /* Local shortcuts never consume a script bootstrap ticket from the environment. */
+    if (!h_local_open_mode && !h_load_script_bootstrap(&h_json_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (!cx_options_apply_pending_json(&h_json_options, &h_cli_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (!cx_options_merge(&h_base_options, &h_config_options, h_main_error, HOST_ERROR_CAP) || !cx_options_merge(&h_base_options, &h_json_options, h_main_error, HOST_ERROR_CAP) || !cx_options_merge(&h_base_options, &h_cli_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
+    if (h_local_open_mode && !h_local_apply_options(&h_base_options, h_local_open_mode, h_local_open_debug, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (!cx_options_finalize(&h_base_options, h_main_error, HOST_ERROR_CAP)) { if (!h_cli_options.quiet) h_print(h_main_error); return 2; }
     if (ordinaryExportCli && (h_exam_test || h_script_bootstrap_present || !cx_options_ordinary_export_config_ok(&h_base_options))) {
         if (!h_base_options.quiet) h_print(L"普通参数导出不能与现有的非普通启动配置混用。");
@@ -4048,8 +4085,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     }
     /* A direct invocation stays open for diagnostics. It never consumes a
        bootstrap ticket or reaches h_run's client-launch path. */
-    if (!h_default_gui && !h_base_options.listClients && !h_exam_test && !h_script_bootstrap_present
-        && !h_base_options.silentScenario) {
+    homeHandoff = h_base_options.elevatedClientSet && h_base_options.optionsJsonSet;
+    if (!homeHandoff && !h_local_open_mode && !h_default_gui && !h_base_options.listClients && !h_exam_test
+        && !h_script_bootstrap_present && !h_base_options.silentScenario) {
         /* The waiting home window owns this result. Closing a fresh diagnostics
            window would report success even though no client was started. */
         if (h_base_options.elevatedClientSet) return HOST_EXIT_INCOMPLETE_RESTART;
@@ -4111,11 +4149,27 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             }
         }
         if (ok) {
-            if (!h_base_options.silentScenario && (h_default_gui || h_exam_test)
+            if (!homeHandoff && !h_base_options.silentScenario && (h_default_gui || h_exam_test)
                 && !h_base_options.attachPortSet && !h_base_options.listClients)
                 ok = cx_home_run(&h_base_options, homeConfig, h_home_exam, h_main_error, HOST_ERROR_CAP);
             else {
                 ok = h_run(&h_base_options, h_main_error, HOST_ERROR_CAP);
+                if (h_local_open_mode && h_report.stopReason && !lstrcmpA(h_report.stopReason, "no-client")) {
+                    h_exit_code = 1;
+                    ok = FALSE;
+                    if (h_local_open_debug && !h_main_error[0]) h_print(L"未找到匹配的 CXExam.exe，客户端未启动。\r\n");
+                }
+                if (h_local_open_mode && !ok && !h_needs_elevation && !h_exit_code) h_exit_code = 4;
+                if (homeHandoff && !h_exit_code && !ok && h_report.stopReason
+                    && (!lstrcmpA(h_report.stopReason, "client-exit")
+                        || !lstrcmpA(h_report.stopReason, "client-exit-before-endpoint"))) {
+                    /* 本地测试是交互会话：客户端已启动后由用户主动关闭，
+                       即使页面尚未完成 bundle ACK 或端点尚未就绪，也属于正常结束而不是管理员进程错误。 */
+                    ok = TRUE;
+                    h_main_error[0] = 0;
+                }
+                if (h_local_open_mode && h_local_open_debug && h_report.stopReason && !lstrcmpA(h_report.stopReason, "client-exit"))
+                    h_print(L"客户端已退出。\r\n");
                 if (ok && h_report.success && h_report.stopReason && !lstrcmpA(h_report.stopReason, "client-exit"))
                     (void)cx_script_lease_end(&homeConfig->verifiedExam);
             }
@@ -4145,8 +4199,29 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
         argv = CommandLineToArgvW(GetCommandLineW(), &argc);
         if (!argv) { if (!h_base_options.quiet) h_print(L"Cannot preserve administrator restart arguments"); return 1; }
         /* 票据还没被消费：经一次性命名管道把同一份启动配置交给提权子进程。 */
-        ok = h_restart_elevated(h_restart_path, argc - 1, argv + 1, h_selected_path,
-                                &childCode, h_main_error, HOST_ERROR_CAP);
+        if (h_local_open_mode && ((h_base_options.injectModeSet && h_base_options.injectMode[0])
+            || (h_base_options.proxyTargetSet && h_base_options.proxyTarget[0]))) {
+            int extra = 0, count = 0, j;
+            WCHAR **extended;
+            if (h_base_options.injectModeSet && h_base_options.injectMode[0]) extra += 2;
+            if (h_base_options.proxyTargetSet && h_base_options.proxyTarget[0]) extra += 2;
+            extended = (WCHAR **)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                (SIZE_T)(argc + extra) * sizeof(WCHAR *));
+            if (!extended) { LocalFree(argv); if (!h_base_options.quiet) h_print(L"Cannot preserve administrator restart arguments"); return 1; }
+            for (j = 1; j < argc; ++j) extended[count++] = argv[j];
+            if (h_base_options.injectModeSet && h_base_options.injectMode[0]) {
+                extended[count++] = (WCHAR *)L"--inject-mode"; extended[count++] = h_base_options.injectMode;
+            }
+            if (h_base_options.proxyTargetSet && h_base_options.proxyTarget[0]) {
+                extended[count++] = (WCHAR *)L"--proxy-target"; extended[count++] = h_base_options.proxyTarget;
+            }
+            ok = h_restart_elevated(h_restart_path, count, extended, h_selected_path,
+                                    &childCode, h_main_error, HOST_ERROR_CAP);
+            HeapFree(GetProcessHeap(), 0, extended);
+        } else {
+            ok = h_restart_elevated(h_restart_path, argc - 1, argv + 1, h_selected_path,
+                                    &childCode, h_main_error, HOST_ERROR_CAP);
+        }
         LocalFree(argv);
         if (!ok && !h_base_options.quiet) h_print(h_main_error);
         return (int)childCode;

@@ -141,7 +141,7 @@ static void aw_feedback(ACCOUNT_WINDOW *state, const WCHAR *text, HWND invalid) 
 static void aw_delete_token(ACCOUNT_WINDOW *state) {
     if (!state->signedHere || !state->config->apiKey[0]) return;
     if (MessageBoxW(state->window,
-        L"确认删除本次运行中保存的访问令牌吗？\r\n网站上的令牌不会被撤销。未保存的修改将被丢弃。",
+        L"确认删除本机保存的访问令牌吗？\r\n网站上的令牌不会被撤销。未保存的修改将被丢弃。",
         L"删除已保存的令牌", MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) return;
     SecureZeroMemory(state->config->apiKey, sizeof(state->config->apiKey));
     state->accepted = TRUE;
