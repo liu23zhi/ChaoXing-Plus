@@ -430,7 +430,7 @@ static BOOL cx_admission_base_allowed(const WCHAR *base) {
     if (*host == L'[') {
         for (tail = host + 1; tail < authorityEnd && *tail != L']'; ++tail) { }
         if (tail == authorityEnd) return FALSE;
-        if (tls ? !cx_admission_ipv6(host + 1, tail) : !cx_admission_span_equal(host, tail + 1, L"[::1]"))
+        if (tls ? !cx_admission_ipv6(host + 1, tail) : cx_ipv6_network(host + 1, tail) == CX_PUBLIC)
             return FALSE;
         ++tail;
     } else {
@@ -954,7 +954,7 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
     if (!verifyConsent)
         return cx_admission_fail(error, errorCap, L"无法复核当前设备的协议确认");
     if (!cx_admission_base_allowed(baseUrl))
-        return cx_admission_fail(error, errorCap, L"普通设备登记仅支持 HTTPS 或内网测试地址");
+        return cx_admission_fail(error, errorCap, L"普通设备登记地址无效，请使用 HTTPS。");
     if (!cx_admission_scope(baseUrl, ordinaryApiKey, scope))
         return cx_admission_fail(error, errorCap, L"普通设备登记地址或凭据不可用");
     timeoutMs = timeoutMs ? timeoutMs : 8000;

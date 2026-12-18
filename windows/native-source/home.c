@@ -2302,10 +2302,10 @@ static BOOL home_confirm_lan_http(HOME_STATE *state, const WCHAR *address) {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP], notice[512];
     if (!cx_ordinary_source_base(address,base,ARRAYSIZE(base)) || cx_test_network(base) != CX_LAN
         || CompareStringOrdinal(base,7,L"http://",7,TRUE) != CSTR_EQUAL || cx_adapter_private_http(base)) return TRUE;
-    wsprintfW(notice, L"将通过未加密的 HTTP 连接局域网测试服务 %s。\r\n\r\n"
+    wsprintfW(notice, L"该服务地址使用未加密连接 %s。\r\n\r\n"
         L"同一网络中的其他人可能读取或篡改访问令牌、协议设备凭据、题目和诊断日志。"
-        L"请仅在可信局域网使用测试令牌。\r\n\r\n是否允许本次运行连接此地址？", base);
-    if (MessageBoxW(state->guide ? state->guide : state->window, notice, L"确认局域网 HTTP 测试",
+        L"请仅在可信本地网络使用测试令牌。\r\n\r\n是否允许本次运行连接此地址？", base);
+    if (MessageBoxW(state->guide ? state->guide : state->window, notice, L"确认未加密连接",
         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES || state->closing || state->worker) return FALSE;
     cx_adapter_approve_lan(base);
     return cx_adapter_private_http(base);
@@ -2317,7 +2317,7 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     if (state->worker) return;
     if (operation != HOME_EXIT && operation != HOME_CLOSE_SESSION &&
         !home_confirm_lan_http(state, config ? config->adapterBaseUrl : state->config->adapterBaseUrl)) {
-        home_status(state, L"未允许局域网 HTTP 测试，已取消连接。");
+        home_status(state, L"未允许未加密连接，已取消本次操作。");
         if (state->guide) home_guide_render(state, L"已取消连接，未发送凭据。");
         return;
     }

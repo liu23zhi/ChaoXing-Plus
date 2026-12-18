@@ -271,7 +271,7 @@ BOOL cx_adapter_script_address_parts(const WCHAR *address, WCHAR *url, DWORD url
     CopyMemory(origin, url, n * sizeof(WCHAR)); origin[n] = 0;
     return TRUE;
 invalid:
-    cx_error(error, errorCap, L"请填写有效的 HTTPS 脚本 URL 或系统生成的简短 PowerShell 指令；本机地址可使用 HTTP。");
+    cx_error(error, errorCap, L"请填写有效的 HTTPS 脚本 URL 或系统生成的简短 PowerShell 指令。");
     return FALSE;
 }
 
@@ -390,7 +390,7 @@ done:
 }
 
 static SRWLOCK cx_lan_lock = SRWLOCK_INIT;
-static WCHAR cx_approved_lan[64];
+static WCHAR cx_approved_lan[256];
 
 void cx_adapter_approve_lan(const WCHAR *base) {
     AcquireSRWLockExclusive(&cx_lan_lock);
@@ -421,7 +421,8 @@ static BOOL cx_exact(const WCHAR *left, const WCHAR *right) {
 /* The installation proof is only sent to the configured service. Match the
    literal authority against what WinHTTP actually parsed, including a port
    that WinHttpCrackUrl could otherwise narrow to WORD. Plain HTTP is limited
-   to a literal local IPv4 address and the exact route supplied by the caller. */
+   to a literal loopback or private LAN address, IPv4 or IPv6, and the exact
+   route supplied by the caller. */
 static BOOL cx_ordinary_target(const WCHAR *base, const WCHAR *path, const URL_COMPONENTS *parts) {
     BOOL local = parts->nScheme == INTERNET_SCHEME_HTTP;
     DWORD start = local ? 7 : 8, n = cx_wlen(base), port = local ? 80 : 443;
@@ -432,7 +433,8 @@ static BOOL cx_ordinary_target(const WCHAR *base, const WCHAR *path, const URL_C
         (local && !cx_adapter_private_http(base))) return FALSE;
     for (j = start; j < n; ++j) {
         WCHAR c = base[j];
-        if (c <= 32 || c == 127 || c == L'?' || c == L'#' || c == L'@' || c == L'\\' || c == L'%') return FALSE;
+        if (c <= 32 || c == 127 || c == L'?' || c == L'#' || c == L'@' || c == L'\\') return FALSE;
+        if (c == L'%' && !(base[start] == L'[' && j < i)) return FALSE;
     }
     if (base[i] == L':') {
         if (local && base[i + 1] == L'0') return FALSE;
@@ -495,7 +497,7 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
     if (parts.nScheme == INTERNET_SCHEME_HTTPS) flags = WINHTTP_FLAG_SECURE; else if (parts.nScheme != INTERNET_SCHEME_HTTP) { cx_error(error, errorCap, L"只支持 HTTP 或 HTTPS 扩展服务。"); goto done; }
     if (scriptAddressProbe && parts.nScheme == INTERNET_SCHEME_HTTP && lstrcmpiW(host, L"localhost")
         && lstrcmpW(host, L"127.0.0.1") && lstrcmpW(host, L"[::1]") && lstrcmpW(host, L"::1")) {
-        cx_error(error, errorCap, L"脚本地址必须使用 HTTPS，本机回环地址可使用 HTTP。"); goto done;
+        cx_error(error, errorCap, L"请使用 HTTPS。"); goto done;
     }
     if (policy == CX_HTTP_HTTPS_ONLY && parts.nScheme != INTERNET_SCHEME_HTTPS) goto done;
     if (parts.nScheme == INTERNET_SCHEME_HTTP && !scriptAddressProbe) {

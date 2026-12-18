@@ -2584,6 +2584,54 @@ static void script_session_tests(void) {
     free_home(state);
 }
 
+static void ordinary_ipv6_http_tests(void) {
+    static WCHAR base[CX_HOME_ADAPTER_URL_CAP], error[256];
+    static CX_HOME_CONFIG config;
+    static const WCHAR *const allowed[] = {
+        L"http://[::1]", L"http://[::1]:8060", L"http://[::1]:8060/api",
+        L"http://[::1]:8060/adapter-service/", L"http://[fd00::1]:8060",
+        L"http://[FC00::1]", L"http://[fe80::1]:8060", L"http://[fe80::1%25eth0]:8060"
+    };
+    static const WCHAR *const blocked[] = {
+        L"http://[::2]:8060", L"http://[2001:db8::1]:8060", L"http://[::ffff:127.0.0.1]:8060",
+        L"http://[::1]:0", L"http://[::1]:65536", L"http://[::1]:8060/other",
+        L"http://[::1", L"http://[]", L"http://[fe80::1%]:8060"
+    };
+    DWORD i;
+    for (i = 0; i < ARRAYSIZE(allowed); ++i) {
+        base[0] = 0;
+        check(cx_ordinary_source_base(allowed[i], base, ARRAYSIZE(base))
+            && cx_test_network(base) != CX_PUBLIC, "IPv6 loopback/private HTTP source is accepted");
+    }
+    check(cx_ordinary_source_base(L"http://[::1]:8060/api", base, ARRAYSIZE(base))
+        && !lstrcmpW(base, L"http://[::1]:8060"), "IPv6 loopback HTTP strips the historical API suffix");
+    check(cx_test_network(L"http://[::1]:8060") == CX_LOOPBACK
+        && cx_test_network(L"http://[fd00::1]:8060") == CX_LAN
+        && cx_test_network(L"http://[fe80::1%25eth0]:8060") == CX_LAN,
+        "IPv6 loopback, unique-local and link-local networks are classified");
+    for (i = 0; i < ARRAYSIZE(blocked); ++i)
+        check(!cx_ordinary_source_base(blocked[i], base, ARRAYSIZE(base)),
+            "public or malformed IPv6 HTTP source is rejected");
+    cx_adapter_approve_lan(NULL);
+    check(cx_adapter_private_http(L"http://[::1]:8060")
+        && !cx_adapter_private_http(L"http://[fd00::1]:8060")
+        && !cx_adapter_private_http(L"http://[2001:db8::1]:8060"),
+        "IPv6 loopback HTTP needs no LAN approval while unique-local stays unapproved");
+    cx_adapter_approve_lan(L"http://[fd00::1]:8060");
+    check(cx_adapter_private_http(L"http://[fd00::1]:8060")
+        && !cx_adapter_private_http(L"http://[fe80::1%25eth0]:8060"),
+        "approving an IPv6 unique-local origin is exact and process-local");
+    cx_adapter_approve_lan(L"http://[fe80::1%25eth0]:8060");
+    check(cx_adapter_private_http(L"http://[fe80::1%25eth0]:8060")
+        && !cx_adapter_private_http(L"http://[fd00::1]:8060"),
+        "approving an IPv6 link-local origin replaces the previous origin");
+    ZeroMemory(&config, sizeof(config));
+    error[0] = 0;
+    check(!cx_ordinary_source_apply(&config, L"http://guangzhou.zelly.cn:10086", NULL, error, ARRAYSIZE(error))
+        && !lstrcmpW(error, L"请使用 HTTPS。"),
+        "public HTTP error asks for HTTPS without disclosing private HTTP exceptions");
+}
+
 void HomeTestMain(void) {
     WCHAR text[16]; BOOL ok;
     {
@@ -2605,6 +2653,7 @@ void HomeTestMain(void) {
        「缓存遵守磁盘写开关」的正反两态），所以这里必须在 cx_home_run 之前再置一次。 */
     home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     if (!home_register_class()) ExitProcess(4);
+    ordinary_ipv6_http_tests();
     settings_tests(); dialog_tests(); browser_selection_tests(); worker_tests();
     device_key_tests(); device_injection_tests(); device_report_tests();
     notice_scope_tests(); device_status_tests(); device_over_limit_tests(); device_cancel_tests(); device_config_path_tests(); device_id_tests();

@@ -5,17 +5,18 @@
 #include "adapter-account.h"
 #include "ordinary-network.h"
 
-/* HTTP is accepted only on a literal loopback or RFC 1918 service.
-   LAN transport also requires a separate, process-local user confirmation. */
+/* HTTP is accepted only on a literal loopback or private LAN service.
+   IPv4 and IPv6 literals are supported; LAN transport also requires a
+   separate, process-local user confirmation. */
 static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) {
-    DWORD i, start, n, port = 0;
+    DWORD i, start, hostEnd, n, port = 0;
     BOOL local;
     if (!input || !base || !(n = (DWORD)lstrlenW(input)) || n >= CX_HOME_ADAPTER_URL_CAP || n >= cap)
         return FALSE;
     local = n > 7 && CompareStringOrdinal(input, 7, L"http://", 7, TRUE) == CSTR_EQUAL;
     if (local) {
         if (cx_test_network(input) == CX_PUBLIC) return FALSE;
-        for (start = 7; input[start] && input[start] != L':' && input[start] != L'/'; ++start) { }
+        start = 7;
     } else {
         start = 8;
         if (n <= start || CompareStringOrdinal(input, 8, L"https://", 8, TRUE) != CSTR_EQUAL) return FALSE;
@@ -24,18 +25,19 @@ static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) 
         WCHAR ch = input[i];
         if (ch <= 32 || ch == 127 || ch == L'@' || ch == L'?' || ch == L'#' || ch == L'\\') return FALSE;
     }
-    /* Check the literal port before WinHttpCrackUrl narrows it to WORD. */
-    i = start;
-    if (!local) {
-        if (input[i] == L'[') {
-            while (i < n && input[i] != L']') ++i;
-            if (i >= n) return FALSE;
-            ++i;
-        } else {
-            while (i < n && input[i] != L'/' && input[i] != L':') ++i;
-        }
-        if (i == start) return FALSE;
+    /* Keep bracketed IPv6 hosts intact before looking for the optional port. */
+    hostEnd = start;
+    if (input[start] == L'[') {
+        hostEnd = start + 1;
+        while (hostEnd < n && input[hostEnd] != L']') ++hostEnd;
+        if (hostEnd >= n) return FALSE;
+        ++hostEnd;
+        if (hostEnd == start + 2) return FALSE;
+    } else {
+        while (hostEnd < n && input[hostEnd] != L':' && input[hostEnd] != L'/') ++hostEnd;
+        if (hostEnd == start) return FALSE;
     }
+    i = hostEnd;
     if (input[i] == L':') {
         if (local && input[i + 1] == L'0') return FALSE;
         for (++i; i < n && input[i] != L'/'; ++i) {
@@ -47,9 +49,11 @@ static BOOL cx_ordinary_source_base(const WCHAR *input, WCHAR *base, DWORD cap) 
     }
     if (input[i] && input[i] != L'/') return FALSE;
     if (!local) return cx_adapter_agreement_base(input, base, cap);
+    if (7 + (hostEnd - start) + 12 >= cap) return FALSE;
     lstrcpyW(base, L"http://");
-    lstrcpynW(base + 7, input + 7, (int)start - 7 + 1);
-    if (port && port != 80) wsprintfW(base + start, L":%u", port);
+    CopyMemory(base + 7, input + start, (SIZE_T)(hostEnd - start) * sizeof(WCHAR));
+    base[7 + (hostEnd - start)] = 0;
+    if (port && port != 80) wsprintfW(base + 7 + (hostEnd - start), L":%u", port);
     return TRUE;
 }
 
@@ -63,7 +67,7 @@ static BOOL cx_ordinary_home_page(const WCHAR *saved, WCHAR *url, DWORD cap) {
         WCHAR ch = url[i];
         if (!((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
             (ch >= L'0' && ch <= L'9') || ch == L'.' || ch == L'-' || ch == L':' ||
-            ch == L'[' || ch == L']')) return FALSE;
+            ch == L'[' || ch == L']' || ch == L'%')) return FALSE;
     }
     if (i == start || i + 2 > cap) return FALSE;
     url[i] = L'/'; url[i + 1] = 0;
@@ -101,7 +105,7 @@ static BOOL cx_ordinary_source_apply(CX_HOME_CONFIG *config, const WCHAR *addres
     if (!config || config->examTestPage || config->autoStartExam || config->scriptIdentity[0]) return FALSE;
     if (error && errorCap) error[0] = 0;
     if (!cx_ordinary_source_base(address, next, ARRAYSIZE(next))) {
-        problem = L"请使用 HTTPS，或填写回环、局域网私有 IPv4 测试地址。";
+        problem = L"请使用 HTTPS。";
     } else if (token && !cx_ordinary_personal_token(token)) {
         problem = L"请填写有效的个人访问令牌。";
     }

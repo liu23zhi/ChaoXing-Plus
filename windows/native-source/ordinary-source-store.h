@@ -144,7 +144,7 @@ static BOOL cx_ordinary_credential_decrypt(const BYTE *cipherBytes, DWORD cipher
     HMODULE crypt = NULL;
     CX_ORDINARY_UNPROTECT unprotect;
     WCHAR *wide = NULL, baseBuf[CX_HOME_ADAPTER_URL_CAP], normalized[CX_HOME_ADAPTER_URL_CAP];
-    int chars;
+    int chars = 0;
     DWORD i, baseStart, tokenStart, baseLength, tokenLength;
     BOOL ok = FALSE;
     if (!cipherBytes || !cipherLength || !expectedBase || !expectedBase[0] || !tokenOut || tokenCap < 2)
@@ -332,7 +332,7 @@ static BOOL cx_ordinary_source_load(const CX_OPTIONS *options, CX_HOME_CONFIG *c
     BY_HANDLE_FILE_INFORMATION info;
     HANDLE file = INVALID_HANDLE_VALUE;
     DWORD size = 0;
-    int chars;
+    int chars = 0;
     BOOL restored = FALSE;
     if (!cx_ordinary_source_mode(options, config) || options->noDiskWrite || options->executionModeMemory ||
         config->apiKey[0] || (config->adapterBaseUrl[0] && lstrcmpW(config->adapterBaseUrl, CX_HOME_DEFAULT_URL))
