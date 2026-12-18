@@ -50,7 +50,6 @@ cd "$state"; mkdir -m 700 logs
 stage=provider
 if ! env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$state" GOMAXPROCS=2 \
    D04_HOSTED_TEST=socket-only-synthetic SQL_DSN="root@unix($sql/sql.sock)/d04_ci" \
-   JWT_SECRET=IsolatedHostD04FixtureOnly246 TIKU_ADMIN_PASSWORD=IsolatedHostD04FixtureOnly246 \
    TIKU_APP_MODE=production EXTENSION_UPDATE_ENABLED=false \
    /d04/provider.test -test.run='^TestHostedD04Provider$' -test.v -test.timeout=7m >provider.log 2>&1; then
   # Only the fixture's fixed assertion code, never application logs or headers.

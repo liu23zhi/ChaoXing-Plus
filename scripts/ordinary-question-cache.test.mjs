@@ -110,7 +110,7 @@ test('an equivalent service URL uses the same encryption key while a different s
 
 test('the native cache binds literal loopback to the selected port, scheme and personal token', async () => {
   const files = new Map();
-  for (const base of ['http://127.0.0.1', 'http://127.0.0.1:1', 'http://127.0.0.1:8060', 'http://127.0.0.1:65535']) {
+  for (const base of ['http://127.0.0.1', 'http://127.0.0.1:1', 'http://127.0.0.1:8060', 'http://127.0.0.1:65535', 'http://[::1]:8060', 'http://[fd00::1]:8680']) {
     const source = launch(files, { base });
     assert.equal((await source.append([example('loopback')])).ok, true);
     const aliases = [base + '/api', base.toUpperCase() + '/Adapter-Service/'];
@@ -131,7 +131,7 @@ test('the native cache binds literal loopback to the selected port, scheme and p
 test('non-literal, ambiguous or untrusted native providers never reach the cache host', async () => {
   const loopback = 'http://127.0.0.1';
   const invalid = [
-    'http://remote.invalid', 'http://localhost', 'http://[::1]', 'http://127.1', 'http://127.0.0.2',
+    'http://remote.invalid', 'http://localhost', 'http://[::2]', 'http://[2001:db8::2]', 'http://[fe80::2%256]', 'http://127.1', 'http://127.0.0.2',
     'http://127.0.0.01', 'http://0177.0.0.1', 'http://0x7f000001', 'http://2130706433', 'http://%31%32%37.0.0.1',
     'http://user:pass@127.0.0.1', 'http://@127.0.0.1', 'http:///127.0.0.1', 'http://127.0.0.1.invalid',
     'https://@fixture.invalid', 'https://fixture.invalid:', 'https://fixture.invalid:0', 'https://fixture.invalid:65536',

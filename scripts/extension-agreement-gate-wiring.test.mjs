@@ -66,6 +66,9 @@ test('the ordinary native bridge validates the literal host input before exposin
   }
   for (const [raw, canonical] of [
     ['http://10.10.4.7:8680', 'http://10.10.4.7:8680'],
+    ['http://[::1]:8060', 'http://[::1]:8060'],
+    ['http://[FC01:0:0::a]:8680/api', 'http://[fc01::a]:8680'],
+    ['http://[fe80::1]:8680', 'http://[fe80::1]:8680'],
     ['http://172.16.0.1:8680', 'http://172.16.0.1:8680'],
     ['http://192.168.1.10:8680/api/', 'http://192.168.1.10:8680'],
     [base, base], [base + '/adapter-service/', base], ['HTTP://127.0.0.1:80/API', 'http://127.0.0.1'],
@@ -76,7 +79,8 @@ test('the ordinary native bridge validates the literal host input before exposin
     assert.equal(bridge.get(credential), token);
   }
   for (const raw of ['http://192.168.001.1', 'http://172.32.0.1', 'http://10.0.0.1:080',
-    'http://[::ffff:127.0.0.1]', 'http://private.lan', 'http://fixture.invalid', 'http://127.1:8060', 'http://127.0.0.1:0080',
+    'http://[::ffff:127.0.0.1]', 'http://[::ffff:7f00:1]', 'http://[::1]:080',
+    'http://[fe80::1%25eth0]:8680', 'http://[2001:db8::1]', 'http://[fec0::2]', 'http://[::]', 'http://private.lan', 'http://fixture.invalid', 'http://127.1:8060', 'http://127.0.0.1:0080',
     'http://127.0.0.1:65536', 'http://user@127.0.0.1', base + '/other', base + '?']) {
     assert.equal(boot(raw).get(credential), undefined);
   }

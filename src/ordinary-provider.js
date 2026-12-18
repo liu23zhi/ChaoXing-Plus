@@ -8,8 +8,15 @@
       const url = new URL(raw);
       if (!url.hostname || url.port === '0' || url.username || url.password) return '';
       if (url.protocol === 'https:') return /^https:\/\/[^/]/i.test(raw) ? 'https' : '';
-      const host = /^http:\/\/(\d+\.\d+\.\d+\.\d+)(?::[1-9]\d{0,4})?(?:\/|\?|$)/i.exec(raw)?.[1];
-      if (!host || host !== url.hostname) return '';
+      const host = /^http:\/\/(\d+\.\d+\.\d+\.\d+|\[[a-f0-9:]+\])(?::[1-9]\d{0,4})?(?:\/|\?|$)/i.exec(raw)?.[1];
+      if (!host) return '';
+      // URL checks the IPv6 grammar and canonicalizes each word. The raw
+      // match above excludes zone IDs, credentials and dotted mapped forms.
+      if (host.startsWith('[')) {
+        if (url.hostname === '[::1]') return 'loopback';
+        return /^\[(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(url.hostname) ? 'lan' : '';
+      }
+      if (host !== url.hostname) return '';
       if (host === '127.0.0.1') return 'loopback';
       return /^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(host) ? 'lan' : '';
     } catch { return ''; }

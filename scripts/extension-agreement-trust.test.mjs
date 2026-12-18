@@ -287,8 +287,8 @@ test('clearing an old local token from invalid configuration still performs no r
 });
 
 
-test('LAN HTTP requires a fresh explicit risk confirmation for the selected base and key', async()=>{
-  const raw='http://192.168.5.6:8060';
+for (const raw of ['http://192.168.5.6:8060', 'http://[fd12::1]:8680', 'http://[fe80::20]:8680']) {
+test('LAN HTTP requires a fresh explicit risk confirmation for ' + raw, async()=>{
   const f=fixture({'common.settings.tiku-adapter.baseurl':raw,
     'agreement.approved-provider.v1':{rawBase:raw,base:raw,key}},raw);
   assert.equal((await f.run('refresh')).phase,'source-unconfirmed');
@@ -306,4 +306,14 @@ test('LAN HTTP requires a fresh explicit risk confirmation for the selected base
   assert.equal((await f.run('clear-source-key')).cleared,true);
   assert.equal((await f.run('refresh')).phase,'pending');
   assert.equal(f.requests.at(-1).auth,false);
+});
+}
+
+test('IPv6 zone identifiers fail visibly before using the stored access token', async () => {
+  const f = fixture();
+  for (const base of ['http://[fe80::1%25eth0]:8680', 'http://[fe80::1%7]']) {
+    const result = await f.run('configure-source', { base, key, allowLAN: true });
+    assert.match(result.sourceError, /区号/);
+  }
+  assert.deepEqual(f.requests, []);
 });

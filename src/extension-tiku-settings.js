@@ -191,7 +191,7 @@ import { needsLANConfirmation, normalizeAgreementBase, SETTINGS_LOCK_KEYS } from
       const used = Number.isSafeInteger(result?.deviceUsed) && Number.isSafeInteger(result?.deviceLimit)
         ? `（已用 ${result.deviceUsed}/${result.deviceLimit} 台）` : '';
       const messages = { ok: '连接正常，访问令牌有效' + used + '。', 'missing-key': '请先配置访问令牌。',
-        'invalid-config': '已保存的题库地址无效。请使用 HTTPS，或在本机和局域网中使用私有 IPv4 地址。',
+        'invalid-config': '已保存的题库地址无效。请使用 HTTPS，或在本机和局域网中使用私有 IPv4、IPv6 地址。',
         'agreement-required': '请先联网确认并同意当前用户协议，再测试连接。',
         'device-unavailable': '无法读取本地协议设备状态。请重新加载扩展后重试。',
         'mode-unavailable': '当前模式不能在此测试题库连接。',

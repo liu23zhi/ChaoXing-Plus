@@ -26,7 +26,8 @@ async function waitText(page, name, text) {
     .querySelector('.' + cls)?.textContent.includes(expected), wait, name, text);
 }
 
-test('built MV3: private HTTP requires deliberate source confirmation before consent, diagnostics or device admission',
+for (const host of ['127.0.0.1', '::1']) {
+test('built MV3: private HTTP requires deliberate source confirmation before consent, diagnostics or device admission on ' + host,
   { timeout: 60000 }, async t => {
     const root = createTestDirectory('loopback-agreement');
     const extension = join(root, 'extension');
@@ -38,7 +39,7 @@ test('built MV3: private HTTP requires deliberate source confirmation before con
       // Chromium uses this fixture as a non-loopback forward proxy, too;
       // a broken validator cannot contact real external or LAN addresses.
       if (!req.url.startsWith('/')) {
-        if (req.url.startsWith('http://192.168.42.42:')) {
+        if (req.url.startsWith('http://192.168.42.42:') || req.url.startsWith('http://[fd12::42]:')) {
           privateCalls.push({ path: new URL(req.url).pathname, credential: !!req.headers.authorization || !!req.headers['x-agreement-device'] });
         }
         if (/^http:\/\/(?:denied\.fixture\.invalid|192\.0\.2\.17):/.test(req.url)) rejectedProxyPaths.push(req.url);
@@ -117,17 +118,17 @@ test('built MV3: private HTTP requires deliberate source confirmation before con
         }
       }
     });
-    server.listen(0, '127.0.0.1');
+    server.listen(0, host);
     await once(server, 'listening');
     const { port } = server.address();
-    base = 'http://127.0.0.1:' + port;
+    base = 'http://' + (host === '::1' ? '[::1]' : host) + ':' + port;
     await cp(resolve('dist'), extension, { recursive: true });
     await writeFile(join(extension, 'extension-agreement-config.js'), 'export const defaultBase = ' + JSON.stringify(base) + ';\n');
     browser = await puppeteer.launch({
       executablePath: process.env.CX_BROWSER_EXECUTABLE, headless: true, pipe: true, enableExtensions: true,
       userDataDir: join(root, 'profile'),
       args: ['--no-sandbox', '--disable-background-networking', '--disable-component-update',
-        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE ::1',
         '--proxy-server=' + base, '--load-extension=' + extension]
     });
     const worker = await browser.waitForTarget(target => target.type() === 'service_worker' &&
@@ -163,7 +164,7 @@ test('built MV3: private HTTP requires deliberate source confirmation before con
       assert.deepEqual(paths, []);
       assert.deepEqual(rejectedProxyPaths, [], 'a denied URL must not receive even a network preflight');
     }
-    const lan = 'http://192.168.42.42:' + port;
+    const lan = (host === '::1' ? 'http://[fd12::42]:' : 'http://192.168.42.42:') + port;
     await save(lan, 'tk_private_synthetic');
     await waitText(settings,'source-status','HTTP 不加密');
     assert.deepEqual(privateCalls,[]);
@@ -220,3 +221,4 @@ test('built MV3: private HTTP requires deliberate source confirmation before con
     assert.deepEqual(rejectedProxyPaths, []);
     assert.deepEqual(errors, []);
   });
+}

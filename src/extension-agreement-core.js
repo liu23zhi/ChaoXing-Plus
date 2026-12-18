@@ -1192,7 +1192,10 @@ export function createAgreementController({
       if (cfg.mode !== 'extension') return display(null, null, 'configuration');
       const newBase = normalizeAgreementBase(data.base);
       if (!newBase || (operation === 'confirm-source' && newBase !== cfg.base)) {
-        return { ...lastView, sourceError: '请填写 HTTPS 服务地址。仅 127.0.0.1 和局域网私有 IPv4 地址可用 HTTP。' };
+        if (/^https?:\/\/\[[^\]]*%/i.test(text(data.base))) {
+          return { ...lastView, sourceError: '浏览器不支持带接口区号的 IPv6 地址，请改用其他可达地址，或使用 HTTPS 域名。' };
+        }
+        return { ...lastView, sourceError: '请填写 HTTPS 服务地址。本机回环和局域网私有 IPv4、IPv6 地址可用 HTTP。' };
       }
       const lan = needsLANConfirmation(newBase);
       if (lan && data.allowLAN !== true) return { sourceError: '请先确认局域网 HTTP 明文传输风险。' };

@@ -35,7 +35,7 @@ function usesOrdinaryNativeGate(): boolean {
 // All modes bind credentials to the selected provider. Decline redirects
 // before a server can send a POST body or a token to a different origin.
 export async function fetchProvider(url: string, init: RequestInit): Promise<Response> {
-  if (!allowedProviderURL(url)) throw new Error('题库服务需要 HTTPS。本机回环和局域网私有 IPv4 地址可用 HTTP。');
+  if (!allowedProviderURL(url)) throw new Error('题库服务需要 HTTPS。本机回环和局域网私有 IPv4、IPv6 地址可用 HTTP。');
   const browser = usesBrowserAgreementGate();
   const native = usesOrdinaryNativeGate();
   const mode = native ? 'native_browser' : 'extension';
