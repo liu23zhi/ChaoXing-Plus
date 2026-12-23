@@ -16,7 +16,9 @@ const multiShortcuts = [
 const multiRuntimeFiles = [
   'chaoxing_plus.exe', 'chaoxing_plus.com',
   'assets/windows-bootstrap.js', 'assets/chaoxing-plus.windows.js', 'assets/trampoline.js',
-  'assets/vendor/sweetalert2.min.css', 'winmm-proxy.dll', 'package-to-single/chaoxing_plus.exe'
+  'assets/vendor/sweetalert2.min.css',
+  'winmm-proxy.dll', 'wininet-proxy.dll', 'crypt32-proxy.dll',
+  'iphlpapi-proxy.dll', 'oleacc-proxy.dll', 'package-to-single/chaoxing_plus.exe'
 ];
 
 function runPackager(args) {

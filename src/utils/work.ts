@@ -288,7 +288,9 @@ export function commonWork<T extends { answererWrappers: unknown[] }>(
   workOptions: T
 ): void {
   if (!workOptions.answererWrappers.length) {
-    answerWrapperEmptyWarning(0);
+    // Missing access token is a supported local state: keep the extension
+    // usable and skip answering silently. Other provider errors still warn.
+    if (getTikuAdapterWarningState().problem !== 'missing-key') answerWrapperEmptyWarning(0);
     return;
   }
 

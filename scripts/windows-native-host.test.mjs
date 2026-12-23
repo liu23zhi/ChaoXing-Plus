@@ -226,7 +226,7 @@ test('native host CLI writes help and machine-readable output to redirected stdo
   const nativeCapabilities = JSON.parse(capabilities.stdout);
   assert.equal(nativeCapabilities.host, 'native');
   assert.equal(nativeCapabilities.embeddedResources, true);
-  assert.equal(nativeCapabilities.embeddedResourceCount, 5);
+  assert.equal(nativeCapabilities.embeddedResourceCount, 9);
   assert.equal(nativeCapabilities.deleteSuspend, true);
   assert.equal(nativeCapabilities.wipe, true);
   assert.equal(nativeCapabilities.selfDestruct, true);

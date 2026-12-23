@@ -21,6 +21,10 @@ const MULTI_RUNTIME_FILES = [
   'assets/trampoline.js',
   'assets/vendor/sweetalert2.min.css',
   'winmm-proxy.dll',
+  'wininet-proxy.dll',
+  'crypt32-proxy.dll',
+  'iphlpapi-proxy.dll',
+  'oleacc-proxy.dll',
   'package-to-single/chaoxing_plus.exe'
 ];
 

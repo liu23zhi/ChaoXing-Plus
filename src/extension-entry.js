@@ -218,8 +218,9 @@
     // The ordinary host populates extension-local storage in a fresh profile
     // before navigation. The page's shared settings are never an input here.
     const base = globalThis.__CXPLUS_ORDINARY_BASE__?.(values?.[baseKey]);
+    const credential = values?.[keyKey];
     return base
-      && typeof values[keyKey] === 'string' && /^tk_[!-~]{1,4092}$/.test(values[keyKey])
+      && typeof credential === 'string' && (credential === '' || /^tk_[!-~]{1,4092}$/.test(credential))
       && typeof values[deviceKey] === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(values[deviceKey])
       && typeof values[instanceKey] === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(values[instanceKey])
       && !scriptKeys.some(key => values[key]) ? base : '';

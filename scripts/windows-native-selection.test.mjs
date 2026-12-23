@@ -10,10 +10,13 @@ const executable = process.env.CX_NATIVE_SELECTION_EXE;
 function parseCaps(stdout) {
   const match = /caps: injectMask=0x([0-9a-f]+) carrierMask=0x([0-9a-f]+) reasons=0x([0-9a-f]+)/iu.exec(stdout);
   assert.ok(match, `缺少 caps 输出：${stdout}`);
+  const extra = /manifest=(\d+) elevate=(\d+)/u.exec(stdout);
   return {
     injectMask: Number.parseInt(match[1], 16),
     carrierDisabledMask: Number.parseInt(match[2], 16),
-    reasons: Number.parseInt(match[3], 16)
+    reasons: Number.parseInt(match[3], 16),
+    manifestLevel: extra ? Number.parseInt(extra[1], 10) : null,
+    willElevate: extra ? Number.parseInt(extra[2], 10) : null
   };
 }
 
@@ -92,7 +95,7 @@ test('compiled native client selection builds its real hidden controls', { skip:
     /explained mode shows the injection reason line/,
     /auto injection mode keeps only the automatic carrier entry/,
     /dll-proxy mode expands the carrier list/,
-    /cdp-port mode expands and enables the carrier list/,
+    /cdp-port mode keeps only the automatic carrier and disables the list/,
     /the winmm proxy DLL is embedded in the executable/,
     /the embedded proxy is a PE image/,
     /selection layout uses the active DPI scale/,
@@ -162,6 +165,75 @@ test('an installed reusable proxy keeps dll-proxy available when the client dire
     assert.equal(missingCaps.reasons & 0x4, 0x4, 'the unwritable directory reason is shown when no installed proxy can be reused');
   } finally {
     if (denied) acl(['/remove:d', user]);
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('manifest-required UAC predicts an elevated directory write for dll-proxy install', {
+  skip: process.platform !== 'win32' || !executable,
+}, async t => {
+  const fixture = path.join(path.dirname(executable), 'admin-client-fixture.exe');
+  if (!(await fs.stat(fixture).catch(() => null))) {
+    t.skip('admin-client-fixture.exe is not built');
+    return;
+  }
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'cxplus-admin-caps-'));
+  const hostDir = path.join(directory, 'host');
+  const clientDir = path.join(directory, 'client');
+  await fs.mkdir(path.join(hostDir, 'hook'), { recursive: true });
+  await fs.mkdir(clientDir, { recursive: true });
+  const probeHost = path.join(hostDir, 'probe-host.exe');
+  const client = path.join(clientDir, 'CXExam.exe');
+  await fs.copyFile(executable, probeHost);
+  await fs.copyFile(fixture, client);
+  await fs.writeFile(path.join(hostDir, 'hook', 'version.dll'), 'placeholder');
+  const user = os.userInfo().username;
+  const acl = args => spawnSync('icacls', [clientDir, ...args], { encoding: 'utf8', windowsHide: true });
+  const restore = () => acl(['/inheritance:e']);
+  // Program Files 形态：没有 deny ACE，只是当前用户没有被授予写权限；提权后的
+  // Administrators 令牌可以写，所以按 UAC 预估应保留 dll-proxy。
+  const readOnly = acl([
+    '/inheritance:r',
+    '/grant:r', `${user}:(OI)(CI)(RX)`,
+    '/grant:r', 'Administrators:(OI)(CI)(F)',
+    '/grant:r', 'SYSTEM:(OI)(CI)(F)',
+  ]);
+  assert.equal(readOnly.status, 0, readOnly.stderr);
+  try {
+    await assert.rejects(fs.writeFile(path.join(clientDir, 'write-probe.tmp'), 'x'),
+      'the fixture directory must reject writes for the current user');
+    const run = spawnSync(probeHost, ['--caps', client], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    const caps = parseCaps(run.stdout);
+    assert.equal(caps.manifestLevel, 2, 'the fixture manifest carries requireAdministrator');
+    if (caps.willElevate === 1) {
+      assert.equal(caps.injectMask & 0x4, 0, 'UAC elevation makes the directory writable for installing dll-proxy');
+      assert.equal(caps.reasons & 0x4, 0, 'a predicted elevated write is not reported as an unwritable directory');
+    } else {
+      assert.equal(caps.injectMask & 0x4, 0x4, 'an already elevated host keeps the real permission failure');
+    }
+    const noElevate = spawnSync(probeHost, ['--caps-no-elevate', client], {
+      encoding: 'utf8', timeout: 15_000, windowsHide: true
+    });
+    assert.equal(noElevate.status, 0, noElevate.stdout + noElevate.stderr);
+    const blocked = parseCaps(noElevate.stdout);
+    assert.equal(blocked.manifestLevel, 2);
+    assert.equal(blocked.willElevate, 0, '--no-elevate disables the future elevated-write estimate');
+    assert.equal(blocked.injectMask & 0x4, 0x4, 'without elevation the unwritable directory keeps dll-proxy unavailable');
+    assert.equal(blocked.reasons & 0x4, 0x4);
+
+    // 显式 deny ACE 对提权令牌同样生效：不能假装 UAC 之后可以写。
+    const deny = acl(['/deny', `${user}:(OI)(CI)(WD,AD)`]);
+    assert.equal(deny.status, 0, deny.stderr);
+    const denied = spawnSync(probeHost, ['--caps', client], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
+    assert.equal(denied.status, 0, denied.stdout + denied.stderr);
+    const deniedCaps = parseCaps(denied.stdout);
+    assert.equal(deniedCaps.willElevate, 1, 'the client still asks for UAC');
+    assert.equal(deniedCaps.injectMask & 0x4, 0x4, 'an explicit deny ACE survives elevation and keeps dll-proxy unavailable');
+    assert.equal(deniedCaps.reasons & 0x4, 0x4);
+  } finally {
+    acl(['/remove:d', user]);
+    restore();
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

@@ -713,6 +713,21 @@ static void free_home(HOME_STATE *state) {
         WaitForSingleObject(state->worker, 5000);
         CloseHandle(state->worker); state->worker = NULL;
     }
+    if (state->verifyJob) {
+        InterlockedExchange(&state->verifyJob->cancelled, 1);
+        if (state->verifyJob->stop) SetEvent(state->verifyJob->stop);
+    }
+    if (state->verifyWorker) {
+        WaitForSingleObject(state->verifyWorker, 5000);
+        CloseHandle(state->verifyWorker); state->verifyWorker = NULL;
+    }
+    if (state->verifyJob) {
+        if (state->verifyJob->stop) CloseHandle(state->verifyJob->stop);
+        SecureZeroMemory(state->verifyJob, sizeof(*state->verifyJob));
+        HeapFree(GetProcessHeap(), 0, state->verifyJob);
+        state->verifyJob = NULL;
+    }
+    state->verifyPending = FALSE;
     if (IsWindow(state->window)) DestroyWindow(state->window);
     clear_messages(); home_free_tables(state); SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
 }
@@ -3005,8 +3020,9 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
         lstrcpyW(owner->logicalDevice, readyTestLogical); lstrcpyW(owner->proof, readyTestProof);
         lstrcpyA(owner->version, "v1.0"); lstrcpyA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH); lstrcpyA(owner->epoch, "1");
         home_buttons(state, TRUE);
-        check(IsWindowEnabled(GetDlgItem(window, HOME_SETTINGS)) && !IsWindowEnabled(GetDlgItem(window, HOME_EDGE)),
-            "a verified signature allows preferences without granting business access");
+        check(ordinary_text_prefix(window, HOME_PHASE, L"未设令牌") && IsWindowEnabled(GetDlgItem(window, HOME_EDGE))
+            && IsWindowEnabled(GetDlgItem(window, HOME_SETTINGS)) && !IsWindowEnabled(GetDlgItem(window, HOME_CACHE)),
+            "a verified signature without a token allows sessions and preferences but keeps the answer cache disabled");
         SendDlgItemMessageW(window, HOME_GUIDE, BM_CLICK, 0, 0);
         guide = state->guide;
         check(guide && state->guideStep == 2 && IsWindowEnabled(GetDlgItem(guide, HOME_GUIDE_INPUT))
@@ -3056,9 +3072,9 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
             && script_text_contains(shared.settingsJson,L"\"cx.new.study.enableLocalQuestionCache\":true")
             && !shared.apiKey[0] && !state->worker && networkCalls == requests,
             "Finish stores only session preferences and does not grant access or connect");
-        check(GetFocus() == GetDlgItem(window, HOME_ACCOUNT)
-            && ordinary_revealed(window, HOME_ACCOUNT, client, "service-visible-after-finish"),
-            "finishing without a token leaves service settings visible after status text wraps");
+        check(GetFocus() == GetDlgItem(window, HOME_EDGE)
+            && ordinary_revealed(window, HOME_EDGE, client, "session-action-visible-after-finish"),
+            "finishing without a token returns to the visible new-session action");
         lstrcpyW(shared.settingsJson, L"{}");
         InterlockedExchange(&state->agreementWithdrawalHold, 1);
         home_buttons(state, TRUE);
@@ -3802,6 +3818,273 @@ static void CALLBACK ordinary_notice_tick(HWND timerWindow, UINT message, UINT_P
     SendMessageW(window, WM_CLOSE, 0, 0);
 }
 
+static void auto_verify_signed_home(HOME_STATE *state) {
+    cx_home_config_init(state->config);
+    home_copy(state->config->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, L"https://fixture.invalid");
+    home_copy(state->config->apiKey, CX_HOME_API_KEY_CAP, L"tk_owned_fixture");
+    state->ordinaryLayout = TRUE;
+    SecureZeroMemory(&state->agreementOwner, sizeof(state->agreementOwner));
+    state->agreementOwner.deviceOnly = TRUE;
+    home_copy(state->agreementOwner.base, ARRAYSIZE(state->agreementOwner.base), L"https://fixture.invalid");
+    home_copy(state->agreementOwner.device, ARRAYSIZE(state->agreementOwner.device), readyTestDevice);
+    home_copy(state->agreementOwner.logicalDevice, ARRAYSIZE(state->agreementOwner.logicalDevice), readyTestLogical);
+    home_copy(state->agreementOwner.proof, ARRAYSIZE(state->agreementOwner.proof), readyTestProof);
+    lstrcpyA(state->agreementOwner.version, "v1.0");
+    lstrcpyA(state->agreementOwner.hash, readyTestHash);
+    lstrcpyA(state->agreementOwner.epoch, "4");
+    state->localSignature = TRUE;
+}
+
+static HOME_VERIFY_JOB *auto_verify_job(HOME_STATE *state, HOME_NATIVE_DECISION decision, BOOL transient) {
+    HOME_VERIFY_JOB *job = (HOME_VERIFY_JOB *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*job));
+    if (!job) ExitProcess(7);
+    job->home = state;
+    job->owner = state->agreementOwner;
+    home_copy(job->owner.key, ARRAYSIZE(job->owner.key), state->config->apiKey);
+    home_copy(job->owner.device, ARRAYSIZE(job->owner.device), readyTestDevice);
+    job->decision = decision;
+    job->transient = transient;
+    job->generation = InterlockedIncrement(&state->verifyGeneration);
+    job->scope = home_diagnostic_scope(state);
+    state->verifyJob = job;
+    state->verifyPending = TRUE;
+    return job;
+}
+
+static void auto_verify_tests(void) {
+    HOME_STATE *state;
+    BOOL transient = FALSE;
+    HOME_NATIVE_DECISION decision;
+    static const DWORD delays[] = { 5000, 10000, 20000, 40000, 60000, 60000 };
+    DWORD i;
+    WCHAR text[512];
+
+    /* Backoff is bounded and only advances per failed attempt. */
+    state = make_home();
+    for (i = 0; i < ARRAYSIZE(delays); ++i) {
+        home_verify_schedule_retry(state);
+        check(state->verifyRetryDelay == delays[i], "automatic verification retry backs off up to one minute");
+    }
+    free_home(state);
+
+    /* Network failures are transient; explicit denial and success are not. */
+    state = make_home();
+    state->ordinaryLayout = TRUE;
+    readyDecisionFixture = state;
+    test_attach_consent(state);
+    home_copy(state->admittedOwner.base, ARRAYSIZE(state->admittedOwner.base), L"https://fixture.invalid");
+    home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), L"owned-count-fixture");
+    home_copy(state->admittedOwner.device, ARRAYSIZE(state->admittedOwner.device), readyTestDevice);
+    readyTestDecision = READY_TEST_UNKNOWN;
+    decision = home_ordinary_owner_check_ex(&state->admittedOwner, NULL, NULL, &transient);
+    check(decision == HOME_NATIVE_UNKNOWN && transient, "a transport failure during verification is classified as retryable");
+    readyTestDecision = READY_TEST_DENIED;
+    decision = home_ordinary_owner_check_ex(&state->admittedOwner, NULL, NULL, &transient);
+    check(decision == HOME_NATIVE_DENIED && !transient, "an explicit verification denial is not retried in the background");
+    readyTestDecision = READY_TEST_CURRENT;
+    decision = home_ordinary_owner_check_ex(&state->admittedOwner, NULL, NULL, &transient);
+    check(decision == HOME_NATIVE_CURRENT && !transient, "a current verification succeeds without a retry marker");
+    readyDecisionFixture = NULL;
+    free_home(state);
+
+    /* A transient failure keeps the action buttons enabled and shows the network error. */
+    state = make_home();
+    home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0,
+        state->window, HOME_PHASE);
+    home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0,
+        state->window, HOME_RUNTIME);
+    home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
+        state->window, HOME_DEVICE);
+    home_control(0, L"BUTTON", L"新建会话", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_EDGE);
+    home_control(0, L"BUTTON", L"新建会话", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_CHROME);
+    home_control(0, L"BUTTON", L"自定义会话", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_SEPARATE);
+    home_control(0, L"BUTTON", L"检查扩展更新", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_UPDATE);
+    home_control(0, L"BUTTON", L"查看本地缓存", WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0, 0, 0, state->window, HOME_CACHE);
+    {
+        BOOL oldNoDisk = testOptions.noDiskWrite;
+        testOptions.noDiskWrite = FALSE;
+        auto_verify_signed_home(state);
+        CopyMemory(&state->admittedOwner, &state->agreementOwner, sizeof(state->admittedOwner));
+        home_copy(state->admittedOwner.key, ARRAYSIZE(state->admittedOwner.key), state->config->apiKey);
+        home_copy(state->deviceId, ARRAYSIZE(state->deviceId), readyTestDevice);
+        state->deviceInitialized = TRUE;
+        check(home_ordinary_ready(state), "the fixture starts from a previously verified ready state");
+        auto_verify_job(state, HOME_NATIVE_UNKNOWN, TRUE);
+        home_verify_settle(state);
+        GetDlgItemTextW(state->window, HOME_PHASE, text, ARRAYSIZE(text));
+        check(state->admitNetworkError && state->verifyRetryAt && state->verifyRetryDelay == HOME_VERIFY_RETRY_BASE_MS
+            && !lstrcmpW(text, L"网络错误") && !home_ordinary_ready(state)
+            && !IsWindowEnabled(GetDlgItem(state->window, HOME_EDGE))
+            && !IsWindowEnabled(GetDlgItem(state->window, HOME_CHROME))
+            && !IsWindowEnabled(GetDlgItem(state->window, HOME_SEPARATE))
+            && !IsWindowEnabled(GetDlgItem(state->window, HOME_UPDATE))
+            && !IsWindowEnabled(GetDlgItem(state->window, HOME_CACHE)),
+            "a network failure shows the error and disables session, update and local-cache actions");
+        testOptions.noDiskWrite = oldNoDisk;
+    }
+    GetDlgItemTextW(state->window, HOME_RUNTIME, text, ARRAYSIZE(text));
+    check(script_text_contains(text, L"题库服务：网络错误"), "the runtime card reports the network error");
+    GetDlgItemTextW(state->window, HOME_DEVICE, text, ARRAYSIZE(text));
+    check(script_text_contains(text, L"网络错误"), "the device status line explains the network error");
+    home_verify_schedule_retry(state);
+    check(state->verifyRetryDelay == 10000, "the next failed attempt doubles the retry delay");
+    free_home(state);
+
+    /* A successful background check restores the admitted owner and clears retries. */
+    state = make_home();
+    auto_verify_signed_home(state);
+    auto_verify_job(state, HOME_NATIVE_CURRENT, FALSE);
+    home_verify_settle(state);
+    check(home_ordinary_ready(state) && state->deviceInitialized
+        && !lstrcmpW(state->deviceId, readyTestDevice) && !state->admitNetworkError
+        && !state->verifyRetryAt && !state->verifyRetryDelay && !state->verifyPending,
+        "a successful background verification makes the host ready and stops retries");
+    drain_device(state);
+    free_home(state);
+
+    /* The real background worker uses the saved token, local signature and
+       confirmed device; a refused loopback connection is a retryable network
+       error that disables session actions until a later retry succeeds. */
+    {
+        WCHAR root[MAX_PATH + 1], dir[MAX_PATH + 1], file[MAX_PATH + 1], joined[CX_HOME_API_KEY_CAP + 128];
+        WCHAR previous[CX_OPTIONS_PATH_CAP];
+        const WCHAR loopBase[] = L"http://127.0.0.1:1";
+        const WCHAR device[] = L"11111111-1111-4111-8111-111111111111";
+        char json[512], deviceAscii[64], scope[65];
+        HANDLE handle;
+        DWORD written, size, start;
+        BOOL oldNoDisk = testOptions.noDiskWrite, oldSet = testOptions.dataDirSet;
+        if (!GetTempPathW(MAX_PATH, root) || lstrlenW(root) + 32 >= MAX_PATH) ExitProcess(7);
+        wsprintfW(root + lstrlenW(root), L"cxauto-%lu", (unsigned long)GetCurrentProcessId());
+        CreateDirectoryW(root, NULL);
+        lstrcpyW(dir, root); lstrcatW(dir, L"\\device"); CreateDirectoryW(dir, NULL);
+        lstrcpyW(file, dir); lstrcatW(file, L"\\identity.json");
+        ZeroMemory(joined, sizeof(joined));
+        lstrcpyW(joined, loopBase);
+        lstrcpyW(joined + lstrlenW(loopBase) + 1, L"tk_owned_fixture");
+        size = (DWORD)((lstrlenW(loopBase) + 1 + lstrlenW(L"tk_owned_fixture") + 1) * sizeof(WCHAR));
+        check(cx_adapter_agreement_sha256((const BYTE *)joined, size, scope),
+            "the verified-device fixture computes its exact scope");
+        WideCharToMultiByte(CP_UTF8, 0, device, -1, deviceAscii, sizeof(deviceAscii), NULL, NULL);
+        wsprintfA(json, "{\"settings\":{\"common.settings.device-id\":\"%s\"},\"nativeDeviceAdmissionPending\":null,"
+            "\"nativeDeviceAdmissionConfirmed\":{\"scope\":\"%s\",\"deviceId\":\"%s\"}}",
+            deviceAscii, scope, deviceAscii);
+        handle = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        check(handle != INVALID_HANDLE_VALUE && WriteFile(handle, json, (DWORD)lstrlenA(json), &written, NULL)
+            && written == (DWORD)lstrlenA(json), "the verified-device fixture writes its confirmed config");
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        home_copy(previous, ARRAYSIZE(previous), testOptions.dataDir);
+        testOptions.noDiskWrite = FALSE;
+        testOptions.dataDirSet = TRUE;
+        home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), root);
+        state = make_home();
+        auto_verify_signed_home(state);
+        home_copy(state->config->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP, loopBase);
+        home_copy(state->agreementOwner.base, ARRAYSIZE(state->agreementOwner.base), loopBase);
+        home_auto_verify_start(state, TRUE);
+        start = GetTickCount();
+        while (state->verifyPending && GetTickCount() - start < 5000) {
+            clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+        }
+        clear_messages();
+        check(!state->verifyPending && state->admitNetworkError && state->verifyRetryAt
+            && state->verifyRetryDelay == HOME_VERIFY_RETRY_BASE_MS,
+            "the real background worker shows a refused loopback connection as a retryable network error");
+        check(!home_signed_here(state) || !home_ordinary_ready(state),
+            "a network error keeps privileged session actions unavailable");
+        free_home(state);
+        DeleteFileW(file);
+        RemoveDirectoryW(dir);
+        RemoveDirectoryW(root);
+        testOptions.noDiskWrite = oldNoDisk;
+        testOptions.dataDirSet = oldSet;
+        home_copy(testOptions.dataDir, ARRAYSIZE(testOptions.dataDir), previous);
+    }
+
+    /* Cancelling an in-flight check tells the worker to stop and invalidates its result. */
+    state = make_home();
+    auto_verify_signed_home(state);
+    {
+        HOME_VERIFY_JOB *job = auto_verify_job(state, HOME_NATIVE_CURRENT, FALSE);
+        LONG generation = state->verifyGeneration;
+        job->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!job->stop) ExitProcess(7);
+        home_verify_cancel(state);
+        check(WaitForSingleObject(job->stop, 0) == WAIT_OBJECT_0
+            && InterlockedCompareExchange(&job->cancelled, 0, 0) == 1
+            && state->verifyGeneration != generation && !state->admitNetworkError && !state->verifyRetryAt,
+            "cancelling verification signals the worker and clears pending retry state");
+    }
+    free_home(state);
+}
+
+static void tokenless_home_tests(void) {
+    HOME_STATE *state;
+    HOME_NATIVE_SCOPE scope;
+    DWORD start, beforeNetwork, beforeStarts;
+    BOOL oldCache = mockCachePackage, oldNoDisk = testOptions.noDiskWrite;
+
+    testOptions.noDiskWrite = FALSE;
+    mockCachePackage = TRUE;
+
+    state = make_home();
+    home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, state->window, HOME_PHASE);
+    home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, state->window, HOME_RUNTIME);
+    home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_DEVICE);
+    home_control(0, L"BUTTON", L"新建会话", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_EDGE);
+    home_control(0, L"BUTTON", L"新建会话", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_CHROME);
+    home_control(0, L"BUTTON", L"自定义会话", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_SEPARATE);
+    home_control(0, L"BUTTON", L"检查扩展更新", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_UPDATE);
+    home_control(0, L"BUTTON", L"查看本地缓存", WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0, 0, 0, state->window, HOME_CACHE);
+    home_control(0, L"BUTTON", L"设置", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state->window, HOME_SETTINGS);
+    auto_verify_signed_home(state);
+    SecureZeroMemory(state->config->apiKey, sizeof(state->config->apiKey));
+    check(home_signed_here(state) && !state->config->apiKey[0],
+        "a signed local profile without an access token remains signed");
+    home_buttons(state, TRUE);
+    check(IsWindowEnabled(GetDlgItem(state->window, HOME_EDGE))
+        && IsWindowEnabled(GetDlgItem(state->window, HOME_CHROME))
+        && IsWindowEnabled(GetDlgItem(state->window, HOME_SEPARATE))
+        && IsWindowEnabled(GetDlgItem(state->window, HOME_UPDATE))
+        && IsWindowEnabled(GetDlgItem(state->window, HOME_SETTINGS))
+        && !IsWindowEnabled(GetDlgItem(state->window, HOME_CACHE)),
+        "a signed tokenless profile allows sessions and extension checks while keeping answer cache disabled");
+    ZeroMemory(&scope, sizeof(scope));
+    scope.home = state;
+    scope.owner = state->agreementOwner;
+    check(home_ordinary_verify_channel(&scope),
+        "a signed tokenless session authorizes its local native channel without network");
+    beforeNetwork = networkCalls;
+    beforeStarts = browserStarts;
+    home_begin(state, HOME_EDGE, L"edge", state->config);
+    start = GetTickCount();
+    while (state->worker && GetTickCount() - start < 5000) {
+        clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+    }
+    clear_messages();
+    check(!state->worker && browserStarts == beforeStarts + 1 && networkCalls == beforeNetwork,
+        "a signed tokenless session reaches browser startup without device admission");
+    free_home(state);
+
+    state = make_home();
+    auto_verify_signed_home(state);
+    SecureZeroMemory(state->config->apiKey, sizeof(state->config->apiKey));
+    beforeNetwork = networkCalls;
+    beforeStarts = browserStarts;
+    home_begin(state, HOME_UPDATE, NULL, state->config);
+    start = GetTickCount();
+    while (state->worker && GetTickCount() - start < 5000) {
+        clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+    }
+    clear_messages();
+    check(!state->worker && state->operationOK && browserStarts == beforeStarts
+        && networkCalls == beforeNetwork,
+        "a signed tokenless profile can check the extension update without device admission");
+    free_home(state);
+    mockCachePackage = oldCache;
+    testOptions.noDiskWrite = oldNoDisk;
+}
+
 static void ordinary_device_notice_tests(void) {
     DWORD browserBefore = browserStarts, networkBefore = networkCalls, reportBefore = reportCalls;
     BOOL oldShow = showWindows, oldNoDisk = testOptions.noDiskWrite;
@@ -3885,6 +4168,8 @@ void OrdinaryHomeLayoutMain(void) {
     ready_owner_unknown_tests();
     script_inspect_date_tests();
     ordinary_device_notice_tests();
+    auto_verify_tests();
+    tokenless_home_tests();
     output(failures ? "ORDINARY HOME LAYOUT FAIL\n" : "ORDINARY HOME LAYOUT PASS\n");
     ExitProcess(failures ? 1 : 0);
 }

@@ -37,6 +37,7 @@ jobs:
             scripts/windows-practice-page.test.mjs `
             scripts/windows-panel-shortcut.browser.test.mjs `
             scripts/extension-popup-ui.browser.test.mjs `
+            scripts/extension-onboarding.browser.test.mjs `
             scripts/ordinary-native-settings.browser.test.mjs `
             scripts/extension-agreement-withdrawal.browser.test.mjs 2>&1 |
             Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-browser.tap')

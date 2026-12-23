@@ -572,6 +572,7 @@ static BOOL h_dll_proxy_mode = FALSE;
 static BOOL h_proxy_carrier_expected = FALSE;
 static WCHAR h_pipe_extra_args[512];
 static BOOL h_proxy_auto_installed;
+static DWORD h_proxy_install_error;
 static WCHAR h_gui_inject_mode[16];
 static WCHAR h_gui_proxy_carrier[16];
 static BOOL h_gui_mode_chosen;
@@ -580,8 +581,8 @@ static BOOL h_json_quote(char *out, DWORD cap, DWORD *at, const char *text, DWOR
 static BOOL h_build_page_config(const CX_OPTIONS *options, const char *style, DWORD styleLength,
                                 char **expression, DWORD *expressionLength, WCHAR *error, DWORD errorCap);
 static BOOL h_proxy_target_auto;
-static const WCHAR *const h_proxy_carriers[] = { L"winmm", L"version", L"uxtheme", L"msimg32", L"sensapi", L"oledlg", L"wtsapi32" };
-static const int h_proxy_carrier_count = 7;
+static const WCHAR *const h_proxy_carriers[] = { L"winmm", L"version", L"uxtheme", L"msimg32", L"sensapi", L"oledlg", L"wtsapi32", L"wininet", L"crypt32", L"iphlpapi", L"oleacc" };
+static const int h_proxy_carrier_count = 11;
 
 static WCHAR h_proxy_target[16] = L"winmm";
 static const WCHAR *h_proxy_dll_suffix(void) {
@@ -948,7 +949,7 @@ static BOOL h_carrier_is_known_dll(const WCHAR *name) {
     static const WCHAR *const denied[] = {
         L"imm32", L"kernel32", L"user32", L"gdi32", L"advapi32", L"ole32", L"oleaut32",
         L"shell32", L"shlwapi", L"comdlg32", L"comctl32", L"rpcrt4", L"ws2_32", L"msvcrt",
-        L"ntdll", L"userenv", L"wininet", L"crypt32", L"msvcrt20"
+        L"ntdll", L"userenv", L"msvcrt20"
     };
     int i;
     if (!name) return FALSE;
@@ -958,6 +959,8 @@ static BOOL h_carrier_is_known_dll(const WCHAR *name) {
     return FALSE;
 }
 /* auto 载体选择：按客户端导入表挑一个能用的代理 DLL（跳过 KnownDLLs）。 */
+static BOOL h_proxy_payload_available(const WCHAR *carrier);
+static BOOL h_proxy_dll_name(const WCHAR *carrier, WCHAR *dll, DWORD cap);
 static void h_resolve_proxy_target(const WCHAR *clientPath) {
     int i;
     for (i = 0; i < h_proxy_carrier_count; ++i) {
@@ -966,6 +969,7 @@ static void h_resolve_proxy_target(const WCHAR *clientPath) {
         while (h_proxy_carriers[i][k] && k < 24) { dll[k] = h_proxy_carriers[i][k]; ++k; }
         dll[k++] = L'.'; dll[k++] = L'd'; dll[k++] = L'l'; dll[k++] = L'l'; dll[k] = 0;
         if (h_carrier_is_known_dll(h_proxy_carriers[i])) continue;
+        if (!h_proxy_payload_available(h_proxy_carriers[i])) continue;
         if (h_pe_imports_dll(clientPath, dll)) { h_copy(h_proxy_target, 16, h_proxy_carriers[i]); return; }
     }
     h_copy(h_proxy_target, 16, L"winmm");
@@ -979,7 +983,23 @@ static BOOL h_proxy_destination_free(const WCHAR *targetDir) {
     if (!h_copy(marker, CX_CLEANUP_PATH_CAP, targetDir) || !h_cat(marker, CX_CLEANUP_PATH_CAP, L"\\cxhook-proxy.marker")) return FALSE;
     return GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES;
 }
+static BOOL h_proxy_named_destination_free(const WCHAR *targetDir, const WCHAR *carrier) {
+    WCHAR path[CX_CLEANUP_PATH_CAP];
+    WCHAR marker[CX_CLEANUP_PATH_CAP];
+    WCHAR dll[32];
+    int k = 0;
+    if (!targetDir || !carrier || !carrier[0] || !h_proxy_dll_name(carrier, dll, 32)) return FALSE;
+    if (!h_copy(path, CX_CLEANUP_PATH_CAP, targetDir) || !h_cat(path, CX_CLEANUP_PATH_CAP, L"\\") ||
+        !h_cat(path, CX_CLEANUP_PATH_CAP, dll)) return FALSE;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return TRUE;
+    if (!h_copy(marker, CX_CLEANUP_PATH_CAP, targetDir) || !h_cat(marker, CX_CLEANUP_PATH_CAP, L"\\cxhook-proxy.marker")) return FALSE;
+    return GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES;
+}
 static BOOL h_install_proxy(const CX_OPTIONS *options);
+/* A denied proxy install is only worth a UAC restart when the client itself
+   will run elevated anyway; otherwise the denial is a real, reportable
+   failure that elevation would not fix for this launch. */
+static BOOL h_proxy_needs_elevation(const CX_OPTIONS *options, DWORD installError);
 /* 内嵌代理：发布包只有单个 EXE，winmm 代理作为 RCDATA 随 EXE 发布，
    用到 dll-proxy 时才释放到客户端目录。 */
 static BOOL h_proxy_dll_name(const WCHAR *carrier, WCHAR *dll, DWORD cap) {
@@ -996,17 +1016,25 @@ static BOOL h_embedded_proxy_available(const WCHAR *carrier) {
 static BOOL h_write_embedded_proxy(const WCHAR *carrier, const WCHAR *target) {
     WCHAR dll[32];
     char *data = NULL;
-    DWORD length = 0, written = 0;
+    DWORD length = 0, written = 0, writeError = 0;
     HANDLE file;
     BOOL ok;
     if (!h_proxy_dll_name(carrier, dll, 32)) return FALSE;
     if (!cx_asset_load_proxy(dll, &data, &length, NULL, 0)) return FALSE;
     file = CreateFileW(target, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) { HeapFree(GetProcessHeap(), 0, data); return FALSE; }
+    if (file == INVALID_HANDLE_VALUE) {
+        h_proxy_install_error = GetLastError();
+        HeapFree(GetProcessHeap(), 0, data);
+        return FALSE;
+    }
     ok = WriteFile(file, data, length, &written, NULL) != 0 && written == length;
+    if (!ok) writeError = GetLastError();
     CloseHandle(file);
     HeapFree(GetProcessHeap(), 0, data);
-    if (!ok) DeleteFileW(target);
+    if (!ok) {
+        h_proxy_install_error = writeError;
+        DeleteFileW(target);
+    }
     return ok;
 }
 /* 开发树/旧布局的外置代理优先；找不到就回退内嵌资源。 */
@@ -1076,6 +1104,7 @@ static BOOL h_selfheal_retry(const CX_OPTIONS *options, HANDLE clientProcess) {
     return TRUE;
 }
 static BOOL h_install_proxy(const CX_OPTIONS *options) {
+    h_proxy_install_error = 0;
     if (options->proxyTarget[0]) h_copy(h_proxy_target, 16, options->proxyTarget);
     else if (h_gui_proxy_carrier[0] && !h_same(h_gui_proxy_carrier, L"auto")) h_copy(h_proxy_target, 16, h_gui_proxy_carrier);
     h_proxy_target_auto = (options->proxyTarget[0] == 0) || h_same(h_proxy_target, L"auto");
@@ -1095,7 +1124,7 @@ static BOOL h_install_proxy(const CX_OPTIONS *options) {
     } else if (h_embedded_proxy_available(h_proxy_target)) {
         useEmbedded = TRUE;
     } else {
-        h_print(L"install-proxy: 内嵌代理只提供 winmm；请用 --proxy-target winmm，或通过 --proxy-source 指定其它载体的 DLL\n");
+        h_print(L"install-proxy: 内嵌代理不包含该载体；请用 --proxy-target 选择其他载体，或通过 --proxy-source 指定该载体的 DLL\n");
         return FALSE;
     }
     if (!useEmbedded && GetFileAttributesW(source) == INVALID_FILE_ATTRIBUTES) {
@@ -1122,9 +1151,14 @@ static BOOL h_install_proxy(const CX_OPTIONS *options) {
             return FALSE;
         }
         if (autoTarget) {
+            const WCHAR *conflictClient = options->clientPath[0] ? options->clientPath : h_selected_path;
             for (i = 0; i < h_proxy_carrier_count; ++i) {
-                if (!h_proxy_destination_free(targetDir)) continue;
+                WCHAR dll[32];
+                if (!h_proxy_named_destination_free(targetDir, h_proxy_carriers[i])) continue;
                 if (!h_proxy_payload_available(h_proxy_carriers[i])) continue;
+                if (h_carrier_is_known_dll(h_proxy_carriers[i])) continue;
+                if (!h_proxy_dll_name(h_proxy_carriers[i], dll, 32)) continue;
+                if (!h_pe_imports_dll(conflictClient, dll)) continue;
                 h_copy(h_proxy_target, 16, h_proxy_carriers[i]);
                 picked = i;
                 break;
@@ -1140,6 +1174,7 @@ static BOOL h_install_proxy(const CX_OPTIONS *options) {
         if (!options->quiet) { h_print(L"install-proxy: 载体冲突，改用 "); h_print(h_proxy_target); h_print(L"\n"); }
     }
     ok = useEmbedded ? h_write_embedded_proxy(h_proxy_target, target) : (CopyFileW(source, target, FALSE) != 0);
+    if (!ok && !h_proxy_install_error) h_proxy_install_error = GetLastError();
     if (ok && options->proxyPortSet) {
         WCHAR portPath[CX_CLEANUP_PATH_CAP];
         HANDLE portFile;
@@ -1192,7 +1227,7 @@ static BOOL h_install_proxy(const CX_OPTIONS *options) {
         }
         h_print(L"\n");
     } else {
-        DWORD code = GetLastError();
+        DWORD code = h_proxy_install_error ? h_proxy_install_error : GetLastError();
         WCHAR message[192];
         if (code == ERROR_ACCESS_DENIED || code == ERROR_PRIVILEGE_NOT_HELD || code == ERROR_WRITE_PROTECT) {
             wsprintfW(message, L"install-proxy: access denied writing %s (run the host as administrator, or pick a user-writable client copy)", target);
@@ -1202,6 +1237,13 @@ static BOOL h_install_proxy(const CX_OPTIONS *options) {
         h_print(message);
     }
     return ok;
+}
+static BOOL h_proxy_needs_elevation(const CX_OPTIONS *options, DWORD installError) {
+    if (!options || !h_selected_path[0]) return FALSE;
+    if (installError != ERROR_ACCESS_DENIED && installError != ERROR_PRIVILEGE_NOT_HELD
+        && installError != ERROR_WRITE_PROTECT) return FALSE;
+    if (!cx_selection_client_will_elevate(h_selected_path)) return FALSE;
+    return cx_elevation_can_restart(ERROR_ELEVATION_REQUIRED, options->noElevate, options->elevated);
 }
 /* 卸载代理：只有当目录里有安装标记时才删除，避免误删第三方的 winmm.dll。 */
 static BOOL h_uninstall_proxy(const CX_OPTIONS *options) {
@@ -3093,6 +3135,7 @@ static BOOL h_pick_client(const CX_OPTIONS *options, const CX_DISCOVERY_RESULT *
         CX_DISCOVERY_RESULT fullResult;
         const CX_DISCOVERY_RESULT *shown = result;
         const WCHAR *notice = NULL;
+        cx_selection_allow_elevation(!options->noElevate);
         GetNativeSystemInfo(&info);
         cx_discovery_init(&fullResult);
         for (;;) {
@@ -3248,6 +3291,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         return FALSE;
     }
     h_zero(&discover, sizeof(discover)); cx_discovery_init(&result);
+    cx_selection_allow_elevation(!options->noElevate);
     h_dll_proxy_mode = FALSE; h_proxy_auto_installed = FALSE;
     h_gui_mode_chosen = FALSE; h_gui_inject_mode[0] = 0; h_gui_proxy_carrier[0] = 0;
     h_silent_active = FALSE; h_silent_done = FALSE; h_silent_simulate = FALSE;
@@ -3492,6 +3536,18 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
                 }
             }
             if (!present) {
+                /* The client manifest asks Windows for UAC and the host is not
+                   elevated yet. Elevate before installing the proxy so the
+                   launch uses the same elevated token as the client. */
+                if (h_proxy_needs_elevation(options, h_proxy_install_error)) {
+                    h_needs_elevation = TRUE;
+                    h_report.stopReason = "elevation-requested";
+                    h_report.injectEvidence.reason = "elevation-requested";
+                    h_audit_event("info", "elevation", "Client requires administrator rights; requesting Windows UAC before installing dll-proxy");
+                    if (!options->quiet) h_print(L"客户端需要管理员权限，正在请求 UAC 以安装 DLL 代理…\n");
+                    ok = TRUE;
+                    goto done;
+                }
                 /* 降级必须显式：加壳客户端退回端口模式等于注入失败，所以这里直接失败退出。 */
                 if (!options->quiet) {
                     WCHAR proxyDir[CX_CLEANUP_PATH_CAP];
@@ -3997,7 +4053,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             "  --delete-config（退出时删除显式 --config 文件；不能与 --no-disk-write 同用）\n"
             "调试: --attach <port>（显式连接已有端口，跳过启动和归属检查，仅供测试）\n"
     "调试: --pipe-test（自检管道启动）--pipe-client <客户端路径>（管道握手 Browser.getVersion）\n"
-    "调试: --install-proxy [--proxy-source <dll>] [--proxy-target winmm|version|uxtheme|msimg32|sensapi|oledlg|wtsapi32|auto]（把代理装到 --client 目录，配合 auto 使用）\n"
+    "调试: --install-proxy [--proxy-source <dll>] [--proxy-target winmm|version|uxtheme|msimg32|sensapi|oledlg|wtsapi32|wininet|crypt32|iphlpapi|oleacc|auto]（把代理装到 --client 目录，配合 auto 使用）\n"
     "调试: --uninstall-proxy（按 cxhook-proxy.marker 卸载我们装的 winmm.dll，不动第三方同名文件）\n"
     "调试: --proxy-port <1024-65534>（可选：安装代理时写入 cxhook-port.txt，供第三方启动时固定端口注入；不传则不写）\n"
     "调试: --probe-client <CXExam.exe> / --probe-all（只读探测架构/版本/libcef 开关/代理状态，给出建议通道）\n"
@@ -4024,9 +4080,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
         h_print_utf8("{\"host\":\"native\",\"executionMode\":\"");
         h_print_utf8(h_base_options.deleteSuspend ? "delete-suspend" : (h_base_options.executionModeMemory ? "memory" : "normal"));
         if (cx_asset_resources_embedded())
-            h_print_utf8("\",\"executionModes\":[\"normal\",\"memory\",\"delete-suspend\"],\"embeddedResources\":true,\"externalResources\":false,\"embeddedResourceCount\":5,\"embeddedProxy\":true,\"resourceCount\":5,");
+            h_print_utf8("\",\"executionModes\":[\"normal\",\"memory\",\"delete-suspend\"],\"embeddedResources\":true,\"externalResources\":false,\"embeddedResourceCount\":9,\"embeddedProxy\":true,\"resourceCount\":9,");
         else
-            h_print_utf8("\",\"executionModes\":[\"normal\",\"memory\"],\"embeddedResources\":false,\"externalResources\":true,\"embeddedResourceCount\":0,\"embeddedProxy\":false,\"resourceCount\":5,");
+            h_print_utf8("\",\"executionModes\":[\"normal\",\"memory\"],\"embeddedResources\":false,\"externalResources\":true,\"embeddedResourceCount\":0,\"embeddedProxy\":false,\"resourceCount\":9,");
         h_print_utf8(
             "\"nativeSelection\":true,\"nativeHome\":true,\"temporaryBrowserSessions\":true,\"maxBrowserSessions\":8,\"onlineExtensionDownload\":true,\"accountLogin\":false,\"accessTokenLogin\":true,\"highDpiUi\":true,\"scanCache\":true,\"contextLifecycle\":true,\"navigation\":true,\"targetReconnect\":true,"
             "\"maxPageSessions\":16,\"configReload\":true,\"configPersistence\":true,\"fileLogging\":true,\"runReport\":true,\"renderDiagnostics\":false,\"pageRenderDiagnostics\":true,\"pageScreenshots\":true,\"windowDiagnostics\":true,\"diagnosticsSummary\":true,\"selfCheck\":true,\"standardUac\":true,\"elevateOnStart\":true,\"temporaryDpiOverride\":true,\"existingClientCheck\":true,"

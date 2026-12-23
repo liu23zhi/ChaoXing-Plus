@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 export const runtimeFiles = [
   'chaoxing_plus.exe', 'chaoxing_plus.com',
   'assets/windows-bootstrap.js', 'assets/chaoxing-plus.windows.js',
-  'assets/trampoline.js', 'assets/vendor/sweetalert2.min.css', 'winmm-proxy.dll'
+  'assets/trampoline.js', 'assets/vendor/sweetalert2.min.css',
+  'winmm-proxy.dll', 'wininet-proxy.dll', 'crypt32-proxy.dll',
+  'iphlpapi-proxy.dll', 'oleacc-proxy.dll'
 ];
 
 export async function packagePayload(directory, output) {

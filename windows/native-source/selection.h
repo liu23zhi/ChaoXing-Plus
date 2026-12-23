@@ -41,10 +41,12 @@ typedef struct CX_SELECTION_PROBE {
     BOOL carrierAutoOnly;
     /** 切到显式 dll-proxy 时载体下拉的项数（应大于 carrierOptionCount）。 */
     DWORD carrierOptionCountForProxy;
-    /** 切到端口命令行（cdp-port）时载体下拉的项数（应大于 carrierOptionCount）。 */
+    /** 切到端口命令行（cdp-port）时载体下拉的项数（应等于 carrierOptionCount，只有自动项）。 */
     DWORD carrierOptionCountForCdpPort;
-    /** 端口命令行下代理载体下拉是否可用。 */
+    /** 端口命令行下代理载体下拉是否可用（应为 FALSE）。 */
     BOOL carrierEnabledForCdpPort;
+    /** 端口命令行下回传的载体是否为 auto（应为 TRUE）。 */
+    BOOL carrierForCdpPort;
     /** 原因提示行当前是否可见（默认关闭，需要 --show-inject-reasons）。 */
     BOOL statusShown;
 } CX_SELECTION_PROBE;
@@ -74,6 +76,12 @@ const WCHAR *cx_selection_proxy_carrier(void);
    reasons 返回 CX_SELECTION_REASON_* 组合。默认由选择窗口调用，测试也直接调用。 */
 BOOL cx_selection_client_caps(const WCHAR *clientPath, DWORD *injectDisabledMask,
                               DWORD *carrierDisabledMask, DWORD *reasons);
+/* 0=asInvoker/no manifest, 1=highestAvailable, 2=requireAdministrator. */
+int cx_selection_client_execution_level(const WCHAR *clientPath);
+/* TRUE only when this process is not elevated and the client manifest will
+   cause a UAC restart that is allowed by the host (--no-elevate disables it). */
+BOOL cx_selection_client_will_elevate(const WCHAR *clientPath);
+void cx_selection_allow_elevation(BOOL allowed);
 
 /* Creates the same controls without showing a window or opening a file dialog. */
 BOOL cx_selection_probe(const CX_DISCOVERY_RESULT *candidates,

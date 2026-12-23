@@ -27,9 +27,10 @@ static void home_runtime_rows(HOME_STATE *state, HOME_RUNTIME_ROW rows[4]) {
         : state->agreementNeedsCheck ? L"待核实" : L"待签署";
     rows[0].color = signedHere ? CX_UI_SUCCESS : CX_UI_ACCENT;
     rows[1].name = L"题库服务";
-    rows[1].value = !signedHere ? L"未连接" : !state->config->apiKey[0] ? L"未设令牌"
-        : !ready ? L"待验证" : failed ? L"同步异常" : L"已验证";
-    rows[1].color = ready ? (failed ? CX_UI_ERROR : CX_UI_SUCCESS) : CX_UI_MUTED;
+    rows[1].value = !signedHere ? L"未连接" : !state->config->apiKey[0] ? L"未设令牌（答题停用）"
+        : ready ? (failed ? L"同步异常" : L"已验证") : state->admitNetworkError ? L"网络错误" : L"待验证";
+    rows[1].color = ready ? (failed ? CX_UI_ERROR : CX_UI_SUCCESS)
+        : state->admitNetworkError ? CX_UI_ERROR : CX_UI_MUTED;
     rows[2].name = L"最近心跳";
     rows[2].value = !ready ? L"未启动" : state->deviceReportFailed ? L"上报失败"
         : state->heartbeatReceipt[0] ? state->heartbeatReceipt : L"等待上报";
@@ -117,7 +118,8 @@ static void home_stage(HOME_STATE *state, BOOL enabled, BOOL signedHere, BOOL re
         ? (home_agreement_subject(state)->epoch[0] ? L"本机已停用" : L"已撤回")
         : !signedHere ? (state->agreementNeedsCheck && !home_notice_changed(state) ? L"待核实" : L"待签署")
         : over ? L"名额超限" : ready && (state->deviceQuotaFailed || state->deviceReportFailed) ? L"同步异常"
-        : ready ? L"已就绪" : !state->config->apiKey[0] ? L"未设令牌" : L"待验证";
+        : !state->config->apiKey[0] ? L"未设令牌" : ready ? L"已就绪"
+        : state->admitNetworkError ? L"网络错误" : L"待验证";
     SetDlgItemTextW(window, HOME_PHASE, label);
     InvalidateRect(GetDlgItem(window, HOME_PHASE), NULL, FALSE);
     cx_ui_button(GetDlgItem(window, HOME_AGREEMENT_REVIEW), !signedHere ? CX_UI_PRIMARY : CX_UI_SECONDARY);
@@ -211,12 +213,13 @@ static BOOL home_draw_summary(HOME_STATE *state, DRAWITEMSTRUCT *item) {
         home_runtime_card(state, dc, &bounds, contrast);
     } else if (item->CtlID == HOME_PHASE) {
         WCHAR label[32];
-        BOOL ready;
+        BOOL ready, error;
         GetWindowTextW(item->hwndItem, label, ARRAYSIZE(label));
         ready = lstrcmpW(label, L"已就绪") == 0;
+        error = lstrcmpW(label, L"网络错误") == 0;
         if (!contrast) {
-            fill = ready ? RGB(231, 248, 240) : CX_UI_TINT;
-            foreground = ready ? CX_UI_SUCCESS : CX_UI_ACCENT;
+            fill = ready ? RGB(231, 248, 240) : error ? RGB(253, 236, 236) : CX_UI_TINT;
+            foreground = ready ? CX_UI_SUCCESS : error ? CX_UI_ERROR : CX_UI_ACCENT;
         }
         cx_ui_round(dc, &bounds, fill, contrast ? foreground : fill, home_px(14));
         if (ready) {
@@ -249,7 +252,7 @@ static BOOL home_draw_summary(HOME_STATE *state, DRAWITEMSTRUCT *item) {
         SetTextColor(dc, muted);
         SetRect(&text, bounds.left + home_px(6), centre + home_px(4), bounds.right - home_px(6), bounds.bottom);
         DrawTextW(dc, !home_signed_here(state) ? L"请先查看并签署用户协议。"
-            : !home_ordinary_ready(state) ? L"验证令牌后即可新建会话。"
+            : !home_session_ready(state) ? (state->admitNetworkError ? L"网络错误：暂时无法连接题库服务，正在后台重试。" : L"验证令牌后即可新建会话。")
             : bounds.right > home_px(440) ? L"新建会话优先使用 Edge，未安装时使用 Chrome。" : L"新建会话优先使用 Edge。",
             -1, &text, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
     }

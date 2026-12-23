@@ -6,6 +6,7 @@ import { registerReceiptDiagnostics } from './extension-diagnostic-receipt.js';
 import { registerAgreement } from './extension-agreement-worker.js';
 import { registerDeepThinking } from './extension-deep-thinking-worker.js';
 import { registerExamPreviewConfirmation } from './extension-exam-preview.js';
+import { registerOnboardingActions } from './extension-onboarding.js';
 import * as config from './extension-agreement-config.js';
 
 const { defaultBase, ordinaryNative = false, d04ProviderOrigin = '' } = config;
@@ -17,5 +18,6 @@ if (ordinaryNative) {
   registerReceiptDiagnostics(chrome, authority);
   registerExtensionSwitchState(chrome, authority);
   registerExamPreviewConfirmation(chrome);
+  registerOnboardingActions(chrome);
 }
 registerDeepThinking(chrome);

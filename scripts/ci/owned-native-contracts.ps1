@@ -37,7 +37,10 @@ function Build-OwnedFixture([string]$Name, [string[]]$Units, [string[]]$ExtraLin
     $sources = @($Units | ForEach-Object { (Get-Item -LiteralPath (Join-Path $src $_)).FullName })
     $flags = @('/nologo', '/TC', '/utf-8', '/DUNICODE', '/D_UNICODE', '/O1', '/Gy', '/MT', "/Fe:$Name.exe")
     Invoke-Checked "compile $Name (x86)" $cl ($flags + $ExtraCompile + $sources + @(
-        '/link', '/INCREMENTAL:NO', '/OPT:REF', '/MACHINE:X86', 'user32.lib', 'gdi32.lib'
+        '/link', '/INCREMENTAL:NO', '/OPT:REF', '/MACHINE:X86', 'user32.lib', 'gdi32.lib',
+        # home.c always includes the local practice WebView2 surface, so every
+        # fixture that compiles home.c needs the COM import libraries.
+        'ole32.lib', 'oleaut32.lib', 'uuid.lib'
     ) + $ExtraLink)
 }
 
@@ -59,7 +62,7 @@ try {
         'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
         'tests/owned-cold-host-quota.c', 'adapter-account.c', 'script-lease.c'
     ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedColdHostLifecycleMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
-        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl', '/DCX_OWNED_COLD_HOST_LIFECYCLE')
+        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl', '/DCX_OWNED_COLD_HOST_LIFECYCLE')
     $coldHost = Join-Path $scratch.FullName 'owned-cold-host-lifecycle.exe'
     $coldProfile = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'owned-cold-host')
     Push-Location -LiteralPath $coldProfile.FullName
@@ -94,7 +97,8 @@ try {
         'tests/owned-native-host-agreement-tests.c', 'memory.c', 'json.c', 'options.c',
         'config-store.c', 'device-quota.c', 'adapter-account.c', 'script-lease.c'
     ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedAgreementBackoffMain', 'kernel32.lib', 'shell32.lib',
-        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
+        'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary agreement read and disk backoff' (Join-Path $scratch.FullName 'ordinary-agreement-backoff.exe') @()
 
     Build-OwnedFixture 'owned-lease-end' @(
@@ -113,7 +117,8 @@ try {
         'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
         'device-quota.c', 'adapter-account.c', 'script-lease.c'
     ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeExitDiagnosticTestMain', 'kernel32.lib',
-        'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+        'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
+        'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary HWND exit cancels held diagnostic without losing pending bytes' (Join-Path $scratch.FullName 'ordinary-exit-diagnostic.exe') @()
 
     $diagnosticHomeSources = @('tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
@@ -124,7 +129,8 @@ try {
     )) {
         Build-OwnedFixture $fixture.Name $diagnosticHomeSources @(
             '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', ('/ENTRY:' + $fixture.Entry), 'kernel32.lib', 'shell32.lib',
-            'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib'
+            'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
+            'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib'
         ) @('/GS-', '/Gs9999999', '/Zl')
         Invoke-Checked $fixture.Name (Join-Path $scratch.FullName ($fixture.Name + '.exe')) @()
     }
@@ -176,7 +182,8 @@ try {
         'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
         'device-quota.c', 'adapter-account.c', 'script-lease.c'
     ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
-        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl')
+        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
+        'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     $previousHomeDpi = $env:CXPLUS_NATIVE_UI_DPI
     try {
         foreach ($dpi in @(96, 192)) {

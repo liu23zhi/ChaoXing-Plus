@@ -104,8 +104,11 @@ static void probe_tests(void) {
           "auto injection mode keeps only the automatic carrier entry");
     check(probe.carrierOptionCountForProxy > probe.carrierOptionCount,
           "dll-proxy mode expands the carrier list");
-    check(probe.carrierOptionCountForCdpPort > probe.carrierOptionCount && probe.carrierEnabledForCdpPort,
-          "cdp-port mode expands and enables the carrier list");
+    /* 端口命令行走 --remote-debugging-port，不需要代理 DLL：载体下拉收起、
+       禁用，回传 auto；否则选中 dll-proxy 的载体就会和注入方式自相矛盾。 */
+    check(probe.carrierOptionCountForCdpPort == probe.carrierOptionCount
+          && !probe.carrierEnabledForCdpPort && probe.carrierForCdpPort,
+          "cdp-port mode keeps only the automatic carrier and disables the list");
     check(probe.statusControlPresent, "the injection hint control exists for greyed modes");
     check(!probe.statusShown, "injection reasons stay hidden unless --show-inject-reasons is passed");
     {
@@ -348,19 +351,24 @@ void WINAPI SelectionTestMain(void) {
     BOOL choose = argv && argc == 3 && lstrcmpW(argv[1], L"--choose") == 0;
     BOOL localPicker = argv && argc == 3 && lstrcmpW(argv[1], L"--local-picker") == 0;
     BOOL capsMode = argv && argc == 3 && lstrcmpW(argv[1], L"--caps") == 0;
+    BOOL capsNoElevate = argv && argc == 3 && lstrcmpW(argv[1], L"--caps-no-elevate") == 0;
     requestFullScan = argv && argc == 2 && lstrcmpW(argv[1], L"--request-scan-all") == 0;
     if (choose || localPicker) lstrcpynW(fixturePath, argv[2], CX_DISCOVERY_MAX_PATH);
-    if (capsMode) lstrcpynW(capsPath, argv[2], CX_DISCOVERY_MAX_PATH);
+    if (capsMode || capsNoElevate) lstrcpynW(capsPath, argv[2], CX_DISCOVERY_MAX_PATH);
     if (argv) LocalFree(argv);
     if (localPicker) {
         local_picker_tests();
-    } else if (capsMode) {
+    } else if (capsMode || capsNoElevate) {
         DWORD inject = 0, carrier = 0, reasons = 0;
         DWORD index, written = 0;
-        char line[256];
-        BOOL ok = capsPath[0] && cx_selection_client_caps(capsPath, &inject, &carrier, &reasons);
-        written = (DWORD)wsprintfA(line, "caps: injectMask=0x%lX carrierMask=0x%lX reasons=0x%lX embedded=",
-                                   (unsigned long)inject, (unsigned long)carrier, (unsigned long)reasons);
+        char line[512];
+        BOOL ok;
+        if (capsNoElevate) cx_selection_allow_elevation(FALSE);
+        ok = capsPath[0] && cx_selection_client_caps(capsPath, &inject, &carrier, &reasons);
+        written = (DWORD)wsprintfA(line, "caps: injectMask=0x%lX carrierMask=0x%lX reasons=0x%lX manifest=%d elevate=%d embedded=",
+            (unsigned long)inject, (unsigned long)carrier, (unsigned long)reasons,
+            capsPath[0] ? cx_selection_client_execution_level(capsPath) : 0,
+            capsPath[0] ? (int)cx_selection_client_will_elevate(capsPath) : 0);
         for (index = 0; index < cx_asset_proxy_count() && written + 2 < (DWORD)sizeof(line); ++index) {
             const WCHAR *name = cx_asset_proxy_name(index);
             DWORD k = 0;

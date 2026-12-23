@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commdlg.h>
+#include <aclapi.h>
 #include "selection.h"
 #include "assets.h"
 #include "resource.h"
@@ -57,6 +58,8 @@ static const WCHAR *selection_title(const SELECTION_WINDOW *state) {
 
 static WCHAR selection_last_inject_mode[16] = L"auto";
 static WCHAR selection_last_carrier[16] = L"auto";
+static BOOL selection_elevation_allowed = TRUE;
+void cx_selection_allow_elevation(BOOL allowed) { selection_elevation_allowed = allowed ? TRUE : FALSE; }
 const WCHAR *cx_selection_proxy_carrier(void) { return selection_last_carrier; }
 const WCHAR *cx_selection_inject_mode(void) { return selection_last_inject_mode; }
 
@@ -507,6 +510,331 @@ static BOOL selection_pe_packed(const WCHAR *path, char *reason, int reasonCap) 
     CloseHandle(file);
     return packed;
 }
+/* Read a client manifest to learn whether Windows will request UAC when the
+   client starts. A requireAdministrator client will elevate the host before
+   launch; highestAvailable only does so for a UAC-limited administrator. */
+static BOOL selection_file_at(HANDLE file, DWORD offset, void *buffer, DWORD size) {
+    DWORD read = 0;
+    if (!file || file == INVALID_HANDLE_VALUE || !buffer) return FALSE;
+    if (SetFilePointer(file, (LONG)offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) return FALSE;
+    return ReadFile(file, buffer, size, &read, NULL) && read == size;
+}
+
+static BOOL selection_resource_rva(const IMAGE_SECTION_HEADER *sections, DWORD count, DWORD rva, DWORD *offset) {
+    DWORD i;
+    for (i = 0; i < count; ++i) {
+        DWORD span = sections[i].Misc.VirtualSize;
+        if (!span) span = sections[i].SizeOfRawData;
+        if (rva >= sections[i].VirtualAddress && rva < sections[i].VirtualAddress + span) {
+            *offset = sections[i].PointerToRawData + (rva - sections[i].VirtualAddress);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOL selection_manifest_text_match(const WCHAR *text, int length, int at, const WCHAR *needle) {
+    int k = 0;
+    for (; needle[k]; ++k) {
+        WCHAR a, b;
+        if (at + k >= length) return FALSE;
+        a = text[at + k]; b = needle[k];
+        if (a >= L'A' && a <= L'Z') a = (WCHAR)(a + (L'a' - L'A'));
+        if (b >= L'A' && b <= L'Z') b = (WCHAR)(b + (L'a' - L'A'));
+        if (a != b) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL selection_manifest_value_match(const WCHAR *text, int start, int length, const WCHAR *needle) {
+    int k = 0;
+    for (; needle[k]; ++k) {
+        WCHAR a, b;
+        if (k >= length) return FALSE;
+        a = text[start + k]; b = needle[k];
+        if (a >= L'A' && a <= L'Z') a = (WCHAR)(a + (L'a' - L'A'));
+        if (b >= L'A' && b <= L'Z') b = (WCHAR)(b + (L'a' - L'A'));
+        if (a != b) return FALSE;
+    }
+    return k == length;
+}
+
+static BOOL selection_manifest_level_text(const WCHAR *text, int length, int *level) {
+    static const WCHAR tag[] = L"requestedExecutionLevel";
+    static const WCHAR admin[] = L"requireAdministrator";
+    static const WCHAR highest[] = L"highestAvailable";
+    int i, end, j, k;
+    for (i = 0; i + 23 <= length; ++i) {
+        if (!selection_manifest_text_match(text, length, i, tag)) continue;
+        end = i + 23;
+        while (end < length && end < i + 23 + 512 && text[end] != L'>') ++end;
+        if (end >= length) break;
+        for (j = i + 23; j + 5 < end; ++j) {
+            int start, valueLength;
+            WCHAR quote;
+            if (!selection_manifest_text_match(text, length, j, L"level")) continue;
+            k = j + 5;
+            while (k < end && (text[k] == L' ' || text[k] == L'\t' || text[k] == L'\r' || text[k] == L'\n')) ++k;
+            if (k >= end || text[k] != L'=') continue;
+            ++k;
+            while (k < end && (text[k] == L' ' || text[k] == L'\t' || text[k] == L'\r' || text[k] == L'\n')) ++k;
+            if (k >= end || (text[k] != L'"' && text[k] != L'\'')) continue;
+            quote = text[k++];
+            start = k;
+            while (k < end && text[k] != quote) ++k;
+            if (k >= end) break;
+            valueLength = k - start;
+            if (selection_manifest_value_match(text, start, valueLength, admin)) { *level = 2; return TRUE; }
+            if (selection_manifest_value_match(text, start, valueLength, highest)) { *level = 1; return TRUE; }
+            *level = 0; return TRUE;
+        }
+        i = end;
+    }
+    return FALSE;
+}
+
+static int selection_manifest_level_bytes(const BYTE *data, DWORD size) {
+    WCHAR *text = NULL;
+    int chars = 0, level = 0;
+    BOOL found = FALSE;
+    if (!data || !size || size > 65536) return 0;
+    if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
+        DWORD i;
+        chars = (int)((size - 2) / 2);
+        if (chars <= 0) return 0;
+        text = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)chars + 1) * sizeof(WCHAR));
+        if (!text) return 0;
+        for (i = 0; i < (DWORD)chars; ++i)
+            text[i] = (WCHAR)(data[2 + i * 2] | ((WCHAR)data[3 + i * 2] << 8));
+        text[chars] = 0;
+        found = selection_manifest_level_text(text, chars, &level);
+    } else {
+        DWORD offset = (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
+        if (offset >= size) return 0;
+        chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data + offset,
+            (int)(size - offset), NULL, 0);
+        if (chars > 0) {
+            text = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)chars + 1) * sizeof(WCHAR));
+            if (!text) return 0;
+            if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data + offset,
+                    (int)(size - offset), text, chars) != chars) {
+                HeapFree(GetProcessHeap(), 0, text);
+                return 0;
+            }
+        } else {
+            DWORD i;
+            chars = (int)(size - offset);
+            text = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, ((SIZE_T)chars + 1) * sizeof(WCHAR));
+            if (!text) return 0;
+            for (i = 0; i < (DWORD)chars; ++i) text[i] = (WCHAR)data[offset + i];
+        }
+        text[chars] = 0;
+        found = selection_manifest_level_text(text, chars, &level);
+    }
+    HeapFree(GetProcessHeap(), 0, text);
+    return found ? level : 0;
+}
+
+static BOOL selection_manifest_walk(HANDLE file, const IMAGE_SECTION_HEADER *sections, DWORD sectionCount,
+    DWORD resourceOffset, DWORD directoryOffset, int depth, int *level, BOOL *manifestSeen) {
+    IMAGE_RESOURCE_DIRECTORY directory;
+    IMAGE_RESOURCE_DIRECTORY_ENTRY entry;
+    DWORD count, i;
+    if (depth > 4) return FALSE;
+    if (!selection_file_at(file, resourceOffset + directoryOffset, &directory, sizeof(directory))) return FALSE;
+    count = (DWORD)directory.NumberOfNamedEntries + directory.NumberOfIdEntries;
+    if (count > 4096) return FALSE;
+    for (i = 0; i < count; ++i) {
+        if (!selection_file_at(file, resourceOffset + directoryOffset + sizeof(directory) + i * sizeof(entry),
+                &entry, sizeof(entry))) return FALSE;
+        if (depth == 0) {
+            if ((entry.Name & 0x80000000u) || entry.Id != 24) continue; /* RT_MANIFEST */
+        }
+        if (entry.OffsetToData & 0x80000000u) {
+            if (selection_manifest_walk(file, sections, sectionCount, resourceOffset,
+                    entry.OffsetToData & 0x7fffffffu, depth + 1, level, manifestSeen)) return TRUE;
+        } else if (depth >= 1) {
+            IMAGE_RESOURCE_DATA_ENTRY data;
+            DWORD fileOffset = 0;
+            BYTE *bytes;
+            if (!selection_file_at(file, resourceOffset + entry.OffsetToData, &data, sizeof(data))) continue;
+            if (!data.Size || data.Size > 65536) continue;
+            if (!selection_resource_rva(sections, sectionCount, data.OffsetToData, &fileOffset)) continue;
+            bytes = (BYTE *)HeapAlloc(GetProcessHeap(), 0, data.Size);
+            if (!bytes) return FALSE;
+            if (selection_file_at(file, fileOffset, bytes, data.Size)) {
+                int found;
+                *manifestSeen = TRUE;
+                found = selection_manifest_level_bytes(bytes, data.Size);
+                HeapFree(GetProcessHeap(), 0, bytes);
+                if (found) { *level = found; return TRUE; }
+            } else HeapFree(GetProcessHeap(), 0, bytes);
+        }
+    }
+    return FALSE;
+}
+
+static BOOL selection_external_manifest_level(const WCHAR *clientPath, int *level) {
+    WCHAR path[MAX_PATH];
+    HANDLE file;
+    BYTE *bytes;
+    DWORD size, got = 0;
+    BOOL ok = FALSE;
+    if (!clientPath || !*clientPath || lstrlenW(clientPath) + 12 >= MAX_PATH) return FALSE;
+    lstrcpyW(path, clientPath);
+    lstrcatW(path, L".manifest");
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    size = GetFileSize(file, NULL);
+    if (!size || size == INVALID_FILE_SIZE || size > 65536) { CloseHandle(file); return FALSE; }
+    bytes = (BYTE *)HeapAlloc(GetProcessHeap(), 0, size);
+    if (!bytes) { CloseHandle(file); return FALSE; }
+    if (ReadFile(file, bytes, size, &got, NULL) && got == size) {
+        int found = selection_manifest_level_bytes(bytes, size);
+        if (found) { *level = found; ok = TRUE; }
+    }
+    HeapFree(GetProcessHeap(), 0, bytes);
+    CloseHandle(file);
+    return ok;
+}
+
+int cx_selection_client_execution_level(const WCHAR *clientPath) {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS nt;
+    IMAGE_SECTION_HEADER *sections = NULL;
+    DWORD read = 0, sectionCount = 0, resourceRva, resourceOffset = 0;
+    int level = 0;
+    BOOL manifestSeen = FALSE;
+    if (!clientPath || !*clientPath) return 0;
+    file = CreateFileW(clientPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    if (!ReadFile(file, &dos, sizeof(dos), &read, NULL) || read != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE
+        || SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER
+        || !ReadFile(file, &nt, sizeof(nt), &read, NULL) || read != sizeof(nt)
+        || nt.Signature != IMAGE_NT_SIGNATURE) goto done;
+    resourceRva = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
+    sectionCount = nt.FileHeader.NumberOfSections;
+    if (resourceRva && sectionCount && sectionCount <= 256) {
+        sections = (IMAGE_SECTION_HEADER *)HeapAlloc(GetProcessHeap(), 0,
+            (SIZE_T)sectionCount * sizeof(IMAGE_SECTION_HEADER));
+        if (!sections) goto done;
+        if (SetFilePointer(file, dos.e_lfanew + (LONG)sizeof(DWORD) + (LONG)sizeof(IMAGE_FILE_HEADER)
+                + (LONG)nt.FileHeader.SizeOfOptionalHeader, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER
+            && ReadFile(file, sections, (DWORD)(sectionCount * sizeof(IMAGE_SECTION_HEADER)), &read, NULL)
+            && read == (DWORD)(sectionCount * sizeof(IMAGE_SECTION_HEADER))
+            && selection_resource_rva(sections, sectionCount, resourceRva, &resourceOffset))
+            (void)selection_manifest_walk(file, sections, sectionCount, resourceOffset, 0, 0, &level, &manifestSeen);
+    }
+done:
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (sections) HeapFree(GetProcessHeap(), 0, sections);
+    if (!level && !manifestSeen) (void)selection_external_manifest_level(clientPath, &level);
+    return level;
+}
+
+static BOOL selection_host_elevation(BOOL *elevated, BOOL *limited) {
+    HANDLE token = NULL;
+    TOKEN_ELEVATION elevation;
+    TOKEN_ELEVATION_TYPE type;
+    DWORD size = 0;
+    BOOL ok = FALSE;
+    if (!elevated || !limited) return FALSE;
+    *elevated = FALSE; *limited = FALSE;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return FALSE;
+    ZeroMemory(&elevation, sizeof(elevation));
+    if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size)) goto done;
+    *elevated = elevation.TokenIsElevated != 0;
+    ZeroMemory(&type, sizeof(type));
+    if (GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &size))
+        *limited = type == TokenElevationTypeLimited;
+    ok = TRUE;
+done:
+    CloseHandle(token);
+    return ok;
+}
+
+/* A predicted elevated write is only valid when the directory has no deny ACE
+   that would still apply to an elevated token. Program Files style directories
+   simply omit write for the current user, which elevation fixes; an explicit
+   deny for the user, Administrators, Users, Authenticated Users or Everyone
+   survives elevation. */
+static BOOL selection_ace_sid_matches(const void *sid, const SID *const *targets, DWORD targetCount) {
+    DWORD i;
+    for (i = 0; i < targetCount; ++i)
+        if (targets[i] && EqualSid((PSID)sid, (PSID)targets[i])) return TRUE;
+    return FALSE;
+}
+
+static BOOL selection_acl_denies_elevated_write(const WCHAR *clientPath) {
+    WCHAR dir[MAX_PATH];
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    ACL_SIZE_INFORMATION info;
+    ACCESS_DENIED_ACE *ace;
+    SID *targets[5];
+    SID *userSid = NULL;
+    BYTE adminBuffer[SECURITY_MAX_SID_SIZE], worldBuffer[SECURITY_MAX_SID_SIZE];
+    BYTE authBuffer[SECURITY_MAX_SID_SIZE], usersBuffer[SECURITY_MAX_SID_SIZE];
+    HANDLE token = NULL;
+    BYTE *tokenInfo = NULL;
+    DWORD i, need = 0, cut = 0, denied = 0;
+    const DWORD mask = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_DATA | FILE_APPEND_DATA
+        | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    if (!clientPath || !*clientPath) return FALSE;
+    lstrcpynW(dir, clientPath, MAX_PATH);
+    for (i = 0; dir[i]; ++i) if (dir[i] == L'\\' || dir[i] == L'/') cut = i;
+    if (!cut) return FALSE;
+    dir[cut] = 0;
+    if (GetNamedSecurityInfoW(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL,
+            &descriptor) != ERROR_SUCCESS || !dacl) {
+        if (descriptor) LocalFree(descriptor);
+        return FALSE;
+    }
+    ZeroMemory(targets, sizeof(targets));
+    for (i = 0; i < 4; ++i) {
+        BYTE *buffer = i == 0 ? adminBuffer : (i == 1 ? worldBuffer : (i == 2 ? authBuffer : usersBuffer));
+        DWORD size = SECURITY_MAX_SID_SIZE;
+        WELL_KNOWN_SID_TYPE type = i == 0 ? WinBuiltinAdministratorsSid
+            : (i == 1 ? WinWorldSid : (i == 2 ? WinAuthenticatedUserSid : WinBuiltinUsersSid));
+        if (CreateWellKnownSid(type, NULL, buffer, &size)) targets[i] = (SID *)buffer;
+    }
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        GetTokenInformation(token, TokenUser, NULL, 0, &need);
+        if (need) tokenInfo = (BYTE *)HeapAlloc(GetProcessHeap(), 0, need);
+        if (tokenInfo && GetTokenInformation(token, TokenUser, tokenInfo, need, &need))
+            userSid = ((TOKEN_USER *)tokenInfo)->User.Sid;
+        CloseHandle(token);
+    }
+    targets[4] = userSid;
+    ZeroMemory(&info, sizeof(info));
+    if (GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) {
+        for (i = 0; i < info.AceCount && !denied; ++i) {
+            if (!GetAce(dacl, i, (void **)&ace) || !ace) continue;
+            if (ace->Header.AceType != ACCESS_DENIED_ACE_TYPE
+                && ace->Header.AceType != ACCESS_DENIED_OBJECT_ACE_TYPE) continue;
+            if (!(ace->Mask & mask)) continue;
+            if (selection_ace_sid_matches(&ace->SidStart, (const SID *const *)targets, 5)) denied = 1;
+        }
+    }
+    if (tokenInfo) HeapFree(GetProcessHeap(), 0, tokenInfo);
+    if (descriptor) LocalFree(descriptor);
+    return denied != 0;
+}
+
+BOOL cx_selection_client_will_elevate(const WCHAR *clientPath) {
+    int level;
+    BOOL elevated = FALSE, limited = FALSE;
+    if (!selection_elevation_allowed) return FALSE;
+    level = cx_selection_client_execution_level(clientPath);
+    if (!level) return FALSE;
+    if (!selection_host_elevation(&elevated, &limited) || elevated) return FALSE;
+    if (level == 2) return TRUE; /* requireAdministrator */
+    return level == 1 && limited; /* highestAvailable for a filtered admin */
+}
+
 static SELECTION_CAPS selection_client_caps(const WCHAR *path) {
     SELECTION_CAPS caps;
     int i, installed;
@@ -519,7 +847,11 @@ static SELECTION_CAPS selection_client_caps(const WCHAR *path) {
     if (!caps.portOk) caps.reasons |= CX_SELECTION_REASON_PORT_PACKED;
     if (!selection_client_is_x86(path)) { caps.reasons |= CX_SELECTION_REASON_PROXY_ARCH; return caps; }
     installed = selection_installed_proxy_carrier(path);
-    writable = selection_dir_writable(path);
+    /* A client whose manifest requests UAC will launch under an elevated host;
+       use that future token for the directory-write estimate. When the host is
+       already elevated, or the client runs asInvoker, keep the actual check. */
+    writable = selection_dir_writable(path)
+        || (cx_selection_client_will_elevate(path) && !selection_acl_denies_elevated_write(path));
     if (!writable && installed < 0) { caps.reasons |= CX_SELECTION_REASON_PROXY_WRITABLE; return caps; }
     {
         BOOL imported = FALSE, dllForImport = FALSE;
@@ -578,7 +910,7 @@ static void selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap) {
         L"DLL 代理不可用：客户端不是 x86 程序",
         L"DLL 代理不可用：客户端目录不可写",
         L"DLL 代理不可用：客户端没有导入可用代理载体",
-        L"DLL 代理不可用：未找到代理 DLL（放到 hook\\winmm.dll 后重开）"
+        L"DLL 代理不可用：未找到代理 DLL（放到 hook\\<载体>.dll 后重开）"
     };
     DWORD used = 0;
     int i, k;
@@ -627,8 +959,9 @@ static HWND selection_control(SELECTION_WINDOW *state, DWORD style, const WCHAR 
     return control;
 }
 
-/* 载体列表在显式选择端口命令行（cdp-port）或 dll-proxy 时展开；auto 由宿主按导入表自行解析。
-   includeCarriers 为 FALSE 时下拉只剩"自动（按导入表）"，与自动注入方式的语义一致。 */
+/* 代理载体只对 dll-proxy 有意义：DLL 代理靠载体 DLL 侧加载，端口命令行走
+   --remote-debugging-port，不装任何代理 DLL。auto 的载体也由宿主按导入表解析。
+   因此只有显式 dll-proxy 展开载体列表；auto 与 cdp-port 都只剩"自动（按导入表）"并禁用。 */
 static void selection_fill_carriers(SELECTION_WINDOW *state, BOOL includeCarriers) {
     int i;
     SendMessageW(state->carrierCombo, CB_RESETCONTENT, 0, 0);
@@ -681,8 +1014,8 @@ static void selection_apply_caps(SELECTION_WINDOW *state) {
         }
         SendMessageW(state->injectCombo, CB_SETCURSEL, (WPARAM)state->lastInjectIndex, 0);
     }
-    selection_fill_carriers(state, state->lastInjectIndex != 0);
-    EnableWindow(state->carrierCombo, state->lastInjectIndex != 0);
+    selection_fill_carriers(state, state->lastInjectIndex == 2);
+    EnableWindow(state->carrierCombo, state->lastInjectIndex == 2);
     InvalidateRect(state->injectCombo, NULL, TRUE);
     InvalidateRect(state->carrierCombo, NULL, TRUE);
     /* 原因提示行默认关闭：只有 --show-inject-reasons 才解释灰化原因。 */
@@ -852,9 +1185,9 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
             }
             state->lastInjectIndex = (int)(pick >= 0 ? pick : 0);
             lstrcpynW(state->injectMode, pick == 1 ? L"cdp-port" : (pick == 2 ? L"dll-proxy" : L"auto"), 16);
-            /* 显式端口命令行与 DLL 代理都展开载体列表；自动模式下拉只保留"自动（按导入表）"。 */
-            selection_fill_carriers(state, pick != 0);
-            EnableWindow(state->carrierCombo, pick != 0);
+            /* 只有显式 dll-proxy 展开载体列表；自动与端口命令行都只剩"自动（按导入表）"。 */
+            selection_fill_carriers(state, pick == 2);
+            EnableWindow(state->carrierCombo, pick == 2);
             return 0;
         }
         if (state->carrierCombo && command == SELECTION_CARRIER && HIWORD(wParam) == CBN_SELCHANGE) {
@@ -1037,6 +1370,8 @@ BOOL cx_selection_probe(const CX_DISCOVERY_RESULT *candidates, BOOL hostIs32Bit,
         SendMessageW(state.window, WM_COMMAND, MAKEWPARAM(SELECTION_INJECT, CBN_SELCHANGE), (LPARAM)state.injectCombo);
         probe->carrierOptionCountForCdpPort = (DWORD)SendMessageW(state.carrierCombo, CB_GETCOUNT, 0, 0);
         probe->carrierEnabledForCdpPort = IsWindowEnabled(state.carrierCombo) ? TRUE : FALSE;
+        /* 注入方式切到端口命令行后，宿主实际收到的载体必须是 auto。 */
+        probe->carrierForCdpPort = lstrcmpW(state.proxyCarrier, L"auto") == 0;
         SendMessageW(state.injectCombo, CB_SETCURSEL, 0, 0);
         SendMessageW(state.window, WM_COMMAND, MAKEWPARAM(SELECTION_INJECT, CBN_SELCHANGE), (LPARAM)state.injectCombo);
     }

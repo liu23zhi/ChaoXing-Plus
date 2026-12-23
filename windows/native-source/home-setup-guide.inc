@@ -108,6 +108,7 @@ static void home_guide_render(HOME_STATE *home, const WCHAR *notice) {
         heading = L"设置访问令牌";
         text = L"从题库网站的「我的令牌」复制个人访问令牌，粘贴到下方。";
         note = ready ? L"已验证。留空则继续使用原令牌。如需更新，请输入新令牌。"
+            : home->admitNetworkError ? L"网络错误，正在后台重试。也可点击「验证并继续」立即重试。"
             : home->config->apiKey[0] ? L"令牌还未通过验证。可重试或输入新令牌。"
             : L"可以稍后设置。搜题和查询题库状态需要有效的访问令牌。";
     } else {
@@ -115,6 +116,7 @@ static void home_guide_render(HOME_STATE *home, const WCHAR *notice) {
         text = L"开启深度思考可能会调用多轮 AI 和联网搜索，增加等待时间和费用。";
         if (!home->guidePreferencesReady) home->guidePreferencesReady = home_guide_read_preferences(home);
         note = !home->guidePreferencesReady ? L"无法读取答题偏好，请关闭向导后重试。"
+            : !home->config->apiKey[0] ? L"未配置访问令牌：可正常使用，答题功能已停用。"
             : ready ? L"完成后，偏好将应用于本次运行中新建的会话。"
             : L"可先保存偏好。新建会话前，请在「服务与令牌」中完成验证。";
     }
@@ -305,7 +307,7 @@ static LRESULT CALLBACK home_guide_proc(HWND hwnd, UINT message, WPARAM wParam, 
                     home_guide_render(home, L"无法保存答题偏好，请检查设置后重试。");
                     return 0;
                 }
-                home->guideReturn = GetDlgItem(home->window, home_ordinary_ready(home) ? HOME_EDGE : HOME_ACCOUNT);
+                home->guideReturn = GetDlgItem(home->window, home_session_ready(home) ? HOME_EDGE : HOME_ACCOUNT);
                 /* Finish wrapping the status before WM_DESTROY scrolls to the next action. */
                 home_status(home, L"答题偏好已保存，将用于本次运行中新建的会话。");
                 DestroyWindow(hwnd);

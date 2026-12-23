@@ -12,7 +12,9 @@ import path from 'node:path';
 const executable = process.env.CX_NATIVE_MULTI_HOST_EXE && path.resolve(process.env.CX_NATIVE_MULTI_HOST_EXE);
 const runtimeFiles = [
   'assets/windows-bootstrap.js', 'assets/chaoxing-plus.windows.js',
-  'assets/trampoline.js', 'assets/vendor/sweetalert2.min.css', 'winmm-proxy.dll'
+  'assets/trampoline.js', 'assets/vendor/sweetalert2.min.css',
+  'winmm-proxy.dll', 'wininet-proxy.dll', 'crypt32-proxy.dll',
+  'iphlpapi-proxy.dll', 'oleacc-proxy.dll'
 ];
 
 async function snapshot(directory, prefix = '') {
@@ -123,7 +125,8 @@ test('multi-file self-check reports trace-only self-destruct capability', {
   assert.deepEqual(await snapshot(path.join(directory, 'package')).then((files) => Object.keys(files).sort()),
     ['assets/', 'assets/chaoxing-plus.windows.js', 'assets/trampoline.js', 'assets/vendor/',
       'assets/vendor/sweetalert2.min.css', 'assets/windows-bootstrap.js',
-      'chaoxing_plus.exe', 'winmm-proxy.dll'],
+      'chaoxing_plus.exe', 'winmm-proxy.dll', 'wininet-proxy.dll',
+      'crypt32-proxy.dll', 'iphlpapi-proxy.dll', 'oleacc-proxy.dll'],
     'capability probing must not change the package');
 });
 

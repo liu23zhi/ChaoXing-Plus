@@ -42,6 +42,7 @@ int WINAPI test_message_box(HWND window, LPCWSTR text, LPCWSTR caption, UINT typ
 #define cx_select_client test_selection
 #define cx_selection_inject_mode test_selection_inject_mode
 #define cx_selection_proxy_carrier test_selection_proxy_carrier
+#define cx_selection_client_will_elevate test_will_elevate
 #define cx_options_load_default test_load_default
 #define cx_home_run test_home
 #define cx_home_config_resolve_script test_resolve_script
@@ -72,6 +73,10 @@ static BOOL h_contains_text(const char *haystack, const char *needle) {
 
 static CX_OPTIONS testOptions;
 static DWORD scans, selections, launches, reports, failures;
+static const WCHAR *forceElevatePath;
+BOOL test_will_elevate(const WCHAR *clientPath) {
+    return forceElevatePath && clientPath && !lstrcmpiW(clientPath, forceElevatePath);
+}
 static const CX_DISCOVERY_ROOTS *localRoots;
 static DWORD localChoices, localOpens;
 static BOOL localCancelled, localFull, localRejected;
@@ -754,9 +759,33 @@ static void test_diagnostics_cleanup(void) {
     DeleteFileW(keep);
     RemoveDirectoryW(root);
 }
+static void proxy_elevation_tests(void) {
+    reset();
+    h_copy(h_selected_path, HOST_PATH_CAP, L"D:\\需要管理员\\CXExam.exe");
+    forceElevatePath = h_selected_path;
+    testOptions.noElevate = FALSE; testOptions.elevated = FALSE;
+    check(h_proxy_needs_elevation(&testOptions, ERROR_ACCESS_DENIED),
+        "a denied dll-proxy install for a UAC client asks for the host to elevate first");
+    check(h_proxy_needs_elevation(&testOptions, ERROR_PRIVILEGE_NOT_HELD)
+        && h_proxy_needs_elevation(&testOptions, ERROR_WRITE_PROTECT),
+        "privilege and write-protect denials use the same pre-install elevation decision");
+    check(!h_proxy_needs_elevation(&testOptions, ERROR_FILE_NOT_FOUND),
+        "an unrelated proxy install error never turns into a UAC request");
+    testOptions.noElevate = TRUE;
+    check(!h_proxy_needs_elevation(&testOptions, ERROR_ACCESS_DENIED),
+        "--no-elevate keeps the denied dll-proxy install as a reported failure");
+    testOptions.noElevate = FALSE; testOptions.elevated = TRUE;
+    check(!h_proxy_needs_elevation(&testOptions, ERROR_ACCESS_DENIED),
+        "an already elevated host does not request another UAC for the proxy install");
+    testOptions.elevated = FALSE; forceElevatePath = NULL;
+    check(!h_proxy_needs_elevation(&testOptions, ERROR_ACCESS_DENIED),
+        "an asInvoker client keeps the real directory permission failure");
+}
+
 void __stdcall ElevationHostTestMain(void) {
     BOOL result;
     GetModuleFileNameW(NULL, h_exe_path, HOST_PATH_CAP);
+    proxy_elevation_tests();
     local_shortcut_tests();
     practice_selection_tests();
     localRestartExpected = FALSE; earlyRestartExpected = silentRestartExpected = tokenElevated = FALSE; tokenAvailable = TRUE; tokenQueries = 0;

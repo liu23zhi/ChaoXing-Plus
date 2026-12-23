@@ -2316,7 +2316,8 @@ async function startBrowserExam(entry: 'answering' | 'preview') {
     reportBrowserExamDiagnostic({ event: 'entry-skipped', entry, reason: 'agreement-required' });
     if (isCurrent()) showTopCenterNotice('请先配置题库并同意当前用户协议，再刷新考试页。', { duration: 5000, tone: 'warning' });
   };
-  if (runtimeStore.get<boolean>('cx.new.study.enableAnswer', true) === false) {
+  if (runtimeStore.get<boolean>('cx.new.study.enableAnswer', true) === false
+    || !getStoredTikuAdapterConfig().key.trim()) {
     reportBrowserExamDiagnostic({ event: 'entry-skipped', entry, reason: 'auto-answer-disabled' });
     return;
   }
@@ -3059,6 +3060,7 @@ function toMode(value: unknown, fallback: StudyMode): StudyMode {
 
 function buildStudyOptions(raw: Record<string, unknown>): StudyOptions {
   const automationFlags = resolveStudyAutomationFlags(raw);
+  const answerTokenConfigured = Boolean(getStoredTikuAdapterConfig().key.trim());
 
   return {
     playbackRate: toNumber(raw.playbackRate, 1),
@@ -3071,8 +3073,8 @@ function buildStudyOptions(raw: Record<string, unknown>): StudyOptions {
     backToFirstWhenFinish: toBoolean(raw.backToFirstWhenFinish, false),
     enableMedia: toBoolean(raw.enableMedia, true),
     enablePPT: toBoolean(raw.enablePPT, true),
-    enableAnswer: automationFlags.enableAnswer,
-    enableChapterTest: automationFlags.enableChapterTest,
+    enableAnswer: answerTokenConfigured && automationFlags.enableAnswer,
+    enableChapterTest: answerTokenConfigured && automationFlags.enableChapterTest,
     enableVisibleQuestionFallback: toBoolean(raw.enableVisibleQuestionFallback, true),
     enableHyperlink: toBoolean(raw.enableHyperlink, true),
     notifyWhenHasFaceRecognition: toBoolean(raw.notifyWhenHasFaceRecognition, true),
@@ -6248,7 +6250,7 @@ const JobRunner = {
       return { finished: true, expired: true, staticExpired: true };
     }
     if (answererWrappers === undefined || answererWrappers.length === 0) {
-      answerWrapperEmptyWarning(0);
+      if (getStoredTikuAdapterConfig().key.trim()) answerWrapperEmptyWarning(0);
       return { finished: false, disposition: 'disabled' };
     }
     if (!(await allowTikuWork())) return { finished: false, disposition: 'disabled' };

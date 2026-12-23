@@ -2,6 +2,7 @@ import { start } from './runtime/index.js';
 import { browserExtensionRuntime, usesBrowserAgreementGate } from './runtime/agreement-gate.js';
 import { reportBrowserExamDiagnostic } from './runtime/browser-exam-diagnostics.js';
 import { startBrowserDeepThinking } from './runtime/deep-thinking-guide.js';
+import { startBrowserOnboarding } from './runtime/onboarding-guide.js';
 import { SearchInfosElement } from './elements/search.infos.js';
 import { definedProjects } from './projects/index.js';
 
@@ -24,6 +25,7 @@ async function launch() {
         return;
       }
       stage = 'initialize';
+      await startBrowserOnboarding();
       await startBrowserDeepThinking();
       reportBrowserExamDiagnostic({ event: 'runtime-ready' });
     } catch (error) {

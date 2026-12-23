@@ -19,20 +19,28 @@ static BOOL home_ordinary_owner_probe(const HA_NATIVE_OWNER *owner, const WCHAR 
 
 /* Agreement checks are the only probes allowed before current consent.
  * Never send a quota, status or diagnostic request on a cached grant alone. */
-static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
+static HOME_NATIVE_DECISION home_ordinary_consent_decision_ex(const HA_NATIVE_OWNER *owner, HANDLE stop,
+    BOOL *transient) {
     WCHAR bearer[CX_HOME_API_KEY_CAP + 8];
     HA_STATUS status = {0};
     DWORD httpStatus = 0;
     BOOL ok;
+    if (transient) *transient = FALSE;
     if (cx_or_stopped(stop) || !owner || !owner->key[0] || !ha_device(owner->logicalDevice)
         || !ha_proof(owner->proof) || !ha_version(owner->version) || !ha_digest(owner->hash)) return HOME_NATIVE_UNKNOWN;
     lstrcpyW(bearer, L"Bearer "); lstrcatW(bearer, owner->key);
     ok = ha_status_request(NULL, NULL, owner->base, bearer, owner->proof, owner->logicalDevice, &status, &httpStatus, stop, owner->device);
     SecureZeroMemory(bearer, sizeof(bearer));
     if (httpStatus == 401 || httpStatus == 403) return HOME_NATIVE_DENIED;
-    if (!ok || cx_or_stopped(stop)) return HOME_NATIVE_UNKNOWN;
+    if (!ok || cx_or_stopped(stop)) {
+        if (transient && !cx_or_stopped(stop) && home_ordinary_network_status(httpStatus)) *transient = TRUE;
+        return HOME_NATIVE_UNKNOWN;
+    }
     return !status.pending && !lstrcmpA(status.version, owner->version) && !lstrcmpA(status.hash, owner->hash)
         && (!owner->epoch[0] || !lstrcmpA(status.epoch, owner->epoch)) ? HOME_NATIVE_CURRENT : HOME_NATIVE_STALE;
+}
+static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
+    return home_ordinary_consent_decision_ex(owner, stop, NULL);
 }
 
 /* Capacity can recover on the next heartbeat. Only recognize this
@@ -48,20 +56,32 @@ static BOOL home_health_capacity(const CX_ADAPTER_REPLY *reply, JT *tokens, CX_D
         && (quota->largeUsed[0] || quota->used > quota->limit);
 }
 
-static HOME_NATIVE_DECISION home_ordinary_owner_check(const HA_NATIVE_OWNER *owner, HANDLE stop,
-    CX_DEVICE_QUOTA *capacity) {
+static HOME_NATIVE_DECISION home_ordinary_owner_check_ex(const HA_NATIVE_OWNER *owner, HANDLE stop,
+    CX_DEVICE_QUOTA *capacity, BOOL *transient) {
     CX_DEVICE_QUOTA ignored;
     WCHAR bearer[CX_HOME_API_KEY_CAP + 8];
     CX_ADAPTER_REPLY reply = {0};
     JT *tokens = NULL;
     int schema, devices, i, matches = 0;
     HOME_NATIVE_DECISION decision;
+    BOOL recordTransient = FALSE;
+    if (transient) *transient = FALSE;
     if (!owner || !ha_device(owner->device)) return HOME_NATIVE_UNKNOWN;
-    decision = home_ordinary_consent_decision(owner, stop);
-    if (decision != HOME_NATIVE_CURRENT) return decision;
+    decision = home_ordinary_consent_decision_ex(owner, stop, &recordTransient);
+    if (decision != HOME_NATIVE_CURRENT) {
+        if (transient) *transient = recordTransient;
+        return decision;
+    }
     decision = HOME_NATIVE_UNKNOWN;
     lstrcpyW(bearer, L"Bearer "); lstrcatW(bearer, owner->key);
-    if (!home_ordinary_owner_probe(owner, bearer, TRUE, &reply, stop) || reply.status != 200) goto done;
+    if (!home_ordinary_owner_probe(owner, bearer, TRUE, &reply, stop)) {
+        if (!cx_or_stopped(stop)) recordTransient = TRUE;
+        goto done;
+    }
+    if (reply.status != 200) {
+        if (home_ordinary_network_status(reply.status)) recordTransient = TRUE;
+        goto done;
+    }
     tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, 8192 * sizeof(JT));
     if (!tokens || !ha_object(&reply, tokens, 8192)) goto done;
     schema = ha_field(reply.body, tokens, "schemaReady");
@@ -76,16 +96,29 @@ static HOME_NATIVE_DECISION home_ordinary_owner_check(const HA_NATIVE_OWNER *own
     }
     if (matches != 1) { if (matches == 0) decision = HOME_NATIVE_DENIED; goto done; }
     ha_release(&reply);
-    if (cx_or_stopped(stop) || !home_ordinary_owner_probe(owner, bearer, FALSE, &reply, stop)) goto done;
+    if (cx_or_stopped(stop)) goto done;
+    if (!home_ordinary_owner_probe(owner, bearer, FALSE, &reply, stop)) {
+        if (!cx_or_stopped(stop)) recordTransient = TRUE;
+        goto done;
+    }
     if (reply.status == 200) decision = HOME_NATIVE_CURRENT;
     else if (home_health_capacity(&reply, tokens, capacity ? capacity : &ignored)) decision = HOME_NATIVE_CAPACITY;
+    else if (home_ordinary_network_status(reply.status)) recordTransient = TRUE;
 done:
     if (decision != HOME_NATIVE_CAPACITY && (reply.status == 401 || reply.status == 403))
         decision = HOME_NATIVE_DENIED;
+    if (decision == HOME_NATIVE_CURRENT || decision == HOME_NATIVE_DENIED || decision == HOME_NATIVE_STALE)
+        recordTransient = FALSE;
+    if (transient) *transient = recordTransient;
     if (tokens) HeapFree(GetProcessHeap(), 0, tokens);
     ha_release(&reply);
     SecureZeroMemory(bearer, sizeof(bearer));
     return decision;
+}
+
+static HOME_NATIVE_DECISION home_ordinary_owner_check(const HA_NATIVE_OWNER *owner, HANDLE stop,
+    CX_DEVICE_QUOTA *capacity) {
+    return home_ordinary_owner_check_ex(owner, stop, capacity, NULL);
 }
 
 static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop) {
@@ -103,9 +136,9 @@ static BOOL home_ordinary_owner_current(HOME_STATE *home) {
 
 /* The explicit "still open" choice applies to a local window only. The
    result channel below always needs HOME_NATIVE_CURRENT for business use. */
-static BOOL home_ordinary_window_ready(HOME_STATE *home, const HA_NATIVE_OWNER *owner) {
+static BOOL home_ordinary_window_ready_ex(HOME_STATE *home, const HA_NATIVE_OWNER *owner, BOOL *transient) {
     CX_DEVICE_QUOTA capacity = {0};
-    HOME_NATIVE_DECISION access = home_ordinary_owner_check(owner, NULL, &capacity);
+    HOME_NATIVE_DECISION access = home_ordinary_owner_check_ex(owner, NULL, &capacity, transient);
     if (access == HOME_NATIVE_CURRENT) return TRUE;
     if (access==HOME_NATIVE_STALE && home_ordinary_same_owner(&home->admittedOwner,owner))
         home_expire_notice(home,home_diagnostic_scope(home));
@@ -115,6 +148,9 @@ static BOOL home_ordinary_window_ready(HOME_STATE *home, const HA_NATIVE_OWNER *
         && !lstrcmpW(home->admittedOwner.device, owner->device)) return TRUE;
     cx_device_limit_notice(&capacity, TRUE, home->error, ARRAYSIZE(home->error));
     return FALSE;
+}
+static BOOL home_ordinary_window_ready(HOME_STATE *home, const HA_NATIVE_OWNER *owner) {
+    return home_ordinary_window_ready_ex(home, owner, NULL);
 }
 
 static void home_ordinary_stop_after_withdrawal(HOME_STATE *home) {
@@ -199,11 +235,30 @@ done:
     return success;
 }
 
+static BOOL home_ordinary_tokenless_channel_current(HOME_STATE *home, const HA_NATIVE_OWNER *owner) {
+    const HA_NATIVE_OWNER *subject;
+    if (!home || !owner || owner->key[0] || !home_tokenless_subject_ready(home)) return FALSE;
+    subject = home_agreement_subject(home);
+    return !lstrcmpW(owner->base, subject->base)
+        && !lstrcmpW(owner->device, subject->device)
+        && !lstrcmpW(owner->logicalDevice, subject->logicalDevice)
+        && !lstrcmpW(owner->proof, subject->proof)
+        && !lstrcmpA(owner->version, subject->version)
+        && !lstrcmpA(owner->hash, subject->hash)
+        && !lstrcmpA(owner->epoch, subject->epoch);
+}
+
 static BOOL home_ordinary_verify_channel(void *context) {
     HOME_NATIVE_SCOPE *scope = (HOME_NATIVE_SCOPE *)context;
     HOME_NATIVE_DECISION decision;
     if (InterlockedCompareExchange(&scope->revoked, 0, 0) || ha_cancelled(scope->home)
         || home_agreement_withdrawal_held(scope->home) || home_notice_changed(scope->home)) return FALSE;
+    if (!scope->owner.key[0]) {
+        BOOL allowed = home_ordinary_tokenless_channel_current(scope->home, &scope->owner)
+            && !InterlockedCompareExchange(&scope->revoked, 0, 0) && !ha_cancelled(scope->home);
+        InterlockedExchange(&scope->cacheAllowed, FALSE);
+        return allowed;
+    }
     decision = home_ordinary_owner_decision(&scope->owner, NULL);
     if (decision==HOME_NATIVE_STALE) home_expire_notice(scope->home,scope->generation);
     if (decision == HOME_NATIVE_DENIED || decision == HOME_NATIVE_STALE) {
@@ -324,7 +379,8 @@ static const CX_DEVICE_D04_OPS home_d04_ops = {home_d04_select,home_d04_post};
 static BOOL home_ordinary_device_admit(HOME_STATE *home) {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP], path[CX_HOME_EXTENSION_PATH_CAP], id[CX_DEVICE_ID_CAP], error[256];
     const CX_HOME_CONFIG *cfg = &home->pendingConfig;
-    BOOL justAccepted = FALSE;
+    BOOL justAccepted = FALSE, transient = FALSE;
+    home->admitNetworkError = FALSE;
     if (home->examPage || cfg->examTestPage || cfg->scriptIdentity[0] || cx_script_lease_active()
         || ha_memory_only(home) || !cfg->apiKey[0] || !cx_ordinary_source_base(cfg->adapterBaseUrl, base, ARRAYSIZE(base))
         || (CompareStringOrdinal(base, 7, L"http://", 7, TRUE) == CSTR_EQUAL && !cx_ordinary_personal_token(cfg->apiKey))
@@ -345,8 +401,12 @@ static BOOL home_ordinary_device_admit(HOME_STATE *home) {
         /* A recorded device may have been revoked. Revalidate rather than POST
            on startup/launch: reopening the EXE must not restore a removed slot. */
         if (!home_agreement_admit_decision(home, id, &home->pendingOwner, &justAccepted)
-            || !home_ordinary_window_ready(home, &home->pendingOwner)) {
-            if (!home->error[0]) home_copy(home->error, ARRAYSIZE(home->error), L"当前设备没有有效绑定或授权。");
+            || !home_ordinary_window_ready_ex(home, &home->pendingOwner, &transient)) {
+            if (transient && !ha_cancelled(home)) home->admitNetworkError = TRUE;
+            if (home->admitNetworkError && !ha_cancelled(home))
+                home_copy(home->error, ARRAYSIZE(home->error), L"网络错误：暂时无法连接题库服务，请检查网络后重试。");
+            else if (!home->error[0])
+                home_copy(home->error, ARRAYSIZE(home->error), L"当前设备没有有效绑定或授权。");
             /* Keep only a freshly verified device decision available for
                withdrawal if the independent access check failed. */
             if (!home->pendingOwner.deviceOnly) SecureZeroMemory(&home->pendingOwner, sizeof(home->pendingOwner));

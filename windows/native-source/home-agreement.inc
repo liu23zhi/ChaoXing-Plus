@@ -211,12 +211,13 @@ static BOOL ha_get(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCH
         --*budget;
     }
 }
-static BOOL ha_enroll(const WCHAR *base, HA_RECORD *out) {
+static BOOL ha_enroll(const WCHAR *base, HA_RECORD *out, DWORD *httpStatus) {
     CX_ADAPTER_REPLY r = {0}; JT t[32]; BOOL ok;
     ok = CX_HOME_AGREEMENT_REQUEST(base, L"POST", L"api/agreements/devices", NULL, NULL, NULL, HA_SMALL_LIMIT, &r)
         && r.status == 201 && ha_object(&r, t, ARRAYSIZE(t))
         && ha_copy_w(&r, t, "deviceId", out->device, ARRAYSIZE(out->device)) && ha_device(out->device)
         && ha_copy_w(&r, t, "deviceCredential", out->proof, ARRAYSIZE(out->proof)) && ha_proof(out->proof);
+    if (httpStatus) *httpStatus = r.status;
     ha_release(&r); return ok;
 }
 static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
@@ -243,6 +244,7 @@ static BOOL ha_status_request(HOME_STATE *home, DWORD *budget, const WCHAR *base
     }
     if (ok) CopyMemory(out, &status, sizeof(status));
     if (httpStatus) *httpStatus = reply.status;
+    if (home) home->lastHttpStatus = reply.status;
     ha_release(&reply); return ok;
 }
 static BOOL ha_status_subject(const WCHAR *base, const WCHAR *auth, const WCHAR *proof,
@@ -291,6 +293,7 @@ static BOOL ha_current_until(HOME_STATE *home, DWORD *budget, const WCHAR *base,
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, status->version, -1, path + lstrlenW(path), 50)) return FALSE;
     ok = ha_get(home, budget, base, path, auth, r->proof, HA_WIRE_LIMIT, &reply, stop)
         && ha_document(&reply, r, status, reviewed);
+    if (home) home->lastHttpStatus = reply.status;
     ha_release(&reply);
     return ok;
 }
@@ -936,8 +939,11 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
     BOOL deviceOnly = TRUE, readerShown = FALSE;
     const WCHAR *auth = NULL;
     int d04Notice = -1;
+    DWORD enrollStatus = 0;
     if (explicitAccept) *explicitAccept = FALSE;
     if (owner) SecureZeroMemory(owner, sizeof(*owner));
+    home->admitNetworkError = FALSE;
+    home->lastHttpStatus = 0;
     if (ha_cancelled(home)) goto done;
     work = (HA_WORK *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*work));
     if (!work) goto done;
@@ -977,17 +983,27 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
     if (!exists) error = L"无法在线核对当前用户协议，普通浏览器会话未启动。首次请联网获取当前协议并签署。";
     auth = deviceOnly ? NULL : work->auth;
     if (ha_cancelled(home)) goto done;
-    if (!exists && !ha_enroll(work->base, r)) goto done;
+    if (!exists) {
+        if (!ha_enroll(work->base, r, &enrollStatus)) {
+            if (!ha_cancelled(home) && home_ordinary_network_status(enrollStatus)) home->admitNetworkError = TRUE;
+            goto done;
+        }
+    }
     if (ha_cancelled(home)) goto done;
     if (!ha_status(home, &readRetries, work->base, auth, r, &status, &denied)) {
-        if (denied && exists && !ha_cancelled(home) && CX_HOME_AGREEMENT_READER(home, L"本机原有的协议凭据未通过核验",
+        if (!ha_cancelled(home) && home_ordinary_network_status(home->lastHttpStatus)) home->admitNetworkError = TRUE;
+        if (denied && exists && !ha_cancelled(home) && !home->autoAdmit && CX_HOME_AGREEMENT_READER(home, L"本机原有的协议凭据未通过核验",
             L"重新登记仅创建独立的设备协议记录。之后需要重新阅读并签署，原有记录不会被转移。",
             FALSE, TRUE)) {
             SecureZeroMemory(r, sizeof(*r));
             deviceOnly = TRUE;
             auth = NULL;
-            if (ha_cancelled(home) || !ha_enroll(work->base, r) || ha_cancelled(home)
-                || !ha_status(home, &readRetries, work->base, auth, r, &status, NULL)) goto done;
+            if (ha_cancelled(home) || !ha_enroll(work->base, r, &enrollStatus) || ha_cancelled(home)
+                || !ha_status(home, &readRetries, work->base, auth, r, &status, NULL)) {
+                if (!ha_cancelled(home) && (home_ordinary_network_status(enrollStatus)
+                    || home_ordinary_network_status(home->lastHttpStatus))) home->admitNetworkError = TRUE;
+                goto done;
+            }
         } else goto done;
     }
     if (ha_cancelled(home)) goto done;
@@ -1001,9 +1017,13 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
         SecureZeroMemory(r, sizeof(*r));
         deviceOnly = TRUE;
         auth = NULL;
-        if (!ha_enroll(work->base, r) || ha_cancelled(home)
+        if (!ha_enroll(work->base, r, &enrollStatus) || ha_cancelled(home)
             || !ha_status(home, &readRetries, work->base, NULL, r, &fresh, NULL)
-            || !fresh.pending || lstrcmpA(status.hash, fresh.hash) || lstrcmpA(status.version, fresh.version)) goto done;
+            || !fresh.pending || lstrcmpA(status.hash, fresh.hash) || lstrcmpA(status.version, fresh.version)) {
+            if (!ha_cancelled(home) && (home_ordinary_network_status(enrollStatus)
+                || home_ordinary_network_status(home->lastHttpStatus))) home->admitNetworkError = TRUE;
+            goto done;
+        }
         status = fresh;
     }
     /* A newer publication is not covered by the earlier signature, even
@@ -1023,7 +1043,10 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
         /* A published version is immutable; neither altered bytes nor a partial fetch replace the cache. */
         if (ha_same_version_conflict(&status,r)) goto done;
         CopyMemory(stage, r, sizeof(*stage));
-        if (!ha_current(home, &readRetries, work->base, auth, stage, &status, &reviewed)) goto done;
+        if (!ha_current(home, &readRetries, work->base, auth, stage, &status, &reviewed)) {
+            if (!ha_cancelled(home) && home_ordinary_network_status(home->lastHttpStatus)) home->admitNetworkError = TRUE;
+            goto done;
+        }
         d04Notice = reviewed ? 1 : 0;
         current = stage;
     } else if (cx_d04_provider_matches(work->base) && !lstrcmpA(status.version,CX_D04_VERSION)
@@ -1070,6 +1093,10 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
             error = L"当前服务端尚不支持安全确认协议；请先更新服务端。";
             goto done;
         }
+        if (home->autoAdmit) {
+            error = L"需要重新签收用户协议，请主动打开用户协议核对。";
+            goto done;
+        }
         CopyMemory(&observed, &status, sizeof(observed));
         lstrcpyW(banner, L"请阅读当前用户协议 · 版本 ");
         MultiByteToWideChar(CP_UTF8, 0, r->version, -1, banner + lstrlenW(banner), 49);
@@ -1082,7 +1109,10 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
             goto done;
         }
         if (ha_cancelled(home) || !ha_status(home, &readRetries, work->base, auth, r, &status, NULL)
-            || !ha_same(&status, r) || lstrcmpA(status.epoch, observed.epoch)) goto done;
+            || !ha_same(&status, r) || lstrcmpA(status.epoch, observed.epoch)) {
+            if (!ha_cancelled(home) && home_ordinary_network_status(home->lastHttpStatus)) home->admitNetworkError = TRUE;
+            goto done;
+        }
         if (status.pending) {
             /* Never infer a signature from opening or closing the reader.
                An interrupted POST needs an explicit check on the next run. */
@@ -1097,6 +1127,7 @@ static BOOL home_agreement_admit_decision(HOME_STATE *home, const WCHAR *candida
     /* Fresh proof immediately before admitting a browser; a receipt or cache alone is insufficient. */
     ok = !ha_cancelled(home) && ha_status(home, &readRetries, work->base, auth, r, &status, NULL)
         && ha_same(&status, r) && !lstrcmpA(status.epoch, expectedEpoch) && !status.pending && !ha_cancelled(home);
+    if (!ok && !ha_cancelled(home) && home_ordinary_network_status(home->lastHttpStatus)) home->admitNetworkError = TRUE;
     if (ok && signedHere && deviceOnly) {
         r->decision = HA_SIGNED;
         lstrcpyA(r->epoch, status.epoch);
@@ -1124,7 +1155,7 @@ done:
     if (!ok) {
         home_copy(home->error, ARRAYSIZE(home->error), error);
         /* A failed check may only show a verified copy, never grant access. */
-        if (r && work && !readerShown && !ha_cancelled(home)) {
+        if (r && work && !readerShown && !ha_cancelled(home) && !home->autoAdmit) {
             if (readyBody || (!lstrcmpA(r->tokenHash, deviceOnly ? ha_device_slot : work->token) && ha_cached_body(r)))
                 (void)CX_HOME_AGREEMENT_READER(home, L"已校验的旧正文（只读，不能作为同意）", r->body, FALSE, FALSE);
             else if (home->operation == HOME_AGREEMENT_REVIEW)

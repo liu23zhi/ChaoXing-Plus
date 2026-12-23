@@ -63,19 +63,26 @@ New-Item -ItemType Directory -Path $build,$bin -Force | Out-Null
 # The single-file host embeds resources; the multi-file GUI reads sidecars.
 $proxyScript = Join-Path $root 'windows\hook-source\build-proxy.ps1'
 $hookDir = Join-Path $root 'windows\native-build\hook'
-$proxyDll = Join-Path $hookDir 'winmm.dll'
-if (-not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) {
-    if ($SkipProxy) { throw "Embedded proxy DLL is missing: $proxyDll (run windows\hook-source\build-proxy.ps1 or drop -SkipProxy)." }
-    if (-not (Test-Path -LiteralPath $proxyScript)) { throw "Proxy build script is missing: $proxyScript" }
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $proxyScript | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) { throw 'Proxy DLL build failed.' }
+$proxyTargets = @('winmm','wininet','crypt32','iphlpapi','oleacc')
+foreach ($proxyTarget in $proxyTargets) {
+    $proxyDll = Join-Path $hookDir ($proxyTarget + '.dll')
+    if (-not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) {
+        if ($SkipProxy) { throw "Embedded proxy DLL is missing: $proxyDll (run windows\hook-source\build-proxy.ps1 or drop -SkipProxy)." }
+        if (-not (Test-Path -LiteralPath $proxyScript)) { throw "Proxy build script is missing: $proxyScript" }
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $proxyScript -Target $proxyTarget | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) { throw "Proxy DLL build failed: $proxyTarget" }
+    }
 }
 $assetSources = [ordered]@{
     BOOTSTRAP = Join-Path $root 'dist-windows\windows-bootstrap.js'
     BUNDLE = Join-Path $root 'dist-windows\chaoxing-plus.windows.js'
     TRAMPOLINE = Join-Path $root 'dist-windows\trampoline.js'
     SWAL_STYLE = Join-Path $root 'dist-windows\vendor\sweetalert2.min.css'
-    PROXY_WINMM = $proxyDll
+    PROXY_WINMM = Join-Path $hookDir 'winmm.dll'
+    PROXY_WININET = Join-Path $hookDir 'wininet.dll'
+    PROXY_CRYPT32 = Join-Path $hookDir 'crypt32.dll'
+    PROXY_IPHLPAPI = Join-Path $hookDir 'iphlpapi.dll'
+    PROXY_OLEACC = Join-Path $hookDir 'oleacc.dll'
 }
 $resourceSource = Get-Content -LiteralPath (Join-Path $sourceRoot 'assets.rc.in') -Raw -Encoding UTF8
 foreach ($entry in $assetSources.GetEnumerator()) {
@@ -139,6 +146,10 @@ try {
             TRAMPOLINE = 'assets\trampoline.js'
             SWAL_STYLE = 'assets\vendor\sweetalert2.min.css'
             PROXY_WINMM = 'winmm-proxy.dll'
+            PROXY_WININET = 'wininet-proxy.dll'
+            PROXY_CRYPT32 = 'crypt32-proxy.dll'
+            PROXY_IPHLPAPI = 'iphlpapi-proxy.dll'
+            PROXY_OLEACC = 'oleacc-proxy.dll'
         }
         foreach ($entry in $sidecars.GetEnumerator()) {
             $destination = Join-Path $multiBin $entry.Value
@@ -198,6 +209,7 @@ try {
             @{ Name = 'silent-entry-tests'; Entry = 'SilentEntryTestMain'; Objects = @('memory','json','net','process','discovery','options','assets','selection','session','audit','config-store','diagnostics','elevation','dpi','silent','purge','wipe','browser-extension','browser-session','adapter-account','account-window','device-quota','script-lease'); Resources = @($resourceObject) },
             @{ Name = 'dpi-tests'; Entry = 'DpiTestMain'; Objects = @('memory'); Resources = @() },
             @{ Name = 'dpi-child'; Entry = 'DpiChildMain'; Objects = @('memory'); Resources = @(); Manifest = 'tests\dpi-child.manifest' },
+            @{ Name = 'admin-client-fixture'; Entry = 'WinMainCRTStartup'; Objects = @(); Resources = @(); Manifest = 'tests\require-admin.manifest'; LinkFlags = @('/MANIFESTUAC:NO') },
             @{ Name = 'dpi-process-tests'; Entry = 'DpiProcessTestMain'; Objects = @('memory','process','dpi'); Resources = @() },
             @{ Name = 'process-check-tests'; Entry = 'ProcessCheckTestMain'; Objects = @('memory'); Resources = @() },
             @{ Name = 'process-fixture'; Entry = 'ProcessFixtureMain'; Objects = @('memory'); Resources = @() },
@@ -217,7 +229,9 @@ try {
             if ($test.ContainsKey('Manifest')) { $testManifest = @('/MANIFESTINPUT:' + (Join-Path $sourceRoot $test.Manifest)) }
             $extraLibs = @()
             if ($test.ContainsKey('ExtraLibs')) { $extraLibs = @($test.ExtraLibs) }
-            & $linker @testArgs @testManifest ('/ENTRY:' + $test.Entry) ('/OUT:' + (Join-Path $bin ($test.Name + '.exe'))) @testObjects $testObject @testResources kernel32.lib user32.lib gdi32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib @extraLibs
+            $extraLink = @()
+            if ($test.ContainsKey('LinkFlags')) { $extraLink = @($test.LinkFlags) }
+            & $linker @testArgs @testManifest @extraLink ('/ENTRY:' + $test.Entry) ('/OUT:' + (Join-Path $bin ($test.Name + '.exe'))) @testObjects $testObject @testResources kernel32.lib user32.lib gdi32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib @extraLibs
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $bin ($test.Name + '.exe')) -PathType Leaf)) { throw "Native test link failed or output is missing: $($test.Name)" }
         }
         if ($BuildConsole) {
@@ -245,7 +259,7 @@ if ($BuildConsole) {
 $release = Join-Path $OutputDirectory 'release'
 $singleFileRelease = Join-Path $release 'single-file'
 $multiFileRelease = Join-Path $release 'multi-file'
-$multiFiles = @('chaoxing_plus.exe','chaoxing_plus.com','assets\windows-bootstrap.js','assets\chaoxing-plus.windows.js','assets\trampoline.js','assets\vendor\sweetalert2.min.css','winmm-proxy.dll','package-to-single\chaoxing_plus.exe')
+$multiFiles = @('chaoxing_plus.exe','chaoxing_plus.com','assets\windows-bootstrap.js','assets\chaoxing-plus.windows.js','assets\trampoline.js','assets\vendor\sweetalert2.min.css','winmm-proxy.dll','wininet-proxy.dll','crypt32-proxy.dll','iphlpapi-proxy.dll','oleacc-proxy.dll','package-to-single\chaoxing_plus.exe')
 New-Item -ItemType Directory -Path $singleFileRelease -Force | Out-Null
 $legacyReleaseExe = Join-Path $release 'chaoxing_plus.exe'
 if (Test-Path -LiteralPath $legacyReleaseExe -PathType Leaf) {

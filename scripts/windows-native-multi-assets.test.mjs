@@ -11,7 +11,9 @@ const driver = process.env.CX_NATIVE_MULTI_ASSETS_EXE && resolve(process.env.CX_
 const nativeTest = (name, run) => test(name, { skip: process.platform !== 'win32' || !executable }, run);
 const sidecars = [
   'assets/windows-bootstrap.js', 'assets/chaoxing-plus.windows.js',
-  'assets/trampoline.js', 'assets/vendor/sweetalert2.min.css', 'winmm-proxy.dll'
+  'assets/trampoline.js', 'assets/vendor/sweetalert2.min.css',
+  'winmm-proxy.dll', 'wininet-proxy.dll', 'crypt32-proxy.dll',
+  'iphlpapi-proxy.dll', 'oleacc-proxy.dll'
 ];
 
 async function snapshot(directory, prefix = '') {
@@ -90,6 +92,10 @@ nativeTest('multi-file GUI host uses only sidecars beside its relocated EXE with
     }
     assert.deepEqual(await snapshot(directory), before);
     assert.ok((await readdir(folder)).includes('winmm-proxy.dll'));
+  assert.ok((await readdir(folder)).includes('wininet-proxy.dll'));
+  assert.ok((await readdir(folder)).includes('crypt32-proxy.dll'));
+  assert.ok((await readdir(folder)).includes('iphlpapi-proxy.dll'));
+  assert.ok((await readdir(folder)).includes('oleacc-proxy.dll'));
   });
 });
 
@@ -99,7 +105,7 @@ nativeTest('multi-file GUI host reports external resources and has no JS or prox
     assert.equal(capabilities.embeddedResources, false);
     assert.equal(capabilities.externalResources, true);
     assert.equal(capabilities.embeddedResourceCount, 0);
-    assert.equal(capabilities.resourceCount, 5);
+    assert.equal(capabilities.resourceCount, 9);
     assert.equal(capabilities.embeddedProxy, false);
     const bytes = await readFile(host);
     const pe = bytes.readUInt32LE(0x3c);
