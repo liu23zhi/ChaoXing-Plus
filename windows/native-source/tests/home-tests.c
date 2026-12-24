@@ -53,6 +53,8 @@ static BOOL denialNoticeMatchesExpected;
 static const WCHAR *expectedNoticeText;
 static const char *activationReply;
 static const WCHAR *activationBase = L"https://activation.example.invalid/";
+static const char *preflightReply;
+static DWORD preflightStatus, preflightCalls;
 static DWORD windowCreateCalls;
 static int resolveMode;
 #ifdef CX_OWNED_COLD_HOST_LIFECYCLE
@@ -556,6 +558,18 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
         } else ++inspectMatrixUnexpected;
         return FALSE;
     }
+    if (preflightReply) {
+        ++preflightCalls;
+        ZeroMemory(reply, sizeof(*reply));
+        if (lstrcmpW(base, activationBase) || lstrcmpW(method, L"POST") ||
+            lstrcmpW(path, L"/api/script-command/fixture/activate?preflight=1") || authorization) return FALSE;
+        reply->status = preflightStatus;
+        reply->length = lstrlenA(preflightReply);
+        reply->body = (char *)HeapAlloc(GetProcessHeap(), 0, reply->length + 1);
+        if (!reply->body) return FALSE;
+        CopyMemory(reply->body, preflightReply, reply->length + 1);
+        return TRUE;
+    }
     if (activationReply) {
         ++activationCalls;
         ZeroMemory(reply, sizeof(*reply));
@@ -875,6 +889,41 @@ static void script_lan_http_activation_tests(void) {
     activationBase = previousBase;
     activationReply = previousReply;
     activationStatus = 0;
+    errorText[0] = 0;
+    cx_options_init(&testOptions);
+    cx_home_config_init(&shared);
+}
+
+static void script_preflight_tests(void) {
+    static const char bootstrap[] =
+        "\"common.settings.tiku-adapter.baseurl\":\"https://activation.example.invalid/\","
+        "\"common.settings.tiku-adapter.script-activation-token\":\"fixture-once\","
+        "\"common.settings.tiku-adapter.script-session-url\":\"https://activation.example.invalid/api/script-command/fixture/activate\"";
+    static const char busy[] = "{\"code\":\"SCRIPT_DEVICE_BUSY\",\"message\":\"该脚本已有设备在线\"}";
+    cx_options_init(&testOptions);
+    cx_home_config_init(&shared);
+    preflightCalls = 0;
+    check(cx_home_config_preflight_script(&testOptions, errorText, ARRAYSIZE(errorText)) && preflightCalls == 0,
+        "a non-script launch performs no activation preflight");
+    wsprintfA(testOptions.sharedSettingsJson, "%s", bootstrap);
+    testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+    testOptions.sharedSettingsSet = TRUE;
+    preflightReply = busy;
+    preflightStatus = 409;
+    errorText[0] = 0;
+    check(!cx_home_config_preflight_script(&testOptions, errorText, ARRAYSIZE(errorText))
+        && preflightCalls == 1 && !lstrcmpW(errorText, L"该脚本已有设备在线"),
+        "busy preflight rejects before any client start and preserves the service reason");
+    preflightReply = "";
+    preflightStatus = 204;
+    preflightCalls = 0;
+    errorText[0] = 0;
+    check(cx_home_config_preflight_script(&testOptions, errorText, ARRAYSIZE(errorText))
+        && preflightCalls == 1 && !errorText[0],
+        "an available preflight succeeds without consuming or presenting a ticket");
+    preflightReply = NULL;
+    preflightStatus = 0;
+    preflightCalls = 0;
     errorText[0] = 0;
     cx_options_init(&testOptions);
     cx_home_config_init(&shared);
@@ -2870,6 +2919,7 @@ void HomeTestMain(void) {
     notice_scope_tests(); device_status_tests(); device_over_limit_tests(); device_cancel_tests(); device_config_path_tests(); device_id_tests();
     script_denial_notice_tests();
     script_lan_http_activation_tests();
+    script_preflight_tests();
     script_session_tests();
     no_window_script_resolve_tests();
     script_resolve_tests();

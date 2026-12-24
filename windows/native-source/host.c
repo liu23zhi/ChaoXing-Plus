@@ -3586,6 +3586,14 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     h_diagnostics = cx_diagnostics_create(options, auditError, 256);
     if (!h_diagnostics) h_audit_event("warn", "diagnostics", "Page diagnostics unavailable; continuing without page diagnostics");
     else if (auditError[0]) h_audit_event("warn", "diagnostics", "Page diagnostics path unavailable; continuing without page diagnostics");
+    /* The managed ticket is activated only after the client starts so a local
+       launch failure cannot consume it. Check the same lease without consuming
+       the ticket first: an already-online script must not create a client. */
+    if (h_script_session_pending && h_script_session_options &&
+        !cx_home_config_preflight_script(h_script_session_options, error, errorCap)) {
+        h_report.stopReason = "script-preflight-failed";
+        goto done;
+    }
     for (attempt = 0; attempt < 2; ++attempt) {    if (options->attachPortSet) port = (USHORT)options->attachPort;
     else {
         CX_DPI_OVERRIDE *dpi = NULL;
@@ -4311,7 +4319,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
 void __stdcall WinMainCRTStartup(void) {
     ExitProcess((UINT)WinMain(GetModuleHandleW(NULL), NULL, NULL, SW_HIDE));
 }
-
 
 
 

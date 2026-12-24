@@ -568,9 +568,10 @@ static void home_report_script_ready(const CX_OWNED_RUN_GRANT *grant) {
 
 static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activationToken,
                                  const WCHAR *sessionUrl, BOOL *activationDenied,
-                                 WCHAR *error, DWORD errorCap) {
+                                 WCHAR *error, DWORD errorCap, BOOL preflight) {
     HOME_SCRIPT_ACTIVATION_WORK *work;
     WCHAR *path, *identity, *sessionToken, *message, *expiresAt, *heartbeatUrl;
+    WCHAR preflightPath[CX_OPTIONS_PATH_CAP + 16];
     char *json = NULL;
     DWORD jsonLength = 0, used = 0, i;
     BOOL ok = FALSE;
@@ -589,6 +590,13 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
     heartbeatUrl = work->heartbeatUrl;
     if (!cx_adapter_same_origin_path(config->adapterBaseUrl, sessionUrl, path, CX_OPTIONS_PATH_CAP)) {
         home_copy(error, errorCap, L"脚本会话地址无效，无法激活。"); goto done;
+    }
+    if (preflight) {
+        DWORD pathLength = (DWORD)lstrlenW(path);
+        if (pathLength + 13 > CX_OPTIONS_PATH_CAP) {
+            home_copy(error, errorCap, L"脚本会话地址过长，无法预检。"); goto done;
+        }
+        wsprintfW(preflightPath, L"%s?preflight=1", path);
     }
     if (!home_build_script_identity(identity, CX_HOME_SCRIPT_IDENTITY_CAP)) {
         home_copy(error, errorCap, L"无法生成安全的脚本身份码，未继续启动。"); goto done;
@@ -616,7 +624,7 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
        that its one-time bootstrap named. Approval stays process-local and
        cannot cover another LAN origin or a public HTTP host. */
     cx_adapter_approve_lan(config->adapterBaseUrl);
-    ok = cx_adapter_request(config->adapterBaseUrl, L"POST", path, NULL, json,
+    ok = cx_adapter_request(config->adapterBaseUrl, L"POST", preflight ? preflightPath : path, NULL, json,
         10000, 65536, &reply, error, errorCap);
     if (!ok || reply.status < 200 || reply.status >= 300) {
         if (ok) {
@@ -632,6 +640,13 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
             home_copy(error, errorCap, message);
         }
         ok = FALSE; goto done;
+    }
+    if (preflight) {
+        ok = reply.status == 204;
+        if (!ok) {
+            home_copy(error, errorCap, L"脚本启动预检返回了无效响应，未启动客户端。");
+        }
+        goto done;
     }
     if (!home_response_string(&reply, "token", sessionToken, CX_HOME_API_KEY_CAP)
         || !sessionToken[0]) {
@@ -710,7 +725,7 @@ static BOOL home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *
             || (sessionUrl >= 0 && !jwstr(json, tokens, sessionUrl, sessionUrlText, CX_OPTIONS_PATH_CAP))) goto done;
         if (activationText[0] || sessionUrlText[0]) {
             if (!activationText[0] || !sessionUrlText[0]
-                || !home_activate_script(copy, activationText, sessionUrlText, &activationDenied, error, errorCap)) goto done;
+                || !home_activate_script(copy, activationText, sessionUrlText, &activationDenied, error, errorCap, FALSE)) goto done;
         }
     }
     CopyMemory(config, copy, sizeof(*copy)); ok = TRUE;
@@ -748,6 +763,63 @@ BOOL cx_home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *opti
 
 BOOL cx_home_config_apply_diagnostic_options(CX_HOME_CONFIG *config, const CX_OPTIONS *options) {
     return home_config_apply_options(config, options, NULL, 0, TRUE);
+}
+
+// A native silent launch asks the service whether the ticket could activate
+// before it creates an exam-client process. The server runs activation-like
+// checks in a rolled-back transaction, so a busy/denied ticket consumes
+// nothing and the same ticket is still authoritative after the local preflight.
+BOOL cx_home_config_preflight_script(const CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
+    char *json = NULL;
+    JT *tokens = NULL;
+    CX_HOME_CONFIG *config = NULL;
+    WCHAR *activationText = NULL, *sessionUrlText = NULL;
+    DWORD length;
+    int count, base, activation, sessionUrl, notify;
+    BOOL ok = FALSE, activationDenied = FALSE, notifyOnDenied = FALSE;
+    if (!options) return FALSE;
+    length = options->sharedSettingsLength;
+    if (!length) return TRUE;
+    if (length > CX_OPTIONS_JSON_CAP - 3) return FALSE;
+    json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, length + 3);
+    tokens = (JT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 8192 * sizeof(JT));
+    config = (CX_HOME_CONFIG *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*config));
+    activationText = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)CX_HOME_API_KEY_CAP * sizeof(WCHAR));
+    sessionUrlText = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)CX_OPTIONS_PATH_CAP * sizeof(WCHAR));
+    if (!json || !tokens || !config || !activationText || !sessionUrlText) goto done;
+    cx_home_config_init(config);
+    json[0] = '{'; CopyMemory(json + 1, options->sharedSettingsJson, length); json[length + 1] = '}';
+    count = jparse(json, (int)length + 2, tokens, 8192);
+    if (count < 1 || tokens[0].type != '{') goto done;
+    base = jkey(json, tokens, 0, "common.settings.tiku-adapter.baseurl");
+    activation = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-activation-token");
+    sessionUrl = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-session-url");
+    notify = jkey(json, tokens, 0, "common.settings.tiku-adapter.script-notify-on-denied");
+    if (notify >= 0) notifyOnDenied = tokens[notify].type == 'p' && jeq(json, tokens, notify, "true");
+    if ((base >= 0 && !jwstr(json, tokens, base, config->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP))
+        || (activation >= 0 && !jwstr(json, tokens, activation, activationText, CX_HOME_API_KEY_CAP))
+        || (sessionUrl >= 0 && !jwstr(json, tokens, sessionUrl, sessionUrlText, CX_OPTIONS_PATH_CAP))) goto done;
+    if (!activationText[0] && !sessionUrlText[0]) {
+        ok = TRUE; goto done;
+    }
+    if (!activationText[0] || !sessionUrlText[0]) {
+        home_copy(error, errorCap, L"脚本启动配置不完整，未启动客户端。");
+        goto done;
+    }
+    ok = home_activate_script(config, activationText, sessionUrlText, &activationDenied, error, errorCap, TRUE);
+    /* Debug mode has its own single host-level error dialog after h_run returns. */
+    if (!ok && activationDenied && notifyOnDenied && !options->debugMode) {
+        MessageBoxW(NULL,
+            error && errorCap && error[0] ? error : L"脚本启动授权被拒绝，未启动客户端。",
+            L"超星学习助手", MB_OK | MB_ICONWARNING);
+    }
+done:
+    if (config) { SecureZeroMemory(config, sizeof(*config)); HeapFree(GetProcessHeap(), 0, config); }
+    if (json) { SecureZeroMemory(json, length + 3); HeapFree(GetProcessHeap(), 0, json); }
+    if (tokens) { SecureZeroMemory(tokens, 8192 * sizeof(JT)); HeapFree(GetProcessHeap(), 0, tokens); }
+    if (activationText) { SecureZeroMemory(activationText, (SIZE_T)CX_HOME_API_KEY_CAP * sizeof(WCHAR)); HeapFree(GetProcessHeap(), 0, activationText); }
+    if (sessionUrlText) { SecureZeroMemory(sessionUrlText, (SIZE_T)CX_OPTIONS_PATH_CAP * sizeof(WCHAR)); HeapFree(GetProcessHeap(), 0, sessionUrlText); }
+    return ok;
 }
 
 static HICON home_icon(void) {
