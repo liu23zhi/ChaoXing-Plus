@@ -270,7 +270,13 @@ static void home_local_refresh(HOME_STATE *state) {
     } else {
         SetDlgItemTextW(state->window, HOME_SAMPLE_CLIENT_TEXT, L"客户端：尚未选择 CXExam.exe");
     }
-    wsprintfW(line, L"注入方式：%s", pp_inject_label(state->directInjectMode));
+    if (pp_inject_mode_index(state->directInjectMode) == 2) {
+        WCHAR carrier[48];
+        pp_proxy_carrier_text(state->directProxyCarrier, carrier, ARRAYSIZE(carrier));
+        wsprintfW(line, L"注入方式：%s · 代理载体：%s", pp_inject_label(state->directInjectMode), carrier);
+    } else {
+        wsprintfW(line, L"注入方式：%s", pp_inject_label(state->directInjectMode));
+    }
     SetDlgItemTextW(state->window, HOME_SAMPLE_INJECT_TEXT, line);
     home_direct_interaction_summary(&state->directPractice, summary, ARRAYSIZE(summary));
     if (home_direct_credential(state) == 0)
@@ -416,7 +422,8 @@ static void home_direct_scan(HOME_STATE *state, BOOL forLaunch) {
     WCHAR path[MAX_PATH];
     if (!state->localExam || state->closing || state->worker || state->pagePrompt) return;
     if (!home_practice_picker(state->window, path, ARRAYSIZE(path),
-            state->directInjectMode, ARRAYSIZE(state->directInjectMode), forLaunch)) {
+            state->directInjectMode, ARRAYSIZE(state->directInjectMode),
+            state->directProxyCarrier, ARRAYSIZE(state->directProxyCarrier), forLaunch)) {
         home_status(state, state->directClientPath[0] ? L"已取消，保留原先选择的客户端。" : L"未选择客户端，可随时重新扫描。");
         return;
     }
@@ -524,6 +531,8 @@ static void home_set_local_exam(HOME_STATE *state, BOOL active) {
     if (active) {
         if (!pp_inject_mode_valid(state->directInjectMode))
             lstrcpynW(state->directInjectMode, CX_PRACTICE_INJECT_MODE_AUTO, ARRAYSIZE(state->directInjectMode));
+        if (!pp_proxy_carrier_valid(state->directProxyCarrier))
+            lstrcpynW(state->directProxyCarrier, CX_PRACTICE_PROXY_CARRIER_AUTO, ARRAYSIZE(state->directProxyCarrier));
         if (!state->directPracticeReady) {
             home_direct_interaction_defaults(state, &state->directPractice);
             state->directPracticeReady = TRUE;

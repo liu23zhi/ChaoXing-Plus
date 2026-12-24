@@ -246,6 +246,16 @@ static void selection_ensure_carriers(void) {
     selection_load_carriers();
 }
 
+DWORD cx_selection_carrier_count(void) {
+    selection_ensure_carriers();
+    return (DWORD)selection_carrier_count;
+}
+
+const WCHAR *cx_selection_carrier_name(DWORD index) {
+    selection_ensure_carriers();
+    return index < (DWORD)selection_carrier_count ? selection_carrier_names[index] : NULL;
+}
+
 typedef struct SELECTION_CAPS {
     BOOL portOk;        /* 是否支持命令行开关（未加壳） */
     DWORD carrierMask;  /* 位 0..6 对应 selection_carrier_names */
@@ -1649,7 +1659,6 @@ BOOL cx_scan_progress_end(CX_SCAN_PROGRESS *state, WCHAR *error, DWORD errorCap)
     HeapFree(GetProcessHeap(), 0, state);
     return cancelled;
 }
-
 
 
 

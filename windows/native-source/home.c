@@ -208,6 +208,7 @@ typedef struct HOME_STATE {
     struct HOME_SIM_PREPARE *simPrepare;
     WCHAR directClientPath[MAX_PATH];
     WCHAR directInjectMode[CX_PRACTICE_INJECT_MODE_CAP];
+    WCHAR directProxyCarrier[CX_PRACTICE_PROXY_CARRIER_CAP];
     CX_PRACTICE_INTERACTION directPractice;
     BOOL directPracticeReady;
     BOOL pageQuery, pageDeep, pagePrompt;

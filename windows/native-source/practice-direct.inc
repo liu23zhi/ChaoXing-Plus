@@ -183,6 +183,7 @@ static int home_direct_prepare(const HOME_STATE *state, const CX_PRACTICE_INTERA
     DWORD patchLength = 0;
     int credential;
     BOOL frozen;
+    const WCHAR *injectMode, *proxyCarrier;
     if (error && errorCap) error[0] = 0;
     if (!state || !state->config || !state->options || !io || !clientPath || !clientPath[0]
         || !launchConfig || !launchOptions) return -1;
@@ -220,9 +221,14 @@ static int home_direct_prepare(const HOME_STATE *state, const CX_PRACTICE_INTERA
     launchOptions->silentScenario = FALSE;
     launchOptions->stopClientOnExitSet = TRUE;
     launchOptions->stopClientOnExit = TRUE;
-    lstrcpynW(launchOptions->injectMode, pp_inject_mode_valid(state->directInjectMode)
-        ? state->directInjectMode : CX_PRACTICE_INJECT_MODE_AUTO, CX_OPTIONS_SHORT_CAP);
+    injectMode = pp_inject_mode_valid(state->directInjectMode)
+        ? state->directInjectMode : CX_PRACTICE_INJECT_MODE_AUTO;
+    proxyCarrier = pp_inject_mode_index(injectMode) == 2 && pp_proxy_carrier_valid(state->directProxyCarrier)
+        ? state->directProxyCarrier : CX_PRACTICE_PROXY_CARRIER_AUTO;
+    lstrcpynW(launchOptions->injectMode, injectMode, CX_OPTIONS_SHORT_CAP);
     launchOptions->injectModeSet = TRUE;
+    lstrcpynW(launchOptions->proxyTarget, proxyCarrier, ARRAYSIZE(launchOptions->proxyTarget));
+    launchOptions->proxyTargetSet = TRUE;
     return credential;
 }
 

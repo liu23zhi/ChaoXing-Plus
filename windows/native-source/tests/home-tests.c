@@ -193,6 +193,14 @@ static BOOL test_script_ready(const CX_OWNED_RUN_GRANT *grant,
     return FALSE; /* a disabled provider must not change the launch result */
 }
 
+/* Deterministic carrier catalog for the real picker controls. Production
+   home.obj uses selection.c/assets.c; this fixture links neither. */
+static const WCHAR *const test_practice_carriers[] = { L"winmm", L"wininet", L"crypt32", L"iphlpapi", L"oleacc" };
+DWORD cx_selection_carrier_count(void) { return ARRAYSIZE(test_practice_carriers); }
+const WCHAR *cx_selection_carrier_name(DWORD index) {
+    return index < ARRAYSIZE(test_practice_carriers) ? test_practice_carriers[index] : NULL;
+}
+
 /* 设备槽位的替身先声明、后定义（定义放在 #include "../home.c" 之后，
    这样可以复用 device-quota.h 的类型而不依赖 home.c 内部的静态辅助函数）。 */
 static BOOL test_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
@@ -433,7 +441,9 @@ static WCHAR directCaptureClient[MAX_PATH];
 static DWORD practicePickers, directCallbacks;
 static int practiceChoice = IDCANCEL;
 static int practiceModeChoice = -1;
+static int practiceCarrierChoice = -1;
 static const WCHAR *directExpectedMode = L"auto";
+static const WCHAR *directExpectedCarrier = L"auto";
 static void empty_practice_roots(PP_SEARCH *search) { (void)search; }
 
 static HANDLE WINAPI test_create_thread(LPSECURITY_ATTRIBUTES attributes, SIZE_T stack,
@@ -452,6 +462,13 @@ static HANDLE WINAPI test_create_thread(LPSECURITY_ATTRIBUTES attributes, SIZE_T
             if (!inject || SendMessageW(inject, CB_SETCURSEL, (WPARAM)practiceModeChoice, 0) != practiceModeChoice
                 || SendMessageW(picker->window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject) != 0)
                 ExitProcess(9);
+            if (practiceCarrierChoice >= 0) {
+                HWND carrier = GetDlgItem(picker->window, PP_CARRIER);
+                if (!carrier || !IsWindowEnabled(carrier)
+                    || SendMessageW(carrier, CB_SETCURSEL, (WPARAM)practiceCarrierChoice, 0) != practiceCarrierChoice
+                    || SendMessageW(picker->window, WM_COMMAND, MAKEWPARAM(PP_CARRIER, CBN_SELCHANGE), (LPARAM)carrier) != 0)
+                    ExitProcess(9);
+            }
         }
         if (!button || !PostMessageW(button, BM_CLICK, 0, 0)) ExitProcess(9);
     }
@@ -663,6 +680,7 @@ static BOOL test_direct_capture(CX_OPTIONS *received, WCHAR *error, DWORD cap) {
     directCaptureOk = received && received->practiceClientPicked && received->clientPathSet
         && !lstrcmpW(received->clientPath, directCaptureClient)
         && received->injectModeSet && !lstrcmpW(received->injectMode, directExpectedMode)
+        && received->proxyTargetSet && !lstrcmpW(received->proxyTarget, directExpectedCarrier)
         && received->stopClientOnExit;
     if (!directCaptureOk) return TRUE;
     if (directCaptureMode == 0) {
@@ -1691,8 +1709,9 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
             "entering local tests shows simulation and direct-launch modes without starting a listener, scan or launch");
         check(GetDlgItemTextW(home,HOME_SAMPLE_INJECT_TEXT,result,ARRAYSIZE(result))
             && !lstrcmpW(result,L"注入方式：自动（推荐）")
-            && state->directInjectMode[0] && !lstrcmpW(state->directInjectMode,CX_PRACTICE_INJECT_MODE_AUTO),
-            "direct launch starts with automatic injection and shows it before launch");
+            && state->directInjectMode[0] && !lstrcmpW(state->directInjectMode,CX_PRACTICE_INJECT_MODE_AUTO)
+            && state->directProxyCarrier[0] && !lstrcmpW(state->directProxyCarrier,CX_PRACTICE_PROXY_CARRIER_AUTO),
+            "direct launch starts with automatic injection and carrier and shows the mode before launch");
         check(state->localExam && !(GetWindowLongW(GetDlgItem(home,HOME_EXAM_START),GWL_STYLE)&WS_VISIBLE)
             && !local_window_shows_text(home,L"令牌") && !local_window_shows_text(home,L"本地回环") && !local_window_shows_text(home,L"局域网"),
             "local tests hide the script form and do not display token settings or private-address hints");
@@ -1769,19 +1788,29 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
                 && preparedOptions->clientPathSet && !lstrcmpW(preparedOptions->clientPath, L"C:\\fixture\\CXExam.exe")
                 && !preparedOptions->selectClient && !preparedOptions->scanClients && !preparedOptions->silentScenario
                 && preparedOptions->injectModeSet && !lstrcmpW(preparedOptions->injectMode, L"auto")
+                && preparedOptions->proxyTargetSet && !lstrcmpW(preparedOptions->proxyTarget, L"auto")
                 && preparedOptions->stopClientOnExit,
                 "direct prepare selects the local personal token path and pins the scanned client");
             lstrcpyW(state->directInjectMode, CX_PRACTICE_INJECT_MODE_PORT);
+            lstrcpyW(state->directProxyCarrier, L"wininet");
             check(home_direct_prepare(state, &io, L"C:\\fixture\\CXExam.exe", prepared, preparedOptions,
                         result, ARRAYSIZE(result)) == 1
-                    && preparedOptions->injectModeSet && !lstrcmpW(preparedOptions->injectMode, L"cdp-port"),
-                "direct prepare forwards an explicit port command-line injection choice");
+                    && preparedOptions->injectModeSet && !lstrcmpW(preparedOptions->injectMode, L"cdp-port")
+                    && preparedOptions->proxyTargetSet && !lstrcmpW(preparedOptions->proxyTarget, L"auto"),
+                "direct prepare forwards port command-line mode and clears any selected DLL proxy carrier");
             lstrcpyW(state->directInjectMode, CX_PRACTICE_INJECT_MODE_PROXY);
             check(home_direct_prepare(state, &io, L"C:\\fixture\\CXExam.exe", prepared, preparedOptions,
                         result, ARRAYSIZE(result)) == 1
-                    && preparedOptions->injectModeSet && !lstrcmpW(preparedOptions->injectMode, L"dll-proxy"),
-                "direct prepare forwards an explicit DLL proxy injection choice");
+                    && preparedOptions->injectModeSet && !lstrcmpW(preparedOptions->injectMode, L"dll-proxy")
+                    && preparedOptions->proxyTargetSet && !lstrcmpW(preparedOptions->proxyTarget, L"wininet"),
+                "direct prepare forwards an explicit DLL proxy carrier with the injection choice");
+            lstrcpyW(state->directProxyCarrier, L"not-installed");
+            check(home_direct_prepare(state, &io, L"C:\\fixture\\CXExam.exe", prepared, preparedOptions,
+                        result, ARRAYSIZE(result)) == 1
+                    && preparedOptions->proxyTargetSet && !lstrcmpW(preparedOptions->proxyTarget, L"auto"),
+                "direct prepare falls back to automatic carrier selection for an unavailable carrier");
             lstrcpyW(state->directInjectMode, CX_PRACTICE_INJECT_MODE_AUTO);
+            lstrcpyW(state->directProxyCarrier, CX_PRACTICE_PROXY_CARRIER_AUTO);
             check(home_build_settings(state, prepared, preparedSettings, CX_OPTIONS_JSON_CAP, &settingsLength,
                     result, ARRAYSIZE(result))
                 && contains(preparedSettings, "\"common.settings.windows-answer-mode\":\"manual\"")
@@ -1838,43 +1867,56 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
                 state->examRun = test_direct_capture;
                 practiceChoice = IDCANCEL;
                 practiceModeChoice = -1;
+                practiceCarrierChoice = -1;
                 directExpectedMode = L"auto";
+                directExpectedCarrier = L"auto";
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
-                check(practicePickers == 1 && !directCallbacks && !state->directClientPath[0],
-                    "cancelling the initial practice picker keeps the home page idle");
+                check(practicePickers == 1 && !directCallbacks && !state->directClientPath[0]
+                    && !lstrcmpW(state->directInjectMode, L"auto")
+                    && !lstrcmpW(state->directProxyCarrier, L"auto"),
+                    "cancelling the initial practice picker keeps the home page idle with automatic mode and carrier");
                 practiceChoice = IDOK;
                 practiceModeChoice = 2;
+                practiceCarrierChoice = 2;
                 directExpectedMode = L"dll-proxy";
+                directExpectedCarrier = L"wininet";
                 SendDlgItemMessageW(home, HOME_SAMPLE_SCAN, BM_CLICK, 0, 0);
                 check(practicePickers == 2 && !directCallbacks && !lstrcmpW(state->directClientPath, directCaptureClient)
                     && !lstrcmpW(state->directInjectMode, L"dll-proxy")
+                    && !lstrcmpW(state->directProxyCarrier, L"wininet")
                     && GetDlgItemTextW(home, HOME_SAMPLE_INJECT_TEXT, result, ARRAYSIZE(result))
-                    && !lstrcmpW(result, L"注入方式：DLL 代理（dll-proxy）"),
-                    "scanning confirms the client and DLL proxy mode on the practice page without launching");
+                    && !lstrcmpW(result, L"注入方式：DLL 代理（dll-proxy） · 代理载体：wininet.dll"),
+                    "scanning confirms the client, DLL proxy mode and carrier on the practice page without launching");
                 practiceChoice = IDCANCEL;
                 practiceModeChoice = -1;
+                practiceCarrierChoice = -1;
                 SendDlgItemMessageW(home, HOME_SAMPLE_SCAN, BM_CLICK, 0, 0);
                 check(practicePickers == 3 && !directCallbacks && !lstrcmpW(state->directClientPath, directCaptureClient)
-                    && !lstrcmpW(state->directInjectMode, L"dll-proxy"),
-                    "cancelling a new scan preserves the visible practice selection and injection mode");
+                    && !lstrcmpW(state->directInjectMode, L"dll-proxy")
+                    && !lstrcmpW(state->directProxyCarrier, L"wininet"),
+                    "cancelling a new scan preserves the visible practice selection, injection mode and carrier");
                 directCaptureMode = 0; directCaptureOk = FALSE;
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
                 check(directCaptureOk && state->localExam && practicePickers == 3 && directCallbacks == 1,
-                    "frozen direct launch reuses the confirmed client and DLL proxy mode with answering disabled and no personal token");
+                    "frozen direct launch reuses the confirmed client, DLL proxy mode and wininet carrier with answering disabled and no personal token");
                 lstrcpyW(shared.adapterBaseUrl, L"http://127.0.0.1:8060");
                 lstrcpyW(shared.apiKey, L"tk_fixture_direct");
                 directCaptureMode = 1; directCaptureOk = FALSE;
                 state->directClientPath[0] = 0;
                 practiceChoice = IDOK;
                 practiceModeChoice = 1;
+                practiceCarrierChoice = -1;
                 directExpectedMode = L"cdp-port";
+                directExpectedCarrier = L"auto";
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);
                 check(directCaptureOk && state->localExam && practicePickers == 4 && directCallbacks == 2
                     && !lstrcmpW(state->directInjectMode, L"cdp-port")
+                    && !lstrcmpW(state->directProxyCarrier, L"auto")
                     && GetDlgItemTextW(home, HOME_EXAM_STATUS, result, ARRAYSIZE(result))
                     && !lstrcmpW(result, L"实机测试已结束。"),
-                    "local direct launch without a path asks once, forwards port command-line mode and passes the token");
+                    "local direct launch without a path asks once, forwards port command-line mode, resets carrier to auto and passes the token");
                 practiceModeChoice = -1;
+                practiceCarrierChoice = -1;
                 state->examRun = test_direct_failed;
                 directFailureText = L"切换权限后未能继续本地测试。客户端未启动，已保留选择和设置。";
                 SendDlgItemMessageW(home, HOME_SAMPLE_LAUNCH, BM_CLICK, 0, 0);

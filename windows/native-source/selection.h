@@ -71,6 +71,11 @@ CX_SELECTION_STATUS cx_select_local_client(const CX_DISCOVERY_RESULT *candidates
 const WCHAR *cx_selection_inject_mode(void);
 const WCHAR *cx_selection_proxy_carrier(void);
 
+/* 宿主可用的代理载体目录（不含自动项与 .dll 后缀），供其它客户端选择界面复用。
+   返回的字符串由选择模块持有，调用方不得修改或释放。 */
+DWORD cx_selection_carrier_count(void);
+const WCHAR *cx_selection_carrier_name(DWORD index);
+
 /* 按客户端 PE 判定注入方式可用性：injectDisabledMask 位 1=cdp-port、位 2=dll-proxy，
    carrierDisabledMask 位 0 保留给"自动"，位 i+1 对应第 i 个代理载体。
    reasons 返回 CX_SELECTION_REASON_* 组合。默认由选择窗口调用，测试也直接调用。 */
@@ -106,7 +111,6 @@ void cx_scan_progress_bind(CX_DISCOVERY_OPTIONS *scan, CX_SCAN_PROGRESS *progres
 BOOL cx_scan_progress_end(CX_SCAN_PROGRESS *progress, WCHAR *error, DWORD errorCap);
 
 #endif
-
 
 
 

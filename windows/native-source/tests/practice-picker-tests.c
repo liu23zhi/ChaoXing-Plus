@@ -11,7 +11,7 @@
     __LINE__, #expr, GetLastError()); ExitProcess(1); } } while (0)
 
 static WCHAR ownedRoot[MAX_PATH], quick[MAX_PATH], manual[MAX_PATH], other[MAX_PATH], linked[MAX_PATH];
-static WCHAR browsePath[MAX_PATH], returned[MAX_PATH], returnedMode[16];
+static WCHAR browsePath[MAX_PATH], returned[MAX_PATH], returnedMode[16], returnedCarrier[16];
 static volatile LONG active, fullRuns, browseCalls, enumerations, fixedChecks, rootChecks;
 static DWORD threadID;
 static HWND ownedParent;
@@ -82,6 +82,12 @@ static UINT WINAPI fixture_drive_type(LPCWSTR path) {
 #define GetFileAttributesW fixture_attributes
 #define FindFirstFileExW fixture_first
 #define FindNextFileW fixture_next
+/* Deterministic carrier catalog; production uses the real selection/assets modules. */
+static const WCHAR *const fixture_carriers[] = { L"winmm", L"wininet", L"crypt32", L"iphlpapi", L"oleacc" };
+DWORD cx_selection_carrier_count(void) { return ARRAYSIZE(fixture_carriers); }
+const WCHAR *cx_selection_carrier_name(DWORD index) {
+    return index < ARRAYSIZE(fixture_carriers) ? fixture_carriers[index] : NULL;
+}
 #include "../practice-picker.inc"
 #undef FindNextFileW
 #undef FindFirstFileExW
@@ -135,10 +141,11 @@ static void click(HWND window, int id) {
 }
 
 static DWORD WINAPI inspect(LPVOID ignored) {
-    HWND window = NULL, list, inject;
+    HWND window = NULL, list, inject, carrier;
     WCHAR actual[MAX_PATH], label[96];
     DWORD start = GetTickCount();
     LONG before = fullRuns;
+    BOOL proxyPreset = scenario == SMALL_BUFFER || scenario == QUIT_SCAN;
     (void)ignored;
     while (!window && GetTickCount() - start < 5000) {
         EnumThreadWindows(threadID, picker_window, (LPARAM)&window);
@@ -147,14 +154,43 @@ static DWORD WINAPI inspect(LPVOID ignored) {
     CHECK(window && !IsWindowEnabled(ownedParent));
     list = GetDlgItem(window, PP_RESULTS);
     inject = GetDlgItem(window, PP_INJECT);
+    carrier = GetDlgItem(window, PP_CARRIER);
     CHECK(inject && IsWindowVisible(inject) && IsWindowEnabled(inject));
+    CHECK(carrier && IsWindowVisible(carrier));
     CHECK(SendMessageW(inject, CB_GETCOUNT, 0, 0) == 3);
-    CHECK(SendMessageW(inject, CB_GETCURSEL, 0, 0) == (scenario == PICK ? 0 : 1));
+    CHECK(SendMessageW(inject, CB_GETCURSEL, 0, 0) == (scenario == PICK ? 0 : scenario == CLOSE_SCAN ? 1 : 2));
     CHECK(SendMessageW(inject, CB_GETLBTEXT, 0, (LPARAM)label) > 0 && !wcscmp(label, L"自动（推荐）"));
     CHECK(SendMessageW(inject, CB_GETLBTEXT, 1, (LPARAM)label) > 0 && !wcscmp(label, L"端口命令行（cdp-port）"));
     CHECK(SendMessageW(inject, CB_GETLBTEXT, 2, (LPARAM)label) > 0 && !wcscmp(label, L"DLL 代理（dll-proxy）"));
-    CHECK(SendMessageW(inject, CB_SETCURSEL, 2, 0) == 2);
-    SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+    CHECK(IsWindowEnabled(carrier) == proxyPreset);
+    CHECK(SendMessageW(carrier, CB_GETCOUNT, 0, 0) == (proxyPreset ? 6 : 1));
+    CHECK(SendMessageW(carrier, CB_GETCURSEL, 0, 0) == (scenario == SMALL_BUFFER ? 2 : scenario == QUIT_SCAN ? 3 : 0));
+    CHECK(SendMessageW(carrier, CB_GETLBTEXT, 0, (LPARAM)label) > 0 && !wcscmp(label, L"自动（按导入表）"));
+    if (proxyPreset) {
+        CHECK(SendMessageW(carrier, CB_GETLBTEXT, 1, (LPARAM)label) > 0 && !wcscmp(label, L"winmm.dll"));
+        CHECK(SendMessageW(carrier, CB_GETLBTEXT, 2, (LPARAM)label) > 0 && !wcscmp(label, L"wininet.dll"));
+        CHECK(SendMessageW(carrier, CB_GETLBTEXT, 5, (LPARAM)label) > 0 && !wcscmp(label, L"oleacc.dll"));
+    }
+    if (scenario == PICK) {
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 1, 0) == 1);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+        CHECK(!IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCOUNT, 0, 0) == 1
+            && SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 2, 0) == 2);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+        CHECK(IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCOUNT, 0, 0) == 6
+            && SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(carrier, CB_SETCURSEL, 2, 0) == 2);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_CARRIER, CBN_SELCHANGE), (LPARAM)carrier);
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 1, 0) == 1);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+        CHECK(!IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCOUNT, 0, 0) == 1);
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 2, 0) == 2);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+        CHECK(IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(carrier, CB_SETCURSEL, 3, 0) == 3);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_CARRIER, CBN_SELCHANGE), (LPARAM)carrier);
+    }
     wait_for_text(window, PP_PROGRESS, L"常用位置查找完成");
     CHECK(GetDlgItemTextW(window, IDOK, actual, ARRAYSIZE(actual))
         && !lstrcmpW(actual, scenario == PICK ? L"确认并启动" : L"确认选择"));
@@ -230,27 +266,40 @@ int wmain(void) {
     CHECK(!home_practice_client_path(longPath));
     FillMemory(longPath, sizeof(longPath), 'a'); longPath[MAX_PATH] = 0;
     CHECK(!home_practice_client_path(longPath));
-    CHECK(!home_practice_picker(NULL, returned, ARRAYSIZE(returned), returnedMode, ARRAYSIZE(returnedMode), FALSE)
-        && !returned[0] && !enumerations);
+    CHECK(!home_practice_picker(NULL, returned, ARRAYSIZE(returned), returnedMode, ARRAYSIZE(returnedMode),
+            returnedCarrier, ARRAYSIZE(returnedCarrier), FALSE) && !returned[0] && !enumerations);
     puts("PASS only fixed local exact paths; other files, links, dot segments, namespace and oversize rejected");
     ownedParent = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 900, 600, NULL, NULL, GetModuleHandleW(NULL), NULL);
     CHECK(ownedParent);
-    CHECK(!pp_choose(ownedParent, returned, ARRAYSIZE(returned), returnedMode, 4, fixture_roots, FALSE)
+    CHECK(!pp_choose(ownedParent, returned, ARRAYSIZE(returned), returnedMode, 4,
+            returnedCarrier, ARRAYSIZE(returnedCarrier), fixture_roots, FALSE)
+        && !returned[0] && !enumerations);
+    CHECK(!pp_choose(ownedParent, returned, ARRAYSIZE(returned), returnedMode, ARRAYSIZE(returnedMode),
+            returnedCarrier, 8, fixture_roots, FALSE)
         && !returned[0] && !enumerations);
     threadID = GetCurrentThreadId();
     for (scenario = PICK; scenario <= QUIT_SCAN; ++scenario) {
         HANDLE worker = CreateThread(NULL, 0, inspect, NULL, 0, NULL);
         BOOL ok;
+        const WCHAR *initialMode, *initialCarrier;
         CHECK(worker);
-        lstrcpyW(returnedMode, scenario == PICK ? L"auto" : L"cdp-port");
+        if (scenario == PICK) { initialMode = L"auto"; initialCarrier = L"auto"; }
+        else if (scenario == CLOSE_SCAN) { initialMode = L"cdp-port"; initialCarrier = L"wininet"; }
+        else if (scenario == SMALL_BUFFER) { initialMode = L"dll-proxy"; initialCarrier = L"wininet"; }
+        else { initialMode = L"dll-proxy"; initialCarrier = L"crypt32"; }
+        lstrcpyW(returnedMode, initialMode);
+        lstrcpyW(returnedCarrier, initialCarrier);
         ok = pp_choose(ownedParent, returned, scenario == SMALL_BUFFER ? 4 : ARRAYSIZE(returned),
-            returnedMode, ARRAYSIZE(returnedMode), fixture_roots, scenario == PICK);
+            returnedMode, ARRAYSIZE(returnedMode), returnedCarrier, ARRAYSIZE(returnedCarrier),
+            fixture_roots, scenario == PICK);
         CHECK(WaitForSingleObject(worker, 3000) == WAIT_OBJECT_0);
         CloseHandle(worker);
         CHECK(ok == (scenario == PICK) && !active && IsWindowEnabled(ownedParent));
         CHECK(ok ? !lstrcmpW(returned, manual) : !returned[0]);
         CHECK(ok ? !lstrcmpW(returnedMode, L"dll-proxy")
-            : !lstrcmpW(returnedMode, scenario == PICK ? L"auto" : L"cdp-port"));
+            : !lstrcmpW(returnedMode, initialMode));
+        CHECK(ok ? !lstrcmpW(returnedCarrier, L"crypt32")
+            : !lstrcmpW(returnedCarrier, initialCarrier));
         if (scenario == QUIT_SCAN) {
             /* PostQuitMessage can leave earlier posted window messages ahead
                of WM_QUIT. Pump them in the same order as the owner. */
@@ -269,7 +318,8 @@ int wmain(void) {
     CHECK(DeleteFileW(quick) && DeleteFileW(manual) && DeleteFileW(other) && DeleteFileW(hidden));
     CHECK(RemoveDirectoryW(desktop) && RemoveDirectoryW(outside) && RemoveDirectoryW(linked) && RemoveDirectoryW(ownedRoot));
     puts("PASS quick roots, de-duplication, explicit full scan, progress, stop, manual browse and reconfirmation");
-    puts("PASS injection mode choices, preselection, confirmation and preservation on cancel or short output");
+    puts("PASS injection mode and proxy carrier choices, enablement, preselect, confirm and cancel preservation");
+    puts("PASS short mode/carrier output buffers rejected without changing outputs");
     puts("PASS close, short output buffer, WM_QUIT restore owner with no worker or returned path");
     return 0;
 }
