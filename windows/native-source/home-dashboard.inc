@@ -128,6 +128,7 @@ static void home_stage(HOME_STATE *state, BOOL enabled, BOOL signedHere, BOOL re
     cx_ui_button(GetDlgItem(window, HOME_ACCOUNT), signedHere && !state->config->apiKey[0] ? CX_UI_PRIMARY : CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_EDGE), ready && !over ? CX_UI_PRIMARY : CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_CLOSE_SESSION), over ? CX_UI_PRIMARY : CX_UI_SECONDARY);
+    cx_ui_button(GetDlgItem(window, HOME_CLOSE_ALL), CX_UI_SECONDARY);
 }
 
 static void home_style_main(HOME_STATE *state) {
@@ -141,6 +142,7 @@ static void home_style_main(HOME_STATE *state) {
     cx_ui_button(GetDlgItem(window, HOME_GUIDE), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_SEPARATE), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_CLOSE_SESSION), CX_UI_SECONDARY);
+    cx_ui_button(GetDlgItem(window, HOME_CLOSE_ALL), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_SETTINGS), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_CACHE), CX_UI_SECONDARY);
     cx_ui_button(GetDlgItem(window, HOME_UPDATE), CX_UI_SECONDARY);
@@ -262,7 +264,7 @@ static BOOL home_draw_summary(HOME_STATE *state, DRAWITEMSTRUCT *item) {
 
 static void home_layout_main(HOME_STATE *state) {
     static const HOME_CELL sessions[] = {
-        HOME_BUTTON(HOME_EDGE), HOME_BUTTON(HOME_SEPARATE), HOME_BUTTON(HOME_CLOSE_SESSION)
+        HOME_BUTTON(HOME_EDGE), HOME_BUTTON(HOME_SEPARATE), HOME_BUTTON(HOME_CLOSE_SESSION), HOME_BUTTON(HOME_CLOSE_ALL)
     };
     static const HOME_CELL tools[] = {
         HOME_BUTTON(HOME_ACCOUNT), HOME_BUTTON(HOME_SETTINGS), HOME_BUTTON(HOME_CACHE), HOME_BUTTON(HOME_UPDATE)
@@ -328,12 +330,13 @@ static void home_layout_main(HOME_STATE *state) {
     if (aside)
         home_place(window, view, HOME_RUNTIME_HEADING, margin + width - aside, y, aside, home_px(36));
     if (aside || width >= home_px(580)) {
-        int actions = min(sessionsWidth - home_px(146), home_px(422));
+        int actions = min(sessionsWidth - home_px(146), home_px(472));
+        int sessionColumns = actions >= home_px(424) ? 4 : 2;
         home_place(window, view, HOME_SESSION_HEADING, margin, y, sessionsWidth - actions - gap, home_px(36));
-        y = home_view_grid(window, view, margin + sessionsWidth - actions, y, actions, 3, home_px(36), sessions, ARRAYSIZE(sessions));
+        y = home_view_grid(window, view, margin + sessionsWidth - actions, y, actions, sessionColumns, home_px(36), sessions, ARRAYSIZE(sessions));
     } else {
         home_place(window, view, HOME_SESSION_HEADING, margin, y, width, home_px(28));
-        y = home_view_grid(window, view, margin, y + home_px(34), width, cols, home_px(36), sessions, ARRAYSIZE(sessions));
+        y = home_view_grid(window, view, margin, y + home_px(34), width, cols >= 2 ? 2 : 1, home_px(36), sessions, ARRAYSIZE(sessions));
     }
     y += home_px(4);
     listHeight = aside ? max(home_px(120), min(home_px(248), client.bottom-y-home_px(extras ? 234 : 188)))

@@ -59,6 +59,7 @@
 #define HOME_BRAND 1453
 #define HOME_RUNTIME_HEADING 1454
 #define HOME_RUNTIME 1455
+#define HOME_CLOSE_ALL 1456
 #define HOME_GUIDE 1429
 #define HOME_GUIDE_TOKEN 1430
 #define HOME_GUIDE_THINKING 1431
@@ -1980,7 +1981,9 @@ static void home_update_session_heading(HOME_STATE *state, LRESULT count) {
     HWND control = GetDlgItem(state->window, HOME_SESSION_HEADING);
     HWND empty = GetDlgItem(state->window, HOME_EMPTY);
     WCHAR current[48], heading[48];
-    EnableWindow(GetDlgItem(state->window, HOME_CLOSE_SESSION), count > 0 && !state->worker && !state->closing);
+    BOOL closable = count > 0 && !state->worker && !state->closing;
+    EnableWindow(GetDlgItem(state->window, HOME_CLOSE_SESSION), closable);
+    EnableWindow(GetDlgItem(state->window, HOME_CLOSE_ALL), closable);
     if (!control || !empty || state->examPage) return;
     wsprintfW(heading, L"本机会话  %d", (int)max(0, count));
     if (!GetWindowTextW(control, current, ARRAYSIZE(current)) || lstrcmpW(heading, current))
@@ -2166,7 +2169,7 @@ static DWORD WINAPI home_work(LPVOID context) {
         PostMessageW(state->window, HOME_OPERATION_DONE, 0, 0);
         return 0;
     }
-    if (state->operation == HOME_CLOSE_SESSION || state->operation == HOME_EXIT) {
+    if (state->operation == HOME_CLOSE_SESSION || state->operation == HOME_CLOSE_ALL || state->operation == HOME_EXIT) {
         state->operationOK = TRUE;
         for (i = 0; i < state->sessionCapacity; ++i) {
             if (state->operation == HOME_CLOSE_SESSION && i != state->pendingSlot) continue;
@@ -2366,6 +2369,7 @@ static void home_buttons(HOME_STATE *state, BOOL enabled) {
     EnableWindow(GetDlgItem(state->window, HOME_CHROME), sessionReady);
     EnableWindow(GetDlgItem(state->window, HOME_SEPARATE), sessionReady);
     EnableWindow(GetDlgItem(state->window, HOME_CLOSE_SESSION), enabled && home_open_sessions(state) > 0);
+    EnableWindow(GetDlgItem(state->window, HOME_CLOSE_ALL), enabled && home_open_sessions(state) > 0);
     EnableWindow(GetDlgItem(state->window, HOME_SETTINGS), signedHere);
     EnableWindow(GetDlgItem(state->window, HOME_AGREEMENT_REVIEW), enabled && ordinary);
     EnableWindow(GetDlgItem(state->window, HOME_UPDATE), sessionReady);
@@ -2401,7 +2405,7 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
     BOOL isNewSession;
     if (state->worker) return;
     home_verify_cancel(state);
-    if (operation != HOME_EXIT && operation != HOME_CLOSE_SESSION &&
+    if (operation != HOME_EXIT && operation != HOME_CLOSE_SESSION && operation != HOME_CLOSE_ALL &&
         !home_confirm_lan_http(state, config ? config->adapterBaseUrl : state->config->adapterBaseUrl)) {
         home_status(state, L"未允许未加密连接，已取消本次操作。");
         if (state->guide) home_guide_render(state, L"已取消连接，未发送凭据。");
@@ -2445,7 +2449,7 @@ static void home_begin(HOME_STATE *state, DWORD operation, const WCHAR *browser,
         : state->ordinaryLayout && !state->examPage && operation == HOME_UPDATE ? L"正在检查扩展更新…"
         : operation == HOME_SCRIPT_CHECK ? L"正在只读检查脚本地址…"
         : operation == HOME_SCRIPT_RESOLVE ? L"正在获取脚本授权…"
-        : operation == HOME_EXIT || operation == HOME_CLOSE_SESSION ? L"正在关闭并清理临时会话..." : L"正在获取浏览器扩展…");
+        : operation == HOME_EXIT || operation == HOME_CLOSE_SESSION || operation == HOME_CLOSE_ALL ? L"正在关闭并清理临时会话..." : L"正在获取浏览器扩展…");
     state->worker = CreateThread(NULL, 0, home_work, state, 0, NULL);
     if (!state->worker) { home_buttons(state, TRUE); state->closing = FALSE; home_status(state, L"无法创建工作线程"); }
     if (state->guide && !state->closing) home_guide_render(state, state->worker ? NULL : L"暂时无法开始，请重试。");
@@ -3269,7 +3273,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             return 0;
         }
         /* 时机 3（141 §5.3）：主动关闭单个会话成功 → 会话数 -1，立即上报。 */
-        if (state->operation == HOME_CLOSE_SESSION) home_device_report(state);
+        if (state->operation == HOME_CLOSE_SESSION || state->operation == HOME_CLOSE_ALL) home_device_report(state);
         /* 时机 4（141 §5.3）：退出全部 → 归 0，且必须真的发出去（R7 回落）。
            HOME_EXIT 会销毁窗口，之后无法再走 HOME_DEVICE_DONE，所以同步发。 */
         if (state->operation == HOME_EXIT) {
@@ -3282,6 +3286,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             home_append(state->error,512,state->testPackage.id[0] ? L"。新建会话时将核对下发包。" : L"。新会话将使用已验证的商店包。");
             home_status(state,state->error);
         } else home_status(state, state->operation == HOME_NATIVE_WITHDRAW ? L"已撤回本机对当前用户协议的同意。"
+            : state->operation == HOME_CLOSE_ALL ? L"已关闭并清理全部临时会话"
             : state->operation == HOME_CLOSE_SESSION ? L"已关闭并清理临时会话"
             : state->operation == HOME_AGREEMENT_REVIEW ? L"本机已签署当前用户协议。"
             : state->operation == HOME_ORDINARY_ADMIT ? L"访问令牌和设备已验证，可以新建会话。"
@@ -3354,6 +3359,9 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             cx_home_config_clear(separate); HeapFree(GetProcessHeap(), 0, separate);
             return 0;
         case HOME_CLOSE_SESSION: home_begin(state, HOME_CLOSE_SESSION, NULL, NULL); return 0;
+        case HOME_CLOSE_ALL:
+            if (!state->closing && home_open_sessions(state) > 0) home_begin(state, HOME_CLOSE_ALL, NULL, NULL);
+            return 0;
         case HOME_D04_INSPECT:
             if (!lParam || (HWND)lParam != GetDlgItem(window, HOME_D04_INSPECT) || HIWORD(wParam) != BN_CLICKED ||
                 !state->ordinaryLayout || state->examPage || state->closing || state->options->noDiskWrite ||
@@ -3882,6 +3890,7 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
     home_control(0, L"BUTTON", L"新建会话", WS_CHILD | WS_VISIBLE, 24, 395, 150, 32, window, HOME_EDGE);
     home_control(0, L"BUTTON", L"自定义会话", WS_CHILD | WS_VISIBLE, 182, 395, 120, 32, window, HOME_SEPARATE);
     home_control(0, L"BUTTON", L"关闭选中会话", WS_CHILD | WS_VISIBLE, 310, 395, 120, 32, window, HOME_CLOSE_SESSION);
+    home_control(0, L"BUTTON", L"关闭全部", WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0, 0, 0, window, HOME_CLOSE_ALL);
     state->list = home_control(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | LBS_NOTIFY | WS_VSCROLL |
         (state->ordinaryLayout ? WS_HSCROLL | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS : WS_VISIBLE), 24, 88, 780, 230, window, HOME_SESSION_LIST);
     if (state->ordinaryLayout) {

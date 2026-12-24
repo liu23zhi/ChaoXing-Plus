@@ -1100,6 +1100,42 @@ static void worker_tests(void) {
     free_home(state);
 
     closedSessions = 0; destroyedSessions = 0;
+    state = make_home();
+    {
+        HWND closeAll = home_control(0, L"BUTTON", L"关闭全部", WS_CHILD | WS_VISIBLE | WS_DISABLED,
+            0, 0, 0, 0, state->window, HOME_CLOSE_ALL);
+        if (!home_reserve_slot(state, 4)) ExitProcess(3);
+        state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)17;
+        state->sessions[2].session = (CX_BROWSER_SESSION *)(UINT_PTR)23;
+        state->sessions[4].session = (CX_BROWSER_SESSION *)(UINT_PTR)31;
+        home_copy(state->sessions[0].browser, 16, L"edge");
+        home_copy(state->sessions[2].browser, 16, L"edge");
+        home_copy(state->sessions[4].browser, 16, L"chrome");
+        home_refresh_list(state);
+        home_buttons(state, TRUE);
+        check(closeAll && home_open_sessions(state) == 3 && IsWindowEnabled(closeAll),
+            "close all is enabled when three owned sessions are listed");
+        SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_CLOSE_ALL, BN_CLICKED), (LPARAM)closeAll);
+        start = GetTickCount();
+        while (state->worker && GetTickCount() - start < 5000) {
+            clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+        }
+        clear_messages();
+        check(closedSessions == 3 && destroyedSessions == 3 && home_open_sessions(state) == 0
+            && !state->sessions[0].session && !state->sessions[2].session && !state->sessions[4].session,
+            "close all closes and destroys every owned browser session");
+        check(IsWindow(state->window) && !state->closing,
+            "close all keeps the home open");
+        check(!IsWindowEnabled(closeAll),
+            "close all disables itself after complete cleanup");
+        SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_CLOSE_ALL, BN_CLICKED), (LPARAM)closeAll);
+        clear_messages();
+        check(!state->worker && IsWindow(state->window) && closedSessions == 3,
+            "close all with no remaining sessions is a no-op");
+    }
+    free_home(state);
+
+    closedSessions = 0; destroyedSessions = 0;
     state = make_home(); state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)1;
     home_copy(state->sessions[0].browser, 16, L"edge");
     SendMessageW(state->window, WM_CLOSE, 0, 0); start = GetTickCount();
@@ -1404,6 +1440,26 @@ static void device_report_tests(void) {
     drain_device(state);
     free_home(state);
 
+    reportCalls = 0; lastReportCount = -1;
+    closedSessions = 0; destroyedSessions = 0;
+    state = make_home();
+    test_attach_admitted_device(state);
+    state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)14;
+    state->sessions[1].session = (CX_BROWSER_SESSION *)(UINT_PTR)15;
+    home_copy(state->sessions[0].browser, 16, L"edge");
+    home_copy(state->sessions[1].browser, 16, L"chrome");
+    home_refresh_list(state);
+    SendMessageW(state->window, WM_COMMAND, MAKEWPARAM(HOME_CLOSE_ALL, BN_CLICKED), 0);
+    start = GetTickCount();
+    while (state->worker && GetTickCount() - start < 5000) {
+        clear_messages(); MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+    }
+    clear_messages();
+    drain_device(state);
+    check(closedSessions == 2 && destroyedSessions == 2 && reportCalls == 1 && lastReportCount == 0,
+        "close all reports count=0 after closing both sessions");
+    free_home(state);
+
     /* 时机 2：进程自己退出（cx_browser_poll 报 not running）。 */
     reportCalls = 0; lastReportCount = -1;
     state = make_home();
@@ -1670,7 +1726,7 @@ static BOOL local_window_shows_text(HWND window, const WCHAR *needle) {
 }
 static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD time) {
     HWND home = owned_window(HOME_CLASS); HWND edge; LOGFONTW font; HICON icon; DWORD i;
-    const int ids[] = { HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE };
+    const int ids[] = { HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_CLOSE_ALL, HOME_SETTINGS, HOME_ACCOUNT, HOME_EXAM, HOME_UPDATE };
     BOOL controls = TRUE; HOME_STATE *state; WCHAR dpiText[16]; DWORD expectedDpi = 0, digit;
     (void)window; (void)message; (void)time;
     if (!home) return;
@@ -2827,6 +2883,25 @@ static BOOL ordinary_within(RECT inner, RECT outer) {
         inner.bottom <= outer.bottom && inner.left < inner.right && inner.top < inner.bottom;
 }
 
+static BOOL ordinary_button_text_fits(HWND button) {
+    WCHAR caption[64];
+    RECT rect;
+    HDC dc;
+    HGDIOBJ font, old = NULL;
+    SIZE size;
+    BOOL fits = FALSE;
+    if (!button || !GetClientRect(button, &rect) || GetWindowTextW(button, caption, ARRAYSIZE(caption)) <= 0) return FALSE;
+    dc = GetDC(button);
+    if (!dc) return FALSE;
+    font = (HGDIOBJ)SendMessageW(button, WM_GETFONT, 0, 0);
+    if (font) old = SelectObject(dc, font);
+    fits = GetTextExtentPoint32W(dc, caption, lstrlenW(caption), &size)
+        && rect.right - rect.left >= size.cx + home_px(10);
+    if (old) SelectObject(dc, old);
+    ReleaseDC(button, dc);
+    return fits;
+}
+
 static RECT ordinary_resize(HWND window, int width, int height) {
     RECT frame = { 0 }, client = { 0 };
     GetWindowRect(window, &frame); GetClientRect(window, &client);
@@ -2997,6 +3072,9 @@ static void ordinary_list_view_tests(HWND window) {
     SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
     check(IsWindowVisible(list) && !IsWindowVisible(GetDlgItem(window, HOME_EMPTY)),
         "an active list replaces the empty state");
+    check(IsWindowEnabled(GetDlgItem(window, HOME_CLOSE_SESSION))
+        && IsWindowEnabled(GetDlgItem(window, HOME_CLOSE_ALL)),
+        "both close actions are enabled while the ordinary session list has rows");
     SendMessageW(list, LB_SETCURSEL, 5, 0);
     SendMessageW(list, LB_SETTOPINDEX, 3, 0);
     SendMessageW(list, WM_HSCROLL, SB_RIGHT, 0);
@@ -3036,12 +3114,15 @@ static void ordinary_list_view_tests(HWND window) {
     ZeroMemory(state->sessions, state->sessionCapacity * sizeof(*state->sessions));
     SendMessageW(window, WM_TIMER, HOME_TIMER, 0);
     check(SendMessageW(list, LB_GETCOUNT, 0, 0) == 0 && !IsWindowVisible(list)
-        && IsWindowVisible(GetDlgItem(window, HOME_EMPTY)), "clearing synthetic rows restores a genuinely empty ordinary list");
+        && IsWindowVisible(GetDlgItem(window, HOME_EMPTY))
+        && !IsWindowEnabled(GetDlgItem(window, HOME_CLOSE_SESSION))
+        && !IsWindowEnabled(GetDlgItem(window, HOME_CLOSE_ALL)),
+        "clearing synthetic rows restores a genuinely empty ordinary list and disables both close actions");
 }
 
 static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR timer, DWORD time) {
     static const int ids[] = { HOME_EMPTY, HOME_PHASE, HOME_STATUS, HOME_RUNTIME_HEADING, HOME_RUNTIME,
-        HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION,
+        HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_CLOSE_ALL,
         HOME_SETTINGS, HOME_CACHE, HOME_EXAM, HOME_EXIT, HOME_ACCOUNT, HOME_UPDATE, HOME_GUIDE, HOME_AGREEMENT_REVIEW };
     HWND window = owned_window(HOME_CLASS);
     RECT client;
@@ -3184,7 +3265,42 @@ static void CALLBACK ordinary_main_tick(HWND timerWindow, UINT message, UINT_PTR
     test_title_expansion(window);
     SendMessageW(window, WM_VSCROLL, SB_TOP, 0);
     ordinary_check_controls("home-control", window, ids, ARRAYSIZE(ids));
+    {
+        WCHAR caption[32];
+        GetDlgItemTextW(window, HOME_CLOSE_ALL, caption, ARRAYSIZE(caption));
+        check(!lstrcmpW(caption, L"关闭全部") && !IsWindowEnabled(GetDlgItem(window, HOME_CLOSE_ALL)),
+            "ordinary home shows a disabled close-all action with an empty session list");
+    }
     ordinary_list_view_tests(window);
+    {
+        static const int actions[] = { HOME_EDGE, HOME_SEPARATE, HOME_CLOSE_SESSION, HOME_CLOSE_ALL };
+        RECT saved, buttons[4];
+        DWORD i;
+        BOOL fits = TRUE, apart = TRUE, packed = TRUE;
+        GetClientRect(window, &saved);
+        ordinary_resize(window, home_px(800), home_px(534));
+        for (i = 0; i < ARRAYSIZE(actions); ++i) {
+            buttons[i] = ordinary_relative_rect(window, GetDlgItem(window, actions[i]));
+            fits = fits && ordinary_button_text_fits(GetDlgItem(window, actions[i]));
+        }
+        check(fits && buttons[0].bottom < buttons[2].top && buttons[0].left == buttons[2].left
+            && buttons[1].left == buttons[3].left && buttons[0].right < buttons[1].left
+            && buttons[2].right < buttons[3].left,
+            "default desktop width lays out all four session actions in two aligned rows without overlap");
+        ordinary_resize(window, home_px(930), home_px(600));
+        fits = TRUE;
+        for (i = 0; i < ARRAYSIZE(actions); ++i) {
+            buttons[i] = ordinary_relative_rect(window, GetDlgItem(window, actions[i]));
+            fits = fits && ordinary_button_text_fits(GetDlgItem(window, actions[i]));
+            if (i) {
+                packed = packed && buttons[i].top == buttons[0].top;
+                apart = apart && buttons[i - 1].right < buttons[i].left;
+            }
+        }
+        check(fits && packed && apart,
+            "wide desktop width lays out all four session actions in one row without overlap");
+        ordinary_resize(window, saved.right, saved.bottom);
+    }
     check(!GetDlgItem(window, HOME_SCRIPT_URL) && !GetDlgItem(window, HOME_SCRIPT_CHECK)
         && !GetDlgItem(window, 1421),
         "ordinary menu retains its exam entry without exposing script input or diagnostic controls");
