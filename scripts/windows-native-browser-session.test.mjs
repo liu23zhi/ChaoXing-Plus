@@ -42,6 +42,16 @@ test('native browser startup allows a cold first response beyond the normal comm
   assert.match(result.stdout, /PASS delayed-startup cleaned/);
 });
 
+test('native browser handshake keeps reading while a spawned pipe worker survives the initial process', { skip: !nativeAvailable, timeout: 50_000 }, async () => {
+  const directory = createTestDirectory('browser-relaunch'), source = signer(), packageFile = path.join(directory, 'fixture.crx');
+  await writeFile(packageFile, source.package(entries()));
+  const result = await run([nativeExe, packageFile, '--expected-id', source.id, '--startup-probe'], 45_000, {
+    CX_BROWSER_SESSION_FIXTURE_ID: source.id, CX_BROWSER_SESSION_FIXTURE_RELAUNCH: '1'
+  });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /PASS delayed-startup cleaned/);
+});
+
 test('native browser startup keeps a total deadline and names the failed command', { skip: !nativeAvailable, timeout: 50_000 }, async () => {
   const directory = createTestDirectory('browser-start-deadline'), source = signer(), packageFile = path.join(directory, 'fixture.crx');
   await writeFile(packageFile, source.package(entries()));

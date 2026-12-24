@@ -17,7 +17,7 @@ static BOOL CALLBACK close_owned_window(HWND window, LPARAM parameter) {
 /* The test executable also acts as an owned CDP peer. Delay only its first
    response to reproduce a cold browser without sleeping in the test runner. */
 static BOOL fixture_peer(WCHAR **args, int count) {
-    HANDLE input = NULL, pipe = NULL; int argument; WCHAR id[64], delayText[24]; DWORD delay = 0, length = 0, got, written; static char request[4096], reply[4096]; char extensionId[64];
+    HANDLE input = NULL, pipe = NULL; int argument; WCHAR id[64], delayText[24], relaunch[16]; DWORD delay = 0, length = 0, got, written; static char request[4096], reply[4096]; char extensionId[64];
     for (argument = 1; argument < count; ++argument) {
         const WCHAR *p = args[argument], *prefix = L"--remote-debugging-io-pipes="; ULONG_PTR value = 0;
         while (*prefix && *p == *prefix) { ++p; ++prefix; }
@@ -27,6 +27,17 @@ static BOOL fixture_peer(WCHAR **args, int count) {
         while (*p >= L'0' && *p <= L'9') { value = value * 10 + *p++ - L'0'; } pipe = (HANDLE)value;
     }
     if (!input || !pipe) return FALSE;
+    if (GetEnvironmentVariableW(L"CX_BROWSER_SESSION_FIXTURE_RELAUNCH", relaunch, 16)) {
+        if (!lstrcmpW(relaunch, L"1")) {
+            WCHAR command[4096]; STARTUPINFO startup; PROCESS_INFORMATION process;
+            ZeroMemory(&startup, sizeof(startup)); ZeroMemory(&process, sizeof(process)); startup.cb = sizeof(startup);
+            lstrcpynW(command, GetCommandLineW(), ARRAYSIZE(command));
+            if (!SetEnvironmentVariableW(L"CX_BROWSER_SESSION_FIXTURE_RELAUNCH", L"worker")
+                || !CreateProcessW(args[0], command, NULL, NULL, TRUE, 0, NULL, NULL, &startup, &process)) ExitProcess(3);
+            CloseHandle(process.hThread); CloseHandle(process.hProcess);
+            ExitProcess(0);
+        }
+    }
     if (!GetEnvironmentVariableW(L"CX_BROWSER_SESSION_FIXTURE_ID", id, 64)) ExitProcess(3);
     WideCharToMultiByte(CP_UTF8, 0, id, -1, extensionId, 64, NULL, NULL);
     if (GetEnvironmentVariableW(L"CX_BROWSER_SESSION_FIXTURE_DELAY_MS", delayText, 24)) { const WCHAR *p = delayText; while (*p >= L'0' && *p <= L'9') delay = delay * 10 + *p++ - L'0'; }

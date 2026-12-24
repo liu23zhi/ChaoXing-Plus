@@ -155,6 +155,17 @@ static BOOL bs_wait_job_empty(CX_BROWSER_SESSION *s, DWORD timeout) {
     }
 }
 
+static BOOL bs_job_running(CX_BROWSER_SESSION *s) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+    if (!s) return FALSE;
+    if (s->job) {
+        ZeroMemory(&info, sizeof(info));
+        if (QueryInformationJobObject(s->job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL))
+            return info.ActiveProcesses != 0;
+    }
+    return s->process && WaitForSingleObject(s->process, 0) == WAIT_TIMEOUT;
+}
+
 static BOOL bs_read(CX_BROWSER_SESSION *s, DWORD wanted, DWORD timeout, char **reply, WCHAR *error, DWORD cap) {
     DWORD started = GetTickCount(), available, got, i;
     JT *tokens = (JT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, BS_TOKEN_CAP * sizeof(JT));
@@ -178,8 +189,21 @@ static BOOL bs_read(CX_BROWSER_SESSION *s, DWORD wanted, DWORD timeout, char **r
             if (matching) { HeapFree(GetProcessHeap(), 0, tokens); return TRUE; }
             i = (DWORD)-1;
         }
-        if (WaitForSingleObject(s->process, 0) == WAIT_OBJECT_0) { bs_error(error, cap, L"浏览器在扩展加载完成前退出。"); break; }
-        if (!PeekNamedPipe(s->readPipe, NULL, 0, NULL, &available, NULL)) { bs_error(error, cap, L"浏览器调试管道已关闭。"); break; }
+        /* The process returned by CreateProcess can be a short-lived launcher:
+           Chromium may hand the pipe to a child process in the same job. A
+           signaled startup handle therefore says nothing about the browser's
+           remaining processes. The pipe (closed only after every inheriting
+           writer is gone) is the protocol liveness signal here; the job object
+           is the process-tree liveness signal used by poll and close. */
+        if (!PeekNamedPipe(s->readPipe, NULL, 0, NULL, &available, NULL)) {
+            if (s->process && WaitForSingleObject(s->process, 0) == WAIT_OBJECT_0) {
+                DWORD exitCode = 0; WCHAR detail[160];
+                (void)GetExitCodeProcess(s->process, &exitCode);
+                wsprintfW(detail, L"浏览器在扩展加载完成前退出（退出代码 0x%08lX）。", exitCode);
+                bs_error(error, cap, detail);
+            } else bs_error(error, cap, L"浏览器调试管道已关闭。");
+            break;
+        }
         if (available) {
             if (available > BS_REPLY_CAP - s->received - 1) { bs_error(error, cap, L"浏览器调试响应超过限制。"); break; }
             if (!ReadFile(s->readPipe, s->receive + s->received, available, &got, NULL)) break;
@@ -423,7 +447,7 @@ BOOL cx_browser_poll(CX_BROWSER_SESSION *s, BOOL *running, WCHAR *error, DWORD e
 BOOL cx_browser_close(CX_BROWSER_SESSION *s, WCHAR *error, DWORD errorCapacity) {
     char *reply = NULL;
     if (!s) return TRUE;
-    if (s->handshakeReady && s->process && WaitForSingleObject(s->process, 0) == WAIT_TIMEOUT && s->writePipe && s->readPipe) { (void)bs_command(s, "Browser.close", NULL, NULL, &reply, NULL, 0); if (reply) HeapFree(GetProcessHeap(), 0, reply); }
+    if (s->handshakeReady && s->writePipe && s->readPipe && bs_job_running(s)) { (void)bs_command(s, "Browser.close", NULL, NULL, &reply, NULL, 0); if (reply) HeapFree(GetProcessHeap(), 0, reply); }
     if (!bs_wait_job_empty(s, 3000)) {
         if (s->job) TerminateJobObject(s->job, 0);
         if (!bs_wait_job_empty(s, 5000)) { bs_error(error, errorCapacity, L"无法等待临时浏览器进程组退出。"); return FALSE; }
