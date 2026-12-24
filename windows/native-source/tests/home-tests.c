@@ -52,6 +52,7 @@ static DWORD activationCalls, activationStatus, denialNoticeCalls;
 static BOOL denialNoticeMatchesExpected;
 static const WCHAR *expectedNoticeText;
 static const char *activationReply;
+static const WCHAR *activationBase = L"https://activation.example.invalid/";
 static DWORD windowCreateCalls;
 static int resolveMode;
 #ifdef CX_OWNED_COLD_HOST_LIFECYCLE
@@ -558,7 +559,7 @@ static BOOL test_script_request(const WCHAR *base, const WCHAR *method, const WC
     if (activationReply) {
         ++activationCalls;
         ZeroMemory(reply, sizeof(*reply));
-        if (lstrcmpW(base, L"https://activation.example.invalid/") || lstrcmpW(method, L"POST") ||
+        if (lstrcmpW(base, activationBase) || lstrcmpW(method, L"POST") ||
             lstrcmpW(path, L"/api/script-command/fixture/activate") || authorization) return FALSE;
         reply->status = activationStatus;
         reply->length = lstrlenA(activationReply);
@@ -829,6 +830,54 @@ static void script_denial_notice_tests(void) {
         "debug mode shows activation failure once and preserves the reason for the PowerShell window");
     activationReply = NULL; errorText[0] = 0;
     cx_options_init(&testOptions); cx_home_config_init(&shared);
+}
+
+static void script_lan_http_activation_tests(void) {
+    static const WCHAR lanBase[] = L"http://192.168.1.8:8680";
+    static const WCHAR publicHTTP[] = L"http://guangzhou.zelly.cn:10086";
+    static const char denied[] = "{\"code\":\"SCRIPT_ACTIVATION_UNAVAILABLE\",\"message\":\"fixture denied\"}";
+    const WCHAR *previousBase = activationBase;
+    const char *previousReply = activationReply;
+    const char *bootstrap = "\"common.settings.tiku-adapter.baseurl\":\"http://192.168.1.8:8680\","
+        "\"common.settings.tiku-adapter.script-activation-token\":\"fixture-once\","
+        "\"common.settings.tiku-adapter.script-session-url\":\"http://192.168.1.8:8680/api/script-command/fixture/activate\"";
+    cx_adapter_approve_lan(NULL);
+    activationBase = lanBase;
+    activationReply = denied;
+    activationStatus = 409;
+    activationCalls = 0;
+    cx_options_init(&testOptions);
+    cx_home_config_init(&shared);
+    wsprintfA(testOptions.sharedSettingsJson, "%s", bootstrap);
+    testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+    testOptions.sharedSettingsSet = TRUE;
+    errorText[0] = 0;
+    check(!cx_home_config_apply_options(&shared, &testOptions, errorText, ARRAYSIZE(errorText)),
+        "a rejected LAN HTTP activation still finishes normally as a rejection");
+    check(activationCalls == 1 && cx_adapter_private_http(lanBase),
+        "managed script activation auto-approves only its exact private LAN HTTP base");
+    cx_adapter_approve_lan(NULL);
+    activationBase = publicHTTP;
+    activationCalls = 0;
+    cx_options_init(&testOptions);
+    cx_home_config_init(&shared);
+    wsprintfA(testOptions.sharedSettingsJson,
+        "\"common.settings.tiku-adapter.baseurl\":\"http://guangzhou.zelly.cn:10086\","
+        "\"common.settings.tiku-adapter.script-activation-token\":\"fixture-once\","
+        "\"common.settings.tiku-adapter.script-session-url\":\"http://guangzhou.zelly.cn:10086/api/script-command/fixture/activate\"");
+    testOptions.sharedSettingsLength = (DWORD)lstrlenA(testOptions.sharedSettingsJson);
+    testOptions.sharedSettingsSet = TRUE;
+    errorText[0] = 0;
+    check(!cx_home_config_apply_options(&shared, &testOptions, errorText, ARRAYSIZE(errorText))
+        && activationCalls == 1 && !cx_adapter_private_http(publicHTTP),
+        "managed script activation never approves a public HTTP base");
+    cx_adapter_approve_lan(NULL);
+    activationBase = previousBase;
+    activationReply = previousReply;
+    activationStatus = 0;
+    errorText[0] = 0;
+    cx_options_init(&testOptions);
+    cx_home_config_init(&shared);
 }
 
 static void settings_tests(void) {
@@ -2820,6 +2869,7 @@ void HomeTestMain(void) {
     device_key_tests(); device_injection_tests(); device_report_tests();
     notice_scope_tests(); device_status_tests(); device_over_limit_tests(); device_cancel_tests(); device_config_path_tests(); device_id_tests();
     script_denial_notice_tests();
+    script_lan_http_activation_tests();
     script_session_tests();
     no_window_script_resolve_tests();
     script_resolve_tests();

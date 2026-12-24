@@ -612,6 +612,10 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
         || !home_json_append_char(json, 65536, &used, '"')
         || !home_json_append_char(json, 65536, &used, '}')) goto done;
     json[used] = 0; jsonLength = used;
+    /* A managed script launch may activate the exact loopback/LAN HTTP base
+       that its one-time bootstrap named. Approval stays process-local and
+       cannot cover another LAN origin or a public HTTP host. */
+    cx_adapter_approve_lan(config->adapterBaseUrl);
     ok = cx_adapter_request(config->adapterBaseUrl, L"POST", path, NULL, json,
         10000, 65536, &reply, error, errorCap);
     if (!ok || reply.status < 200 || reply.status >= 300) {
