@@ -9,12 +9,19 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 if (-not (Test-Path $vswhere)) { throw 'vswhere not found' }
-$vsPath = & $vswhere -latest -products * -property installationPath
-if (-not $vsPath) { throw 'Visual Studio installation not found' }
-$msvc = Get-ChildItem (Join-Path $vsPath 'VC/Tools/MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1
+# SSMS and other Visual Studio-based products may be newer than the C++ install
+# but do not ship MSVC, so only consider installs with the C++ x86/x64 toolchain.
+$vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $vsPath) { throw 'Visual Studio installation with MSVC C++ build tools (x86/x64) not found' }
+$msvcRoot = Join-Path $vsPath 'VC/Tools/MSVC'
+if (-not (Test-Path -LiteralPath $msvcRoot -PathType Container)) { throw ('MSVC tools directory not found: ' + $msvcRoot) }
+$msvc = Get-ChildItem -LiteralPath $msvcRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
 $cl = Join-Path $msvc.FullName 'bin/Hostx64/x86/cl.exe'
 $link = Join-Path $msvc.FullName 'bin/Hostx64/x86/link.exe'
 $dumpbin = Join-Path $msvc.FullName 'bin/Hostx64/x86/dumpbin.exe'
+foreach ($tool in @($cl, $link, $dumpbin)) {
+  if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) { throw ('MSVC x86 build tool not found: ' + $tool) }
+}
 $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10'
 $sdkVer = Get-ChildItem (Join-Path $sdkRoot 'Lib') -Directory | Sort-Object Name -Descending | Select-Object -First 1
 $sdkLib = Join-Path $sdkVer.FullName 'um/x86'

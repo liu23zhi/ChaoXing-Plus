@@ -307,7 +307,7 @@ static void proxy_rewrite_peb_command_line(void) {
 /* ---- 通过 cef_initialize 强制端口 ----
    超星 4.3.0.4 忽略命令行开关，但 CEF 仍会读 CefSettings。
    在 cef_initialize 调用前把 settings->remote_debugging_port 设为固定端口。 */
-typedef int (__cdecl *CEF_INITIALIZE)(const void *args, void *settings, void *application, void *sandbox);
+typedef int (__cdecl *CEF_INITIALIZE)(const void *args, const void *settings, void *application, void *sandbox);
 static CEF_INITIALIZE g_realCefInit;
 static int g_forcedPort;
 
@@ -494,7 +494,6 @@ static void proxy_hook_command_line(void) {
 /* ---- CEF 入口补丁 ----
    libcef 的导入序号早于 winmm，命令行可能在我们的 DllMain 之前就被读取。
    因此在工作线程里替换主程序 IAT 中的 cef_initialize：调用真实函数前再改写一次 PEB 命令行。 */
-typedef int (__cdecl *CEF_INITIALIZE)(const void *args, const void *settings, void *application, void *sandbox);
 static CEF_INITIALIZE g_realCefInitialize;
 
 static int __cdecl proxy_cef_initialize_hook(const void *args, const void *settings, void *application, void *sandbox) {
@@ -547,8 +546,7 @@ static GPA_FN g_realGetProcAddress;
 static void *g_realCefInitAddr;
 
 static int __cdecl proxy_cef_init_wrapper(const void *args, void *settings, void *application, void *sandbox) {
-    typedef int (__cdecl *CEF_INIT_FN)(const void *, void *, void *, void *);
-    CEF_INIT_FN real = (CEF_INIT_FN)g_realCefInitAddr;
+    CEF_INITIALIZE real = (CEF_INITIALIZE)g_realCefInitAddr;
     if (settings) {
         DWORD reportedSize = *(DWORD *)settings;
         char line[64];
