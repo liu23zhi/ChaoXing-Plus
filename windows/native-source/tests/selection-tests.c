@@ -133,6 +133,9 @@ static void probe_tests(void) {
     check(probe.unicodeWindow && probe.titleMatches, "the native window has the Chinese product title");
     check(probe.classIconsMatch, "selection class icons match the embedded application icon");
     check(probe.windowIconsMatch, "selection window icons match the embedded application icon");
+    check(probe.titlePresent && probe.titleBold, "the selection window shows its dedicated bold heading");
+    check(probe.buttonsThemed, "selection actions use the shared primary, secondary and quiet button theme");
+    check(probe.staticUsesWindowBrush, "selection labels paint on the window surface instead of legacy gray bars");
     {
         DWORD expectedDpi = expected_ui_dpi();
         check(expectedDpi ? probe.layoutScale == expectedDpi : probe.layoutScale >= 96,
@@ -438,6 +441,5 @@ void WINAPI SelectionTestMain(void) {
     output(failedChecks ? "NATIVE SELECTION TESTS FAIL\n" : "NATIVE SELECTION TESTS PASS\n");
     ExitProcess(failedChecks ? 1 : 0);
 }
-
 
 

@@ -61,7 +61,7 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 
 | 普通版 | 调试版 | 双击行为 |
 | --- | --- | --- |
-| `start-windows.cmd` | `start-windows-debug.cmd` | 打开完整的「超星学习助手 - 选择考试客户端」窗口（含注入方式和代理载体），选好再注入启动 |
+| `start-windows.cmd` | `start-windows-debug.cmd` | 打开完整的「超星学习助手 - 选择考试客户端」窗口（含注入方式和代理载体），采用与本地测试选择页一致的现代主题，选好再注入启动 |
 | `start-windows-silent.cmd` | `start-windows-silent-debug.cmd` | 自动选择推荐客户端并注入启动，常用目录未命中才全盘查找 |
 | `start-windows-silent-no-full-scan.cmd` | `start-windows-silent-no-full-scan-debug.cmd` | 只查常用目录，无匹配项则停止，找到后注入启动。调试版显示原因 |
 

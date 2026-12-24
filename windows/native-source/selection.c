@@ -5,6 +5,7 @@
 #include "selection.h"
 #include "assets.h"
 #include "resource.h"
+#include "ordinary-ui.h"
 
 #define SELECTION_LIST 1001
 #define SELECTION_BROWSE 1002
@@ -37,9 +38,9 @@ typedef struct SELECTION_WINDOW {
     DWORD outCap;
     WCHAR *error;
     DWORD errorCap;
-    HWND window, heading, columns, list, browse, scanAll, choose, cancel, injectLabel, injectCombo, carrierLabel, carrierCombo, status;
+    HWND window, title, heading, columns, list, browse, scanAll, choose, cancel, injectLabel, injectCombo, carrierLabel, carrierCombo, status;
     const WCHAR *notice;
-    HFONT font;
+    HFONT font, titleFont;
     BOOL finished;
     CX_SELECTION_STATUS result;
     WCHAR injectMode[16];
@@ -938,30 +939,49 @@ void cx_selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap) {
 }
 static void selection_layout(SELECTION_WINDOW *state) {
     RECT rect;
-    int width, height;
+    int width, height, margin, right, top, titleHeight, headingTop, headingHeight;
+    int columnsTop, columnsHeight, listTop, listHeight, buttonTop, buttonHeight;
+    int buttonWidth, buttonGap, chooseWidth, cancelWidth, chooseX, cancelX;
     GetClientRect(state->window, &rect); width = rect.right; height = rect.bottom;
-    int margin = selection_scale(18), gap = selection_scale(20), top = selection_scale(16);
-    int headingHeight = selection_scale(26), columnsTop = selection_scale(52), columnsHeight = selection_scale(22);
-    int listTop = selection_scale(78), buttonTop = height - selection_scale(52);
-    int listHeight = state->localFileOnly ? buttonTop - selection_scale(12) - listTop : height - selection_scale(200);
-    int buttonHeight = selection_scale(32), buttonWidth = selection_scale(138), chooseWidth = selection_scale(102);
-    MoveWindow(state->heading, margin, top, width - selection_scale(36), headingHeight, TRUE);
-    MoveWindow(state->columns, gap, columnsTop, width - selection_scale(40), columnsHeight, TRUE);
-    MoveWindow(state->list, margin, listTop, width - selection_scale(36), listHeight, TRUE);
+    margin = selection_scale(28);
+    right = width - margin;
+    top = selection_scale(20);
+    titleHeight = selection_scale(34);
+    headingTop = top + titleHeight + selection_scale(2);
+    headingHeight = selection_scale(26);
+    columnsTop = headingTop + headingHeight + selection_scale(14);
+    columnsHeight = selection_scale(24);
+    listTop = columnsTop + columnsHeight + selection_scale(6);
+    buttonHeight = selection_scale(40);
+    buttonTop = height - selection_scale(22) - buttonHeight;
+    if (state->localFileOnly) listHeight = buttonTop - selection_scale(18) - listTop;
+    else listHeight = buttonTop - selection_scale(98) - listTop;
+    if (listHeight < selection_scale(72)) listHeight = selection_scale(72);
+    MoveWindow(state->title, margin, top, right - margin, titleHeight, TRUE);
+    MoveWindow(state->heading, margin, headingTop, right - margin, headingHeight, TRUE);
+    MoveWindow(state->columns, margin, columnsTop, right - margin, columnsHeight, TRUE);
+    MoveWindow(state->list, margin, listTop, right - margin, listHeight, TRUE);
     if (!state->localFileOnly) {
-        int injectTop = buttonTop - selection_scale(44);
-        MoveWindow(state->status, margin, injectTop - selection_scale(24), width - selection_scale(36), selection_scale(20), TRUE);
-        MoveWindow(state->injectLabel, margin, injectTop + selection_scale(6), selection_scale(96), selection_scale(24), TRUE);
-        MoveWindow(state->injectCombo, margin + selection_scale(110), injectTop, selection_scale(210), selection_scale(200), TRUE);
-        SendMessageW(state->injectCombo, CB_SETDROPPEDWIDTH, (WPARAM)selection_scale(300), 0);
-        MoveWindow(state->carrierLabel, margin + selection_scale(340), injectTop + selection_scale(6), selection_scale(96), selection_scale(24), TRUE);
-        MoveWindow(state->carrierCombo, margin + selection_scale(440), injectTop, selection_scale(210), selection_scale(200), TRUE);
-        SendMessageW(state->carrierCombo, CB_SETDROPPEDWIDTH, (WPARAM)selection_scale(300), 0);
+        int settingsTop = buttonTop - selection_scale(56);
+        int statusTop = settingsTop - selection_scale(32);
+        MoveWindow(state->status, margin, statusTop, right - margin, selection_scale(24), TRUE);
+        MoveWindow(state->injectLabel, margin, settingsTop, selection_scale(80), selection_scale(28), TRUE);
+        MoveWindow(state->injectCombo, margin + selection_scale(80), settingsTop, selection_scale(220), selection_scale(200), TRUE);
+        SendMessageW(state->injectCombo, CB_SETDROPPEDWIDTH, (WPARAM)selection_scale(340), 0);
+        MoveWindow(state->carrierLabel, margin + selection_scale(318), settingsTop, selection_scale(94), selection_scale(28), TRUE);
+        MoveWindow(state->carrierCombo, margin + selection_scale(414), settingsTop, selection_scale(260), selection_scale(200), TRUE);
+        SendMessageW(state->carrierCombo, CB_SETDROPPEDWIDTH, (WPARAM)selection_scale(340), 0);
     }
+    buttonWidth = selection_scale(118);
+    buttonGap = selection_scale(12);
+    chooseWidth = selection_scale(126);
+    cancelWidth = selection_scale(88);
+    cancelX = right - cancelWidth;
+    chooseX = cancelX - buttonGap - chooseWidth;
     MoveWindow(state->browse, margin, buttonTop, buttonWidth, buttonHeight, TRUE);
-    MoveWindow(state->scanAll, selection_scale(168), buttonTop, buttonWidth, buttonHeight, TRUE);
-    MoveWindow(state->choose, width - selection_scale(238), buttonTop, chooseWidth, buttonHeight, TRUE);
-    MoveWindow(state->cancel, width - selection_scale(120), buttonTop, chooseWidth, buttonHeight, TRUE);
+    MoveWindow(state->scanAll, margin + buttonWidth + buttonGap, buttonTop, buttonWidth, buttonHeight, TRUE);
+    MoveWindow(state->choose, chooseX, buttonTop, chooseWidth, buttonHeight, TRUE);
+    MoveWindow(state->cancel, cancelX, buttonTop, cancelWidth, buttonHeight, TRUE);
 }
 
 static HWND selection_control(SELECTION_WINDOW *state, DWORD style, const WCHAR *kind,
@@ -1115,16 +1135,22 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
     }
     if (!state) return DefWindowProcW(window, message, wParam, lParam);
     if (message == WM_CREATE) {
+        state->title = selection_control(state, 0, L"STATIC", L"选择考试客户端", -1);
+        if (state->title && state->titleFont) SendMessageW(state->title, WM_SETFONT, (WPARAM)state->titleFont, FALSE);
         state->heading = selection_control(state, 0, L"STATIC",
             state->notice && state->notice[0] ? state->notice : selectionHeadingDefault, 0);
         state->columns = selection_control(state, 0, L"STATIC", L"序号 / 架构 / 文件版本 / 完整路径", 0);
         state->list = selection_control(state, WS_TABSTOP | WS_BORDER | WS_VSCROLL | WS_HSCROLL
             | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_USETABSTOPS, L"LISTBOX", L"", SELECTION_LIST);
         state->browse = selection_control(state, WS_TABSTOP | BS_PUSHBUTTON, L"BUTTON", L"手动浏览…", SELECTION_BROWSE);
-        state->scanAll = selection_control(state, WS_TABSTOP | BS_PUSHBUTTON, L"BUTTON", L"全盘扫描…", SELECTION_SCAN_ALL);
-        state->choose = selection_control(state, WS_TABSTOP | BS_DEFPUSHBUTTON, L"BUTTON", L"选择并启动", IDOK);
+        state->scanAll = selection_control(state, WS_TABSTOP | BS_PUSHBUTTON, L"BUTTON", L"全盘扫描", SELECTION_SCAN_ALL);
+        state->choose = selection_control(state, WS_TABSTOP | BS_DEFPUSHBUTTON, L"BUTTON", L"确认并启动", IDOK);
         state->cancel = selection_control(state, WS_TABSTOP | BS_PUSHBUTTON, L"BUTTON", L"取消", IDCANCEL);
-        if (!state->heading || !state->columns || !state->list || !state->browse || !state->scanAll || !state->choose || !state->cancel
+        cx_ui_button(state->browse, CX_UI_SECONDARY);
+        cx_ui_button(state->scanAll, CX_UI_SECONDARY);
+        cx_ui_button(state->choose, CX_UI_PRIMARY);
+        cx_ui_button(state->cancel, CX_UI_QUIET);
+        if (!state->title || !state->heading || !state->columns || !state->list || !state->browse || !state->scanAll || !state->choose || !state->cancel
             || !selection_fill(state)) { selection_error(state, L"无法创建原生客户端选择控件。"); return -1; }
         if (state->localFileOnly) { selection_layout(state); return 0; }
         state->injectLabel = selection_control(state, SS_LEFT, L"STATIC", L"注入方式：", -1);
@@ -1150,6 +1176,11 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
         selection_apply_caps(state);
         selection_layout(state); return 0;
     }
+    if (message == WM_CTLCOLORSTATIC) {
+        HWND control = (HWND)lParam;
+        COLORREF color = control == state->title || control == state->status ? CX_UI_TEXT : CX_UI_MUTED;
+        return (LRESULT)cx_ui_static((HDC)wParam, color);
+    }
     if (message == WM_SIZE) { selection_layout(state); return 0; }
     if (message == WM_GETMINMAXINFO) {
         MINMAXINFO *info = (MINMAXINFO *)lParam;
@@ -1166,8 +1197,10 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
         DRAWITEMSTRUCT *drawItem = (DRAWITEMSTRUCT *)lParam;
         if (drawItem && (drawItem->CtlID == SELECTION_INJECT || drawItem->CtlID == SELECTION_CARRIER)) {
             WCHAR text[64];
+            HGDIOBJ previous;
             DWORD mask = drawItem->CtlID == SELECTION_INJECT ? state->injectDisabledMask : state->carrierDisabledMask;
-            BOOL disabled = drawItem->itemID != (UINT)-1 && (mask & (1u << drawItem->itemID)) != 0;
+            BOOL disabled = (drawItem->itemState & ODS_DISABLED) != 0
+                || (drawItem->itemID != (UINT)-1 && drawItem->itemID < 32 && (mask & (1u << drawItem->itemID)) != 0);
             text[0] = 0;
             if (drawItem->itemID != (UINT)-1) SendMessageW(drawItem->hwndItem, CB_GETLBTEXT, drawItem->itemID, (LPARAM)text);
             FillRect(drawItem->hDC, &drawItem->rcItem, (HBRUSH)(COLOR_WINDOW + 1));
@@ -1175,13 +1208,14 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
             SetBkMode(drawItem->hDC, TRANSPARENT);
             SetTextColor(drawItem->hDC, disabled ? GetSysColor(COLOR_GRAYTEXT)
                 : ((drawItem->itemState & ODS_SELECTED) ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_WINDOWTEXT)));
-            if (state->font) SelectObject(drawItem->hDC, state->font);
+            previous = state->font ? SelectObject(drawItem->hDC, state->font) : NULL;
             {
                 RECT textRect = drawItem->rcItem;
                 textRect.left += selection_scale(6);
-                DrawTextW(drawItem->hDC, text, -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(drawItem->hDC, text, -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
             if (drawItem->itemState & ODS_FOCUS) DrawFocusRect(drawItem->hDC, &drawItem->rcItem);
+            if (previous) SelectObject(drawItem->hDC, previous);
             return TRUE;
         }
     }
@@ -1238,7 +1272,7 @@ static LRESULT CALLBACK selection_proc(HWND window, UINT message, WPARAM wParam,
 static BOOL selection_create(SELECTION_WINDOW *state) {
     WNDCLASSEXW windowClass;
     RECT work;
-    int width = selection_scale(960), height = selection_scale(510);
+    int width = selection_scale(980), height = selection_scale(560);
     if (!state->localFileOnly) selection_ensure_carriers();
     ZeroMemory(&windowClass, sizeof(windowClass));
     windowClass.cbSize = sizeof(windowClass); windowClass.lpfnWndProc = selection_proc;
@@ -1253,8 +1287,9 @@ static BOOL selection_create(SELECTION_WINDOW *state) {
     }
     if (width > work.right - work.left) width = work.right - work.left;
     if (height > work.bottom - work.top) height = work.bottom - work.top;
-    state->font = CreateFontW(-selection_scale(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    state->font = cx_ui_font(selection_ui_dpi(), 16, FALSE);
+    state->titleFont = cx_ui_font(selection_ui_dpi(), 22, TRUE);
+    if (!state->font || !state->titleFont) return FALSE;
     state->window = CreateWindowExW(WS_EX_CONTROLPARENT, selectionClass, selection_title(state),
         WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
         work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,
@@ -1274,6 +1309,11 @@ static DWORD selection_auto_close(void) {
         value = value * 10 + (DWORD)(text[i] - L'0');
     }
     return value >= 50 && value <= 60000 ? value : 0;
+}
+
+static void selection_dispose_fonts(SELECTION_WINDOW *state) {
+    if (state->font) { DeleteObject(state->font); state->font = NULL; }
+    if (state->titleFont) { DeleteObject(state->titleFont); state->titleFont = NULL; }
 }
 
 static CX_SELECTION_STATUS selection_show(const CX_DISCOVERY_RESULT *candidates,
@@ -1300,11 +1340,11 @@ static CX_SELECTION_STATUS selection_show(const CX_DISCOVERY_RESULT *candidates,
     state.out = out; state.outCap = outCap;
     GetNativeSystemInfo(&system);
     if (system.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL) state.hostIs32Bit = TRUE;
-    if (!selection_create(&state)) { if (state.font) DeleteObject(state.font); return CX_SELECTION_ERROR; }
+    if (!selection_create(&state)) { selection_dispose_fonts(&state); return CX_SELECTION_ERROR; }
     closeMs = selection_auto_close();
     if (closeMs && !SetTimer(state.window, SELECTION_TIMER, closeMs, NULL)) {
         selection_error(&state, L"无法创建自动关闭测试计时器。");
-        DestroyWindow(state.window); if (state.font) DeleteObject(state.font); return CX_SELECTION_ERROR;
+        DestroyWindow(state.window); selection_dispose_fonts(&state); return CX_SELECTION_ERROR;
     }
     ShowWindow(state.window, SW_SHOWNORMAL); UpdateWindow(state.window);
     SetFocus(IsWindowEnabled(state.list) ? state.list : state.browse);
@@ -1317,7 +1357,7 @@ static CX_SELECTION_STATUS selection_show(const CX_DISCOVERY_RESULT *candidates,
         }
         if (!IsDialogMessageW(state.window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
     }
-    if (state.font) DeleteObject(state.font);
+    selection_dispose_fonts(&state);
     if (state.result == CX_SELECTION_CANCELLED && error && errorCap) error[0] = 0;
     return state.result;
 }
@@ -1353,7 +1393,7 @@ BOOL cx_selection_probe(const CX_DISCOVERY_RESULT *candidates, BOOL hostIs32Bit,
         selection_error(&state, L"客户端选择探针参数无效。"); return FALSE;
     }
     ZeroMemory(probe, sizeof(*probe));
-    if (!selection_create(&state)) { if (state.font) DeleteObject(state.font); return FALSE; }
+    if (!selection_create(&state)) { selection_dispose_fonts(&state); return FALSE; }
     probe->itemCount = (DWORD)SendMessageW(state.list, LB_GETCOUNT, 0, 0);
     probe->selectedIndex = (LONG)SendMessageW(state.list, LB_GETCURSEL, 0, 0);
     probe->browseAvailable = IsWindow(state.browse) && IsWindowEnabled(state.browse);
@@ -1368,6 +1408,26 @@ BOOL cx_selection_probe(const CX_DISCOVERY_RESULT *candidates, BOOL hostIs32Bit,
             && (HICON)SendMessageW(state.window, WM_GETICON, ICON_SMALL, 0) == icon;
     }
     probe->layoutScale = selection_ui_dpi();
+    {
+        WCHAR titleText[64];
+        LOGFONTW titleLog;
+        HFONT titleHandle;
+        HDC dc;
+        probe->titlePresent = IsWindow(state.title) && GetWindowTextW(state.title, titleText, ARRAYSIZE(titleText)) > 0
+            && !lstrcmpW(titleText, L"选择考试客户端");
+        titleHandle = IsWindow(state.title) ? (HFONT)SendMessageW(state.title, WM_GETFONT, 0, 0) : NULL;
+        ZeroMemory(&titleLog, sizeof(titleLog));
+        probe->titleBold = titleHandle && GetObjectW(titleHandle, sizeof(titleLog), &titleLog) == sizeof(titleLog)
+            && titleLog.lfWeight >= FW_BOLD;
+        probe->buttonsThemed = (INT_PTR)GetPropW(state.browse, CX_UI_ROLE) == CX_UI_SECONDARY
+            && (INT_PTR)GetPropW(state.scanAll, CX_UI_ROLE) == CX_UI_SECONDARY
+            && (INT_PTR)GetPropW(state.choose, CX_UI_ROLE) == CX_UI_PRIMARY
+            && (INT_PTR)GetPropW(state.cancel, CX_UI_ROLE) == CX_UI_QUIET;
+        dc = GetDC(state.window);
+        probe->staticUsesWindowBrush = dc && SendMessageW(state.window, WM_CTLCOLORSTATIC, (WPARAM)dc,
+            (LPARAM)state.title) == (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+        if (dc) ReleaseDC(state.window, dc);
+    }
     probe->injectOptionCount = IsWindow(state.injectCombo) ? (DWORD)SendMessageW(state.injectCombo, CB_GETCOUNT, 0, 0) : 0;
     probe->injectSelectedIndex = IsWindow(state.injectCombo) ? (LONG)SendMessageW(state.injectCombo, CB_GETCURSEL, 0, 0) : -1;
     probe->carrierOptionCount = IsWindow(state.carrierCombo) ? (DWORD)SendMessageW(state.carrierCombo, CB_GETCOUNT, 0, 0) : 0;
@@ -1412,7 +1472,7 @@ BOOL cx_selection_probe(const CX_DISCOVERY_RESULT *candidates, BOOL hostIs32Bit,
         ? lstrcmpW(heading, notice) == 0
         : lstrcmpW(heading, selectionHeadingDefault) == 0;
     DestroyWindow(state.window);
-    if (state.font) DeleteObject(state.font);
+    selection_dispose_fonts(&state);
     return TRUE;
 }
 
@@ -1662,15 +1722,6 @@ BOOL cx_scan_progress_end(CX_SCAN_PROGRESS *state, WCHAR *error, DWORD errorCap)
     HeapFree(GetProcessHeap(), 0, state);
     return cancelled;
 }
-
-
-
-
-
-
-
-
-
 
 
 

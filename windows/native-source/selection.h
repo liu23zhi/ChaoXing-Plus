@@ -30,6 +30,10 @@ typedef struct CX_SELECTION_PROBE {
     BOOL statusControlPresent;
     DWORD statusReasons;
     DWORD layoutScale;
+    BOOL titlePresent;
+    BOOL titleBold;
+    BOOL buttonsThemed;
+    BOOL staticUsesWindowBrush;
     DWORD injectOptionCount;
     LONG injectSelectedIndex;
     LONG injectComboWidth;
@@ -113,6 +117,5 @@ void cx_scan_progress_bind(CX_DISCOVERY_OPTIONS *scan, CX_SCAN_PROGRESS *progres
 BOOL cx_scan_progress_end(CX_SCAN_PROGRESS *progress, WCHAR *error, DWORD errorCap);
 
 #endif
-
 
 
