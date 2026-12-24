@@ -60,6 +60,63 @@ if (-not (Test-Path -LiteralPath $resourceCompiler)) { throw 'Windows SDK resour
 $build = Join-Path $OutputDirectory 'build'
 $bin = Join-Path $OutputDirectory 'bin'
 New-Item -ItemType Directory -Path $build,$bin -Force | Out-Null
+# Link into a private staging tree, then publish over the canonical outputs.
+# A running chaoxing_plus.exe prevents the linker from replacing its image in
+# place; moving that in-use image aside keeps the build and release copies
+# usable without terminating the user's process.
+$stageRoot = Join-Path $build 'stage'
+if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
+$previousOutputDir = Join-Path $build 'previous-outputs'
+New-Item -ItemType Directory -Path $previousOutputDir -Force | Out-Null
+Get-ChildItem -LiteralPath $previousOutputDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+    try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
+}
+$publishStamp = Get-Date -Format 'yyyyMMddHHmmssfff'
+function Install-BuildOutput {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $parent = Split-Path -Parent $Destination
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+        return $Destination
+    }
+    $backup = Join-Path $previousOutputDir ((Split-Path -Leaf $Destination) + '.old-' + $publishStamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        [IO.File]::Move($Destination, $backup)
+    } catch {
+        $moveError = $_
+        $extension = [IO.Path]::GetExtension($Destination)
+        $fallback = Join-Path $parent ([IO.Path]::GetFileNameWithoutExtension($Destination) + '.next' + $extension)
+        try {
+            Copy-Item -LiteralPath $Source -Destination $fallback -Force
+        } catch {
+            throw $moveError
+        }
+        Write-Warning ("Cannot replace running output '{0}'; the new build was written to '{1}'. Close the running program and rebuild to update the standard path." -f $Destination, $fallback)
+        return $fallback
+    }
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    } catch {
+        $copyError = $_
+        if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+            try { [IO.File]::Move($backup, $Destination) } catch { }
+        }
+        throw $copyError
+    }
+    try {
+        Remove-Item -LiteralPath $backup -Force -ErrorAction Stop
+    } catch {
+        Write-Host ("Updated '{0}'. The previous instance is still running; its in-use image is kept at '{1}' and will be cleaned on a later build." -f $Destination, $backup)
+    }
+    return $Destination
+}
 # The single-file host embeds resources; the multi-file GUI reads sidecars.
 $proxyScript = Join-Path $root 'windows\hook-source\build-proxy.ps1'
 $hookDir = Join-Path $root 'windows\native-build\hook'
@@ -119,8 +176,10 @@ $originalPath = $env:Path
 try {
     $env:Path = (Join-Path $kitRoot ('bin\' + $sdk.Name + '\x64')) + ';' + $originalPath
     $objects = $sources | ForEach-Object { Join-Path $build ($_ + '.obj') }
-    $hostExe = Join-Path $bin 'chaoxing_plus.exe'
-    $multiBin = Join-Path $bin 'multi-file'
+    $hostDestination = Join-Path $bin 'chaoxing_plus.exe'
+    $hostExe = Join-Path $stageRoot 'chaoxing_plus.exe'
+    $multiBinDestination = Join-Path $bin 'multi-file'
+    $multiBin = Join-Path $stageRoot 'multi-file'
     $multiHostExe = Join-Path $multiBin 'chaoxing_plus.exe'
     $consoleHelper = Join-Path $multiBin 'chaoxing_plus.com'
     $packageLauncher = Join-Path $multiBin 'package-to-single\chaoxing_plus.exe'
@@ -260,25 +319,31 @@ $release = Join-Path $OutputDirectory 'release'
 $singleFileRelease = Join-Path $release 'single-file'
 $multiFileRelease = Join-Path $release 'multi-file'
 $multiFiles = @('chaoxing_plus.exe','chaoxing_plus.com','assets\windows-bootstrap.js','assets\chaoxing-plus.windows.js','assets\trampoline.js','assets\vendor\sweetalert2.min.css','winmm-proxy.dll','wininet-proxy.dll','crypt32-proxy.dll','iphlpapi-proxy.dll','oleacc-proxy.dll','package-to-single\chaoxing_plus.exe')
+$hostExe = Install-BuildOutput -Source $hostExe -Destination $hostDestination
+if ($BuildConsole) {
+    foreach ($relative in $multiFiles) {
+        Install-BuildOutput -Source (Join-Path $multiBin $relative) -Destination (Join-Path $multiBinDestination $relative) | Out-Null
+    }
+}
 New-Item -ItemType Directory -Path $singleFileRelease -Force | Out-Null
 $legacyReleaseExe = Join-Path $release 'chaoxing_plus.exe'
 if (Test-Path -LiteralPath $legacyReleaseExe -PathType Leaf) {
     Remove-Item -LiteralPath $legacyReleaseExe -Force
 }
 $singleFileExe = Join-Path $singleFileRelease 'chaoxing_plus.exe'
-Copy-Item -LiteralPath $hostExe -Destination $singleFileExe -Force
+Install-BuildOutput -Source $hostExe -Destination $singleFileExe | Out-Null
 $releaseOutputs = @($hostExe, $singleFileExe)
 if ($BuildConsole) {
     New-Item -ItemType Directory -Path $multiFileRelease -Force | Out-Null
     foreach ($relative in $multiFiles) {
         $destination = Join-Path $multiFileRelease $relative
         New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
-        Copy-Item -LiteralPath (Join-Path $multiBin $relative) -Destination $destination -Force
+        Install-BuildOutput -Source (Join-Path $multiBin $relative) -Destination $destination | Out-Null
     }
     $releaseOutputs += @((Join-Path $multiFileRelease 'chaoxing_plus.exe'), (Join-Path $multiFileRelease 'chaoxing_plus.com'), (Join-Path $multiFileRelease 'package-to-single\chaoxing_plus.exe'))
 } else {
     # Remove only known build outputs; leave unrelated files and test EXEs alone.
-    foreach ($directory in @($multiBin, $multiFileRelease)) {
+    foreach ($directory in @($multiBinDestination, $multiFileRelease)) {
         foreach ($relative in $multiFiles) {
             $obsolete = Join-Path $directory $relative
             if (Test-Path -LiteralPath $obsolete -PathType Leaf) { Remove-Item -LiteralPath $obsolete -Force }

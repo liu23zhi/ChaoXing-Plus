@@ -108,19 +108,17 @@ test('build-windows.cmd 是不依赖 Git Bash 的 CMD 入口', async () => {
   assert.match(text, /--skip-tests/u, `${name} 必须支持 --skip-tests`);
 });
 
-test('非交互调用构建入口不得停在提示上（否则成功编译会被判成失败）', async () => {
+test('原生 PowerShell 构建完成后直接返回，包装入口只在自身收尾按需暂停', async () => {
   const nativeSource = path.join(root, 'windows', 'native-source');
   const ps = await readFile(path.join(nativeSource, 'build-windows.ps1'), 'utf8');
   const cmd = await readFile(path.join(nativeSource, 'build-windows.cmd'), 'utf8');
   const bash = await readFile(path.join(nativeSource, 'build-windows.sh'), 'utf8');
 
-  // 实测缺陷：build-windows.cmd 用 -NonInteractive 调 ps1，而 ps1 末尾调用 pause。
-  // PowerShell 在该宿主下抛 Read-Host 异常并以 1 退出，于是「编译成功」被包装脚本
-  // 当成失败，3/4 与 4/4 两步永远不执行。提示因此必须自己判断能否交互。
+  // 用户要求哈希输出后不得再出现 "Press Enter to continue..."，ps1 直接结束。
+  // 保留 CMD 包装入口自己的可选收尾暂停，且必须受同一环境变量保护。
   assert.doesNotMatch(ps, /(^|\n)\s*pause\b/u, 'ps1 不得裸调用 pause');
-  assert.match(ps, /\[Console\]::IsInputRedirected/u, 'ps1 的提示必须检查 stdin 是否被重定向');
-  assert.match(ps, /\[Environment\]::UserInteractive/u, 'ps1 的提示必须检查宿主是否可交互');
-  assert.match(ps, /CX_CI_SKIP_BUILD_PAUSE/u, 'ps1 的提示必须接受显式跳过开关');
+  assert.doesNotMatch(ps, /\bRead-Host\b/u, 'ps1 不得等待交互输入');
+  assert.doesNotMatch(ps, /Press Enter/u, 'ps1 不得输出等待回车提示');
 
   // 两个包装入口都必须显式声明子进程非交互，不能依赖使用者手动设环境变量。
   assert.match(cmd, /set "CX_CI_SKIP_BUILD_PAUSE=1"/u, 'cmd 调 ps1 前必须置 CX_CI_SKIP_BUILD_PAUSE=1');
@@ -129,6 +127,18 @@ test('非交互调用构建入口不得停在提示上（否则成功编译会�
   // cmd 自己的收尾 pause 也必须受同一开关控制：管道/CI 调用不得挂住。
   assert.match(cmd, /if not "%CX_CI_SKIP_BUILD_PAUSE%"=="1" pause/u, 'cmd 收尾 pause 必须受开关保护');
   assert.doesNotMatch(cmd, /(^|\n)pause(\r?\n|$)/u, 'cmd 不得存在无保护的 pause');
+});
+
+test('原生构建先链接到暂存目录，再替换标准输出并兼容仍被占用的旧 EXE', async () => {
+  const ps = await readFile(path.join(root, 'windows', 'native-source', 'build-windows.ps1'), 'utf8');
+  assert.match(ps, /\$stageRoot = Join-Path \$build 'stage'/u);
+  assert.match(ps, /\$hostExe = Join-Path \$stageRoot 'chaoxing_plus\.exe'/u);
+  assert.match(ps, /\$multiBin = Join-Path \$stageRoot 'multi-file'/u);
+  assert.match(ps, /Install-BuildOutput -Source \$hostExe -Destination \$hostDestination/u);
+  assert.match(ps, /\[IO\.File\]::Move\(\$Destination, \$backup\)/u);
+  assert.match(ps, /\.old-' \+ \$publishStamp/u);
+  assert.match(ps, /\.next' \+ \$extension/u);
+  assert.match(ps, /certutil\.exe -hashfile \$hostExe SHA256/u);
 });
 
 test('发布自检直接调用入口而不是 Start-Process -Wait（后者实测挂死）', async () => {
