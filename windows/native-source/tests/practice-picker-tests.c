@@ -11,7 +11,7 @@
     __LINE__, #expr, GetLastError()); ExitProcess(1); } } while (0)
 
 static WCHAR ownedRoot[MAX_PATH], quick[MAX_PATH], manual[MAX_PATH], other[MAX_PATH], linked[MAX_PATH];
-static WCHAR browsePath[MAX_PATH], returned[MAX_PATH];
+static WCHAR browsePath[MAX_PATH], returned[MAX_PATH], returnedMode[16];
 static volatile LONG active, fullRuns, browseCalls, enumerations, fixedChecks, rootChecks;
 static DWORD threadID;
 static HWND ownedParent;
@@ -135,8 +135,8 @@ static void click(HWND window, int id) {
 }
 
 static DWORD WINAPI inspect(LPVOID ignored) {
-    HWND window = NULL, list;
-    WCHAR actual[MAX_PATH];
+    HWND window = NULL, list, inject;
+    WCHAR actual[MAX_PATH], label[96];
     DWORD start = GetTickCount();
     LONG before = fullRuns;
     (void)ignored;
@@ -146,6 +146,15 @@ static DWORD WINAPI inspect(LPVOID ignored) {
     }
     CHECK(window && !IsWindowEnabled(ownedParent));
     list = GetDlgItem(window, PP_RESULTS);
+    inject = GetDlgItem(window, PP_INJECT);
+    CHECK(inject && IsWindowVisible(inject) && IsWindowEnabled(inject));
+    CHECK(SendMessageW(inject, CB_GETCOUNT, 0, 0) == 3);
+    CHECK(SendMessageW(inject, CB_GETCURSEL, 0, 0) == (scenario == PICK ? 0 : 1));
+    CHECK(SendMessageW(inject, CB_GETLBTEXT, 0, (LPARAM)label) > 0 && !wcscmp(label, L"自动（推荐）"));
+    CHECK(SendMessageW(inject, CB_GETLBTEXT, 1, (LPARAM)label) > 0 && !wcscmp(label, L"端口命令行（cdp-port）"));
+    CHECK(SendMessageW(inject, CB_GETLBTEXT, 2, (LPARAM)label) > 0 && !wcscmp(label, L"DLL 代理（dll-proxy）"));
+    CHECK(SendMessageW(inject, CB_SETCURSEL, 2, 0) == 2);
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
     wait_for_text(window, PP_PROGRESS, L"常用位置查找完成");
     CHECK(GetDlgItemTextW(window, IDOK, actual, ARRAYSIZE(actual))
         && !lstrcmpW(actual, scenario == PICK ? L"确认并启动" : L"确认选择"));
@@ -221,20 +230,27 @@ int wmain(void) {
     CHECK(!home_practice_client_path(longPath));
     FillMemory(longPath, sizeof(longPath), 'a'); longPath[MAX_PATH] = 0;
     CHECK(!home_practice_client_path(longPath));
-    CHECK(!home_practice_picker(NULL, returned, ARRAYSIZE(returned), FALSE) && !returned[0] && !enumerations);
+    CHECK(!home_practice_picker(NULL, returned, ARRAYSIZE(returned), returnedMode, ARRAYSIZE(returnedMode), FALSE)
+        && !returned[0] && !enumerations);
     puts("PASS only fixed local exact paths; other files, links, dot segments, namespace and oversize rejected");
     ownedParent = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 900, 600, NULL, NULL, GetModuleHandleW(NULL), NULL);
     CHECK(ownedParent);
+    CHECK(!pp_choose(ownedParent, returned, ARRAYSIZE(returned), returnedMode, 4, fixture_roots, FALSE)
+        && !returned[0] && !enumerations);
     threadID = GetCurrentThreadId();
     for (scenario = PICK; scenario <= QUIT_SCAN; ++scenario) {
         HANDLE worker = CreateThread(NULL, 0, inspect, NULL, 0, NULL);
         BOOL ok;
         CHECK(worker);
-        ok = pp_choose(ownedParent, returned, scenario == SMALL_BUFFER ? 4 : ARRAYSIZE(returned), fixture_roots, scenario == PICK);
+        lstrcpyW(returnedMode, scenario == PICK ? L"auto" : L"cdp-port");
+        ok = pp_choose(ownedParent, returned, scenario == SMALL_BUFFER ? 4 : ARRAYSIZE(returned),
+            returnedMode, ARRAYSIZE(returnedMode), fixture_roots, scenario == PICK);
         CHECK(WaitForSingleObject(worker, 3000) == WAIT_OBJECT_0);
         CloseHandle(worker);
         CHECK(ok == (scenario == PICK) && !active && IsWindowEnabled(ownedParent));
         CHECK(ok ? !lstrcmpW(returned, manual) : !returned[0]);
+        CHECK(ok ? !lstrcmpW(returnedMode, L"dll-proxy")
+            : !lstrcmpW(returnedMode, scenario == PICK ? L"auto" : L"cdp-port"));
         if (scenario == QUIT_SCAN) {
             /* PostQuitMessage can leave earlier posted window messages ahead
                of WM_QUIT. Pump them in the same order as the owner. */
@@ -253,6 +269,7 @@ int wmain(void) {
     CHECK(DeleteFileW(quick) && DeleteFileW(manual) && DeleteFileW(other) && DeleteFileW(hidden));
     CHECK(RemoveDirectoryW(desktop) && RemoveDirectoryW(outside) && RemoveDirectoryW(linked) && RemoveDirectoryW(ownedRoot));
     puts("PASS quick roots, de-duplication, explicit full scan, progress, stop, manual browse and reconfirmation");
+    puts("PASS injection mode choices, preselection, confirmation and preservation on cancel or short output");
     puts("PASS close, short output buffer, WM_QUIT restore owner with no worker or returned path");
     return 0;
 }

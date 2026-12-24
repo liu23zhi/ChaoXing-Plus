@@ -207,6 +207,7 @@ typedef struct HOME_STATE {
     HWND practiceWindow;
     struct HOME_SIM_PREPARE *simPrepare;
     WCHAR directClientPath[MAX_PATH];
+    WCHAR directInjectMode[CX_PRACTICE_INJECT_MODE_CAP];
     CX_PRACTICE_INTERACTION directPractice;
     BOOL directPracticeReady;
     BOOL pageQuery, pageDeep, pagePrompt;

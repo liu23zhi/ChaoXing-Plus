@@ -18,6 +18,7 @@
 #define HOME_SAMPLE_CLIENT_TEXT 1471
 #define HOME_SAMPLE_CONFIG_TEXT 1469
 #define HOME_SAMPLE_DIVIDER 1472
+#define HOME_SAMPLE_INJECT_TEXT 1473
 
 typedef struct HOME_SAMPLE {
     const WCHAR *question, *choices[3];
@@ -241,7 +242,8 @@ static void home_local_layout(HOME_STATE *home, int margin, int width) {
     home_place(window, view, HOME_SAMPLE_PAGE, margin, y, button, home_px(42));
     y += home_px(54);
     y = home_view_text(window, view, HOME_SAMPLE_DIRECT_HEADING, margin, y, width, home_px(24)) + home_px(6);
-    y = home_view_text(window, view, HOME_SAMPLE_CLIENT_TEXT, margin, y, width, home_px(28)) + home_px(8);
+    y = home_view_text(window, view, HOME_SAMPLE_CLIENT_TEXT, margin, y, width, home_px(28)) + home_px(4);
+    y = home_view_text(window, view, HOME_SAMPLE_INJECT_TEXT, margin, y, width, home_px(26)) + home_px(6);
     y = home_view_grid(window, view, margin, y, width, width >= home_px(400) ? 2 : 1, home_px(40),
         directActions, ARRAYSIZE(directActions)) + home_px(2);
     y = home_view_text(window, view, HOME_SAMPLE_CONFIG_TEXT, margin, y, width, home_px(44)) + home_px(10);
@@ -268,6 +270,8 @@ static void home_local_refresh(HOME_STATE *state) {
     } else {
         SetDlgItemTextW(state->window, HOME_SAMPLE_CLIENT_TEXT, L"客户端：尚未选择 CXExam.exe");
     }
+    wsprintfW(line, L"注入方式：%s", pp_inject_label(state->directInjectMode));
+    SetDlgItemTextW(state->window, HOME_SAMPLE_INJECT_TEXT, line);
     home_direct_interaction_summary(&state->directPractice, summary, ARRAYSIZE(summary));
     if (home_direct_credential(state) == 0)
         home_append(summary, ARRAYSIZE(summary), L" · 注入时冻结答题");
@@ -299,6 +303,7 @@ static void home_local_create(HOME_STATE *state) {
         SS_NOPREFIX, HOME_SAMPLE_SIM_DESC, FALSE);
     home_local_static(state, L"直接启动", SS_NOPREFIX, HOME_SAMPLE_DIRECT_HEADING, TRUE);
     home_local_static(state, L"客户端：尚未选择 CXExam.exe", SS_NOPREFIX, HOME_SAMPLE_CLIENT_TEXT, FALSE);
+    home_local_static(state, L"注入方式：自动（推荐）", SS_NOPREFIX, HOME_SAMPLE_INJECT_TEXT, FALSE);
     home_control(0, L"STATIC", L"交互设置：自动答题 · 面板一直显示 · 深度思考开启",
         WS_CHILD | WS_VISIBLE | SS_OWNERDRAW | SS_NOPREFIX, 0, 0, 0, 0, window, HOME_SAMPLE_CONFIG_TEXT);
     home_control(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, window, HOME_SAMPLE_DIVIDER);
@@ -311,7 +316,7 @@ static void home_local_create(HOME_STATE *state) {
 static void home_local_destroy(HOME_STATE *state) {
     static const int ids[] = {
         HOME_SAMPLE_SIM_HEADING, HOME_SAMPLE_SIM_DESC, HOME_SAMPLE_DIRECT_HEADING,
-        HOME_SAMPLE_CLIENT_TEXT, HOME_SAMPLE_CONFIG_TEXT, HOME_SAMPLE_DIVIDER, HOME_SAMPLE_PAGE,
+        HOME_SAMPLE_CLIENT_TEXT, HOME_SAMPLE_INJECT_TEXT, HOME_SAMPLE_CONFIG_TEXT, HOME_SAMPLE_DIVIDER, HOME_SAMPLE_PAGE,
         HOME_SAMPLE_SCAN, HOME_SAMPLE_CONFIGURE, HOME_SAMPLE_LAUNCH, HOME_SAMPLE_LEAVE
     };
     DWORD i;
@@ -410,7 +415,8 @@ static void home_sim_window_closed(HOME_STATE *state, LONG pageId) {
 static void home_direct_scan(HOME_STATE *state, BOOL forLaunch) {
     WCHAR path[MAX_PATH];
     if (!state->localExam || state->closing || state->worker || state->pagePrompt) return;
-    if (!home_practice_picker(state->window, path, ARRAYSIZE(path), forLaunch)) {
+    if (!home_practice_picker(state->window, path, ARRAYSIZE(path),
+            state->directInjectMode, ARRAYSIZE(state->directInjectMode), forLaunch)) {
         home_status(state, state->directClientPath[0] ? L"已取消，保留原先选择的客户端。" : L"未选择客户端，可随时重新扫描。");
         return;
     }
@@ -516,6 +522,8 @@ static void home_set_local_exam(HOME_STATE *state, BOOL active) {
     state->titleClicks = 0; state->localExam = active; state->sampleIndex = 0;
     state->scriptView.offset = 0;
     if (active) {
+        if (!pp_inject_mode_valid(state->directInjectMode))
+            lstrcpynW(state->directInjectMode, CX_PRACTICE_INJECT_MODE_AUTO, ARRAYSIZE(state->directInjectMode));
         if (!state->directPracticeReady) {
             home_direct_interaction_defaults(state, &state->directPractice);
             state->directPracticeReady = TRUE;
@@ -533,8 +541,8 @@ static void home_set_local_exam(HOME_STATE *state, BOOL active) {
         SetDlgItemTextW(window, HOME_SCRIPT_DESCRIPTION,
             L"在程序内打开模拟页验证悬浮面板和答题，或扫描本机 CXExam.exe 并注入交互设置进行实机测试。");
         SetDlgItemTextW(window, HOME_SCRIPT_NOTICE,
-            L"模拟页关闭后即停止本地服务。直接启动的交互设置仅用于本次实机测试，不修改已保存的答题与面板设置。");
-        SetWindowPos(window, NULL, 0, 0, home_px(760), home_px(640), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            L"模拟页关闭后即停止本地服务。直接启动的注入方式和交互设置仅用于本次实机测试，不修改已保存的配置。");
+        SetWindowPos(window, NULL, 0, 0, home_px(760), home_px(680), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         home_fit_work_area(window, NULL);
         home_local_create(state);
         home_local_refresh(state);

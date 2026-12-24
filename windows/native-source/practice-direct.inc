@@ -220,7 +220,8 @@ static int home_direct_prepare(const HOME_STATE *state, const CX_PRACTICE_INTERA
     launchOptions->silentScenario = FALSE;
     launchOptions->stopClientOnExitSet = TRUE;
     launchOptions->stopClientOnExit = TRUE;
-    lstrcpynW(launchOptions->injectMode, L"auto", CX_OPTIONS_SHORT_CAP);
+    lstrcpynW(launchOptions->injectMode, pp_inject_mode_valid(state->directInjectMode)
+        ? state->directInjectMode : CX_PRACTICE_INJECT_MODE_AUTO, CX_OPTIONS_SHORT_CAP);
     launchOptions->injectModeSet = TRUE;
     return credential;
 }
