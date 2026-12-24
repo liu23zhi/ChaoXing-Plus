@@ -81,6 +81,8 @@ const WCHAR *cx_selection_carrier_name(DWORD index);
    reasons 返回 CX_SELECTION_REASON_* 组合。默认由选择窗口调用，测试也直接调用。 */
 BOOL cx_selection_client_caps(const WCHAR *clientPath, DWORD *injectDisabledMask,
                               DWORD *carrierDisabledMask, DWORD *reasons);
+/* 把不可用原因位翻成界面文案；多项用全角分号连接，全部可用时返回空串。 */
+void cx_selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap);
 /* 0=asInvoker/no manifest, 1=highestAvailable, 2=requireAdministrator. */
 int cx_selection_client_execution_level(const WCHAR *clientPath);
 /* TRUE only when this process is not elevated and the client manifest will
@@ -111,7 +113,6 @@ void cx_scan_progress_bind(CX_DISCOVERY_OPTIONS *scan, CX_SCAN_PROGRESS *progres
 BOOL cx_scan_progress_end(CX_SCAN_PROGRESS *progress, WCHAR *error, DWORD errorCap);
 
 #endif
-
 
 
 

@@ -98,6 +98,31 @@ const WCHAR *cx_selection_carrier_name(DWORD index) {
 #undef GetDriveTypeW
 #undef GetLogicalDrives
 
+static DWORD fixtureCapsCalls;
+BOOL cx_selection_client_caps(const WCHAR *clientPath, DWORD *injectDisabledMask,
+                              DWORD *carrierDisabledMask, DWORD *reasons) {
+    DWORD inject = 0, carrier = 0, why = 0;
+    ++fixtureCapsCalls;
+    if (clientPath && !lstrcmpiW(clientPath, quick)) {
+        /* Packed x86 fixture: port command line is swallowed; winmm.dll and
+           crypt32.dll cannot carry the proxy, while wininet.dll can. */
+        inject = 0x2u;
+        carrier = (1u << 1) | (1u << 3);
+        why = CX_SELECTION_REASON_PORT_PACKED;
+    }
+    if (injectDisabledMask) *injectDisabledMask = inject;
+    if (carrierDisabledMask) *carrierDisabledMask = carrier;
+    if (reasons) *reasons = why;
+    return TRUE;
+}
+
+void cx_selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap) {
+    if (!out || !cap) return;
+    out[0] = 0;
+    if (reasons & CX_SELECTION_REASON_PORT_PACKED)
+        lstrcpynW(out, L"端口注入不可用：客户端已加壳，命令行调试开关会被忽略", (int)cap);
+}
+
 static void empty_file(const WCHAR *path) {
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(file != INVALID_HANDLE_VALUE && CloseHandle(file));
@@ -142,7 +167,7 @@ static void click(HWND window, int id) {
 
 static DWORD WINAPI inspect(LPVOID ignored) {
     HWND window = NULL, list, inject, carrier;
-    WCHAR actual[MAX_PATH], label[96];
+    WCHAR actual[MAX_PATH], label[96], reason[384];
     DWORD start = GetTickCount();
     LONG before = fullRuns;
     BOOL proxyPreset = scenario == SMALL_BUFFER || scenario == QUIT_SCAN;
@@ -190,6 +215,8 @@ static DWORD WINAPI inspect(LPVOID ignored) {
         CHECK(IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
         CHECK(SendMessageW(carrier, CB_SETCURSEL, 3, 0) == 3);
         SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_CARRIER, CBN_SELCHANGE), (LPARAM)carrier);
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 1, 0) == 1);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
     }
     wait_for_text(window, PP_PROGRESS, L"常用位置查找完成");
     CHECK(GetDlgItemTextW(window, IDOK, actual, ARRAYSIZE(actual))
@@ -211,6 +238,43 @@ static DWORD WINAPI inspect(LPVOID ignored) {
     CHECK(SendMessageW(list, LB_SETCURSEL, 0, 0) == 0);
     SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_RESULTS, LBN_SELCHANGE), (LPARAM)list);
     CHECK(IsWindowEnabled(GetDlgItem(window, IDOK)) && !returned[0]);
+    if (scenario == PICK) {
+        /* Selecting the packed fixture hides cdp-port and non-imported carriers.
+           The previously selected cdp-port falls back to auto. */
+        CHECK(SendMessageW(inject, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(!IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCOUNT, 0, 0) == 1
+            && SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(inject, CB_GETLBTEXT, 0, (LPARAM)label) > 0 && !wcscmp(label, L"自动（推荐）"));
+        CHECK(SendMessageW(inject, CB_GETLBTEXT, 1, (LPARAM)label) > 0
+            && !wcscmp(label, L"端口命令行（cdp-port）（不可用）"));
+        CHECK(SendMessageW(inject, CB_GETLBTEXT, 2, (LPARAM)label) > 0
+            && !wcscmp(label, L"DLL 代理（dll-proxy）"));
+        CHECK(GetDlgItemTextW(window, PP_REASON, reason, ARRAYSIZE(reason))
+            && !wcscmp(reason, L"端口注入不可用：客户端已加壳，命令行调试开关会被忽略"));
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 1, 0) == 1);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+        CHECK(SendMessageW(inject, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 2, 0) == 2);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+        CHECK(IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCOUNT, 0, 0) == 6
+            && SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(carrier, CB_GETLBTEXT, 1, (LPARAM)label) > 0 && !wcscmp(label, L"winmm.dll（不可用）"));
+        CHECK(SendMessageW(carrier, CB_GETLBTEXT, 2, (LPARAM)label) > 0 && !wcscmp(label, L"wininet.dll"));
+        CHECK(SendMessageW(carrier, CB_GETLBTEXT, 3, (LPARAM)label) > 0 && !wcscmp(label, L"crypt32.dll（不可用）"));
+        CHECK(SendMessageW(carrier, CB_SETCURSEL, 1, 0) == 1);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_CARRIER, CBN_SELCHANGE), (LPARAM)carrier);
+        CHECK(SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 0, 0) == 0);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+        CHECK(!IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCOUNT, 0, 0) == 1);
+        CHECK(SendMessageW(inject, CB_SETCURSEL, 2, 0) == 2);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_INJECT, CBN_SELCHANGE), (LPARAM)inject);
+        CHECK(IsWindowEnabled(carrier) && SendMessageW(carrier, CB_GETCOUNT, 0, 0) == 6
+            && SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(carrier, CB_GETCURSEL, 0, 0) == 0);
+        CHECK(SendMessageW(carrier, CB_SETCURSEL, 2, 0) == 2);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(PP_CARRIER, CBN_SELCHANGE), (LPARAM)carrier);
+    }
     lstrcpyW(browsePath, other);
     click(window, PP_BROWSE);
     wait_for_text(window, PP_PROGRESS, L"请选择本机固定盘");
@@ -298,7 +362,7 @@ int wmain(void) {
         CHECK(ok ? !lstrcmpW(returned, manual) : !returned[0]);
         CHECK(ok ? !lstrcmpW(returnedMode, L"dll-proxy")
             : !lstrcmpW(returnedMode, initialMode));
-        CHECK(ok ? !lstrcmpW(returnedCarrier, L"crypt32")
+        CHECK(ok ? !lstrcmpW(returnedCarrier, L"wininet")
             : !lstrcmpW(returnedCarrier, initialCarrier));
         if (scenario == QUIT_SCAN) {
             /* PostQuitMessage can leave earlier posted window messages ahead
@@ -314,11 +378,13 @@ int wmain(void) {
         }
     }
     CHECK(browseCalls == 5 && fullRuns == 4 && enumerations > 0 && rootChecks == 20 && fixedChecks == 8);
+    CHECK(fixtureCapsCalls > 0);
     DestroyWindow(ownedParent);
     CHECK(DeleteFileW(quick) && DeleteFileW(manual) && DeleteFileW(other) && DeleteFileW(hidden));
     CHECK(RemoveDirectoryW(desktop) && RemoveDirectoryW(outside) && RemoveDirectoryW(linked) && RemoveDirectoryW(ownedRoot));
     puts("PASS quick roots, de-duplication, explicit full scan, progress, stop, manual browse and reconfirmation");
     puts("PASS injection mode and proxy carrier choices, enablement, preselect, confirm and cancel preservation");
+    puts("PASS unavailable modes/carriers are marked, grayed, blocked and unavailable selection falls back to auto");
     puts("PASS short mode/carrier output buffers rejected without changing outputs");
     puts("PASS close, short output buffer, WM_QUIT restore owner with no worker or returned path");
     return 0;

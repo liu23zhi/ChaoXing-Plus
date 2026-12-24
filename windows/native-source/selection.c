@@ -933,6 +933,9 @@ static void selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap) {
         out[used] = 0;
     }
 }
+void cx_selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap) {
+    selection_reason_text(reasons, out, cap);
+}
 static void selection_layout(SELECTION_WINDOW *state) {
     RECT rect;
     int width, height;
@@ -1659,7 +1662,6 @@ BOOL cx_scan_progress_end(CX_SCAN_PROGRESS *state, WCHAR *error, DWORD errorCap)
     HeapFree(GetProcessHeap(), 0, state);
     return cancelled;
 }
-
 
 
 

@@ -200,6 +200,18 @@ DWORD cx_selection_carrier_count(void) { return ARRAYSIZE(test_practice_carriers
 const WCHAR *cx_selection_carrier_name(DWORD index) {
     return index < ARRAYSIZE(test_practice_carriers) ? test_practice_carriers[index] : NULL;
 }
+BOOL cx_selection_client_caps(const WCHAR *clientPath, DWORD *injectDisabledMask,
+                              DWORD *carrierDisabledMask, DWORD *reasons) {
+    (void)clientPath;
+    if (injectDisabledMask) *injectDisabledMask = 0;
+    if (carrierDisabledMask) *carrierDisabledMask = 0;
+    if (reasons) *reasons = 0;
+    return TRUE;
+}
+void cx_selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap) {
+    (void)reasons;
+    if (out && cap) out[0] = 0;
+}
 
 /* 设备槽位的替身先声明、后定义（定义放在 #include "../home.c" 之后，
    这样可以复用 device-quota.h 的类型而不依赖 home.c 内部的静态辅助函数）。 */
