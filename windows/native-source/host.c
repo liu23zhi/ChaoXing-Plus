@@ -987,7 +987,6 @@ static BOOL h_proxy_named_destination_free(const WCHAR *targetDir, const WCHAR *
     WCHAR path[CX_CLEANUP_PATH_CAP];
     WCHAR marker[CX_CLEANUP_PATH_CAP];
     WCHAR dll[32];
-    int k = 0;
     if (!targetDir || !carrier || !carrier[0] || !h_proxy_dll_name(carrier, dll, 32)) return FALSE;
     if (!h_copy(path, CX_CLEANUP_PATH_CAP, targetDir) || !h_cat(path, CX_CLEANUP_PATH_CAP, L"\\") ||
         !h_cat(path, CX_CLEANUP_PATH_CAP, dll)) return FALSE;
