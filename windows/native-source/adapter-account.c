@@ -1484,6 +1484,103 @@ done:
     return confirmed;
 }
 
+static BOOL cx_native_run_identifier(const char *s) {
+    DWORD i;
+    if (!s || !s[0]) return FALSE;
+    if (!((s[0] >= '0' && s[0] <= '9') || (s[0] >= 'a' && s[0] <= 'z') ||
+        (s[0] >= 'A' && s[0] <= 'Z'))) return FALSE;
+    for (i = 1; s[i]; ++i)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'z') ||
+            (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '-' || s[i] == '_' || s[i] == ':' ||
+            (s[i] == '.' && s[i - 1] != '.'))) return FALSE;
+    return i < 128;
+}
+static BOOL cx_native_run_version(const char *s) {
+    DWORD i;
+    BOOL dot = FALSE;
+    if (!s || lstrlenA(s) > 31) return FALSE;
+    for (i = 0; s[i]; ++i)
+        if (!((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) return FALSE;
+        else if (s[i] == '.') dot = TRUE;
+    return i > 0 && dot;
+}
+static BOOL cx_native_run_uuid(const char *s) {
+    DWORD i, c;
+    if (!s || lstrlenA(s) != 36) return FALSE;
+    for (i = 0; i < 36; ++i) {
+        c = (BYTE)s[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (c != '-') return FALSE; }
+        else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return FALSE;
+    }
+    return TRUE;
+}
+static BOOL cx_native_run_started(const char *s) {
+    DWORD i, c;
+    if (!s || lstrlenA(s) != 24) return FALSE;
+    for (i = 0; i < 24; ++i) {
+        c = (BYTE)s[i];
+        if (i == 4 || i == 7) { if (c != '-') return FALSE; }
+        else if (i == 10) { if (c != 'T') return FALSE; }
+        else if (i == 13 || i == 16) { if (c != ':') return FALSE; }
+        else if (i == 19) { if (c != '.') return FALSE; }
+        else if (i == 23) { if (c != 'Z') return FALSE; }
+        else if (c < '0' || c > '9') return FALSE;
+    }
+    return TRUE;
+}
+
+// Upload the complete redacted native-host audit log for an EXE-owned
+// multi-browser session. The host has no script lease, so this uses the
+// native-browser personal token plus installation proof already required by
+// receipt-v1. No token or arbitrary caller text is included in the packet;
+// `text` is the fixed-line audit memory written by audit.c only.
+BOOL cx_adapter_report_native_browser_run_log(const WCHAR *base, const WCHAR *token,
+    const WCHAR *proof, const char *version, const char *device, const char *browser,
+    const char *launch, const char *startedAt, const char *text, DWORD length, BOOL truncated) {
+    static const WCHAR path[] = L"api/extension-logs/native-browser-run-log";
+    CX_ADAPTER_REPLY reply = {0};
+    WCHAR auth[CX_ADAPTER_TOKEN_CAP + 8];
+    char *packet = NULL;
+    DWORD cap = 0, used, n, attempt;
+    BOOL confirmed = FALSE, received;
+    CX_HTTP_POLICY policy;
+    if (!base || !token || !proof || !version || !device || !browser || !launch || !startedAt ||
+        !text || !length || length > CX_AUDIT_TEXT_LIMIT || !cx_ordinary_personal_token(token) ||
+        !cx_agreement_proof_valid(proof) || !cx_native_run_version(version) || !cx_native_run_uuid(launch) ||
+        !cx_native_run_identifier(device) || !cx_native_run_identifier(browser) || !cx_native_run_started(startedAt) ||
+        cx_wlen(token) > CX_ADAPTER_TOKEN_CAP - 1) return FALSE;
+    n = cx_wlen(token);
+    if (n < 3 || n >= CX_ADAPTER_TOKEN_CAP) return FALSE;
+    lstrcpyW(auth, L"Bearer ");
+    lstrcpyW(auth + 7, token);
+    cap = length * 6 + 1024 + cx_alen(version) + cx_alen(device) + cx_alen(browser) + cx_alen(launch) + cx_alen(startedAt);
+    if (cap < length) return FALSE;
+    packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
+    if (!packet) goto done;
+    wsprintfA(packet, "{\"version\":\"%s\",\"device_id\":\"%s\",\"browser_id\":\"%s\",\"launch_id\":\"%s\","
+        "\"started_at\":\"%s\",\"truncated\":%s,\"text\":\"", version, device, browser, launch, startedAt,
+        truncated ? "true" : "false");
+    used = (DWORD)lstrlenA(packet);
+    if (!cx_script_run_log_escape(packet, cap, &used, text, length) || used + 2 > cap) goto done;
+    packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
+    policy = cx_adapter_private_http(base) ? CX_HTTP_DIAGNOSTIC : CX_HTTP_HTTPS_ONLY;
+    for (attempt = 0; attempt < 2; ++attempt) {
+        received = cx_http_url_internal(base, path, L"POST", auth, NULL, packet, 8000, 2048,
+            &reply, NULL, 0, FALSE, policy, proof, NULL, NULL);
+        if (received && reply.status == 204 && !reply.length) {
+            confirmed = TRUE;
+            break;
+        }
+        if (received && (reply.status < 500 || reply.status >= 600)) break;
+        cx_adapter_reply_free(&reply);
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    if (packet) { SecureZeroMemory(packet, (SIZE_T)cap + 1); HeapFree(GetProcessHeap(), 0, packet); }
+    SecureZeroMemory(auth, sizeof(auth));
+    return confirmed;
+}
+
 static BOOL cx_exam_receipt(const CX_ADAPTER_REPLY *reply, const char *device, const char *launch,
     const char *batch, const char *event) {
     JT t[24]; int scope, ids;

@@ -162,6 +162,19 @@ void WinMainCRTStartup(void) {
         check(cx_adapter_practice_question(base,personal+7,device,"{\"question\":\"owned\"}",&reply)
             && reply.status==200, "personal local practice has a fixed route and cannot request an exam lease");
         cx_adapter_reply_free(&reply);
+    } else if (!lstrcmpW(scenario, L"native-browser-log")) {
+        static const char text[] = "2026-12-25T01:02:03.000Z [info] [start] Native multi-browser host started\n"
+            "2026-12-25T01:02:04.000Z [info] [stop] Browser process exited on its own\n";
+        check(cx_adapter_report_native_browser_run_log(base, L"tk_owned_local_fixture", proof,
+            "6.3.1", "host-device-id", "browser-fixture", "11111111-1111-4111-8111-111111111111",
+            "2026-12-25T01:02:03.000Z", text, sizeof(text) - 1, FALSE),
+            "native-browser complete log uses the personal token and installation proof");
+        check(!cx_adapter_report_native_browser_run_log(base, L"tk_", proof, "6.3.1", "host-device-id",
+            "browser-fixture", "11111111-1111-4111-8111-111111111111", "2026-12-25T01:02:03.000Z",
+            text, sizeof(text) - 1, FALSE), "invalid personal token never sends a complete browser log");
+        check(!cx_adapter_report_native_browser_run_log(base, L"tk_owned_local_fixture", proof, "6.3.1",
+            "../bad", "browser-fixture", "11111111-1111-4111-8111-111111111111", "2026-12-25T01:02:03.000Z",
+            text, sizeof(text) - 1, FALSE), "invalid native session identifiers never send a complete browser log");
     } else if (!lstrcmpW(scenario, L"insecure")) {
         check(!cx_adapter_agreement_base(base, version, ARRAYSIZE(version)), "secure service origin still requires HTTPS");
         denied_loopback_requests(base);

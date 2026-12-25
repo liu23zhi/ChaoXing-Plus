@@ -8,6 +8,7 @@
 #include "../account-window.h"
 #include "../device-quota.h"
 #include "../ordinary-channel.h"
+#include "../audit.h"
 
 #define SETTINGS_PANEL_ENABLED 1510
 #define SETTINGS_PANEL_COLLAPSED 1511
@@ -175,11 +176,16 @@ static BOOL test_account_window(HWND parent, CX_HOME_CONFIG *config, BOOL signed
 /* No fixture can send a real diagnostic. Execute the first-party work
    item deterministically, including the interval before its policy check. */
 static DWORD scriptPolicyChecks, scriptWorkItems;
+static DWORD WINAPI home_run_log_upload_work(LPVOID opaque);
 static BOOL heldScriptWork;
 static LPTHREAD_START_ROUTINE scriptTask;
 static LPVOID scriptArgument;
 static BOOL WINAPI test_queue_script_work(LPTHREAD_START_ROUTINE run, LPVOID argument, ULONG flags) {
     (void)flags;
+    if (run == home_run_log_upload_work) {
+        (void)run(argument);
+        return TRUE;
+    }
     ++scriptWorkItems;
     if (heldScriptWork) {
         if (scriptTask) return FALSE;
@@ -194,6 +200,39 @@ static BOOL test_script_ready(const CX_OWNED_RUN_GRANT *grant,
         ExitProcess(9);
     ++scriptPolicyChecks;
     return FALSE; /* a disabled provider must not change the launch result */
+}
+static DWORD nativeBrowserLogUploads, nativeBrowserLogRejected, nativeBrowserLogTextLength;
+static BOOL nativeBrowserLogTruncated, nativeBrowserLogHasStart, nativeBrowserLogHasStop;
+static char nativeBrowserLogVersion[32], nativeBrowserLogDevice[129], nativeBrowserLogBrowser[129];
+static char nativeBrowserLogLaunch[37], nativeBrowserLogStartedAt[25];
+static WCHAR nativeBrowserLogBase[256], nativeBrowserLogToken[256], nativeBrowserLogProof[64];
+static BOOL test_contains_text(const char *text, const char *needle) {
+    DWORD i, j;
+    if (!text || !needle) return FALSE;
+    for (i = 0; text[i]; ++i) {
+        for (j = 0; needle[j] && text[i + j] == needle[j]; ++j) {}
+        if (!needle[j]) return TRUE;
+    }
+    return FALSE;
+}
+static BOOL test_native_browser_run_log(const WCHAR *base, const WCHAR *token, const WCHAR *proof,
+    const char *version, const char *device, const char *browser, const char *launch,
+    const char *startedAt, const char *text, DWORD length, BOOL truncated) {
+    ++nativeBrowserLogUploads;
+    lstrcpynW(nativeBrowserLogBase, base ? base : L"", ARRAYSIZE(nativeBrowserLogBase));
+    lstrcpynW(nativeBrowserLogToken, token ? token : L"", ARRAYSIZE(nativeBrowserLogToken));
+    lstrcpynW(nativeBrowserLogProof, proof ? proof : L"", ARRAYSIZE(nativeBrowserLogProof));
+    lstrcpynA(nativeBrowserLogVersion, version ? version : "", ARRAYSIZE(nativeBrowserLogVersion));
+    lstrcpynA(nativeBrowserLogDevice, device ? device : "", ARRAYSIZE(nativeBrowserLogDevice));
+    lstrcpynA(nativeBrowserLogBrowser, browser ? browser : "", ARRAYSIZE(nativeBrowserLogBrowser));
+    lstrcpynA(nativeBrowserLogLaunch, launch ? launch : "", ARRAYSIZE(nativeBrowserLogLaunch));
+    lstrcpynA(nativeBrowserLogStartedAt, startedAt ? startedAt : "", ARRAYSIZE(nativeBrowserLogStartedAt));
+    nativeBrowserLogTextLength = length;
+    nativeBrowserLogTruncated = truncated;
+    nativeBrowserLogHasStart = test_contains_text(text, "[start] Native multi-browser host started");
+    nativeBrowserLogHasStop = test_contains_text(text, "[stop]");
+    if (nativeBrowserLogRejected) return FALSE;
+    return text && length > 0 && length <= CX_AUDIT_TEXT_LIMIT;
 }
 
 /* Deterministic carrier catalog for the real picker controls. Production
@@ -259,6 +298,7 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #define cx_account_window test_account_window
 #define cx_ordinary_open_website test_open_website
 #define cx_adapter_report_script_ready test_script_ready
+#define cx_adapter_report_native_browser_run_log test_native_browser_run_log
 #define QueueUserWorkItem test_queue_script_work
 #define cx_adapter_request test_script_request
 #define cx_adapter_script_address_check test_script_address_check
@@ -289,6 +329,7 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
 #include "../home.c"
 #undef QueueUserWorkItem
 #undef cx_adapter_report_script_ready
+#undef cx_adapter_report_native_browser_run_log
 #undef cx_adapter_diagnostic_agreement_request
 #undef cx_adapter_diagnostic_device_probe
 #undef cx_adapter_agreement_request
@@ -1611,6 +1652,46 @@ static void device_report_tests(void) {
     free_home(state);
 }
 
+static void native_browser_run_log_tests(void) {
+    HOME_STATE *state = make_home();
+    HOME_NATIVE_SCOPE scope;
+    char firstLaunch[37];
+    ZeroMemory(&scope, sizeof(scope));
+    state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)41;
+    state->sessions[0].native = &scope;
+    lstrcpynW(scope.owner.base, L"https://fixture.invalid", ARRAYSIZE(scope.owner.base));
+    lstrcpynW(scope.owner.key, L"tk_native_browser_complete_log_fixture", ARRAYSIZE(scope.owner.key));
+    lstrcpynW(scope.owner.proof, L"agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG", ARRAYSIZE(scope.owner.proof));
+    lstrcpynW(scope.owner.device, L"host-device-id", ARRAYSIZE(scope.owner.device));
+    lstrcpynW(state->sessions[0].instance, L"11111111-2222-4333-8444-555555555555", ARRAYSIZE(state->sessions[0].instance));
+    lstrcpynW(state->sessions[0].version, L"6.3.1", ARRAYSIZE(state->sessions[0].version));
+    GetSystemTimeAsFileTime(&state->pendingReadyAt);
+    nativeBrowserLogUploads = 0; nativeBrowserLogRejected = FALSE;
+    check(home_run_log_begin(state, &state->sessions[0]) && state->sessions[0].runLog,
+        "native multi-browser start creates an in-memory complete audit");
+    check(nativeBrowserLogUploads == 0, "an active browser session does not upload before it ends");
+    home_run_log_event(state->sessions[0].runLog, "info", "stop", "Browser session closed in native test");
+    home_run_log_finish(state->sessions[0].runLog);
+    state->sessions[0].runLog = NULL;
+    check(nativeBrowserLogUploads == 1 && nativeBrowserLogHasStart && nativeBrowserLogHasStop &&
+        nativeBrowserLogTextLength > 0 && !nativeBrowserLogTruncated &&
+        !lstrcmpA(nativeBrowserLogVersion, "6.3.1") && !lstrcmpA(nativeBrowserLogDevice, "host-device-id") &&
+        !lstrcmpA(nativeBrowserLogBrowser, "11111111-2222-4333-8444-555555555555") &&
+        lstrlenA(nativeBrowserLogLaunch) == 36 && lstrlenA(nativeBrowserLogStartedAt) == 24 &&
+        !lstrcmpW(nativeBrowserLogBase, L"https://fixture.invalid") &&
+        !lstrcmpW(nativeBrowserLogToken, L"tk_native_browser_complete_log_fixture") &&
+        !lstrcmpW(nativeBrowserLogProof, L"agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"),
+        "finished multi-browser session uploads start/stop complete log with receipt-v1 identity");
+    lstrcpynA(firstLaunch, nativeBrowserLogLaunch, ARRAYSIZE(firstLaunch));
+    GetSystemTimeAsFileTime(&state->pendingReadyAt);
+    check(home_run_log_begin(state, &state->sessions[0]) && state->sessions[0].runLog,
+        "a second browser session creates a separately scoped complete audit");
+    home_run_log_finish(state->sessions[0].runLog); state->sessions[0].runLog = NULL;
+    check(nativeBrowserLogUploads == 2 && lstrcmpA(firstLaunch, nativeBrowserLogLaunch) != 0,
+        "each native multi-browser session has its own run-log launch UUID");
+    free_home(state);
+}
+
 /* C5-1：状态栏文案（limit=0 显示「不限」，Z = max(1, 会话数)）。 */
 static void notice_scope_tests(void) {
     HA_STATUS status = {0};
@@ -2915,7 +2996,7 @@ void HomeTestMain(void) {
     if (!home_register_class()) ExitProcess(4);
     ordinary_ipv6_http_tests();
     settings_tests(); dialog_tests(); browser_selection_tests(); worker_tests();
-    device_key_tests(); device_injection_tests(); device_report_tests();
+    device_key_tests(); device_injection_tests(); device_report_tests(); native_browser_run_log_tests();
     notice_scope_tests(); device_status_tests(); device_over_limit_tests(); device_cancel_tests(); device_config_path_tests(); device_id_tests();
     script_denial_notice_tests();
     script_lan_http_activation_tests();

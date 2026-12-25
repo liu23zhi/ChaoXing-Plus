@@ -19,6 +19,7 @@
 #include "practice-interaction.h"
 #include "ordinary-channel.h"
 #include "ordinary-receipts.inc"
+#include "audit.h"
 
 #define HOME_CLASS L"CXPlusNativeHome"
 #define SETTINGS_CLASS L"CXPlusNativeHomeSettings"
@@ -139,9 +140,11 @@
 typedef struct HOME_VIEW { int offset, height, wheel; } HOME_VIEW;
 
 typedef struct HOME_NATIVE_SCOPE HOME_NATIVE_SCOPE;
+typedef struct HOME_RUN_LOG HOME_RUN_LOG;
 typedef struct HOME_SESSION_SLOT {
     CX_BROWSER_SESSION *session;
     HOME_NATIVE_SCOPE *native;
+    HOME_RUN_LOG *runLog;
     WCHAR browser[16];
     WCHAR version[64];
     /* 该会话独有的 client_instance（141 §4.3：不持久化、不跨会话复用）。
@@ -329,6 +332,7 @@ struct HOME_NATIVE_SCOPE {
     volatile LONG cacheAllowed;
     volatile LONG revoked;
 };
+#include "home-run-log.inc"
 static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop);
 static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER *owner, HANDLE stop);
 static HOME_NATIVE_DECISION home_ordinary_owner_check_ex(const HA_NATIVE_OWNER *owner, HANDLE stop,
@@ -2137,10 +2141,13 @@ static void home_poll_sessions(HOME_STATE *state) {
             if (error[0]) home_status(state, error);
         } else if (!running) {
             /* 时机 2/4（141 §5.3）：进程自己退出 → 会话数 -1 后立即上报。 */
+            home_run_log_event(state->sessions[i].runLog, "info", "stop", "Browser process exited on its own");
             home_ordinary_close_channel(&state->sessions[i]);
             cx_browser_destroy(state->sessions[i].session);
             state->sessions[i].session = NULL;
             state->sessions[i].instance[0] = 0;
+            home_run_log_finish(state->sessions[i].runLog);
+            state->sessions[i].runLog = NULL;
             changed = TRUE;
             if (error[0]) home_status(state, error);
         }
@@ -2250,10 +2257,17 @@ static DWORD WINAPI home_work(LPVOID context) {
         for (i = 0; i < state->sessionCapacity; ++i) {
             if (state->operation == HOME_CLOSE_SESSION && i != state->pendingSlot) continue;
             if (!state->sessions[i].session) continue;
+            home_run_log_event(state->sessions[i].runLog, "info", "stop", state->operation == HOME_CLOSE_SESSION
+                ? "Browser session close requested by user" : "Browser session close requested by application");
             home_ordinary_close_channel(&state->sessions[i]);
             if (cx_browser_close(state->sessions[i].session, state->error, 512)) {
                 cx_browser_destroy(state->sessions[i].session); state->sessions[i].session = NULL;
-            } else state->operationOK = FALSE;
+                home_run_log_finish(state->sessions[i].runLog);
+                state->sessions[i].runLog = NULL;
+            } else {
+                home_run_log_event(state->sessions[i].runLog, "warn", "stop", "Browser did not close; session kept active");
+                state->operationOK = FALSE;
+            }
         }
         goto done;
     }
@@ -3305,6 +3319,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             state->sessions[state->pendingSlot].session = state->pendingSession;
             home_copy(state->sessions[state->pendingSlot].browser, 16, state->pendingBrowser); state->pendingSession = NULL;
             home_copy(state->sessions[state->pendingSlot].version, 64, state->extensionVersion);
+            (void)home_run_log_begin(state, &state->sessions[state->pendingSlot]);
             /* 时机 1（141 §5.3）：cx_browser_start 成功 → 会话数 +1，立即上报。
                只有真拿到 session 才计数，失败路径不虚增。 */
             if (home_ready_enqueue(state, &state->sessions[state->pendingSlot])) {
@@ -4033,6 +4048,11 @@ message_loop:
     for (i = 0; i < state->sessionCapacity; ++i) {
         home_ordinary_close_channel(&state->sessions[i]);
         if (state->sessions[i].session) cx_browser_destroy(state->sessions[i].session);
+        if (state->sessions[i].runLog) {
+            home_run_log_event(state->sessions[i].runLog, "info", "stop", "Application exited while browser session was active");
+            (void)home_run_log_upload_work(state->sessions[i].runLog);
+            state->sessions[i].runLog = NULL;
+        }
     }
     home_free_tables(state);
     if (state->pendingSession) cx_browser_destroy(state->pendingSession);

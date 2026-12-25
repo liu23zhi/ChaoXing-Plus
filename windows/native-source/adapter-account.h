@@ -106,6 +106,12 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
 BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
     BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
     const char *text, DWORD length, BOOL truncated);
+/* A native-owned multi-browser session uploads its complete redacted host
+   audit log after the browser exits. The token + installation proof stay the
+   same receipt-v1 authority; identifiers come from the verified session. */
+BOOL cx_adapter_report_native_browser_run_log(const WCHAR *base, const WCHAR *token,
+    const WCHAR *proof, const char *version, const char *device, const char *browser,
+    const char *launch, const char *startedAt, const char *text, DWORD length, BOOL truncated);
 BOOL cx_adapter_request_identity(const WCHAR *baseUrl, const WCHAR *method,
     const WCHAR *path, const WCHAR *authorization, const WCHAR *identity, const char *json,
     DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap);
