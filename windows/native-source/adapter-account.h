@@ -101,6 +101,11 @@ BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant, const C
    caller-owned grant. No installation proof, device data or local queue. */
 BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
     BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context);
+/* A live leased script may upload the complete redacted host audit log once
+   after the run. The server derives owner/device/launch from the grant. */
+BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated);
 BOOL cx_adapter_request_identity(const WCHAR *baseUrl, const WCHAR *method,
     const WCHAR *path, const WCHAR *authorization, const WCHAR *identity, const char *json,
     DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap);

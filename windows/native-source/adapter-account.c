@@ -4,6 +4,7 @@
 #include "diagnostic-notice.h"
 #include "native-d04.h"
 #include "json.h"
+#include "audit.h"
 #include <winhttp.h>
 #include <bcrypt.h>
 
@@ -1384,6 +1385,99 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
     }
 done:
     cx_adapter_reply_free(&reply);
+    SecureZeroMemory(auth, sizeof(auth));
+    SecureZeroMemory(snapshot, sizeof(*snapshot));
+    HeapFree(GetProcessHeap(), 0, snapshot);
+    return confirmed;
+}
+
+static DWORD cx_script_run_log_timeout(const CX_OWNED_RUN_GRANT *grant, const CX_OWNED_RUN_GRANT *snapshot,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context) {
+    DWORD remaining;
+    if (!cx_exam_agreement_remaining(snapshot) || !cx_mem_equal(grant, snapshot, sizeof(*grant))
+        || !current(context, grant) || !cx_mem_equal(grant, snapshot, sizeof(*grant))) return 0;
+    remaining = cx_exam_agreement_remaining(snapshot);
+    return remaining < 5000 ? remaining : 5000;
+}
+
+static BOOL cx_script_run_log_escape(char *out, DWORD cap, DWORD *used, const char *text, DWORD length) {
+    static const char hex[] = "0123456789abcdef";
+    DWORD i;
+    for (i = 0; i < length; ++i) {
+        BYTE ch = (BYTE)text[i];
+        if (*used + 6 > cap) return FALSE;
+        if (ch == '"' || ch == '\\') { out[(*used)++] = '\\'; out[(*used)++] = (char)ch; }
+        else if (ch == '\n') { out[(*used)++] = '\\'; out[(*used)++] = 'n'; }
+        else if (ch == '\r') { out[(*used)++] = '\\'; out[(*used)++] = 'r'; }
+        else if (ch == '\t') { out[(*used)++] = '\\'; out[(*used)++] = 't'; }
+        else if (ch < 32) {
+            out[(*used)++] = '\\'; out[(*used)++] = 'u'; out[(*used)++] = '0'; out[(*used)++] = '0';
+            out[(*used)++] = hex[ch >> 4]; out[(*used)++] = hex[ch & 15];
+        } else out[(*used)++] = (char)ch;
+    }
+    return TRUE;
+}
+
+// Upload the complete redacted native-host audit log after a managed script
+// run. Reuses the live leased grant, the same policy gate and the same derived
+// receipt identity as the startup readiness signal. No arbitrary request data
+// is involved: the text comes only from audit.c's fixed redacted lines.
+BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated) {
+    static const WCHAR path[] = L"/api/extension-logs/script-run-log";
+    static const WCHAR policyPath[] = L"/api/extension-logs/script-ready";
+    CX_OWNED_RUN_GRANT *snapshot = NULL;
+    CX_ADAPTER_REPLY reply = {0};
+    WCHAR origin[1024], auth[264];
+    char *packet = NULL;
+    DWORD cap, used, n, i, attempt, timeout;
+    BOOL confirmed = FALSE, received;
+    if (!grant || !current || !text || !length || length > CX_AUDIT_TEXT_LIMIT) return FALSE;
+    snapshot = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*snapshot));
+    if (!snapshot) return FALSE;
+    CopyMemory(snapshot, grant, sizeof(*snapshot));
+    if (!cx_exam_grant_valid(snapshot) || !cx_script_ready_origin(snapshot->service, origin, ARRAYSIZE(origin))) goto done;
+    n = cx_wlen(snapshot->token);
+    if (n < 19 || n > 256) goto done;
+    lstrcpyW(auth, L"Bearer ");
+    lstrcpyW(auth + 7, snapshot->token);
+    cap = length * 6 + 256;
+    packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
+    if (!packet) goto done;
+    wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"text\":\"", cx_exam_version, truncated ? "true" : "false");
+    used = (DWORD)lstrlenA(packet);
+    if (!cx_script_run_log_escape(packet, cap, &used, text, length)
+        || used + 2 > cap) goto done;
+    packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
+    for (attempt = 0; attempt < 2; ++attempt) {
+        timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
+        if (!timeout) break;
+        received = cx_http_url_internal(origin, policyPath, L"GET", auth, snapshot->identity, NULL, timeout, 2048,
+            &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
+        if (!received) { cx_adapter_reply_free(&reply); continue; }
+        if (reply.status != 200) {
+            if (reply.status >= 500 && reply.status < 600) { cx_adapter_reply_free(&reply); continue; }
+            break;
+        }
+        if (!(cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
+            || cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)
+            || cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))) break;
+        cx_adapter_reply_free(&reply);
+        timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
+        if (!timeout) break;
+        received = cx_http_url_internal(origin, path, L"POST", auth, snapshot->identity, packet, timeout, 2048,
+            &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
+        if (received && reply.status == 204 && !reply.length) {
+            confirmed = cx_script_run_log_timeout(grant, snapshot, current, context) != 0;
+            break;
+        }
+        if (received && (reply.status < 500 || reply.status >= 600)) break;
+        cx_adapter_reply_free(&reply);
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    if (packet) { SecureZeroMemory(packet, (SIZE_T)cap + 1); HeapFree(GetProcessHeap(), 0, packet); }
     SecureZeroMemory(auth, sizeof(auth));
     SecureZeroMemory(snapshot, sizeof(*snapshot));
     HeapFree(GetProcessHeap(), 0, snapshot);

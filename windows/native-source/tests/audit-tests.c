@@ -88,10 +88,15 @@ static void test_files(void) {
 }
 static void test_policy(void) {
     CX_OPTIONS *o = options(L"no-disk"); CX_AUDIT *a; CX_AUDIT_REPORT r = report();
+    const char *snapshot = NULL; DWORD snapshotBytes = 0, snapshotLines = 0; BOOL truncated = TRUE;
     path(o->reportPath, L"no-disk-report\\run.json"); o->noDiskWrite = TRUE;
     a = cx_audit_create(o, errorText, 256);
     check("noDiskWrite allows audit calls without a log path", a && !cx_audit_log_path(a)[0] && cx_audit_log(a, "info", "policy", "safe", errorText, 256) && cx_audit_write_report(a, &r, errorText, 256));
     check("noDiskWrite creates no directories or report", !exists(o->dataDir) && !exists(o->reportPath));
+    check("noDiskWrite still retains the complete redacted audit in memory",
+        cx_audit_snapshot(a, &snapshot, &snapshotBytes, &snapshotLines, &truncated)
+        && snapshotLines == 1 && !truncated && snapshotBytes > 0 && snapshot[snapshotBytes] == 0
+        && contains(snapshot, "[policy] safe\n"));
     cx_audit_close(a);
     o->noDiskWrite = FALSE; o->logFileEnabled = FALSE;
     path(o->dataDir, L"disabled-log"); path(o->reportPath, L"report-only\\run.json");

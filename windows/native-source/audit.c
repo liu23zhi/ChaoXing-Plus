@@ -13,6 +13,9 @@ struct CX_AUDIT {
     WCHAR logPath[CX_AUDIT_PATH_CAP];
     WCHAR reportPath[CX_AUDIT_PATH_CAP];
     char startedAt[25];
+    char *memory;
+    DWORD memoryUsed, memoryLines;
+    BOOL memoryTruncated;
 };
 
 typedef struct {
@@ -173,6 +176,8 @@ CX_AUDIT *cx_audit_create(const CX_OPTIONS *options, WCHAR *error, DWORD errorCa
     audit = (CX_AUDIT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CX_AUDIT));
     if (!audit) { fail(error, errorCap, L"Unable to allocate audit state.", 0); return NULL; }
     audit->file = INVALID_HANDLE_VALUE; audit->quiet = options->quiet; audit->noDiskWrite = options->noDiskWrite;
+    audit->memory = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_AUDIT_TEXT_LIMIT + 1);
+    if (!audit->memory) fail(error, errorCap, L"Unable to allocate audit memory log.", 0);
     stamp(audit->startedAt, FALSE);
     if (audit->noDiskWrite) return audit;
     if (options->reportPath[0] && !resolve_path(options->reportPath, audit->reportPath)) {
@@ -203,6 +208,18 @@ BOOL cx_audit_log(CX_AUDIT *audit, const char *level, const char *event,
     stamp(time, FALSE); append(&out, time); append(&out, " ["); single_line(&out, level, 32);
     append(&out, "] ["); single_line(&out, event, 96); append(&out, "] "); single_line(&out, message, 3500); put(&out, '\n');
     if (!audit->quiet) console_line(line, out.used);
+    if (audit->memory) {
+        if (!audit->memoryTruncated) {
+            if (out.used <= CX_AUDIT_TEXT_LIMIT - audit->memoryUsed) {
+                CopyMemory(audit->memory + audit->memoryUsed, line, out.used);
+                audit->memoryUsed += out.used;
+                audit->memory[audit->memoryUsed] = 0;
+                ++audit->memoryLines;
+            } else {
+                audit->memoryTruncated = TRUE;
+            }
+        }
+    }
     if (audit->file != INVALID_HANDLE_VALUE && !write_all(audit->file, line, out.used)) {
         code = GetLastError(); CloseHandle(audit->file); audit->file = INVALID_HANDLE_VALUE;
         HeapFree(GetProcessHeap(), 0, line);
@@ -322,7 +339,19 @@ BOOL cx_audit_write_report(CX_AUDIT *audit, const CX_AUDIT_REPORT *report,
 void cx_audit_close(CX_AUDIT *audit) {
     if (!audit) return;
     if (audit->file != INVALID_HANDLE_VALUE) CloseHandle(audit->file);
+    if (audit->memory) {
+        SecureZeroMemory(audit->memory, CX_AUDIT_TEXT_LIMIT + 1);
+        HeapFree(GetProcessHeap(), 0, audit->memory);
+    }
     HeapFree(GetProcessHeap(), 0, audit);
 }
 const WCHAR *cx_audit_log_path(const CX_AUDIT *audit) { return audit ? audit->logPath : L""; }
-
+BOOL cx_audit_snapshot(const CX_AUDIT *audit, const char **text, DWORD *length,
+                       DWORD *lines, BOOL *truncated) {
+    if (!audit || !audit->memory || !text || !length || !lines || !truncated || !audit->memoryUsed) return FALSE;
+    *text = audit->memory;
+    *length = audit->memoryUsed;
+    *lines = audit->memoryLines;
+    *truncated = audit->memoryTruncated;
+    return TRUE;
+}

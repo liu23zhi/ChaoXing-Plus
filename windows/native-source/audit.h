@@ -5,6 +5,7 @@
 
 typedef struct CX_AUDIT CX_AUDIT;
 
+#define CX_AUDIT_TEXT_LIMIT (2u * 1024u * 1024u)
 typedef enum CX_ENDPOINT_REASON {
     CX_ENDPOINT_NOT_STARTED,
     CX_ENDPOINT_NO_LISTENER,
@@ -76,6 +77,10 @@ const char *cx_endpoint_reason_name(CX_ENDPOINT_REASON reason);
 CX_AUDIT *cx_audit_create(const CX_OPTIONS *options, WCHAR *error, DWORD errorCap);
 BOOL cx_audit_log(CX_AUDIT *audit, const char *level, const char *event,
                   const char *message, WCHAR *error, DWORD errorCap);
+/* The in-memory copy exists even when noDiskWrite/logFileEnabled suppress the
+   local file. It contains only the same redacted audit lines as the file. */
+BOOL cx_audit_snapshot(const CX_AUDIT *audit, const char **text, DWORD *length,
+                       DWORD *lines, BOOL *truncated);
 BOOL cx_audit_write_report(CX_AUDIT *audit, const CX_AUDIT_REPORT *report,
                            WCHAR *error, DWORD errorCap);
 void cx_audit_close(CX_AUDIT *audit);
@@ -83,4 +88,3 @@ void cx_audit_close(CX_AUDIT *audit);
 const WCHAR *cx_audit_log_path(const CX_AUDIT *audit);
 
 #endif
-

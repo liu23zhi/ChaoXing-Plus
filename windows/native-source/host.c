@@ -19,6 +19,7 @@
 #include "elevation.h"
 #include "dpi.h"
 #include "home.h"
+#include "adapter-account.h"
 #include "script-lease.h"
 #include "resource.h"
 #include "ordinary-channel.inc"
@@ -545,6 +546,10 @@ static void h_audit_event(const char *level, const char *event, const char *mess
     logged = !h_audit || cx_audit_log(h_audit, level, event, message, error, 256);
     if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
     if (!logged && !h_quiet) h_print(L"[audit] File logging failed; continuing without the log file.\r\n");
+}
+static BOOL h_script_run_log_current(void *unused, const CX_OWNED_RUN_GRANT *grant) {
+    (void)unused;
+    return cx_script_lease_current_grant(grant);
 }
 static void h_sample_page(H_NATIVE_PAGE *page) {
     const CX_SESSION_STATS *stats = page->state ? cx_session_stats(page->state) : NULL;
@@ -3723,6 +3728,20 @@ done:
         if (!h_needs_elevation && options->reportPathSet) {
             h_copy(h_created_report_path, HOST_PATH_CAP, options->reportPath);
         }
+        /* Upload only after the run has reached its final stop event, while
+           the activation lease is still live. A failed upload never changes
+           the client run result; the local audit file is retained normally. */
+        if (!h_needs_elevation && h_script_session_config && h_script_session_config->verifiedExam.token[0]) {
+            const char *logText = NULL;
+            DWORD logLength = 0, logLines = 0;
+            BOOL logTruncated = FALSE, uploaded = FALSE, snapshotReady;
+            if (h_audit_lock_ready) EnterCriticalSection(&h_audit_lock);
+            snapshotReady = cx_audit_snapshot(h_audit, &logText, &logLength, &logLines, &logTruncated);
+            if (snapshotReady) uploaded = cx_adapter_report_script_run_log(&h_script_session_config->verifiedExam,
+                h_script_run_log_current, NULL, logText, logLength, logTruncated);
+            if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
+            if (snapshotReady && !uploaded) h_audit_event("warn", "report", "Complete run log upload did not complete");
+        }
         cx_audit_close(h_audit); h_audit = NULL;
     }
     /* File handles are closed above; only now remove this run's own artifacts. */
@@ -4212,6 +4231,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             }
         }
         if (ok) {
+            /* Home-driven runs (for example a non-silent script or an exam
+               test) already hold a verified lease in homeConfig. Expose that
+               same live grant to h_run only so its final audit upload can
+               use it; pending sessions keep their existing activation flow. */
+            if (!h_base_options.silentScenario) h_script_session_config = homeConfig;
             if (!homeHandoff && !h_base_options.silentScenario && (h_default_gui || h_exam_test)
                 && !h_base_options.attachPortSet && !h_base_options.listClients)
                 ok = cx_home_run(&h_base_options, homeConfig, h_home_exam, h_main_error, HOST_ERROR_CAP);
@@ -4319,11 +4343,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
 void __stdcall WinMainCRTStartup(void) {
     ExitProcess((UINT)WinMain(GetModuleHandleW(NULL), NULL, NULL, SW_HIDE));
 }
-
-
-
-
-
 
 
 
