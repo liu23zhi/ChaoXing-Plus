@@ -1428,6 +1428,7 @@ static void device_injection_tests(void) {
        后者绕过了 home_work 的真实注入路径，把实现改成固定值时用例仍会绿（假钉子）。 */
     {
         WCHAR first[CX_DEVICE_INSTANCE_CAP], second[CX_DEVICE_INSTANCE_CAP];
+        DWORD issuedBefore = state->issuedInstanceCount;
         BOOL made = home_device_begin_injection(state, state->deviceId);
         home_copy(first, CX_DEVICE_INSTANCE_CAP, state->injectInstance);
         home_device_end_injection(state);
@@ -1436,6 +1437,10 @@ static void device_injection_tests(void) {
         home_device_end_injection(state);
         check(made && first[0] && second[0] && lstrcmpW(first, second) != 0,
             "each browser session gets its own client instance");
+        check(state->issuedInstanceCount == issuedBefore + 2
+            && CompareStringOrdinal(state->issuedInstances[issuedBefore], -1, first, -1, FALSE) == CSTR_EQUAL
+            && CompareStringOrdinal(state->issuedInstances[issuedBefore + 1], -1, second, -1, FALSE) == CSTR_EQUAL,
+            "single EXE run remembers every issued browser UUID to retry collisions");
         /* 同时验证它确实是 UUIDv4 形态（36 字符、版本位 4、variant 8/9/a/b）。 */
         check(lstrlenW(first) == 36 && first[14] == L'4'
             && (first[19] == L'8' || first[19] == L'9' || first[19] == L'a' || first[19] == L'b'),
@@ -1656,6 +1661,7 @@ static void native_browser_run_log_tests(void) {
     HOME_STATE *state = make_home();
     HOME_NATIVE_SCOPE scope;
     char firstLaunch[37];
+    WCHAR label[512], expectedLabel[512];
     ZeroMemory(&scope, sizeof(scope));
     state->sessions[0].session = (CX_BROWSER_SESSION *)(UINT_PTR)41;
     state->sessions[0].native = &scope;
@@ -1665,6 +1671,11 @@ static void native_browser_run_log_tests(void) {
     lstrcpynW(scope.owner.device, L"host-device-id", ARRAYSIZE(scope.owner.device));
     lstrcpynW(state->sessions[0].instance, L"11111111-2222-4333-8444-555555555555", ARRAYSIZE(state->sessions[0].instance));
     lstrcpynW(state->sessions[0].version, L"6.3.1", ARRAYSIZE(state->sessions[0].version));
+    lstrcpynW(state->sessions[0].browser, L"edge", ARRAYSIZE(state->sessions[0].browser));
+    home_session_label(&state->sessions[0], label, ARRAYSIZE(label));
+    wsprintfW(expectedLabel, L"Edge 临时会话  PID 123  浏览器 UUID 11111111-2222-4333-8444-555555555555  扩展版本 6.3.1");
+    check(!lstrcmpW(label, expectedLabel),
+        "multi-browser session list shows the browser UUID after the PID");
     GetSystemTimeAsFileTime(&state->pendingReadyAt);
     nativeBrowserLogUploads = 0; nativeBrowserLogRejected = FALSE;
     check(home_run_log_begin(state, &state->sessions[0]) && state->sessions[0].runLog,

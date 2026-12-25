@@ -182,6 +182,8 @@ typedef struct HOME_STATE {
     HFONT font, titleFont, sectionFont;
     HOME_SESSION_SLOT *sessions;
     DWORD sessionCapacity;
+    WCHAR (*issuedInstances)[CX_DEVICE_INSTANCE_CAP];
+    DWORD issuedInstanceCount, issuedInstanceCapacity;
     WCHAR error[512];
     BOOL closing;
     BOOL endLeaseOnClose;
@@ -317,10 +319,13 @@ static BOOL home_reserve_ready(HOME_STATE *state) {
 
 static void home_free_tables(HOME_STATE *state) {
     if (state->sessions) HeapFree(GetProcessHeap(), 0, state->sessions);
+    if (state->issuedInstances) HeapFree(GetProcessHeap(), 0, state->issuedInstances);
     if (state->diagnosticReady) HeapFree(GetProcessHeap(), 0, state->diagnosticReady);
     state->sessions = NULL;
+    state->issuedInstances = NULL;
     state->diagnosticReady = NULL;
-    state->sessionCapacity = state->diagnosticReadyCount = state->readyCapacity = 0;
+    state->sessionCapacity = state->issuedInstanceCount = state->issuedInstanceCapacity = 0;
+    state->diagnosticReadyCount = state->readyCapacity = 0;
 }
 
 typedef enum { HOME_NATIVE_UNKNOWN, HOME_NATIVE_DENIED, HOME_NATIVE_CURRENT, HOME_NATIVE_CAPACITY, HOME_NATIVE_STALE } HOME_NATIVE_DECISION;
@@ -2010,17 +2015,39 @@ static BOOL home_device_confirm_over_limit(HOME_STATE *state) {
    把这里改成固定值时用例仍会绿（假钉子，2026-11-13 t143 踩过）。
 */
 static BOOL home_device_begin_injection(HOME_STATE *state, const WCHAR *confirmedId) {
+    WCHAR candidate[CX_DEVICE_INSTANCE_CAP];
+    DWORD attempt, i;
+    BOOL duplicate;
     if (!state || !confirmedId || !confirmedId[0] || lstrlenW(confirmedId) >= ARRAYSIZE(state->injectDeviceId)) return FALSE;
     home_copy(state->injectDeviceId, ARRAYSIZE(state->injectDeviceId), confirmedId);
     state->injectDeviceKeys = TRUE;
-    if (!cx_device_instance_new(state->injectInstance, CX_DEVICE_INSTANCE_CAP)) {
-        /* 拿不到随机源时宁可不注入，也不要让多个会话共用同一个 instance
-           （那会让服务端把不同会话判成同一实例）。 */
-        state->injectDeviceKeys = FALSE;
-        state->injectInstance[0] = 0;
-        return FALSE;
+    /* 每个浏览器会话生成一个新的随机 UUIDv4。随机碰撞概率极低，但仍在本次
+       EXE 运行内保存已发放集合并显式重抽，保证不同会话不会共用浏览器 UUID。 */
+    for (attempt = 0; attempt < 64; ++attempt) {
+        if (!cx_device_instance_new(candidate, CX_DEVICE_INSTANCE_CAP)) break;
+        duplicate = FALSE;
+        for (i = 0; i < state->issuedInstanceCount; ++i) {
+            if (CompareStringOrdinal(candidate, -1, state->issuedInstances[i], -1, TRUE) == CSTR_EQUAL) {
+                duplicate = TRUE;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        if (state->issuedInstanceCount >= state->issuedInstanceCapacity) {
+            void *grown = home_grow_table(state->issuedInstances, &state->issuedInstanceCapacity, sizeof(*state->issuedInstances));
+            if (!grown) break;
+            state->issuedInstances = (WCHAR (*)[CX_DEVICE_INSTANCE_CAP])grown;
+        }
+        home_copy(state->issuedInstances[state->issuedInstanceCount], CX_DEVICE_INSTANCE_CAP, candidate);
+        ++state->issuedInstanceCount;
+        home_copy(state->injectInstance, CX_DEVICE_INSTANCE_CAP, candidate);
+        return TRUE;
     }
-    return TRUE;
+    /* 拿不到随机源或无法保证唯一时宁可不注入，也不要让多个会话共用同一个
+       instance（那会让服务端把不同会话判成同一实例）。 */
+    state->injectDeviceKeys = FALSE;
+    state->injectInstance[0] = 0;
+    return FALSE;
 }
 
 static void home_device_end_injection(HOME_STATE *state) {
@@ -2037,6 +2064,8 @@ static void home_session_label(const HOME_SESSION_SLOT *slot, WCHAR *line, DWORD
     home_append(line, cap, L" 临时会话  PID ");
     wsprintfW(pid, L"%lu", (unsigned long)cx_browser_pid(slot->session));
     home_append(line, cap, pid);
+    home_append(line, cap, L"  浏览器 UUID ");
+    home_append(line, cap, slot->instance[0] ? slot->instance : L"—");
     home_append(line, cap, L"  扩展版本 ");
     home_append(line, cap, slot->version);
 }

@@ -148,6 +148,7 @@ const WINDOWS_PANEL_COLLAPSED_KEY = 'common.settings.windows-panel-collapsed';
 const WINDOWS_PANEL_TOP_KEY = 'common.settings.windows-panel-top';
 const WINDOWS_PANEL_RIGHT_KEY = 'common.settings.windows-panel-right';
 const WINDOWS_PANEL_WIDTH_KEY = 'common.settings.windows-panel-width';
+const BROWSER_INSTANCE_KEY = 'common.settings.device-instance';
 
 const WORK_OPTIONS_KEY = 'common.settings.work-options';
 const WORK_RESULTS_KEY = 'common.work-results.results';
@@ -694,6 +695,18 @@ function isWindowsHostRuntime() {
   }
 }
 
+/** Native multi-browser pages get one host-issued UUIDv4 per browser window. */
+function currentBrowserUuid() {
+  if (!nativeCacheMode) return '';
+  try {
+    const value = runtimeStore.get<unknown>(BROWSER_INSTANCE_KEY, '');
+    return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+      ? value : '';
+  } catch {
+    return '';
+  }
+}
+
 // 宿主 --no-disk-write 通过共享设置下发：Windows 端关闭题库缓存的读写与本地持久化。
 // 扩展端没有宿主注入，行为保持不变。
 function isWindowsNoDiskWrite() {
@@ -715,6 +728,8 @@ function resolveInitialWorkResultsPanelUiState() {
     ui.collapsed = !shellExpandRequested;
     if (!shellExpandRequested) {
       ui.collapsed = runtimeStore.get(WINDOWS_PANEL_COLLAPSED_KEY, true);
+      // 每个多浏览器临时页面都以折叠态打开；用户仍可点击标题展开当前页面。
+      if (nativeCacheMode) ui.collapsed = true;
     }
   }
   return ui;
@@ -1091,6 +1106,23 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
   title.style.fontWeight = '800';
   title.style.color = panelPinkTheme.text;
   title.style.letterSpacing = '0.02em';
+  title.style.minWidth = '0';
+  title.style.display = 'grid';
+  title.style.gap = '2px';
+  title.dataset.cxPanelTitle = 'true';
+  const browserUuid = currentBrowserUuid();
+  if (browserUuid) {
+    const uuidLine = createElement('div', { text: `浏览器 UUID：${browserUuid}` });
+    uuidLine.dataset.cxPanelBrowserUuid = 'true';
+    uuidLine.style.fontSize = '10px';
+    uuidLine.style.fontWeight = '600';
+    uuidLine.style.letterSpacing = '0';
+    uuidLine.style.lineHeight = '1.35';
+    uuidLine.style.color = panelPinkTheme.muted;
+    uuidLine.style.fontFamily = 'ui-monospace, SFMono-Regular, Consolas, monospace';
+    uuidLine.style.wordBreak = 'break-all';
+    title.append(uuidLine);
+  }
 
   const hint = createElement('div', { text: '点击折叠 · 可拖动' });
   hint.style.fontSize = '12px';
@@ -1101,6 +1133,7 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
 
   handle.setAttribute('role', 'button');
   handle.tabIndex = 0;
+  handle.style.gap = '8px';
   handle.onkeydown = (event) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
