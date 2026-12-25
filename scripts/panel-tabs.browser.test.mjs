@@ -110,7 +110,7 @@ test('panel tab contract', async (t) => {
     await page.waitForSelector(PANEL, { timeout: 20000 });
     // 面板根先挂载、body 稍后才填充：必须等真正的页签出现，
     // 否则读到的是折叠壳阶段（tabCount=0），看起来像「页签没生效」。
-    await page.waitForSelector(`${PANEL} [data-cx-panel-tab]`, { timeout: 20000 });
+    await page.waitForSelector(mode === 'windows' ? `${PANEL} [data-cx-exam-assistant]` : `${PANEL} [data-cx-panel-tab]`, { timeout: 20000 });
     return { page, context };
   };
 
@@ -178,14 +178,27 @@ test('panel tab contract', async (t) => {
       await extension.context.close();
     }
 
-    // ---- Windows 端：考试专用裁剪，无 study / cache ----
+    // ---- Windows 端：只显示考试答题助手的四块内容，不渲染页签或配置 ----
     const windows = await openPanel('windows');
     try {
-      const winTabs = await readTabs(windows.page);
-      assert.ok(winTabs.tabIds.includes('overview'), `Windows 端必须保留 overview，实际 ${JSON.stringify(winTabs.tabIds)}`);
-      assert.equal(winTabs.tabIds.includes('study'), false, `Windows 端不得有 study 页签，实际 ${JSON.stringify(winTabs.tabIds)}`);
-      assert.equal(winTabs.tabIds.includes('cache'), false, `Windows 端不得有 cache 页签，实际 ${JSON.stringify(winTabs.tabIds)}`);
-      assert.deepEqual(winTabs.visiblePanels, ['overview'], `Windows 端默认应停在 overview，实际 ${JSON.stringify(winTabs.visiblePanels)}`);
+      const win = await windows.page.evaluate((selector) => {
+        const root = document.querySelector(selector);
+        return {
+          tabs: root.querySelectorAll('[data-cx-panel-tab]').length,
+          panels: root.querySelectorAll('[data-cx-panel-tab-panel]').length,
+          sections: Array.from(root.querySelectorAll('[data-cx-exam-section]')).map((node) => node.dataset.cxExamSection),
+          displays: Array.from(root.querySelectorAll('[data-cx-exam-display]')).map((node) => node.dataset.cxExamDisplay),
+          text: root.textContent
+        };
+      }, PANEL);
+      assert.equal(win.tabs, 0, 'Windows 端不再显示配置/状态/结果页签');
+      assert.equal(win.panels, 0);
+      assert.deepEqual(win.sections, ['status', 'displays', 'results']);
+      assert.deepEqual(win.displays, ['答题显示', '搜题显示']);
+      assert.match(win.text, /考试答题助手/);
+      for (const removed of ['题库配置', '题库状态', '暂停答题', '继续答题', '清空结果', '答题设置', '缓存题目']) {
+        assert.equal(win.text.includes(removed), false, `Windows 考试助手不应出现 ${removed}`);
+      }
     } finally {
       await windows.context.close();
     }

@@ -163,7 +163,7 @@ async function openPanel(mode) {
   }
 
   await page.waitForSelector(PANEL, { timeout: 20000 });
-  await page.waitForSelector(`${PANEL} [data-cx-panel-tab]`, { timeout: 20000 });
+  await page.waitForSelector(mode === 'windows' ? `${PANEL} [data-cx-exam-assistant]` : `${PANEL} [data-cx-panel-tab]`, { timeout: 20000 });
   return { page, context };
 }
 
@@ -304,7 +304,7 @@ test('五个页签都能点，切走再切回滚动位置不变', async (t) => {
   }
 });
 
-test('Windows 端保留状态页签，且状态页有内容', async (t) => {
+test('Windows 端只显示考试答题助手四区，长答题结果仍可滚动', async (t) => {
   if (!existsSync(WINDOWS_BUNDLE)) return t.skip('dist-windows 未构建（先 npm run build:windows）');
   const executablePath = process.env.CX_BROWSER_EXECUTABLE;
   if (!executablePath) return t.skip('未设置 CX_BROWSER_EXECUTABLE');
@@ -320,22 +320,43 @@ test('Windows 端保留状态页签，且状态页有内容', async (t) => {
   try {
     const { page, context } = await openPanel('windows');
     try {
-      const tabIds = await page.evaluate((selector) => Array.from(
-        document.querySelector(selector).querySelectorAll('[data-cx-panel-tab]')
-      ).map((node) => node.dataset.cxPanelTab), PANEL);
-      assert.deepEqual(tabIds, ['overview', 'tiku', 'status'],
-        `Windows 端必须保留 status 并裁掉 cache/study，实际 ${JSON.stringify(tabIds)}`);
+      const layout = await page.evaluate((selector) => {
+        const root = document.querySelector(selector);
+        return {
+          tabs: root.querySelectorAll('[data-cx-panel-tab]').length,
+          panels: root.querySelectorAll('[data-cx-panel-tab-panel]').length,
+          assistant: Boolean(root.querySelector('[data-cx-exam-assistant]')),
+          sections: Array.from(root.querySelectorAll('[data-cx-exam-section]')).map((node) => node.dataset.cxExamSection),
+          displays: Array.from(root.querySelectorAll('[data-cx-exam-display]')).map((node) => node.dataset.cxExamDisplay),
+          status: root.querySelector('[data-cx-panel-status]')?.textContent ?? '',
+          progress: Array.from(root.querySelectorAll('[data-cx-exam-display]')).map((node) => node.textContent),
+          text: root.textContent,
+          items: root.querySelectorAll('[data-work-results-list="true"] > *').length
+        };
+      }, PANEL);
+      assert.equal(layout.assistant, true);
+      assert.equal(layout.tabs, 0, 'Windows 考试助手不再保留页签');
+      assert.equal(layout.panels, 0, 'Windows 考试助手不再保留配置/状态页签内容');
+      assert.deepEqual(layout.sections, ['status', 'displays', 'results']);
+      assert.deepEqual(layout.displays, ['答题显示', '搜题显示']);
+      assert.match(layout.status, /已完成/);
+      assert.match(layout.progress[0], /答题显示.*24\/24.*已答题/);
+      assert.match(layout.progress[1], /搜题显示.*24\/24.*已搜题/);
+      assert.match(layout.text, /答题结果/);
+      for (const removed of ['题库配置', '题库状态', '暂停答题', '继续答题', '清空结果', '重答本题', '答题设置', '缓存题目']) {
+        assert.equal(layout.text.includes(removed), false, `Windows 考试助手不应显示 ${removed}`);
+      }
+      assert.equal(layout.items, 24, '答题结果应直接渲染为题目列表，不依赖已移除的切换按钮');
 
-      await page.click('[data-cx-panel-tab="status"]');
-      await page.waitForSelector(`${PANEL} [data-cx-status-panel]`, { timeout: 10000 });
-      // ⚠️ 必须显式等三区块出现，不能断言时「刚好没到」。
-      // 面板容器先挂载、状态数据是异步 fetch 来的 —— 只等面板会拿到 hasBand=false，
-      // 表现为「3 次跑 1 次过、2 次失败」的竞态（实测确认）。
-      await page.waitForSelector(`${PANEL} [data-cx-status-band]`, { timeout: 10000 });
-      await page.waitForSelector(`${PANEL} [data-cx-status-minutes]`, { timeout: 10000 });
-      const cells = await page.evaluate((selector) => document.querySelector(selector)
-        .querySelectorAll('[data-cx-status-cell]').length, PANEL);
-      assert.equal(cells, 288, `Windows 端状态页也必须是 288 格，实际 ${cells}`);
+      const scrolled = await page.evaluate((selector) => {
+        const list = document.querySelector(selector).querySelector('[data-work-results-list="true"]');
+        const maxScroll = list.scrollHeight - list.clientHeight;
+        list.scrollTop = Math.min(120, maxScroll);
+        return { maxScroll, afterScroll: list.scrollTop, items: list.children.length };
+      }, PANEL);
+      assert.ok(scrolled.maxScroll > 0, `答题结果列表必须可滚动，实际 maxScroll=${scrolled.maxScroll}`);
+      assert.ok(scrolled.afterScroll > 0 && scrolled.items === 24,
+        `答题结果列表必须真的滚起来，实际 ${JSON.stringify(scrolled)}`);
     } finally {
       await context.close();
     }
@@ -344,4 +365,3 @@ test('Windows 端保留状态页签，且状态页有内容', async (t) => {
     browser = undefined;
   }
 });
-

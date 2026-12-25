@@ -21,7 +21,9 @@ before(async () => {
     'applyThinScrollbar', 'applyScrollPaneStyle', 'ensurePanelStyleSheet',
     'createPanelStatusStrip', 'resolvePanelOuterWidth',
     // 面板顶部页签：createWorkResultsPanel 现在用它们把板块收进互斥页签。
-    'createPanelTabBar', 'createPanelTabPanel', 'createPanelRenderFailureView'
+    'createPanelTabBar', 'createPanelTabPanel', 'createPanelRenderFailureView',
+    // Windows 考试专用展示面板。
+    'createExamAnswerAssistantPanel', 'createExamDisplayChip'
   ]);
   const resetNames = new Set(['clearAndRetryWorkResults', 'patchWorkResult', 'mergeIncomingWorkResults',
     'shouldPreserveExistingWorkResult', 'hasUsableWorkResultAnswer']);
@@ -207,9 +209,8 @@ async function clickPauseControl(page) {
     .find((button) => button.textContent === '暂停答题' || button.textContent === '继续答题')?.click());
 }
 
-for (const windowsExamOnly of [false, true]) {
-  test(`pause control stays visible through the worker lifecycle (${windowsExamOnly ? 'Windows' : 'extension'} panel)`, async (t) => {
-    const page = await openPanel(t, windowsExamOnly);
+test('pause control stays visible through the worker lifecycle (extension panel)', async (t) => {
+    const page = await openPanel(t, false);
     assert.deepEqual(await pauseControl(page), [{ text: '暂停答题', disabled: false, visible: true }]);
     await page.evaluate(() => window.panelHarness.attach('worker', false));
     assert.deepEqual(await pauseControl(page), [{ text: '暂停答题', disabled: false, visible: true }]);
@@ -231,7 +232,37 @@ for (const windowsExamOnly of [false, true]) {
       worker: { running: false, stopped: false, stops: 1, continues: 1 }
     });
   });
-}
+
+test('Windows 考试助手只展示状态、答题/搜题进度和结果，不渲染操作按钮或配置入口', async (t) => {
+  const page = await openPanel(t, true);
+  const initial = await page.evaluate(() => {
+    const root = document.querySelector('#panel');
+    return {
+      assistant: Boolean(root.querySelector('[data-cx-exam-assistant]')),
+      sections: Array.from(root.querySelectorAll('[data-cx-exam-section]')).map((node) => node.dataset.cxExamSection),
+      displays: Array.from(root.querySelectorAll('[data-cx-exam-display]')).map((node) => node.dataset.cxExamDisplay),
+      text: root.textContent,
+      buttons: Array.from(root.querySelectorAll('button')).map((button) => button.textContent)
+    };
+  });
+  assert.equal(initial.assistant, true);
+  assert.deepEqual(initial.sections, ['status', 'displays', 'results']);
+  assert.deepEqual(initial.displays, ['答题显示', '搜题显示']);
+  assert.deepEqual(initial.buttons, []);
+  for (const removed of ['题库配置', '题库状态', '暂停答题', '继续答题', '清空结果', '重答本题', '答题设置', '缓存题目']) {
+    assert.equal(initial.text.includes(removed), false, `Windows 考试助手不应显示 ${removed}`);
+  }
+  await page.evaluate(() => window.panelHarness.results());
+  const progress = await page.evaluate(() => ({
+    answer: document.querySelector('[data-cx-exam-display="答题显示"]').textContent,
+    search: document.querySelector('[data-cx-exam-display="搜题显示"]').textContent,
+    results: document.querySelector('[data-cx-exam-section="results"]').textContent
+  }));
+  assert.match(progress.answer, /答题显示.*1\/1.*已答题/);
+  assert.match(progress.search, /搜题显示.*1\/1.*已搜题/);
+  assert.match(progress.results, /答题结果/);
+  assert.match(progress.results, /Question/);
+});
 
 test('pause control reads the current worker and pause state at click time', async (t) => {
   const page = await openPanel(t);

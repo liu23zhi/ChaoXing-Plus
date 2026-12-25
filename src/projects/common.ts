@@ -546,8 +546,13 @@ function createPanelTabPanel(tab: WorkResultsPanelTab, active: WorkResultsPanelT
  * 「当前在做什么」状态条：七个状态互斥，颜色 + 文字双重表达（不只靠颜色），
  * 进行中的状态带脉冲，切换时用户能立刻看到变化。
  */
-function createPanelStatusStrip(input: { results: SimplifyWorkResult[]; paused: boolean; running: boolean }) {
+function createPanelStatusStrip(input: { results: SimplifyWorkResult[]; paused: boolean; running: boolean; displayOnly?: boolean }) {
   const snapshot = resolvePanelActivityState(input);
+  const displayOnlyDetail: Record<string, string> = {
+    paused: '当前标签页的自动答题已暂停。',
+    'waiting-manual': '有关键题需要人工处理，完成后会继续后续题目。',
+    error: '有题目搜题失败，请查看下方答题结果中的错误说明。'
+  };
   // 状态条底色必须是纯白不透明：彩色半透明底会把正文对比度拉到 4.04:1（pink 实测），
   // 状态差异改由 4px 左边框色 + 圆点 + 文字共同表达（三重编码，不只靠颜色）。
   const accentByTone: Record<string, string> = {
@@ -600,7 +605,7 @@ function createPanelStatusStrip(input: { results: SimplifyWorkResult[]; paused: 
 
   labelRow.append(dot, label);
 
-  const detail = createElement('div', { text: snapshot.detail });
+  const detail = createElement('div', { text: input.displayOnly ? (displayOnlyDetail[snapshot.state] ?? snapshot.detail) : snapshot.detail });
   detail.style.fontSize = '12px';
   detail.style.lineHeight = '1.6';
   detail.style.color = panelPinkTheme.text;
@@ -1537,7 +1542,7 @@ function applyQuestionTextWrapStyle(element: HTMLElement) {
   element.style.wordBreak = 'break-word';
 }
 
-function createErrorSummaryBlock(errorText: string, extraDetails: string[] = []) {
+function createErrorSummaryBlock(errorText: string, extraDetails: string[] = [], displayOnly = false) {
   const summary = summarizeSearchInfoError(errorText);
   const container = createElement('div');
   container.style.display = 'grid';
@@ -1553,14 +1558,17 @@ function createErrorSummaryBlock(errorText: string, extraDetails: string[] = [])
   applyQuestionTextWrapStyle(title);
   container.append(title);
 
-  // 只给错误码是不够的：必须直接告诉用户下一步该做什么。
-  const nextStep = createElement('div', { text: describeSearchErrorNextStep(errorText) });
-  nextStep.style.fontSize = '12px';
-  nextStep.style.fontWeight = '700';
-  nextStep.style.lineHeight = '1.6';
-  nextStep.style.color = panelPinkTheme.dangerFg;
-  applyQuestionTextWrapStyle(nextStep);
-  container.append(nextStep);
+  // 只给错误码是不够的：完整面板直接告诉用户下一步该做什么。考试客户端是
+  // 只读显示器，没有「重答本题」「题库配置」入口，不能显示不存在的操作指引。
+  if (!displayOnly) {
+    const nextStep = createElement('div', { text: describeSearchErrorNextStep(errorText) });
+    nextStep.style.fontSize = '12px';
+    nextStep.style.fontWeight = '700';
+    nextStep.style.lineHeight = '1.6';
+    nextStep.style.color = panelPinkTheme.dangerFg;
+    applyQuestionTextWrapStyle(nextStep);
+    container.append(nextStep);
+  }
 
   const details = Array.from(new Set([...summary.details, ...extraDetails]));
   for (const text of details) {
@@ -1727,7 +1735,7 @@ function getWorkResultStats() {
   };
 }
 
-function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
+function createWorkResultsDetail(result: SimplifyWorkResult | undefined, displayOnly = false) {
   const container = createElement('div');
   applySectionCardStyle(container, {
     padding: '14px',
@@ -1771,56 +1779,58 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
   titleWrap.append(title, metaRow);
   container.append(titleWrap);
 
-  const runtimeControls = state.workResults.runtimeControls;
-  const selectedIndex = state.workResults.currentResultIndex;
-  const canRetry = Boolean(
-    !state.workResults.resetOperation && runtimeControls?.retryQuestion && (runtimeControls.canRetryQuestion?.(selectedIndex) ?? true)
-  );
+  if (!displayOnly) {
+    const runtimeControls = state.workResults.runtimeControls;
+    const selectedIndex = state.workResults.currentResultIndex;
+    const canRetry = Boolean(
+      !state.workResults.resetOperation && runtimeControls?.retryQuestion && (runtimeControls.canRetryQuestion?.(selectedIndex) ?? true)
+    );
 
-  const detailActions = createElement('div');
-  detailActions.style.display = 'flex';
-  detailActions.style.gap = '8px';
-  detailActions.style.flexWrap = 'wrap';
+    const detailActions = createElement('div');
+    detailActions.style.display = 'flex';
+    detailActions.style.gap = '8px';
+    detailActions.style.flexWrap = 'wrap';
 
-  const retryButton = createElement('button', { text: result.retrying ? '正在重答...' : '重答本题' });
-  retryButton.disabled = !canRetry || Boolean(result.retrying);
-  retryButton.onclick = async () => {
-    if (!runtimeControls || !canRetry || result.retrying) {
-      return;
-    }
-
-    const previousResult = { ...result };
-    const retryGeneration = state.workResults.resetGeneration;
-    const isCurrentRetry = () => state.workResults.runtimeControls === runtimeControls
-      && state.workResults.resetGeneration === retryGeneration && !state.workResults.resetOperation;
-    patchWorkResult(selectedIndex, { retrying: true, error: undefined, manual: false });
-    try {
-      const retried = await runtimeControls.retryQuestion(selectedIndex);
-      if (!isCurrentRetry()) return;
-      if (retried) {
-        patchWorkResult(selectedIndex, {
-          ...retried,
-          retrying: false,
-          manual: false
-        });
-      } else {
-        patchWorkResult(selectedIndex, { ...previousResult, retrying: false });
+    const retryButton = createElement('button', { text: result.retrying ? '正在重答...' : '重答本题' });
+    retryButton.disabled = !canRetry || Boolean(result.retrying);
+    retryButton.onclick = async () => {
+      if (!runtimeControls || !canRetry || result.retrying) {
+        return;
       }
-    } catch (err) {
-      if (!isCurrentRetry()) return;
-      patchWorkResult(selectedIndex, {
-        retrying: false,
-        error: (err as Error).message || String(err)
-      });
-    }
-  };
 
-  applyActionButtonStyle(retryButton, 'primary');
-  detailActions.append(retryButton);
-  container.append(detailActions);
+      const previousResult = { ...result };
+      const retryGeneration = state.workResults.resetGeneration;
+      const isCurrentRetry = () => state.workResults.runtimeControls === runtimeControls
+        && state.workResults.resetGeneration === retryGeneration && !state.workResults.resetOperation;
+      patchWorkResult(selectedIndex, { retrying: true, error: undefined, manual: false });
+      try {
+        const retried = await runtimeControls.retryQuestion(selectedIndex);
+        if (!isCurrentRetry()) return;
+        if (retried) {
+          patchWorkResult(selectedIndex, {
+            ...retried,
+            retrying: false,
+            manual: false
+          });
+        } else {
+          patchWorkResult(selectedIndex, { ...previousResult, retrying: false });
+        }
+      } catch (err) {
+        if (!isCurrentRetry()) return;
+        patchWorkResult(selectedIndex, {
+          retrying: false,
+          error: (err as Error).message || String(err)
+        });
+      }
+    };
+
+    applyActionButtonStyle(retryButton, 'primary');
+    detailActions.append(retryButton);
+    container.append(detailActions);
+  }
 
   if (result.error) {
-    container.append(createErrorSummaryBlock(result.error));
+    container.append(createErrorSummaryBlock(result.error, [], displayOnly));
   }
 
   if (result.searchInfos.length === 0) {
@@ -1863,7 +1873,7 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
     block.append(headerRow);
 
     if (info.error) {
-      block.append(createErrorSummaryBlock(info.error));
+      block.append(createErrorSummaryBlock(info.error, [], displayOnly));
     }
 
     if (info.homepage) {
@@ -1913,6 +1923,195 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
     container.append(block);
   }
 
+  return container;
+}
+
+function createExamDisplayChip(title: string, metric: string, value: string) {
+  const chip = createElement('div');
+  chip.dataset.cxExamDisplay = title;
+  chip.style.display = 'grid';
+  chip.style.gap = '4px';
+  chip.style.minWidth = '0';
+  chip.style.padding = '12px';
+  chip.style.borderRadius = '14px';
+  chip.style.background = panelPinkTheme.surfaceStrong;
+  chip.style.border = `1px solid ${panelPinkTheme.border}`;
+  chip.style.boxShadow = `0 8px 22px ${panelShadowColor(0.08)}`;
+
+  const heading = createElement('div', { text: title });
+  heading.style.fontSize = '12px';
+  heading.style.fontWeight = '800';
+  heading.style.color = panelPinkTheme.text;
+
+  const number = createElement('div', { text: value });
+  number.style.fontSize = '20px';
+  number.style.fontWeight = '800';
+  number.style.lineHeight = '1.3';
+  number.style.color = panelPinkTheme.text;
+  number.style.fontVariantNumeric = 'tabular-nums';
+
+  const caption = createElement('div', { text: metric });
+  caption.style.fontSize = '11px';
+  caption.style.color = panelPinkTheme.muted;
+  chip.dataset.cxExamMetric = metric;
+  chip.setAttribute('role', 'group');
+  chip.setAttribute('aria-label', `${title}：${metric} ${value}`);
+  chip.append(heading, number, caption);
+  return chip;
+}
+
+/**
+ * Windows 考试客户端的精简界面：只显示考试答题助手的当前状态、答题进度、
+ * 搜题进度与下方答题结果。配置、设置、缓存和页签属于完整扩展/多浏览器面板，
+ * 不在这里渲染；这里也不提供操作按钮，避免考试浮层混入控制台功能。
+ */
+function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultStats>) {
+  const container = createElement('div');
+  container.dataset.cxExamAssistant = 'true';
+  container.style.display = 'grid';
+  container.style.gap = '14px';
+
+  const hero = createElement('div');
+  hero.style.padding = '16px';
+  hero.style.borderRadius = '18px';
+  hero.style.background = panelPinkTheme.heroGradient;
+  hero.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
+  hero.style.boxShadow = panelPinkTheme.heroShadow;
+  hero.style.display = 'grid';
+  hero.style.gap = '12px';
+
+  const title = createElement('div', { text: '考试答题助手' });
+  applySectionTitleStyle(title, 'hero');
+  applyQuestionTextWrapStyle(title);
+
+  const statusSection = createElement('div');
+  statusSection.dataset.cxExamSection = 'status';
+  statusSection.style.display = 'grid';
+  statusSection.style.gap = '6px';
+
+  const statusTitle = createElement('div', { text: '状态显示' });
+  statusTitle.style.fontSize = '12px';
+  statusTitle.style.fontWeight = '800';
+  statusTitle.style.color = panelPinkTheme.text;
+
+  syncWorkResultsControlDocument();
+  const runtimeControls = state.workResults.runtimeControls;
+  const isRunning = runtimeControls?.isRunning() ?? false;
+  if (isRunning && tabAnswerPause.isPaused() && !runtimeControls!.isStopped()) runtimeControls!.stop();
+  const isPaused = tabAnswerPause.isPaused() || (isRunning && runtimeControls!.isStopped());
+  const statusStrip = createPanelStatusStrip({
+    results: state.workResults.results,
+    paused: isPaused,
+    running: isRunning,
+    displayOnly: true
+  });
+  statusSection.append(statusTitle, statusStrip);
+
+  const displays = createElement('div');
+  displays.dataset.cxExamSection = 'displays';
+  displays.style.display = 'grid';
+  displays.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
+  displays.style.gap = '10px';
+  displays.append(
+    createExamDisplayChip('答题显示', '已答题', `${stats.resolvedCount}/${stats.totalQuestionCount}`),
+    createExamDisplayChip('搜题显示', '已搜题', `${stats.requestedCount}/${stats.totalQuestionCount}`)
+  );
+
+  hero.append(title, statusSection, displays);
+  container.append(hero);
+
+  const resultsSection = createElement('div');
+  resultsSection.dataset.cxExamSection = 'results';
+  applySectionCardStyle(resultsSection, {
+    padding: '14px',
+    background: panelPinkTheme.sectionGradient,
+    border: `1px solid ${panelPinkTheme.border}`
+  });
+  resultsSection.style.display = 'grid';
+  resultsSection.style.gap = '12px';
+
+  const resultsHeader = createElement('div');
+  resultsHeader.style.display = 'flex';
+  resultsHeader.style.alignItems = 'center';
+  resultsHeader.style.justifyContent = 'space-between';
+  resultsHeader.style.gap = '8px';
+  resultsHeader.style.flexWrap = 'wrap';
+  const resultsTitle = createElement('div', { text: '答题结果' });
+  applySectionTitleStyle(resultsTitle, 'section');
+  const summary = createElement('div', {
+    text: `当前共 ${stats.totalQuestionCount} 题，已完成 ${stats.resolvedCount} 题。`
+  });
+  applyHintTextStyle(summary);
+  resultsHeader.append(resultsTitle, summary);
+  resultsSection.append(resultsHeader);
+
+  if (state.workResults.results.length === 0) {
+    const empty = createElement('div', { text: '暂无搜索结果。开始答题后，结果会实时显示在这里。' });
+    empty.style.color = panelPinkTheme.subtle;
+    empty.style.textAlign = 'center';
+    empty.style.padding = '20px 12px';
+    empty.style.borderRadius = '14px';
+    empty.style.background = panelPinkTheme.surface;
+    empty.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
+    resultsSection.append(empty);
+  } else {
+    const list = createElement('div');
+    list.dataset.workResultsList = 'true';
+    list.style.display = 'grid';
+    list.style.gap = '10px';
+    applyScrollPaneStyle(list, 260);
+
+    const selectResult = (index: number) => {
+      state.workResults.currentResultIndex = index;
+      renderWorkResultsPanel();
+      const handlerType = state.workResults.questionPositionSyncHandlerType;
+      if (handlerType) questionPositionSyncHandlers[handlerType]?.(index);
+    };
+
+    state.workResults.results.forEach((result, index) => {
+      const item = createElement('button');
+      item.type = 'button';
+      const tone = resolveWorkResultTone(result, index === state.workResults.currentResultIndex);
+      item.style.textAlign = 'left';
+      item.style.padding = '12px';
+      item.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
+      item.style.borderRadius = '14px';
+      item.style.cursor = 'pointer';
+      item.style.boxShadow = `0 8px 22px ${panelShadowColor(0.06)}`;
+      item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
+      if (tone === 'selected') {
+        item.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
+        item.style.background = panelPinkTheme.primarySoft;
+      } else if (tone === 'manual') {
+        item.style.border = `1px solid ${panelPinkTheme.warningFg}`;
+        item.style.background = panelPinkTheme.warningBg;
+      } else if (tone === 'success') {
+        item.style.border = `1px solid ${panelPinkTheme.successFg}`;
+        item.style.background = panelPinkTheme.successBg;
+      } else if (tone === 'danger') {
+        item.style.border = `1px solid ${panelPinkTheme.dangerFg}`;
+        item.style.background = panelPinkTheme.dangerBg;
+      } else {
+        item.style.border = `1px solid ${panelPinkTheme.border}`;
+        item.style.background = panelPinkTheme.surfaceStrong;
+      }
+
+      const question = createElement('div', { text: `${index + 1}. ${result.question || '未识别题目'}` });
+      question.style.fontWeight = '700';
+      question.style.wordBreak = 'break-word';
+      question.style.color = panelPinkTheme.text;
+      question.style.lineHeight = '1.6';
+      const status = createElement('div', { text: formatWorkResultStatus(result) });
+      status.style.fontSize = '12px';
+      status.style.color = panelPinkTheme.muted;
+      status.style.marginTop = '6px';
+      item.append(question, status);
+      item.onclick = () => selectResult(index);
+      list.append(item);
+    });
+    resultsSection.append(list, createWorkResultsDetail(state.workResults.results[state.workResults.currentResultIndex], true));
+  }
+  container.append(resultsSection);
   return container;
 }
 
@@ -2889,6 +3088,8 @@ function createWorkResultsPanel() {
   const restrictedTab = (tab: WorkResultsPanelTab) => tab === 'tiku' || tab === 'status' || tab === 'answer';
 
   const stats = getWorkResultStats();
+
+  if (windowsExamOnly) return createExamAnswerAssistantPanel(stats);
 
   const hero = createElement('div');
   hero.style.padding = '16px';
@@ -4197,4 +4398,3 @@ export const CommonProject = Project.create({
     }
   }
 });
-
