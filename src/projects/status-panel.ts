@@ -1008,15 +1008,8 @@ function describeRecentSearchIdle(snapshot: ServiceStatusSnapshot | null, window
   return observed.length === windowMinutes ? '最近采样窗口内没有搜题请求。' : '最近窗口覆盖不足；已采样分钟没有搜题请求。';
 }
 
-function createSearchStatusCard(
-  snapshot: ServiceStatusSnapshot | null,
-  theme: ServiceStatusPanelTheme,
-  onRequestRefresh: (() => void) | undefined
-): HTMLElement {
-  const card = createSectionCard(theme);
-  card.dataset.cxStatusSearch = 'true';
-  card.append(createSectionTitle(theme, '搜题接口'));
-
+function searchStatusRows(snapshot: ServiceStatusSnapshot | null, theme: ServiceStatusPanelTheme): HTMLElement[] {
+  const rows: HTMLElement[] = [];
   const search = snapshot?.search ?? null;
   let tone: StatusTone;
   if (snapshot?.kind === 'agreement-required' || snapshot?.kind === 'no-token' || snapshot?.kind === 'rejected' || snapshot?.kind === 'forbidden') {
@@ -1054,29 +1047,39 @@ function createSearchStatusCard(
   label.style.color = tone.color;
   label.style.minWidth = '0';
   headRow.append(dot, label);
-  card.append(headRow);
+  rows.push(headRow);
 
   if (snapshot?.kind === 'agreement-required') {
-    card.append(createHintLine(theme, '请先联网确认并同意当前用户协议，再刷新题库状态。'));
+    rows.push(createHintLine(theme, '请先联网确认并同意当前用户协议，再刷新题库状态。'));
   } else if (snapshot?.kind === 'no-token') {
-    card.append(createHintLine(theme, '状态数据需要通过访问令牌读取。请在「题库配置」里填写访问令牌后刷新。'));
+    rows.push(createHintLine(theme, '状态数据需要通过访问令牌读取。请在「题库配置」里填写访问令牌后刷新。'));
   } else if (snapshot?.kind === 'rejected' || snapshot?.kind === 'forbidden') {
     const serverMessage = String(snapshot.serverMessage ?? '').trim();
-    card.append(createHintLine(theme, serverMessage || (snapshot.authProblem === 'forbidden'
+    rows.push(createHintLine(theme, serverMessage || (snapshot.authProblem === 'forbidden'
       ? '当前访问令牌无权读取状态数据，请联系管理员确认权限。'
       : '访问令牌未通过服务端验证，请检查题库配置中的令牌。')));
   } else if (!search) {
-    card.append(createHintLine(theme, '当前服务暂未提供搜题接口统计，请更新题库服务后重试。'));
+    rows.push(createHintLine(theme, '当前服务暂未提供搜题接口统计，请更新题库服务后重试。'));
   } else if (search.samples === 0) {
-    card.append(createHintLine(theme, '尚未采集到搜题接口状态数据。'));
+    rows.push(createHintLine(theme, '尚未采集到搜题接口状态数据。'));
   } else if (search.totalRequests === 0) {
-    card.append(createHintLine(theme, describeRecentSearchIdle(snapshot, snapshot?.searchSummaryWindowMinutes ?? 5)));
+    rows.push(createHintLine(theme, describeRecentSearchIdle(snapshot, snapshot?.searchSummaryWindowMinutes ?? 5)));
   } else {
     const latency = search.avgLatencyMs === null ? '未知' : `${Math.round(search.avgLatencyMs)}ms`;
-    card.append(createHintLine(theme, `成功率 ${formatServiceStatusPercent(search.successRate)} · 平均延迟 ${latency}`));
-    card.append(createHintLine(theme, `最近 ${snapshot?.searchSummaryWindowMinutes ?? 5} 分钟 · ${search.successRequests} 次成功 / ${search.totalRequests} 次请求`));
+    rows.push(createHintLine(theme, `成功率 ${formatServiceStatusPercent(search.successRate)} · 平均延迟 ${latency}`));
+    rows.push(createHintLine(theme, `最近 ${snapshot?.searchSummaryWindowMinutes ?? 5} 分钟 · ${search.successRequests} 次成功 / ${search.totalRequests} 次请求`));
   }
 
+  return rows;
+}
+
+function createSearchStatusCard(
+  theme: ServiceStatusPanelTheme,
+  onRequestRefresh: (() => void) | undefined
+) {
+  const card = createSectionCard(theme);
+  card.dataset.cxStatusSearch = 'true';
+  card.append(createSectionTitle(theme, '搜题接口'));
   const footer = el('div');
   footer.style.display = 'flex';
   footer.style.alignItems = 'center';
@@ -1086,10 +1089,8 @@ function createSearchStatusCard(
   footer.style.flexWrap = 'wrap';
   footer.style.paddingTop = '10px';
   footer.style.borderTop = '1px solid ' + theme.border;
-  footer.append(createHintLine(theme, snapshot
-    ? snapshot.searchSummaryAsOfMs != null ? '服务器统计截至 ' + historyTime(snapshot.searchSummaryAsOfMs, true) + '（北京时间）'
-      : '本机读取时间 ' + historyTime(snapshot.updatedAt, true) + '（北京时间）'
-    : '尚未取到搜题接口状态数据。'));
+  const stamp = createHintLine(theme, '');
+  footer.append(stamp);
 
   const refresh = el('button');
   refresh.type = 'button';
@@ -1107,8 +1108,22 @@ function createSearchStatusCard(
   if (!onRequestRefresh) refresh.title = '状态页刷新入口未接线';
   refresh.onclick = () => onRequestRefresh?.();
   footer.append(refresh);
-  card.append(footer);
-  return card;
+  let rows: HTMLElement[] = [];
+  const update = (snapshot: ServiceStatusSnapshot | null) => {
+    const next = searchStatusRows(snapshot, theme);
+    if (rows.length) {
+      for (const row of rows) row.remove();
+      footer.before(...next);
+    } else {
+      card.append(...next, footer);
+    }
+    rows = next;
+    stamp.textContent = snapshot
+      ? snapshot.searchSummaryAsOfMs != null ? '服务器统计截至 ' + historyTime(snapshot.searchSummaryAsOfMs, true) + '（北京时间）'
+        : '本机读取时间 ' + historyTime(snapshot.updatedAt, true) + '（北京时间）'
+      : '尚未取到搜题接口状态数据。';
+  };
+  return { card, refresh, update };
 }
 
 type SearchHistoryBucket = ServiceStatusBucket & { points: ServiceStatusSample[] };
@@ -1177,13 +1192,12 @@ function searchHistoryInterval(view: SearchHistoryView, bucket: SearchHistoryBuc
 
 let searchHistoryId = 0;
 
-function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: ServiceStatusPanelTheme, nowMs: number): HTMLElement {
+function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
   const card = createSectionCard(theme);
   card.dataset.cxStatusHistory = 'search';
   card.append(createSectionTitle(theme, '最近 24 小时'));
-  const view = buildSearchHistoryView(snapshot, nowMs);
-  const { buckets } = view;
-  const last = buckets.length - 1;
+  let view: SearchHistoryView;
+  const last = STATUS_BUCKET_COUNT - 1;
   const zoomId = 'cx-search-history-' + (++searchHistoryId);
   const band = el('button');
   band.type = 'button';
@@ -1256,11 +1270,17 @@ function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: 
   layer.append(zoomHeading, axisText, navigation, choices, zoomSummary, minutes);
 
   let selected = last;
+  // Keep the actual time chosen by the user. The five-minute buckets move
+  // one minute at a time, so rebasing on each repaint would accumulate drift.
+  let selectedStart: number | undefined;
+  const firstChoice = () => Math.min(last - 4, Math.max(0, selected - 2));
   let openedBy: 'hover' | 'focus' | 'click' | null = null;
   let restoringFocus = false;
-  const choose = (index: number) => {
+  const choose = (index: number, userChoice = true) => {
     selected = Math.min(last, Math.max(0, index));
+    const { buckets } = view;
     const bucket = buckets[selected];
+    if (userChoice) selectedStart = bucket.startMs;
     const interval = searchHistoryInterval(view, bucket);
     const summary = searchHistoryLabel(view, bucket);
     const ratio = bucket.requests > 0
@@ -1274,11 +1294,11 @@ function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: 
     const incomplete = view.available && bucket.points.length > 0 && bucket.points.length < expected
       ? ' · 覆盖不足' : '';
     detail.textContent = interval + ' · ' + summary + ratio + incomplete;
-    if (!openedBy) return;
+    if (!openedBy && userChoice) return;
     axisText.textContent = view.serverClock
       ? '北京时间（UTC+8） · 近 5 自然分钟一格 · 截至 ' + historyTime(view.asOfMs, true)
       : '北京时间（UTC+8） · 服务未提供服务器时钟，暂按本机时点定位';
-    const relativeStart = Math.min(last - 4, Math.max(0, selected - 2));
+    const relativeStart = firstChoice();
     for (let i = 0; i < choiceButtons.length; i++) {
       const slot = relativeStart + i;
       const choice = buckets[slot];
@@ -1319,7 +1339,7 @@ function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: 
     openedBy = cause;
     layer.hidden = false;
     band.setAttribute('aria-expanded', 'true');
-    choose(selected);
+    choose(selected, false);
   };
   const close = (returnFocus = false) => {
     openedBy = null;
@@ -1347,20 +1367,17 @@ function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: 
     if (openedBy === 'focus' && !card.contains?.(event.relatedTarget as Node | null)) close();
   });
   band.onclick = () => { if (openedBy) close(); else open('click'); };
-  for (let index = 0; index < buckets.length; index++) {
-    const bucket = buckets[index];
+  const cells = Array.from({ length: STATUS_BUCKET_COUNT }, (_, index) => {
     const cell = el('span');
     cell.dataset.cxStatusBucket = String(index);
-    cell.dataset.cxStatusCoverage = bucket.points.length ? (bucket.requests ? 'traffic' : 'idle') : 'unknown';
     cell.style.flex = '1 1 0';
     cell.style.minWidth = '0';
     cell.style.height = '18px';
-    cell.style.background = resolveServiceStatusTier(bucket.successRate).color;
-    cell.title = searchHistoryInterval(view, bucket) + ' · ' + searchHistoryLabel(view, bucket);
     cell.setAttribute('aria-hidden', 'true');
     cell.onpointerenter = event => { if (event.pointerType === 'mouse') choose(index); };
     band.append(cell);
-  }
+    return cell;
+  });
   band.onkeydown = event => {
     let index = selected;
     if (event.key === 'ArrowLeft') index -= 1;
@@ -1374,16 +1391,65 @@ function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: 
   card.onkeydown = event => {
     if (event.key === 'Escape' && openedBy) close(layer.contains?.(event.target as Node | null));
   };
-  choose(selected);
-
   const axis = el('div');
   axis.style.display = 'flex';
   axis.style.justifyContent = 'space-between';
-  axis.append(createHintLine(theme, historyTime(buckets[0].startMs)), createHintLine(theme, historyTime(view.asOfMs)));
+  const firstTime = createHintLine(theme, '');
+  const lastTime = createHintLine(theme, '');
+  const latest = createHintLine(theme, '');
+  axis.append(firstTime, lastTime);
   card.append(band, axis, detail, layer);
-  card.append(createHintLine(theme, '灰色可表示暂无采样或已采样无请求，请查看放大时段明细。'));
-  if (view.latestMs !== null) card.append(createHintLine(theme, '最新搜题采样：' + historyTime(view.latestMs, true)));
-  return card;
+  card.append(createHintLine(theme, '灰色可表示暂无采样或已采样无请求，请查看放大时段明细。'), latest);
+
+  const update = (snapshot: ServiceStatusSnapshot, now: number) => {
+    const focused = card.ownerDocument?.activeElement;
+    const choice = choiceButtons.findIndex(button => button === focused);
+    const focusedStart = choice < 0 ? undefined : view.buckets[firstChoice() + choice].startMs;
+    const focusedSelection = choice >= 0 && firstChoice() + choice === selected;
+    const oldRestart = view?.restartMs;
+    view = buildSearchHistoryView(snapshot, now);
+    const { buckets } = view;
+    const start = buckets[0].startMs;
+    firstTime.textContent = historyTime(start);
+    lastTime.textContent = historyTime(view.asOfMs);
+    latest.textContent = view.latestMs === null ? '' : '最新搜题采样：' + historyTime(view.latestMs, true);
+    latest.hidden = view.latestMs === null;
+    cells.forEach((cell, index) => {
+      const bucket = buckets[index];
+      cell.dataset.cxStatusCoverage = bucket.points.length ? (bucket.requests ? 'traffic' : 'idle') : 'unknown';
+      cell.style.background = resolveServiceStatusTier(bucket.successRate).color;
+      cell.title = searchHistoryInterval(view, bucket) + ' · ' + searchHistoryLabel(view, bucket);
+    });
+
+    // A shift smaller than five minutes maps to the bucket with the most overlap.
+    // A fully expired selection or a new sampling generation follows the latest.
+    const nearest = (time: number) => Math.max(0, Math.min(last, Math.round((time - start) / STATUS_BUCKET_MS)));
+    if (selectedStart !== undefined && (selectedStart + STATUS_BUCKET_MS <= start
+      || selectedStart > view.asOfMs || (oldRestart != null && view.restartMs != null && oldRestart !== view.restartMs))) {
+      selectedStart = undefined;
+    }
+    const index = selectedStart === undefined ? last : nearest(selectedStart);
+    if ((focused === previous && index === 0) || (focused === next && index === last)) {
+      // Disabling the focused navigation button would blur it and close a keyboard-opened layer.
+      restoringFocus = true;
+      band.focus({ preventScroll: true });
+      restoringFocus = false;
+    }
+    choose(index, false);
+    if (openedBy && focusedStart !== undefined && card.ownerDocument.activeElement === focused) {
+      const slot = focusedSelection ? selected : nearest(focusedStart);
+      const target = choiceButtons[slot - firstChoice()] ?? band;
+      if (target !== focused) target.focus({ preventScroll: true });
+    }
+  };
+  return { card, update };
+}
+
+const statusUpdates = new WeakMap<HTMLElement, (snapshot: ServiceStatusSnapshot | null, now: number) => void>();
+
+/** Paint the latest snapshot in the mounted component, leaving the user's controls connected. */
+export function updateStatusPanelSection(section: HTMLElement, snapshot: ServiceStatusSnapshot | null, now = Date.now()) {
+  statusUpdates.get(section)?.(snapshot, now);
 }
 
 /**
@@ -1397,7 +1463,6 @@ export function createStatusPanelSection(options: ServiceStatusPanelOptions): HT
 
   const container = el('div');
   container.dataset.cxStatusPanel = 'true';
-  container.dataset.cxStatusKind = snapshot ? snapshot.kind : 'none';
   container.style.display = 'grid';
   container.style.gap = '12px';
   container.style.minWidth = '0';
@@ -1406,13 +1471,27 @@ export function createStatusPanelSection(options: ServiceStatusPanelOptions): HT
 
   // 普通用户页面只展示 public summary 内的搜题接口分桶；不以全站指标作为回退。
   container.dataset.cxStatusMode = 'search';
-  container.append(createSearchStatusCard(snapshot, theme, options.onRequestRefresh));
-  if (snapshot?.searchHistory !== undefined
-    && (snapshot.searchHistory !== null || snapshot.search !== null)
-    && !['agreement-required', 'no-token', 'rejected', 'forbidden'].includes(snapshot?.kind ?? '')) {
-    const now = Number.isFinite(options.now) ? Number(options.now) : Date.now();
-    container.append(createSearchHistoryBand(snapshot, theme, now));
-  }
+  const summary = createSearchStatusCard(theme, options.onRequestRefresh);
+  container.append(summary.card);
+  let history: ReturnType<typeof createSearchHistoryBand> | undefined;
+  const update = (next: ServiceStatusSnapshot | null, now: number) => {
+    container.dataset.cxStatusKind = next?.kind ?? 'none';
+    summary.update(next);
+    if (next?.searchHistory !== undefined && (next.searchHistory !== null || next.search !== null)
+      && !['agreement-required', 'no-token', 'rejected', 'forbidden'].includes(next.kind)) {
+      if (!history) {
+        history = createSearchHistoryBand(theme);
+        container.append(history.card);
+      }
+      history.update(next, now);
+    } else if (history) {
+      if (history.card.contains(container.ownerDocument.activeElement)) summary.refresh.focus({ preventScroll: true });
+      history.card.remove();
+      history = undefined;
+    }
+  };
+  statusUpdates.set(container, update);
+  update(snapshot, Number.isFinite(options.now) ? Number(options.now) : Date.now());
   return container;
 }
 

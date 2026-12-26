@@ -36,6 +36,7 @@ import { shouldCacheSearchInfos } from './cx-retry-cache.js';
 import { getTabAnswerPauseController } from './tab-answer-pause.js';
 import {
   createStatusPanelSection,
+  updateStatusPanelSection,
   invalidateServiceStatusSnapshot,
   readCachedServiceStatusSnapshot,
   refreshServiceStatusSnapshot,
@@ -3716,6 +3717,14 @@ function createWorkResultsPanel() {
   // 让整块面板渲染失败。失败时退化成一句文字说明，不能让状态页签变成空白。
   const statusPanel = createPanelTabPanel('status', activeTab);
   const controlsAvailable = () => !locked && !(typeof browserSettingsLocked === 'function' && browserSettingsLocked());
+  const refreshStatus = () => {
+    if (!controlsAvailable() || state.workResults.ui.activeTab !== 'status') return;
+    void refreshServiceStatusSnapshot().then(() => {
+      if (!controlsAvailable() || state.workResults.ui.activeTab !== 'status') return;
+      const section = state.panels.workResults?.body.querySelector<HTMLElement>('[data-cx-status-panel="true"]');
+      if (section?.isConnected) updateStatusPanelSection(section, readCachedServiceStatusSnapshot());
+    });
+  };
   if (!locked) try {
     statusPanel.append(createStatusPanelSection({
       theme: panelPinkTheme,
@@ -3724,7 +3733,7 @@ function createWorkResultsPanel() {
       onRequestRefresh: () => {
         if (!controlsAvailable() || statusPanel.isConnected === false) return;
         try {
-          void refreshServiceStatusSnapshot().then(() => { if (controlsAvailable()) renderWorkResultsPanel(); });
+          refreshStatus();
         } catch {
           // 刷新链路不可用时按钮仍可点，只是不会改变数据。
         }
@@ -3765,14 +3774,8 @@ function createWorkResultsPanel() {
         // 所以先标记「这是一次切页签」，让 renderWorkResultsPanel 放弃恢复滚动位置。
         state.workResults.ui.pendingTabScrollReset = true;
         renderWorkResultsPanel();
-        // 进入状态页时异步拉一次：先渲染缓存/样例，拉到后重渲染，不阻塞首屏。
-        // 失败不清缓存（见 status-panel.ts 的 refreshServiceStatusSnapshot）。
-        if (tab === 'status') {
-          void refreshServiceStatusSnapshot().then(() => {
-            if (state.workResults.ui.activeTab === 'status' &&
-              !(typeof browserSettingsLocked === 'function' && browserSettingsLocked())) renderWorkResultsPanel();
-          });
-        }
+        // 先显示缓存，异步返回时只更新状态数据，保留正在操作的控件。
+        if (tab === 'status') refreshStatus();
       }
     ),
     resultsPanel,

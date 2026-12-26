@@ -30,15 +30,18 @@ export async function openExtensionPanel(page, results, theme, responses = {}) {
   // context. Only the owned HTML, explicit fixtures and bundled frames load.
   const url = 'https://a.chaoxing.com:' + (20000 + sequence++) + '/exam-ans/exam/list';
   await page.setRequestInterception(true);
-  page.on('request', request => {
+  page.on('request', async request => {
     if (request.url() === url && request.isNavigationRequest()) {
       void request.respond({
         status: 200, contentType: 'text/html;charset=utf-8',
         body: '<!doctype html><html lang="zh-CN"><title>面板视觉回归</title><main aria-label="本机测试页面"></main></html>'
       });
     } else if (Object.hasOwn(responses, request.url())) {
+      const fixture = responses[request.url()];
+      const body = request.method() === 'OPTIONS' ? null : typeof fixture === 'function' ? await fixture() : fixture;
+      if (page.isClosed()) return;
       void request.respond({
-        status: 200, contentType: 'application/json', body: JSON.stringify(responses[request.url()]),
+        status: 200, contentType: 'application/json', body: JSON.stringify(body),
         headers: {
           'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, OPTIONS',
           'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Client-Mode, X-Device-Id, X-Device-Instance'

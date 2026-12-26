@@ -151,6 +151,49 @@ test('搜题接口状态卡片的刷新按钮可用', async (t) => {
     assert.equal(refresh.disabled, false);
     assert.match(refresh.text, /立即刷新/);
     assert.equal(await page.evaluate(() => window.refreshCalls), 1);
+
+    await t.test('色带平移不累积偏差，时段失效和无权查看时只回退当前控件的焦点', async () => {
+      const result = await page.evaluate(() => {
+        const api = window.statusPanelApi;
+        const panel = document.querySelector('[data-cx-status-panel]');
+        const refresh = panel.querySelector('[data-cx-status-search] button');
+        const band = panel.querySelector('[data-cx-status-band]');
+        const interval = () => panel.querySelector('[data-cx-status-bucket-detail]').textContent.split(' · ')[0];
+        const selected = () => panel.querySelector('[data-cx-status-zoom] [aria-pressed="true"]');
+        const paint = minutes => api.updateStatusPanelSection(panel, api.normalizeServiceStatusSnapshot({
+          asOf: new Date(Date.UTC(2026, 11, 20, 8, minutes)).toISOString(),
+          restartedAt: '2026-12-18T00:00:00Z', latestSampleAt: null, searchPoints: []
+        }));
+        const press = key => band.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        paint(0);
+        band.click();
+        press('Home');
+        press('ArrowRight');
+        press('ArrowRight');
+        const start = interval();
+        selected().focus();
+        for (const minute of [1, 2, 3, 4, 5]) paint(minute);
+        const stableInterval = start === interval();
+        const stableChoice = selected() === document.activeElement;
+        const previous = panel.querySelector('[data-cx-status-zoom] button');
+        previous.focus();
+        paint(10);
+        const focusedBand = previous.disabled && band === document.activeElement && band.getAttribute('aria-expanded') === 'true';
+        api.updateStatusPanelSection(panel, api.createNoTokenServiceStatusSnapshot());
+        const noHistory = !panel.querySelector('[data-cx-status-band], [data-cx-status-zoom]');
+        const fallback = document.activeElement === refresh;
+        paint(15);
+        const fresh = panel.querySelector('[data-cx-status-band]')?.getAttribute('aria-expanded') === 'false';
+        const external = document.createElement('button');
+        document.body.append(external);
+        external.focus();
+        api.updateStatusPanelSection(panel, null);
+        return { stableInterval, stableChoice, focusedBand, noHistory, fallback, fresh, outside: document.activeElement === external };
+      });
+      assert.deepEqual(result, {
+        stableInterval: true, stableChoice: true, focusedBand: true, noHistory: true, fallback: true, fresh: true, outside: true
+      });
+    });
   } finally {
     await browser?.close();
     browser = undefined;

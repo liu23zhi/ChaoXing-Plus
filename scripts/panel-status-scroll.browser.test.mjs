@@ -50,7 +50,7 @@ async function startPanelService(t) {
   return 'http://127.0.0.1:' + service.address().port;
 }
 
-async function openStatusPanel(browser, base) {
+async function openStatusPanel(browser, base, readSeries = value => value) {
   const target = await browser.waitForTarget(t => t.type() === 'service_worker' && t.url().endsWith('/extension-worker.js'));
   const worker = await target.worker();
   await worker.evaluate(() => chrome.storage.local.set({ hasPromptedDeepThinking: true, deepThinkingEnabled: false }));
@@ -71,10 +71,10 @@ async function openStatusPanel(browser, base) {
     [base + '/api/service-status/summary']: {
       ...timing, status: 'healthy', windowMinutes: 5, retained: 288, endpoints: { search: { ...sample, samples: 5 } }
     },
-    [base + '/api/service-status/series']: {
+    [base + '/api/service-status/series']: () => readSeries({
       ...timing, latestSampleAt: timing.asOf,
       searchPoints: Array.from({ length: 288 }, (_, index) => ({ minute: Math.floor(now / 60000) - index * 5, ...sample }))
-    }
+    })
   });
   await page.waitForSelector(PANEL + ' [data-cx-panel-tab]');
   return page;
@@ -277,6 +277,105 @@ test('七个页签都能点，切走再切回滚动位置不变', async (t) => {
     await browser?.close();
     browser = undefined;
   }
+});
+
+test('状态页异步更新保留正在阅读的时段和焦点，用户离开后不抢焦点', { timeout: 45000 }, async t => {
+  if (!existsSync(EXTENSION_BUNDLE) || !process.env.CX_BROWSER_EXECUTABLE) {
+    return t.skip('需要构建好的扩展及 CX_BROWSER_EXECUTABLE');
+  }
+  const base = await startPanelService(t);
+  const puppeteer = (await import('puppeteer-core')).default;
+  const browser = await launchPanelBrowser(puppeteer, process.env.CX_BROWSER_EXECUTABLE, base);
+  t.after(() => browser.close());
+  const band = PANEL + ' [data-cx-status-band="search"]';
+  const detail = PANEL + ' [data-cx-status-bucket-detail]';
+  const refresh = PANEL + ' [data-cx-status-search] button';
+  const statusTab = PANEL + ' [data-cx-panel-tab="status"]';
+  const resultsTab = PANEL + ' [data-cx-panel-tab="overview"]';
+  const url = base + '/api/service-status/series';
+  let pending;
+  const page = await openStatusPanel(browser, base, async value => {
+    if (!pending) return value;
+    const { started, gate, delay, minutes, requests } = pending;
+    started.resolve();
+    // Wait for user interaction as well as the simulated response time.
+    await Promise.all([gate.promise, new Promise(resolve => setTimeout(resolve, delay))]);
+    const at = new Date(Date.parse(value.asOf) + minutes * 60000).toISOString();
+    return { ...value, asOf: at, latestSampleAt: requests === 0 ? null : at, searchPoints: requests === 0 ? [] :
+      value.searchPoints.map(p => ({ ...p, minute: p.minute + minutes, totalRequests: requests, successRequests: requests })) };
+  });
+  const begin = async (trigger, minutes, requests, delay = 0) => {
+    const gate = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    pending = { gate, started, minutes, requests, delay };
+    const response = page.waitForResponse(r => r.url() === url && r.request().method() === 'GET');
+    await page.click(trigger);
+    await started.promise;
+    return async () => {
+      gate.resolve();
+      await response;
+      pending = undefined;
+      await page.waitForNetworkIdle({ idleTime: 150, timeout: 5000 });
+    };
+  };
+  const inspect = () => page.$eval(band, node => ({
+    expanded: node.getAttribute('aria-expanded'),
+    focused: node === document.activeElement,
+    interval: document.getElementById(node.getAttribute('aria-describedby')).textContent.split(' · ')[0]
+  }));
+  const focusBand = async () => {
+    await page.focus(refresh);
+    await page.keyboard.press('Tab');
+    await page.waitForSelector(band + '[aria-expanded="true"]', { timeout: 5000 });
+  };
+  await page.click(statusTab);
+  await page.waitForSelector(band + ' [data-cx-status-coverage="traffic"]');
+  await page.click(resultsTab);
+  const finish = await begin(statusTab, 5, 7, 600);
+  await focusBand();
+  await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowRight');
+  const before = await inspect();
+  assert.equal(before.focused, true);
+  const previous = await page.$(band);
+  await finish();
+  await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes('7 次请求'), {}, detail);
+  assert.deepEqual(await inspect(), before, '窗口推进五分钟后，选中的是同一个时段而非同一格序号');
+  assert.equal(await previous.evaluate(node => node.isConnected), true);
+  await previous.dispose();
+
+  const empty = await begin(refresh, 5, 0);
+  await focusBand();
+  await page.keyboard.press('Home');
+  await empty();
+  assert.deepEqual(await inspect(), before);
+  assert.match(await page.$eval(detail, node => node.textContent), /暂无采样/);
+  assert.equal(await page.$$eval(band + ' [data-cx-status-coverage="traffic"]', cells => cells.length), 0);
+
+  const expired = await begin(refresh, 10, 9);
+  await focusBand();
+  await page.keyboard.press('Home');
+  await expired();
+  const current = await inspect();
+  assert.ok(current.focused && current.expanded === 'true');
+  const latest = await page.$eval(band, node => node.lastElementChild.title.split(' · ')[0]);
+  assert.equal(current.interval, latest, '完整移出 24 小时窗口的时段回退到最新一格');
+  assert.match(await page.$eval(detail, node => node.textContent), /9 次请求/);
+
+  const leave = await begin(refresh, 10, 11);
+  await focusBand();
+  await page.keyboard.press('Escape');
+  await page.focus(refresh);
+  await leave();
+  assert.equal((await inspect()).expanded, 'false');
+  assert.ok(await page.$eval(refresh, button => button === document.activeElement));
+
+  const switchTab = await begin(refresh, 15, 13);
+  await page.click(resultsTab);
+  await page.focus(resultsTab);
+  await switchTab();
+  assert.ok(await page.$eval(resultsTab, button =>
+    button === document.activeElement && button.getAttribute('aria-selected') === 'true'));
 });
 
 test('Windows 端只显示考试答题助手四区，长答题结果仍可滚动', async (t) => {
