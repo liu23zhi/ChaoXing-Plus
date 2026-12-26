@@ -1,10 +1,10 @@
 * { box-sizing: border-box; }
 :root {
   color-scheme: light;
-  --ink: #45253d;
-  --muted: #76576a;
-  --accent: #ad3675;
-  --accent-deep: #922760;
+  --ink: #1c1c1c;
+  --muted: #646464;
+  --accent: #1c1c1c;
+  --accent-deep: #383838;
 }
 body {
   max-width: 540px;
@@ -12,7 +12,7 @@ body {
   padding: 12px;
   color: var(--ink);
   background: white;
-  font: 13px/1.5 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  font: 13px/1.55 system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
 }
 header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
 h2 { margin: 0; font-size: 16px; }
@@ -24,17 +24,19 @@ input, button {
   min-width: 0;
   min-height: 34px;
   padding: 5px 9px;
-  border: 1px solid #dfc7d6;
+  border: 1px solid #d8d8d8;
   border-radius: 9px;
   color: inherit;
   background: white;
   font: inherit;
 }
-input { width: 100%; border-color: #b999ab; font-weight: 400; }
+input { width: 100%; border-color: #bdbdbd; font-weight: 400; }
+input:enabled:hover { border-color: #808080; }
+input:focus-visible { border-color: var(--accent); }
 input::placeholder { color: var(--muted); }
-button { cursor: pointer; overflow-wrap: anywhere; }
-button:enabled:hover { border-color: var(--accent); background: #fff6fb; }
-button:disabled, input:disabled { cursor: default; background: #f6f4f5; color: #786872; border-color: #e9e3e7; }
+button { cursor: pointer; overflow-wrap: anywhere; font-weight: 500; }
+button:enabled:hover { border-color: var(--accent); background: #f6f6f6; }
+button:disabled, input:disabled { cursor: default; background: #f6f6f6; color: #707070; border-color: #e3e3e3; }
 :focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
 .actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin-top: 5px; }
 .source-save, .source-cancel { font-weight: 600; }
@@ -42,8 +44,9 @@ button:disabled, input:disabled { cursor: default; background: #f6f4f5; color: #
 .source-save:enabled:hover { background: var(--accent-deep); }
 .source-clear:enabled, .source-website:enabled { border-color: transparent; color: var(--accent-deep); }
 .source-clear:enabled { color: #9c2943; }
+.source-clear:enabled:hover { background: #fff2f4; }
 .source-clear[data-confirm]:enabled { background: #ffedf0; border-color: #d1808f; }
-.source-probe { min-height: 28px; color: var(--accent-deep); background: #fff7fb; padding: 2px 10px; }
+.source-probe { min-height: 32px; color: var(--accent-deep); background: #f6f6f6; padding: 2px 10px; }
 .source-status { color: var(--ink); }
 .source-status:empty { display: none; }
 .source-status[data-tone="success"] { color: #126b60; }
@@ -54,23 +57,24 @@ button:disabled, input:disabled { cursor: default; background: #f6f4f5; color: #
   .source-clear, .source-website { grid-column: 1 / -1; }
 }
 @media (min-width: 580px) and (min-height: 450px) {
-  html { min-height: 100%; background: linear-gradient(150deg, #fff3fa, #fffbfd 52%, #e7f8f5); }
+  html { min-height: 100%; background: #f6f6f6; }
   body {
     margin-block: min(8vh, 72px) 24px;
-    padding: 26px;
-    border-radius: 22px;
-    box-shadow: 0 8px 34px #83375e1a;
+    padding: 28px;
+    border: 1px solid #e3e3e3;
+    border-radius: 16px;
+    box-shadow: 0 6px 24px #00000008, 0 1px 3px #00000006;
     font-size: 14px;
   }
-  h2 { font-size: 20px; }
-  #probe-hint { display: block; padding-bottom: 16px; border-bottom: 1px solid #efdee8; font-size: 13px; }
-  form { margin-top: 18px; gap: 10px; }
+  h2 { font-size: 22px; }
+  #probe-hint { display: block; margin-top: 4px; padding-bottom: 18px; border-bottom: 1px solid #e3e3e3; font-size: 13px; }
+  form { margin-top: 20px; gap: 14px; }
   label { gap: 7px; }
-  #token-hint { font-size: 13px; }
-  input, button { min-height: 44px; padding-inline: 13px; border-radius: 11px; }
+  #token-hint { font-size: 13px; margin-top: -7px; }
+  input, button { min-height: 44px; padding-inline: 13px; border-radius: 9px; }
   .source-probe { min-height: 36px; padding-inline: 14px; }
   .actions { margin-top: 10px; gap: 9px; }
-  .source-status:not(:empty) { padding: 11px 14px; border-radius: 11px; background: #faf6f9; }
+  .source-status:not(:empty) { padding: 11px 14px; border-radius: 9px; background: #f6f6f6; }
   .source-status[data-tone="success"] { background: #effaf7; }
   .source-status[data-tone="warning"] { background: #fff6e8; }
 }

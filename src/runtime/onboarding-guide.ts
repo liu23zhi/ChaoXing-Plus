@@ -70,11 +70,11 @@ const CSS = `
     position: fixed; inset: 0; box-sizing: border-box; width: 100%; height: 100%;
     max-width: none; max-height: none; margin: 0; padding: 0; border: 0;
     background: transparent; overflow: auto; color-scheme: light;
-    font: 14px/1.55 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
-    color: #45253d;
+    font: 14px/1.65 system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+    color: #1c1c1c;
   }
   dialog[open] { display: block; }
-  dialog::backdrop { background: rgba(47, 24, 40, .46); }
+  dialog::backdrop { background: rgba(0, 0, 0, .42); }
   *, *::before, *::after { box-sizing: border-box; }
   [hidden] { display: none !important; }
   .shell {
@@ -84,73 +84,77 @@ const CSS = `
   .card {
     width: min(560px, 100%); max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px);
     overflow: auto; overscroll-behavior: contain;
-    padding: clamp(18px, 4vw, 28px); border-radius: 22px;
-    background: linear-gradient(155deg, #fff3fa 0%, #fff 50%, #edfaf6 100%);
-    border: 1px solid #ecd3e2; box-shadow: 0 20px 64px rgba(69, 37, 61, .26);
+    padding: clamp(18px, 4vw, 28px); border-radius: 16px;
+    background: #fff;
+    border: 1px solid #e3e3e3; box-shadow: 0 16px 40px rgba(0, 0, 0, .14);
   }
   .top { display: flex; align-items: center; gap: 10px; }
   .brand {
     display: grid; place-items: center; flex: none; width: 38px; height: 38px;
-    border-radius: 13px; color: #ad3675; background: #fbe4f0;
+    border-radius: 11px; color: white; background: #1c1c1c;
   }
   .brand svg {
     width: 23px; height: 23px; fill: none; stroke: currentColor;
     stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
   }
-  .eyebrow { flex: 1; min-width: 0; color: #76576a; font-size: 12px; letter-spacing: .04em; }
+  .eyebrow { flex: 1; min-width: 0; color: #424242; font-size: 13px; font-weight: 600; }
   button {
-    font: inherit; cursor: pointer; min-height: 40px; border-radius: 12px; padding: 9px 14px;
+    font: inherit; cursor: pointer; min-height: 40px; border-radius: 9px; padding: 8px 15px; font-weight: 550;
   }
-  button:focus-visible { outline: 3px solid rgba(173, 54, 117, .35); outline-offset: 2px; }
+  button:focus-visible { outline: 2px solid #1c1c1c; outline-offset: 2px; }
   .close {
     display: grid; place-items: center; flex: none; width: 36px; height: 36px; min-height: 36px;
-    padding: 0; border-radius: 50%; border: 1px solid #ead7e3; background: #fff;
-    color: #64465b; font-size: 22px; line-height: 1;
+    padding: 0; border-radius: 50%; border: 1px solid #e3e3e3; background: #fff;
+    color: #424242; font-size: 22px; line-height: 1;
   }
   .progress-row {
     display: flex; align-items: center; justify-content: space-between;
-    gap: 12px; margin: 18px 0 6px; color: #76576a; font-size: 12px;
+    gap: 12px; margin: 20px 0 8px; color: #646464; font-size: 12px;
   }
   .dots { display: flex; align-items: center; gap: 6px; margin: 0; padding: 0; list-style: none; }
-  .dots li { width: 8px; height: 8px; border-radius: 50%; background: #ead7e3; }
-  .dots li.active { width: 22px; border-radius: 99px; background: #ad3675; }
-  h2 { margin: 10px 0 8px; font-size: 22px; line-height: 1.35; letter-spacing: .01em; }
+  .dots li { width: 16px; height: 4px; border-radius: 2px; background: #e3e3e3; }
+  .dots li.active { width: 28px; background: #1c1c1c; }
+  h2 { margin: 8px 0; font-size: 23px; line-height: 1.35; letter-spacing: .01em; }
   h2:focus { outline: none; }
-  .description { margin: 0 0 12px; color: #64465b; }
-  .points { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+  .description, .points li { text-wrap: pretty; }
+  .description { margin: 0 0 16px; color: #424242; }
+  .points { display: grid; gap: 10px; margin: 0; padding: 15px 16px; list-style: none; background: #f6f6f6; border-radius: 10px; }
   .points li {
-    position: relative; padding: 9px 12px 9px 30px; border: 1px solid #f1e2eb;
-    border-radius: 12px; background: #fff; color: #45253d; font-size: 13px;
+    position: relative; padding-left: 15px; color: #424242; font-size: 13px;
   }
   .points li::before {
-    content: ""; position: absolute; left: 12px; top: 15px;
-    width: 7px; height: 7px; border-radius: 50%; background: #ad3675;
+    content: ""; position: absolute; left: 0; top: .63em;
+    width: 5px; height: 5px; border-radius: 50%; background: #646464;
   }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  .status { min-height: 20px; margin: 8px 0 0; color: #126b60; font-size: 12px; }
+  .status { min-height: 20px; margin: 8px 0 0; color: #165d45; font-size: 12px; }
   .footer {
     display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
-    gap: 10px; margin-top: 16px;
+    gap: 10px; margin-top: 12px; padding-top: 16px; border-top: 1px solid #e3e3e3;
   }
   .nav { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
   .primary {
     border: 0; color: #fff; font-weight: 700;
-    background: linear-gradient(135deg, #ad3675, #922760);
+    background: #1c1c1c;
   }
-  .secondary { border: 1px solid #d9bfd0; background: #fff; color: #45253d; }
+  .secondary { border: 1px solid #d8d8d8; background: #fff; color: #1c1c1c; }
   .skip {
     border: 0; min-height: 36px; padding: 6px 4px; background: transparent;
-    color: #76576a; text-decoration: underline;
+    color: #646464; text-decoration: underline; text-underline-offset: 3px;
   }
+  .secondary:enabled:hover, .close:enabled:hover { background: #f6f6f6; border-color: #bdbdbd; }
+  .primary:enabled:hover { background: #383838; }
+  .skip:enabled:hover { color: #1c1c1c; }
+  .status:empty { min-height: 0; }
   .primary:disabled, .secondary:disabled, .skip:disabled, .close:disabled {
     cursor: default; opacity: .55;
   }
   @media (max-width: 360px) {
     .shell { padding: 6px; }
-    .card { padding: 14px; border-radius: 18px; }
+    .card { padding: 14px; border-radius: 14px; }
     h2 { font-size: 19px; }
-    .points li { padding: 8px 10px 8px 26px; font-size: 12px; }
-    .points li::before { left: 10px; top: 14px; }
+    .points { padding: 12px; gap: 8px; }
+    .actions button { flex: 1 1 auto; padding-inline: 9px; font-size: 13px; }
     .nav { width: 100%; }
     .nav button { flex: 1 1 0; }
   }

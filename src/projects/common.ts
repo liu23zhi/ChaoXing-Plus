@@ -209,7 +209,7 @@ function shouldRefreshPanelForSharedValues(values: Record<string, unknown>) {
 }
 
 const WINDOWS_PANEL_THEME_KEY = 'common.settings.windows-panel-theme';
-type PanelThemeName = 'pink' | 'blue' | 'green';
+type PanelThemeName = 'neutral' | 'pink' | 'blue' | 'green';
 
 interface PanelPalette {
   primary: string;
@@ -251,9 +251,37 @@ interface PanelPalette {
   shadowRgb: string;
 }
 
-// Windows 面板内置浅色主题。--panel-theme 只接受下列名称，未知/空值回退 pink，
-// 避免宿主收到任意长字符串后静默改变视觉。扩展端不设置该键，始终使用 pink。
+// 未配置时统一使用中性灰。原有 Windows 主题和无效值回退保持兼容。
 const panelThemes: Record<PanelThemeName, PanelPalette> = {
+  neutral: {
+    primary: '#1c1c1c',
+    primaryDeep: '#1c1c1c',
+    primarySoft: '#eeeeee',
+    primaryGradient: 'linear-gradient(180deg, #282828, #1c1c1c)',
+    shellGradient: 'linear-gradient(180deg, #fafafa, #f6f6f6)',
+    heroGradient: '#ffffff',
+    sectionGradient: '#ffffff',
+    surface: '#f6f6f6',
+    surfaceStrong: '#ffffff',
+    border: '#e3e3e3',
+    borderStrong: '#c6c6c6',
+    text: '#1c1c1c',
+    muted: '#525252',
+    link: '#242424',
+    subtle: '#646464',
+    successFg: '#165d45',
+    successBg: '#edf6f1',
+    warningFg: '#80430c',
+    warningBg: '#fff6e8',
+    dangerFg: '#9c2943',
+    dangerBg: '#fff2f4',
+    infoFg: '#424242',
+    infoBg: '#f2f2f2',
+    shadow: '0 1px 3px rgba(0, 0, 0, 0.04)',
+    heroShadow: '0 2px 5px rgba(0, 0, 0, 0.04)',
+    shellShadow: '0 8px 24px rgba(0, 0, 0, 0.10), 0 2px 5px rgba(0, 0, 0, 0.05)',
+    shadowRgb: '0, 0, 0'
+  },
   pink: {
     primary: '#db2777',
     primaryDeep: '#be185d',
@@ -347,11 +375,11 @@ const panelThemes: Record<PanelThemeName, PanelPalette> = {
 
 function resolvePanelThemeName(): PanelThemeName {
   try {
-    const raw = runtimeStore.get<unknown>(WINDOWS_PANEL_THEME_KEY, 'pink');
+    const raw = runtimeStore.get<unknown>(WINDOWS_PANEL_THEME_KEY, 'neutral');
     const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
     return Object.prototype.hasOwnProperty.call(panelThemes, name) ? name as PanelThemeName : 'pink';
   } catch {
-    return 'pink';
+    return 'neutral';
   }
 }
 
@@ -391,7 +419,34 @@ function ensurePanelStyleSheet(ownerDocument: Document) {
   50% { opacity: 0.35; }
   100% { opacity: 1; }
 }
-[data-cx-panel-pulse="true"] { animation: cx-panel-status-pulse 1.6s ease-in-out infinite; }`;
+[data-cx-panel-pulse="true"] { animation: cx-panel-status-pulse 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  [data-cx-panel-pulse="true"] { animation: none; }
+}
+[data-chaoxing-plus-theme] button,
+[data-chaoxing-plus-theme] input,
+[data-chaoxing-plus-theme] select { font-family: inherit; }
+[data-chaoxing-plus-theme] button:focus-visible,
+[data-chaoxing-plus-theme] input:focus-visible,
+[data-chaoxing-plus-theme] select:focus-visible,
+[data-chaoxing-plus-theme] a:focus-visible {
+  outline: 2px solid ${panelPinkTheme.primaryDeep}; outline-offset: 2px;
+}
+[data-chaoxing-plus-theme] [role="tab"]:focus-visible,
+[data-chaoxing-plus-theme] [role="button"]:focus-visible { outline: 2px solid ${panelPinkTheme.primaryDeep}; outline-offset: -3px; }
+@media (max-width: 454px) {
+  [data-chaoxing-plus-theme] [data-cx-panel-tab] { width: calc(25% - 5px); }
+}
+[data-chaoxing-plus-theme] a { text-decoration: underline; }
+[data-chaoxing-plus-theme] [data-cx-panel-action]:disabled {
+  cursor: not-allowed !important;
+  background: ${panelPinkTheme.surface} !important;
+  border-color: ${panelPinkTheme.border} !important;
+  color: ${panelPinkTheme.subtle} !important;
+  box-shadow: none !important;
+}
+[data-chaoxing-plus-theme] button:enabled:hover { filter: brightness(.95); }
+[data-chaoxing-plus-theme] button:enabled:active { filter: brightness(.90); }`;
     if (style.textContent !== nextText) {
       style.textContent = nextText;
     }
@@ -436,7 +491,7 @@ function applySectionTitleStyle(element: HTMLElement, level: 'hero' | 'section' 
   element.style.color = panelPinkTheme.text;
 }
 
-/** 说明性小字：使用三级文字色（subtle），三主题下均 ≥ 4.5:1。 */
+/** 说明性小字：使用三级文字色（subtle），各主题下均 ≥ 4.5:1。 */
 function applyHintTextStyle(element: HTMLElement) {
   element.style.fontSize = '12px';
   element.style.lineHeight = '1.6';
@@ -465,7 +520,7 @@ function applyControlChrome(element: HTMLElement) {
  * 约定：
  * - 用 `role="tablist"` + `role="tab"` + `aria-selected`，键盘可达（button 本身可 Tab 聚焦）；
  * - 选中态用「底部 3px 实色下划线 + 加粗 + 主色文字」三重编码，不只靠颜色；
- * - 触控目标沿用 PANEL_TOUCH_TARGET_MIN_HEIGHT（≥32px），窄屏下横向可滚动而不换行挤压。
+ * - 触控目标沿用 PANEL_TOUCH_TARGET_MIN_HEIGHT（≥32px），窄屏下页签换行，保留按钮文字与触控高度。
  */
 function createPanelTabBar(
   tabs: Array<{ id: WorkResultsPanelTab; label: string; disabled?: boolean }>,
@@ -477,11 +532,11 @@ function createPanelTabBar(
   bar.setAttribute('role', 'tablist');
   bar.setAttribute('aria-label', '面板分区');
   bar.style.display = 'flex';
-  bar.style.gap = '4px';
-  bar.style.flexWrap = 'nowrap';
+  bar.style.gap = '3px 6px';
+  bar.style.flexWrap = 'wrap';
   bar.style.overflowX = 'auto';
   bar.style.paddingBottom = '2px';
-  // tab 栏横向滚动只需要细滚动条，不能套 applyThinScrollbar：
+  // 超窄宽度横向滚动兜底，只需要细滚动条，不能套 applyThinScrollbar：
   // 它会打上 data-cx-scroll-pane，而视觉回归把该标记当作「长列表容器」，
   // 断言其必须有 maxHeight —— tab 栏本来就不该限高，套上去会误报。
   bar.style.scrollbarWidth = 'thin';
@@ -506,10 +561,10 @@ function createPanelTabBar(
     button.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
     button.style.padding = tabs.length === 7 ? '0 4px' : '0 10px';
     button.style.border = 'none';
-    button.style.borderRadius = '10px 10px 0 0';
+    button.style.borderRadius = '8px 8px 0 0';
     button.style.cursor = tab.disabled ? 'not-allowed' : 'pointer';
-    button.style.fontSize = '13px';
-    button.style.fontWeight = selected ? '800' : '600';
+    button.style.fontSize = tabs.length === 7 ? '12px' : '13px';
+    button.style.fontWeight = selected ? '700' : '500';
     // 选中用 primaryDeep（不是 primary）：primary 在 green 主题下对白底只有 3.77:1，
     // 而 tab 选中态的背景是 surfaceStrong（近白），必须用达标的深色。
     button.style.color = selected ? panelPinkTheme.primaryDeep : panelPinkTheme.muted;
@@ -572,10 +627,9 @@ function createPanelStatusStrip(input: { results: SimplifyWorkResult[]; paused: 
   strip.setAttribute('aria-live', 'polite');
   strip.style.display = 'grid';
   strip.style.gap = '4px';
-  strip.style.padding = '10px 12px';
-  strip.style.borderRadius = '12px';
+  strip.style.padding = '2px 12px';
+  strip.style.borderRadius = '3px';
   strip.style.background = panelPinkTheme.surfaceStrong;
-  strip.style.border = `1px solid ${panelPinkTheme.border}`;
   strip.style.borderLeft = `4px solid ${accent}`;
 
   const labelRow = createElement('div');
@@ -1094,7 +1148,7 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
   handle.style.top = '-14px';
   handle.style.zIndex = '3';
   handle.style.background = panelPinkTheme.surface;
-  handle.style.boxShadow = `0 6px 16px ${panelShadowColor(0.08)}`;
+  handle.style.boxShadow = panelPinkTheme.shadow;
 
   const rootWithHeaderState = root as HTMLElement & {
     __cxHeaderHandle?: HTMLElement;
@@ -1102,8 +1156,8 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
   };
 
   const title = createElement('div', { text: '超星学习助手' });
-  title.style.fontSize = '13px';
-  title.style.fontWeight = '800';
+  title.style.fontSize = '14px';
+  title.style.fontWeight = '700';
   title.style.color = panelPinkTheme.text;
   title.style.letterSpacing = '0.02em';
   title.style.minWidth = '0';
@@ -1114,7 +1168,7 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
   if (browserUuid) {
     const uuidLine = createElement('div', { text: `浏览器 UUID：${browserUuid}` });
     uuidLine.dataset.cxPanelBrowserUuid = 'true';
-    uuidLine.style.fontSize = '10px';
+    uuidLine.style.fontSize = '11px';
     uuidLine.style.fontWeight = '600';
     uuidLine.style.letterSpacing = '0';
     uuidLine.style.lineHeight = '1.35';
@@ -1126,6 +1180,7 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
 
   const hint = createElement('div', { text: '点击折叠 · 可拖动' });
   hint.style.fontSize = '12px';
+  hint.style.flexShrink = '0';
   hint.style.color = panelPinkTheme.muted;
 
   rootWithHeaderState.__cxHeaderHandle = handle;
@@ -1364,6 +1419,8 @@ function syncWorkResultsPanelVisibility(panel = state.panels.workResults) {
   };
 
   if (root.__cxHeaderHandle) {
+    root.__cxHeaderHandle.style.marginBottom = collapsed ? '-14px' : '12px';
+    root.style.scrollbarGutter = collapsed ? 'auto' : 'stable';
     root.__cxHeaderHandle.title = collapsed ? '点击展开面板内容' : '点击折叠面板内容';
     root.__cxHeaderHandle.setAttribute('aria-expanded', String(collapsed === false));
   }
@@ -1657,6 +1714,7 @@ function applySectionCardStyle(
 }
 
 function applyActionButtonStyle(button: HTMLButtonElement, tone: 'default' | 'primary' | 'danger' = 'default') {
+  button.dataset.cxPanelAction = tone;
   // 触控目标 ≥ 32px：小屏与触摸板下 7px 内边距只有 ~28px 高，容易点错。
   button.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
   button.style.padding = '7px 12px';
@@ -1666,7 +1724,7 @@ function applyActionButtonStyle(button: HTMLButtonElement, tone: 'default' | 'pr
   button.style.fontWeight = '600';
   button.style.lineHeight = '1.4';
   button.style.boxSizing = 'border-box';
-  button.style.transition = 'all 0.2s ease';
+  button.style.transition = 'background-color 0.15s ease, border-color 0.15s ease';
 
   if (tone === 'primary') {
     // 主操作：实心渐变 + 更重的字重 + 更大内边距，视觉权重明显高于次要操作。
@@ -1677,15 +1735,15 @@ function applyActionButtonStyle(button: HTMLButtonElement, tone: 'default' | 'pr
     button.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
     button.style.background = panelPinkTheme.primaryGradient;
     button.style.color = '#fff';
-    button.style.boxShadow = `0 10px 24px ${panelShadowColor(0.24)}`;
+    button.style.boxShadow = `0 2px 4px ${panelShadowColor(0.12)}`;
     return;
   }
 
   if (tone === 'danger') {
-    button.style.border = `1px solid ${panelPinkTheme.dangerFg}`;
-    button.style.background = 'rgba(255,255,255,0.96)';
+    button.style.border = `1px solid ${panelPinkTheme.border}`;
+    button.style.background = panelPinkTheme.surfaceStrong;
     button.style.color = panelPinkTheme.dangerFg;
-    button.style.boxShadow = '0 6px 18px rgba(15, 23, 42, 0.06)';
+    button.style.boxShadow = panelPinkTheme.shadow;
     return;
   }
 
@@ -1693,26 +1751,26 @@ function applyActionButtonStyle(button: HTMLButtonElement, tone: 'default' | 'pr
   button.style.border = `1px solid ${panelPinkTheme.border}`;
   button.style.background = panelPinkTheme.surfaceStrong;
   button.style.color = panelPinkTheme.text;
-  button.style.boxShadow = `0 6px 18px ${panelShadowColor(0.08)}`;
+  button.style.boxShadow = `0 1px 3px ${panelShadowColor(0.08)}`;
 }
 
 function createMetricChip(label: string, value: string) {
   const chip = createElement('div');
   chip.style.display = 'grid';
-  chip.style.gap = '4px';
-  chip.style.minWidth = '112px';
-  chip.style.padding = '10px 12px';
-  chip.style.borderRadius = '14px';
-  chip.style.background = panelPinkTheme.surfaceStrong;
-  chip.style.border = `1px solid ${panelPinkTheme.border}`;
-  chip.style.boxShadow = `0 8px 22px ${panelShadowColor(0.08)}`;
+  chip.style.gap = '1px';
+  chip.style.minWidth = '0';
+  chip.style.padding = '8px 4px';
+  chip.style.textAlign = 'center';
+  chip.style.background = panelPinkTheme.surface;
+  chip.style.overflowWrap = 'break-word';
 
   const title = createElement('div', { text: label });
-  title.style.fontSize = '11px';
+  title.style.fontSize = '12px';
   title.style.color = panelPinkTheme.muted;
 
   const number = createElement('div', { text: value });
-  number.style.fontSize = '15px';
+  number.style.fontSize = '17px';
+  number.style.fontVariantNumeric = 'tabular-nums';
   number.style.fontWeight = '700';
   number.style.color = panelPinkTheme.text;
 
@@ -1732,7 +1790,7 @@ function createStatusBadge(result: SimplifyWorkResult) {
   badge.style.fontWeight = '700';
   badge.style.lineHeight = '1.4';
 
-  // 状态色一律取自色板：三主题下前景/背景对比度均 ≥ 4.5:1（见 scripts/panel-ui-contrast.test.mjs）。
+  // 状态色一律取自色板：各主题下前景/背景对比度均 ≥ 4.5:1（见 scripts/panel-ui-contrast.test.mjs）。
   if (tone === 'manual') {
     badge.style.background = panelPinkTheme.warningBg;
     badge.style.color = panelPinkTheme.warningFg;
@@ -1770,11 +1828,8 @@ function getWorkResultStats() {
 
 function createWorkResultsDetail(result: SimplifyWorkResult | undefined, displayOnly = false) {
   const container = createElement('div');
-  applySectionCardStyle(container, {
-    padding: '14px',
-    background: panelPinkTheme.surface,
-    border: `1px solid ${panelPinkTheme.border}`
-  });
+  container.style.paddingTop = '14px';
+  container.style.borderTop = `1px solid ${panelPinkTheme.border}`;
   container.style.display = 'grid';
   container.style.gap = '10px';
 
@@ -1876,11 +1931,9 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined, display
 
   for (const info of result.searchInfos) {
     const block = createElement('div');
-    applySectionCardStyle(block, {
-      padding: '12px',
-      background: panelPinkTheme.sectionGradient,
-      border: `1px solid ${panelPinkTheme.border}`
-    });
+    block.style.padding = '12px';
+    block.style.borderRadius = '10px';
+    block.style.background = panelPinkTheme.surface;
     block.style.display = 'grid';
     block.style.gap = '8px';
 
@@ -1932,9 +1985,8 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined, display
       for (const entry of info.results) {
         const item = createElement('div');
         item.style.background = panelPinkTheme.surfaceStrong;
-        item.style.borderRadius = '12px';
+        item.style.borderRadius = '8px';
         item.style.padding = '10px 12px';
-        item.style.border = `1px solid ${panelPinkTheme.border}`;
 
         const answer = createElement('div', { text: entry[1] || '空答案' });
         answer.style.fontWeight = '700';
@@ -1966,10 +2018,8 @@ function createExamDisplayChip(title: string, metric: string, value: string) {
   chip.style.gap = '4px';
   chip.style.minWidth = '0';
   chip.style.padding = '12px';
-  chip.style.borderRadius = '14px';
-  chip.style.background = panelPinkTheme.surfaceStrong;
-  chip.style.border = `1px solid ${panelPinkTheme.border}`;
-  chip.style.boxShadow = `0 8px 22px ${panelShadowColor(0.08)}`;
+  chip.style.borderRadius = '10px';
+  chip.style.background = panelPinkTheme.surface;
 
   const heading = createElement('div', { text: title });
   heading.style.fontSize = '12px';
@@ -2005,13 +2055,13 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
   container.style.gap = '14px';
 
   const hero = createElement('div');
-  hero.style.padding = '16px';
-  hero.style.borderRadius = '18px';
+  hero.style.padding = '14px';
+  hero.style.borderRadius = '14px';
   hero.style.background = panelPinkTheme.heroGradient;
   hero.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
   hero.style.boxShadow = panelPinkTheme.heroShadow;
   hero.style.display = 'grid';
-  hero.style.gap = '12px';
+  hero.style.gap = '14px';
 
   const title = createElement('div', { text: '考试答题助手' });
   applySectionTitleStyle(title, 'hero');
@@ -2108,10 +2158,9 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
       item.style.textAlign = 'left';
       item.style.padding = '12px';
       item.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
-      item.style.borderRadius = '14px';
+      item.style.borderRadius = '10px';
       item.style.cursor = 'pointer';
-      item.style.boxShadow = `0 8px 22px ${panelShadowColor(0.06)}`;
-      item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
+      item.style.boxShadow = `0 1px 3px ${panelShadowColor(0.06)}`;
       if (tone === 'selected') {
         item.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
         item.style.background = panelPinkTheme.primarySoft;
@@ -2128,6 +2177,7 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
         item.style.border = `1px solid ${panelPinkTheme.border}`;
         item.style.background = panelPinkTheme.surfaceStrong;
       }
+      item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
 
       const question = createElement('div', { text: `${index + 1}. ${result.question || '未识别题目'}` });
       question.style.fontWeight = '700';
@@ -2227,7 +2277,7 @@ function createConfigField(
       option.setAttribute('aria-pressed', String(selected));
       option.style.padding = '10px 12px';
       option.style.minHeight = '48px';
-      option.style.borderRadius = '12px';
+      option.style.borderRadius = '9px';
       option.style.border = selected ? `1px solid ${panelPinkTheme.borderStrong}` : `1px solid ${panelPinkTheme.border}`;
       option.style.background = selected
         ? panelPinkTheme.primarySoft
@@ -2265,13 +2315,13 @@ function createConfigField(
     toggle.style.width = '100%';
     toggle.style.padding = '12px';
     toggle.style.minHeight = '72px';
-    toggle.style.borderRadius = '14px';
+    toggle.style.borderRadius = '10px';
     toggle.style.cursor = 'pointer';
     toggle.style.textAlign = 'left';
     toggle.style.transition = 'all 0.2s ease';
     toggle.style.border = checked ? `1px solid ${panelPinkTheme.borderStrong}` : `1px solid ${panelPinkTheme.border}`;
     toggle.style.background = checked ? panelPinkTheme.primarySoft : panelPinkTheme.surfaceStrong;
-    toggle.style.boxShadow = checked ? `0 10px 24px ${panelShadowColor(0.12)}` : `0 6px 18px ${panelShadowColor(0.05)}`;
+    toggle.style.boxShadow = checked ? `0 2px 4px ${panelShadowColor(0.12)}` : `0 1px 3px ${panelShadowColor(0.05)}`;
 
     const stateText = createElement('div', { text: checked ? '已开启' : '已关闭' });
     stateText.style.fontSize = '13px';
@@ -2338,10 +2388,10 @@ function createConfigField(
     inputWrap.style.alignItems = 'center';
     inputWrap.style.gap = '8px';
     inputWrap.style.padding = '10px 12px';
-    inputWrap.style.borderRadius = '12px';
+    inputWrap.style.borderRadius = '9px';
     inputWrap.style.border = `1px solid ${panelPinkTheme.border}`;
     inputWrap.style.background = panelPinkTheme.surfaceStrong;
-    inputWrap.style.boxShadow = `0 6px 18px ${panelShadowColor(0.05)}`;
+    inputWrap.style.boxShadow = `0 1px 3px ${panelShadowColor(0.05)}`;
 
     const input = document.createElement('input');
     input.type = isVolumeField ? 'number' : inputType === 'range' ? 'range' : 'text';
@@ -2350,7 +2400,6 @@ function createConfigField(
     // 输入控件本体也必须是 ≥ 32px 的触控目标：外层容器有 padding 不代表控件可点。
     input.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
     input.style.border = 'none';
-    input.style.outline = 'none';
     input.style.background = 'transparent';
     input.style.fontSize = '13px';
     input.style.fontWeight = '700';
@@ -2438,7 +2487,7 @@ function createConfigField(
           : panelPinkTheme.surfaceStrong;
         button.style.color = selected ? panelPinkTheme.primaryDeep : panelPinkTheme.text;
         button.style.fontWeight = selected ? '700' : '600';
-        button.style.boxShadow = selected ? `0 10px 22px ${panelShadowColor(0.12)}` : `0 6px 18px ${panelShadowColor(0.05)}`;
+        button.style.boxShadow = selected ? `0 2px 4px ${panelShadowColor(0.12)}` : `0 1px 3px ${panelShadowColor(0.05)}`;
       };
 
       [0, 25, 50, 75, 100].forEach((percent) => {
@@ -2674,17 +2723,12 @@ function createStudySettingsPanel() {
     const section = createElement('div');
     section.style.display = 'grid';
     section.style.gap = '10px';
-    section.style.padding = '12px';
-    section.style.borderRadius = '16px';
-    section.style.background = panelPinkTheme.sectionGradient;
-    section.style.border = `1px solid ${panelPinkTheme.border}`;
-    section.style.boxShadow = 'inset 0 1px 0 rgba(255,255,255,0.7)';
+    section.style.padding = '12px 0 0';
+    section.style.borderTop = `1px solid ${panelPinkTheme.border}`;
 
     const sectionHeader = createElement('div');
     sectionHeader.style.display = 'grid';
     sectionHeader.style.gap = '6px';
-    sectionHeader.style.paddingBottom = '8px';
-    sectionHeader.style.borderBottom = `1px solid ${panelPinkTheme.border}`;
 
     const titleRow = createElement('div');
     titleRow.style.display = 'flex';
@@ -2719,11 +2763,9 @@ function createStudySettingsPanel() {
       const definition = studyConfigDefs[key];
       if (!definition) continue;
       const field = createConfigField(script, key, definition);
-      field.style.padding = '10px 12px';
-      field.style.borderRadius = '14px';
-      field.style.background = panelPinkTheme.surfaceStrong;
-      field.style.border = `1px solid ${panelPinkTheme.border}`;
-      field.style.boxShadow = `0 8px 20px ${panelShadowColor(0.05)}`;
+      field.style.padding = '10px';
+      field.style.borderRadius = '10px';
+      field.style.background = panelPinkTheme.surface;
       // 密集表单控件之间留足点击间距：同一网格里控件最小高度 32px、行距 10px。
       field.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
       field.style.boxSizing = 'border-box';
@@ -3125,13 +3167,13 @@ function createWorkResultsPanel() {
   if (windowsExamOnly) return createExamAnswerAssistantPanel(stats);
 
   const hero = createElement('div');
-  hero.style.padding = '16px';
-  hero.style.borderRadius = '18px';
+  hero.style.padding = '14px';
+  hero.style.borderRadius = '14px';
   hero.style.background = panelPinkTheme.heroGradient;
   hero.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
   hero.style.boxShadow = panelPinkTheme.heroShadow;
   hero.style.display = 'grid';
-  hero.style.gap = '12px';
+  hero.style.gap = '14px';
 
   const heroTop = createElement('div');
   heroTop.style.display = 'flex';
@@ -3155,8 +3197,11 @@ function createWorkResultsPanel() {
 
   const metricRow = createElement('div');
   metricRow.style.display = 'grid';
-  metricRow.style.gridTemplateColumns = 'repeat(auto-fit, minmax(112px, 1fr))';
-  metricRow.style.gap = '10px';
+  metricRow.style.gridTemplateColumns = 'repeat(3, minmax(0, 1fr))';
+  metricRow.style.gap = '1px';
+  metricRow.style.background = panelPinkTheme.border;
+  metricRow.style.borderRadius = '9px';
+  metricRow.style.overflow = 'hidden';
   metricRow.append(
     createMetricChip('已搜题', `${stats.requestedCount}/${stats.totalQuestionCount}`),
     createMetricChip('已答题', `${stats.resolvedCount}/${stats.totalQuestionCount}`),
@@ -3284,7 +3329,7 @@ function createWorkResultsPanel() {
 
   const heroActions = createElement('div');
   heroActions.style.display = 'flex';
-  heroActions.style.gap = '8px';
+  heroActions.style.gap = '6px';
   heroActions.style.flexWrap = 'wrap';
   heroActions.style.alignItems = 'center';
 
@@ -3331,6 +3376,11 @@ function createWorkResultsPanel() {
   // 视觉权重明确分开，但入口一个都不少（只重排，不删功能）。
   applyActionButtonStyle(typeButton, 'default');
   applyActionButtonStyle(clearButton, 'danger');
+  for (const action of [pauseButton, typeButton, clearButton]) {
+    action.style.flex = '1 0 auto';
+    action.style.padding = '7px 3px';
+    action.style.minHeight = '36px';
+  }
   heroActions.append(typeButton, clearButton);
 
   const statusStrip = createPanelStatusStrip({
@@ -3393,7 +3443,7 @@ function createWorkResultsPanel() {
 
   if (state.workResults.results.length === 0) {
     const empty = createElement('div', { text: '暂无搜索结果。开始答题后，结果会实时显示在这里。' });
-    // 三级文字色：三主题下 ≥ 4.5:1；旧值 #94a3b8 只有 2.56:1。
+    // 三级文字色：各主题下 ≥ 4.5:1；旧值 #94a3b8 只有 2.56:1。
     empty.style.color = panelPinkTheme.subtle;
     empty.style.textAlign = 'center';
     empty.style.padding = '20px 12px';
@@ -3429,11 +3479,11 @@ function createWorkResultsPanel() {
         const tone = resolveWorkResultTone(result, index === state.workResults.currentResultIndex);
         button.style.minWidth = '38px';
         button.style.height = '38px';
-        button.style.borderRadius = '12px';
+        button.style.borderRadius = '9px';
         button.style.border = `1px solid ${panelPinkTheme.border}`;
         button.style.cursor = 'pointer';
         button.style.fontWeight = '700';
-        button.style.boxShadow = `0 6px 18px ${panelShadowColor(0.06)}`;
+        button.style.fontVariantNumeric = 'tabular-nums';
 
         if (tone === 'selected') {
           button.style.background = panelPinkTheme.primaryGradient;
@@ -3441,15 +3491,15 @@ function createWorkResultsPanel() {
           button.style.color = '#fff';
         } else if (tone === 'manual') {
           button.style.background = panelPinkTheme.warningBg;
-          button.style.borderColor = panelPinkTheme.warningFg;
+          button.style.borderColor = panelPinkTheme.warningBg;
           button.style.color = panelPinkTheme.warningFg;
         } else if (tone === 'success') {
           button.style.background = panelPinkTheme.successBg;
-          button.style.borderColor = panelPinkTheme.successFg;
+          button.style.borderColor = panelPinkTheme.successBg;
           button.style.color = panelPinkTheme.successFg;
         } else if (tone === 'danger') {
           button.style.background = panelPinkTheme.dangerBg;
-          button.style.borderColor = panelPinkTheme.dangerFg;
+          button.style.borderColor = panelPinkTheme.dangerBg;
           button.style.color = panelPinkTheme.dangerFg;
         } else {
           button.style.background = panelPinkTheme.surfaceStrong;
@@ -3468,11 +3518,9 @@ function createWorkResultsPanel() {
         item.style.textAlign = 'left';
         item.style.padding = '12px';
         item.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
-        item.style.borderRadius = '14px';
+        item.style.borderRadius = '10px';
         item.style.cursor = 'pointer';
-        item.style.boxShadow = `0 8px 22px ${panelShadowColor(0.06)}`;
-        item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
-
+        item.style.boxShadow = `0 1px 3px ${panelShadowColor(0.06)}`;
         if (tone === 'selected') {
           item.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
           item.style.background = panelPinkTheme.primarySoft;
@@ -3489,6 +3537,7 @@ function createWorkResultsPanel() {
           item.style.border = `1px solid ${panelPinkTheme.border}`;
           item.style.background = panelPinkTheme.surfaceStrong;
         }
+        item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
 
         const title = createElement('div', { text: `${index + 1}. ${result.question || '未识别题目'}` });
         title.style.fontWeight = '700';
@@ -3584,7 +3633,7 @@ function createWorkResultsPanel() {
       item.style.borderRadius = '12px';
       item.style.padding = '10px 12px';
       item.style.background = panelPinkTheme.surfaceStrong;
-      item.style.boxShadow = `0 6px 18px ${panelShadowColor(0.05)}`;
+      item.style.boxShadow = `0 1px 3px ${panelShadowColor(0.05)}`;
 
       const title = createElement('div', { text: cache.title || '未识别题目' });
       title.style.fontSize = '13px';
@@ -3954,7 +4003,7 @@ function createAppsPanel() {
     item.style.borderRadius = '8px';
     item.style.padding = '10px';
     item.style.background = panelPinkTheme.surfaceStrong;
-    item.style.boxShadow = `0 6px 18px ${panelShadowColor(0.05)}`;
+    item.style.boxShadow = `0 1px 3px ${panelShadowColor(0.05)}`;
 
     const title = createElement('div', { text: cache.title || '未识别题目' });
     title.style.fontSize = '13px';
@@ -4035,13 +4084,18 @@ function applyPanelVisual(panel: ScriptPanel | undefined, kind: 'workResults' | 
   panel.root.style.overflow = 'auto';
   panel.root.style.overscrollBehavior = 'contain';
   panel.root.style.scrollbarGutter = 'stable';
+  panel.root.style.scrollbarWidth = 'thin';
   panel.root.dataset.chaoxingPlusTheme = resolvePanelThemeName();
   panel.root.style.background = panelPinkTheme.shellGradient;
   // 不使用 backdrop-filter：它会把面板背后的页面内容整体模糊，在 CEF75 上体验尤差。
   panel.root.style.backdropFilter = 'none';
   panel.root.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
   panel.root.style.boxShadow = panelPinkTheme.shellShadow;
-  panel.root.style.borderRadius = kind === 'workResults' ? '24px' : '18px';
+  panel.root.style.borderRadius = kind === 'workResults' ? '16px' : '14px';
+  panel.root.style.fontFamily = 'system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif';
+  panel.root.style.fontSize = '14px';
+  panel.root.style.lineHeight = '1.55';
+  panel.root.style.color = panelPinkTheme.text;
   panel.root.style.padding = kind === 'workResults' ? '14px' : '12px';
   // 干玻璃表面层（78-*.md §6.2，用户裁决 Q78-2）：只保留半透明底 + 高光描边，
   // 默认不含任何模糊。做成独立层而不是改 root 的 background/border —— 那三行与
@@ -4056,7 +4110,7 @@ function applyPanelVisual(panel: ScriptPanel | undefined, kind: 'workResults' | 
 
 function highlightPanel(panel: ScriptPanel | undefined) {
   if (!panel) return;
-  panel.root.style.outline = '2px solid #1677ff';
+  panel.root.style.outline = `2px solid ${panelPinkTheme.primaryDeep}`;
   panel.root.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   window.setTimeout(() => {
     panel.root.style.outline = '';

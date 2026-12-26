@@ -1344,7 +1344,9 @@ static void cx_panel_fields(CX_JSON_OUT *out, BOOL *first, const CX_OPTIONS *o, 
     if (!explicitOnly || o->panelTopSet) cx_setting_int(out, first, "common.settings.windows-panel-top", o->panelTop);
     if (!explicitOnly || o->panelRightSet) cx_setting_int(out, first, "common.settings.windows-panel-right", o->panelRight);
     if (!explicitOnly || o->panelWidthSet) cx_setting_int(out, first, "common.settings.windows-panel-width", o->panelWidth);
-    if (!explicitOnly || o->panelThemeSet) cx_setting_str(out, first, "common.settings.windows-panel-theme", o->panelTheme);
+    /* A complete view needs a default color. Partial settings must not overwrite a saved choice. */
+    if (!explicitOnly || o->panelThemeSet)
+        cx_setting_str(out, first, "common.settings.windows-panel-theme", o->panelThemeSet ? o->panelTheme : L"neutral");
 }
 
 BOOL cx_options_merge_ordinary_browser_settings(const CX_OPTIONS *o,

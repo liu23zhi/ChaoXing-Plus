@@ -5,22 +5,33 @@ if (window.parent !== window && window.parent === window.top
   && location.href === chrome.runtime.getURL('extension-agreement-panel.html')) {
   const style = new CSSStyleSheet();
   style.replaceSync(`
-    :root { color-scheme: light; background: #fff; color: #1f2937; font: 14px/1.55 system-ui, sans-serif; }
+
+    :root {
+      color-scheme: light; background: #fff; color: #1c1c1c;
+      font: 14px/1.6 system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+    }
     body { margin: 0; }
-    main { display: grid; gap: 8px; padding: 12px; overflow-wrap: anywhere; }
+    main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px; overflow-wrap: anywhere; }
     [hidden] { display: none !important; }
     h2 { margin: 0; font-size: 16px; }
     p { margin: 0; }
-    .body { white-space: pre-wrap; max-height: min(45vh, 240px); overflow: auto; overscroll-behavior: contain;
-      box-sizing: border-box; background: #f8fafc; border: 1px solid #94a3b8; border-radius: 8px; padding: 10px; }
-    .hint, .acceptance-time { color: #475569; }
+    .body {
+      white-space: pre-wrap; max-height: min(45vh, 240px); overflow: auto; overscroll-behavior: contain;
+      box-sizing: border-box; background: #fafafa; border: 1px solid #e3e3e3; border-radius: 9px;
+      line-height: 1.8; padding: 12px; scrollbar-width: thin; scrollbar-color: #bdbdbd transparent;
+    }
+    .hint, .summary, .acceptance-time { color: #646464; font-size: 13px; }
     .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    button, a { box-sizing: border-box; min-height: 36px; padding: 5px 9px; border: 1px solid #64748b;
-      border-radius: 8px; background: #fff; color: #1e40af; font: inherit; }
-    a { display: inline-flex; align-items: center; }
-    button:not(:disabled) { cursor: pointer; }
-    button:disabled { color: #475569; background: #e2e8f0; }
-    button:focus-visible, a:focus-visible, .body:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+    button, a {
+      box-sizing: border-box; min-height: 36px; padding: 6px 12px; border: 1px solid #d8d8d8;
+      border-radius: 8px; background: #fff; color: #1c1c1c; font: inherit; font-weight: 550;
+    }
+    a { display: inline-flex; align-items: center; background: #1c1c1c; color: #fff; border-color: #1c1c1c; text-decoration: none; }
+    a:hover { background: #383838; }
+    button:enabled { cursor: pointer; }
+    button:enabled:hover { background: #f6f6f6; }
+    button:disabled { color: #707070; background: #f6f6f6; }
+    button:focus-visible, a:focus-visible, .body:focus-visible { outline: 2px solid #1c1c1c; outline-offset: 2px; }
   `);
   document.adoptedStyleSheets = [style];
 

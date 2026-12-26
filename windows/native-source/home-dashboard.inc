@@ -78,7 +78,7 @@ static void home_runtime_card(HOME_STATE *state, HDC dc, const RECT *rect, BOOL 
         SetRect(&cell, width * c / cols + home_px(14), top, width * (c + 1) / cols - home_px(14), bottom);
         if (r && !contrast) {
             RECT divider = {cell.left, cell.top, cell.right, cell.top + max(1, home_px(1))};
-            cx_ui_fill(dc, &divider, RGB(233, 239, 242));
+            cx_ui_fill(dc, &divider, CX_UI_LINE);
         }
         SetTextColor(dc, contrast ? text : CX_UI_MUTED);
         DrawTextW(dc, rows[i].name, -1, &cell, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -91,7 +91,7 @@ static void home_runtime_card(HOME_STATE *state, HDC dc, const RECT *rect, BOOL 
 /* A small terminal mark is drawn locally at the current DPI. */
 static void home_brand(HDC dc, const RECT *rect, BOOL contrast) {
     COLORREF ink = contrast ? GetSysColor(COLOR_WINDOWTEXT) : CX_UI_ACCENT;
-    COLORREF paper = contrast ? GetSysColor(COLOR_WINDOW) : RGB(249, 229, 239);
+    COLORREF paper = contrast ? GetSysColor(COLOR_WINDOW) : CX_UI_TINT;
     RECT inner = *rect;
     HPEN pen = CreatePen(PS_SOLID, max(1, home_px(2)), ink);
     HGDIOBJ old;

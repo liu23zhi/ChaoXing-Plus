@@ -6,33 +6,69 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>原生 EXE 参数生成器</title>
   <style>
-    :root { color-scheme: light; font: 16px/1.6 system-ui, sans-serif; color: #202235; background: #f6f7fc; }
+    :root {
+      color-scheme: light;
+      font: 15px/1.6 system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+      color: #1c1c1c; background: #f6f6f6; accent-color: #1c1c1c;
+      --line: #e3e3e3; --muted: #646464;
+      --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+    }
     * { box-sizing: border-box; }
-    body { max-width: 1080px; margin: auto; padding: 24px; }
-    header { margin-bottom: 18px; }
-    h1 { margin: 0; font-size: 1.65rem; }
-    h2 { margin: 0 0 8px; font-size: 1.1rem; }
+    body { max-width: 1140px; margin: auto; padding: 36px 28px; overflow-wrap: anywhere; }
+    header { margin-bottom: 24px; }
+    h1 { margin: 0 0 12px; font-size: clamp(22px, 3vw, 28px); line-height: 1.35; }
+    h2 { margin: 0 0 16px; font-size: 18px; line-height: 1.45; }
     p { margin: 6px 0; }
-    .muted { color: #526079; font-size: .89rem; }
-    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
-    .card { background: white; border: 1px solid #d9dfed; border-radius: 12px; padding: 16px; min-width: 0; }
-    .row, .outputs { display: grid; gap: 12px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    header .muted { margin: 3px 0; }
+    .layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+    .card {
+      min-width: 0; padding: 22px; border: 1px solid var(--line); border-radius: 16px;
+      background: #fff; box-shadow: 0 3px 12px #00000008, 0 1px 2px #00000004;
+    }
+    .row, .outputs { display: grid; min-width: 0; gap: 12px; }
+    .outputs { grid-template-columns: minmax(0, 1fr); gap: 20px; }
     .row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .field { display: block; margin-bottom: 12px; }
-    input:not([type=checkbox]), select, textarea { width: 100%; font: inherit; color: inherit; border: 1px solid #aab6ce; border-radius: 6px; padding: 6px 8px; background: #fff; }
-    textarea { min-height: 110px; resize: vertical; font: .84rem/1.55 ui-monospace, monospace; }
-    #json { min-height: 205px; }
-    button { font: inherit; margin-right: 6px; margin-top: 5px; border: 1px solid #9daed1; border-radius: 6px; padding: 5px 10px; background: #edf2ff; color: #233964; }
-    button:not([disabled]) { cursor: pointer; }
-    button[disabled] { opacity: .55; }
-    #status { color: #245d34; margin-top: 14px; }
-    #status.bad, #presetStatus.bad { color: #922832; }
-    .preset { border-bottom: 1px solid #d9dfed; margin-bottom: 16px; padding-bottom: 14px; }
-    .preset h3 { margin: 0; font-size: 1rem; }
-    .preset pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .84rem; }
-    #advancedSettings summary { cursor: pointer; font-weight: 600; }
-    #advancedFields { display: grid; column-gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); }
-    @media (max-width: 720px) { body { padding: 14px; } .layout { grid-template-columns: 1fr; } }
+    .field { display: block; margin-bottom: 12px; min-width: 0; font-size: 14px; font-weight: 550; }
+    .field + .muted { margin: -6px 0 16px; }
+    input:not([type=checkbox]), select, textarea {
+      display: block; width: 100%; min-height: 40px; margin-top: 5px; padding: 7px 10px;
+      border: 1px solid #c6c6c6; border-radius: 9px; font: inherit; font-weight: normal; color: inherit; background: #fff;
+    }
+    input[type=checkbox] { margin: 0 5px 0 0; width: 16px; height: 16px; vertical-align: -3px; cursor: pointer; }
+    input[type=file]::file-selector-button {
+      margin-right: 8px; padding: 4px 10px; border: 0; border-radius: 6px; cursor: pointer;
+      font: inherit; background: #ededed; color: #1c1c1c;
+    }
+    input:enabled:hover, select:enabled:hover, textarea:hover { border-color: #909090; }
+    textarea, .preset pre { font: 13px/1.7 var(--mono); }
+    textarea { min-height: 130px; padding: 12px 14px; resize: vertical; border-color: var(--line); background: #fafafa; }
+    #json { min-height: 268px; }
+    button {
+      margin: 8px 5px 0 0; min-height: 38px; padding: 6px 13px; font: inherit; font-size: 14px; font-weight: 550;
+      border: 1px solid #d8d8d8; border-radius: 9px; background: #fff; color: #1c1c1c;
+    }
+    button:enabled, summary { cursor: pointer; }
+    button:enabled:hover { border-color: #bdbdbd; background: #f6f6f6; }
+    button[data-copy]:enabled, #applyPreset:enabled { color: #fff; border-color: #1c1c1c; background: #1c1c1c; }
+    button[data-copy]:enabled:hover, #applyPreset:enabled:hover { background: #383838; }
+    button[disabled] { color: #707070; background: #f6f6f6; border-color: var(--line); }
+    :focus-visible { outline: 2px solid #1c1c1c; outline-offset: 2px; }
+    #status { color: #165d45; margin: 14px 0 0; font-size: 14px; }
+    #status.bad, #presetStatus.bad { color: #9c2943; }
+    .preset { padding: 14px; margin-bottom: 18px; border-radius: 10px; background: #f6f6f6; }
+    .preset h3 { margin: 0 0 8px; font-size: 15px; }
+    .preset pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #advancedSettings { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 18px; }
+    #advancedSettings summary { font-size: 14px; font-weight: 600; }
+    #advancedFields { display: grid; gap: 0 12px; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); }
+    @media (max-width: 760px) {
+      body { padding: 22px 14px; }
+      .layout { grid-template-columns: minmax(0, 1fr); }
+      .card { padding: 16px; }
+      .row { gap: 8px; }
+      .preset { padding: 12px; }
+    }
   </style>
 </head>
 <body>

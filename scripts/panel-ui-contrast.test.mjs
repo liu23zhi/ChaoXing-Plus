@@ -68,7 +68,7 @@ function contrastRatio(foreground, background) {
   return (light + 0.05) / (dark + 0.05);
 }
 
-/** 从 common.ts 里抽出 panelThemes 的 pink/blue/green 三个色板对象。 */
+/** 从 common.ts 里抽出 panelThemes 的 默认与可选色板对象。 */
 function readPanelThemes(source) {
   const parsed = ts.createSourceFile('common.ts', source, ts.ScriptTarget.Latest, true);
   let themes;
@@ -108,9 +108,9 @@ function readBootstrapThemes(source) {
   return JSON.parse(normalized);
 }
 
-test('panel palette keeps WCAG AA 4.5:1 for text in all three themes', async () => {
+test('panel palette keeps WCAG AA 4.5:1 for text in all themes', async () => {
   const themes = readPanelThemes(await readFile(commonPath, 'utf8'));
-  assert.deepEqual(Object.keys(themes).sort(), ['blue', 'green', 'pink']);
+  assert.deepEqual(Object.keys(themes).sort(), ['blue', 'green', 'neutral', 'pink']);
 
   const failures = [];
   for (const [name, palette] of Object.entries(themes)) {
@@ -186,7 +186,7 @@ test('bootstrap shell palette mirrors the business palette tokens', async () => 
   const themes = readPanelThemes(await readFile(commonPath, 'utf8'));
   const bootstrapThemes = readBootstrapThemes(await readFile(bootstrapPath, 'utf8'));
 
-  for (const name of ['pink', 'blue', 'green']) {
+  for (const name of Object.keys(themes)) {
     const business = themes[name];
     const shell = bootstrapThemes[name];
     assert.ok(business && shell, `两侧都必须有 ${name} 主题`);
@@ -205,6 +205,25 @@ test('bootstrap shell palette mirrors the business palette tokens', async () => 
   }
 });
 
+test('native light surfaces and extension default share neutral tones and legible text', async () => {
+  const source = await readFile(resolve('windows/native-source/ordinary-ui.h'), 'utf8');
+  const theme = readPanelThemes(await readFile(commonPath, 'utf8')).neutral;
+  const token = key => {
+    const line = source.split('\n').find(row => row.startsWith('#define CX_UI_' + key + ' '));
+    assert.ok(line, '缺少 Win32 色值 ' + key);
+    return line.slice(line.indexOf('RGB(')).trim();
+  };
+  for (const [key, counterpart] of [
+    ['TEXT', 'text'], ['MUTED', 'subtle'], ['ACCENT', 'primary'], ['LINE', 'border'],
+    ['SOFT', 'surface'], ['TINT', 'primarySoft'], ['ERROR', 'dangerFg'], ['SUCCESS', 'successFg']
+  ]) {
+    assert.deepEqual(parseColor(token(key)), parseColor(theme[counterpart]), key);
+  }
+  for (const key of ['TEXT', 'MUTED', 'ACCENT', 'ERROR', 'SUCCESS']) {
+    assert.ok(contrastRatio(token(key), token('TINT')) >= 4.5, key);
+  }
+});
+
 test('popup tokens meet WCAG AA on the card surface', async () => {
   const html = await readFile(popupPath, 'utf8');
   const token = (name) => {
@@ -217,7 +236,7 @@ test('popup tokens meet WCAG AA on the card surface', async () => {
     const ratio = contrastRatio(token(name), surface);
     assert.ok(ratio >= 4.5, `popup ${label} 只有 ${ratio.toFixed(2)}:1`);
   }
-  // 主按钮是实心渐变 + 白字：渐变两端都要 ≥ 4.5:1。
+  // 主按钮默认和悬停背景上的白字都要 ≥ 4.5:1。
   for (const stop of ['--accent', '--accent-deep']) {
     const ratio = contrastRatio('#ffffff', token(stop.replace(/^--/u, '')));
     assert.ok(ratio >= 4.5, `popup 主按钮 ${stop} 上的白字只有 ${ratio.toFixed(2)}:1`);

@@ -473,7 +473,7 @@ test('bootstrap 在考试相关页面提前挂载折叠面板壳', async () => {
   const shell = harness.document.getElementById('panel-common-work-results');
   assert.notEqual(shell, null);
   assert.equal(shell.getAttribute('data-cx-win-panel-shell'), '1');
-  assert.equal(shell.getAttribute('data-chaoxing-plus-theme'), 'pink');
+  assert.equal(shell.getAttribute('data-chaoxing-plus-theme'), 'neutral');
   assert.equal(harness.document.body.children.includes(shell), true);
   assert.equal(harness.document.documentElement.getAttribute('data-chaoxing-plus-panel-owner'), harness.window.location.href);
 
@@ -484,7 +484,7 @@ test('bootstrap 在考试相关页面提前挂载折叠面板壳', async () => {
 });
 
 test('bootstrap 折叠壳按 --panel-theme 着色，未知主题回退 pink 并支持热更新', async () => {
-  for (const [theme, expected] of [['blue', 'blue'], ['green', 'green'], ['light-purple', 'pink'], ['', 'pink']]) {
+  for (const [theme, expected] of [['pink', 'pink'], ['blue', 'blue'], ['green', 'green'], ['light-purple', 'pink'], ['', 'pink']]) {
     const harness = createHarness({
       config: {
         'common.settings.extension-enabled': true,

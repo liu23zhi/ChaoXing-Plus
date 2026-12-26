@@ -1,3 +1,4 @@
+import { launchPanelBrowser, openExtensionPanel } from './test-helpers/extension-panel-page.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -5,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { resolveTestPath } from './test-helpers/temp-directory.mjs';
 
-// 面板分页签：把原本纵向堆叠的五个板块收进互斥页签，解决「要滚很远才能到设置区」。
+// 面板分页签：核对当前普通扩展的七个页签，保持主要操作常驻。
 //
 // 断言的是**行为契约**，不是源码字样：
 //   1. 互斥——同一时刻只有一个 tabpanel 可见、只有一个 tab 处于激活态；
@@ -13,8 +14,7 @@ import { resolveTestPath } from './test-helpers/temp-directory.mjs';
 //   3. 首屏可操作——默认 overview 里必须有暂停/继续答题主操作；
 //   4. Windows 端无 study/cache 页签（考试专用裁剪），扩展端有。
 //
-// 装配方式与 panel-visual.browser.mjs 一致：navigation 请求返回空考试页，
-// 其余请求 abort，然后按分支注入 bundle。
+// 扩展加载真实 MV3 包，Windows 浏览器资源在单独上下文运行。页面和数据均为本机夹具。
 
 const root = resolveTestPath('.');
 const EXTENSION_BUNDLE = resolve(root, 'dist/chaoxing-plus.js');
@@ -38,7 +38,6 @@ const FIXTURE_RESULTS = [
 ];
 
 let browser;
-let extensionBundle;
 let windowsBundle;
 let bootstrapSource;
 
@@ -46,7 +45,6 @@ test('panel tab contract', async (t) => {
   if (!existsSync(EXTENSION_BUNDLE) || !existsSync(WINDOWS_BUNDLE)) {
     return t.skip('dist 未构建（先 npm run build && npm run build:windows）');
   }
-  extensionBundle = await readFile(EXTENSION_BUNDLE, 'utf8');
   windowsBundle = await readFile(WINDOWS_BUNDLE, 'utf8');
   bootstrapSource = await readFile(BOOTSTRAP, 'utf8');
 
@@ -54,14 +52,16 @@ test('panel tab contract', async (t) => {
   const executablePath = process.env.CX_BROWSER_EXECUTABLE;
   if (!executablePath) return t.skip('未设置 CX_BROWSER_EXECUTABLE');
 
-  browser = await puppeteer.launch({
-    headless: true,
-    executablePath,
-    protocolTimeout: 30000,
-    args: ['--no-first-run', '--no-default-browser-check', '--no-proxy-server', '--disable-background-networking']
-  });
+  browser = await launchPanelBrowser(puppeteer, executablePath);
 
   const openPanel = async (mode) => {
+    if (mode === 'extension') {
+      const page = await browser.newPage();
+      await page.setViewport({ width: 1100, height: 900, deviceScaleFactor: 1 });
+      await openExtensionPanel(page, FIXTURE_RESULTS);
+      await page.waitForSelector(PANEL + ' [data-cx-panel-tab]', { timeout: 20000 });
+      return { page, close: () => page.close() };
+    }
     const context = await browser.createBrowserContext();
     const page = await context.newPage();
     page.setDefaultTimeout(20000);
@@ -81,38 +81,38 @@ test('panel tab contract', async (t) => {
     await page.goto(EXAM_URL);
     await page.evaluate(() => { localStorage.clear(); });
 
-    if (mode === 'windows') {
-      // Windows 分支必须走 bootstrap：__CX_WIN_HOST__ 由它注入，
-      // 只设置 __CX_WIN_INSTANCE__ 不会让 isWindowsHostRuntime() 变 true。
-      await page.evaluate(({ bootstrap, config, results }) => {
-        window.__CX_WIN_INSTANCE__ = 'panel-tabs';
-        window.__CX_WIN_CONFIG_JSON__ = config;
-        (0, eval)(bootstrap);
-        localStorage.setItem('common.work-results.results', JSON.stringify(results));
-      }, {
-        bootstrap: bootstrapSource,
-        config: {
-          'common.settings.extension-enabled': true,
-          'common.settings.windows-panel-enabled': true,
-          'common.settings.windows-no-disk-write': false,
-          'common.settings.windows-panel-collapsed': false
-        },
-        results: FIXTURE_RESULTS
-      });
-      await page.addScriptTag({ content: windowsBundle });
-    } else {
-      await page.evaluate((results) => {
-        localStorage.setItem('common.work-results.results', JSON.stringify(results));
-      }, FIXTURE_RESULTS);
-      await page.addScriptTag({ content: extensionBundle });
-    }
+    // Windows 分支必须走 bootstrap：__CX_WIN_HOST__ 由它注入，
+    // 只设置 __CX_WIN_INSTANCE__ 不会让 isWindowsHostRuntime() 变 true。
+    await page.evaluate(({ bootstrap, config, results }) => {
+      window.__CX_WIN_INSTANCE__ = 'panel-tabs';
+      window.__CX_WIN_CONFIG_JSON__ = config;
+      (0, eval)(bootstrap);
+      localStorage.setItem('common.work-results.results', JSON.stringify(results));
+    }, {
+      bootstrap: bootstrapSource,
+      config: {
+        'common.settings.extension-enabled': true,
+        'common.settings.windows-panel-enabled': true,
+        'common.settings.windows-no-disk-write': false,
+        'common.settings.windows-panel-collapsed': false
+      },
+      results: FIXTURE_RESULTS
+    });
+    await page.addScriptTag({ content: windowsBundle });
 
     await page.waitForSelector(PANEL, { timeout: 20000 });
-    // 面板根先挂载、body 稍后才填充：必须等真正的页签出现，
-    // 否则读到的是折叠壳阶段（tabCount=0），看起来像「页签没生效」。
-    await page.waitForSelector(mode === 'windows' ? `${PANEL} [data-cx-exam-assistant]` : `${PANEL} [data-cx-panel-tab]`, { timeout: 20000 });
-    return { page, context };
+    await page.waitForSelector(PANEL + ' [data-cx-exam-assistant]', { timeout: 20000 });
+    return { page, close: () => context.close() };
   };
+
+  async function checkCurrentResultMark(page) {
+    assert.equal(await page.$eval(PANEL, root => root.dataset.chaoxingPlusTheme), 'neutral');
+    const left = await page.$eval(PANEL + ' [data-work-results-list="true"] > button', item => {
+      const style = getComputedStyle(item);
+      return { width: style.borderLeftWidth, color: style.borderLeftColor };
+    });
+    assert.deepEqual(left, { width: '4px', color: 'rgb(28, 28, 28)' }, '选中题目的左侧标记应保留');
+  }
 
   const readTabs = (page) => page.evaluate((selector) => {
     const root = document.querySelector(selector);
@@ -120,7 +120,7 @@ test('panel tab contract', async (t) => {
     const panels = Array.from(root.querySelectorAll('[data-cx-panel-tab-panel]'));
     const visiblePanels = panels.filter((panel) => panel.getClientRects().length > 0);
     return {
-      tabIds: tabs.map((tab) => tab.dataset.cxPanelTab),
+      tabs: tabs.map((tab) => [tab.dataset.cxPanelTab, tab.textContent]),
       activeTabs: tabs.filter((tab) => tab.dataset.cxPanelTabActive === 'true').map((tab) => tab.dataset.cxPanelTab),
       visiblePanels: visiblePanels.map((panel) => panel.dataset.cxPanelTabPanel),
       overviewButtons: visiblePanels.length === 1
@@ -138,7 +138,10 @@ test('panel tab contract', async (t) => {
     try {
       const initial = await readTabs(extension.page);
 
-      assert.ok(initial.tabIds.length >= 3, `扩展端至少 3 个页签，实际 ${JSON.stringify(initial.tabIds)}`);
+      assert.deepEqual(initial.tabs, [
+        ['overview', '结果'], ['tiku', '题库配置'], ['status', '题库状态'], ['cache', '缓存'],
+        ['study', '学习设置'], ['answer', '答题设置'], ['agreement', '用户协议']
+      ]);
       assert.deepEqual(initial.activeTabs, ['overview'], `默认只应激活 overview，实际 ${JSON.stringify(initial.activeTabs)}`);
       assert.deepEqual(initial.visiblePanels, ['overview'], `同一时刻只能有一个页签可见，实际 ${JSON.stringify(initial.visiblePanels)}`);
       // 主操作常驻在页签之外（hero），不在任何一个 tabpanel 里 —— 这是既有红线：
@@ -147,7 +150,16 @@ test('panel tab contract', async (t) => {
         initial.panelButtons.some((text) => /暂停答题|继续答题/u.test(text)),
         `面板必须有暂停/继续答题主操作，实际 ${JSON.stringify(initial.panelButtons)}`
       );
-      assert.ok(initial.tabIds.includes('study'), `扩展端必须有 study 页签，实际 ${JSON.stringify(initial.tabIds)}`);
+
+      await extension.page.evaluate(selector => {
+        const buttons = document.querySelector(selector).querySelectorAll('button');
+        Array.from(buttons).find(button => button.textContent === '切换为题目列表').click();
+      }, PANEL);
+      await checkCurrentResultMark(extension.page);
+
+      const retry = await extension.page.$eval('[data-cx-panel-tab-panel="overview"] [data-cx-panel-action="primary"]',
+        button => ({ disabled: button.disabled, cursor: getComputedStyle(button).cursor }));
+      assert.deepEqual(retry, { disabled: true, cursor: 'not-allowed' }, '无运行任务时应清楚显示禁用的重答按钮');
 
       // 切到题库配置
       await extension.page.click('[data-cx-panel-tab="tiku"]');
@@ -175,12 +187,13 @@ test('panel tab contract', async (t) => {
         '切回结果页后主操作必须仍可点'
       );
     } finally {
-      await extension.context.close();
+      await extension.close();
     }
 
     // ---- Windows 端：只显示考试答题助手的四块内容，不渲染页签或配置 ----
     const windows = await openPanel('windows');
     try {
+      await checkCurrentResultMark(windows.page);
       const win = await windows.page.evaluate((selector) => {
         const root = document.querySelector(selector);
         return {
@@ -200,7 +213,7 @@ test('panel tab contract', async (t) => {
         assert.equal(win.text.includes(removed), false, `Windows 考试助手不应出现 ${removed}`);
       }
     } finally {
-      await windows.context.close();
+      await windows.close();
     }
   } finally {
     // browser 由最后一个用例关闭：提前关闭会让后续用例拿不到实例。
@@ -220,32 +233,13 @@ test('坏数据时面板给出可恢复的错误界面，而不是空白', async
   const executablePath = process.env.CX_BROWSER_EXECUTABLE;
   if (!executablePath || !browser) return t.skip('未设置 CX_BROWSER_EXECUTABLE');
 
-  const context = await browser.createBrowserContext();
+  const page = await browser.newPage();
   try {
-    const page = await context.newPage();
     await page.setViewport({ width: 1100, height: 900, deviceScaleFactor: 1 });
-    await page.setRequestInterception(true);
-    page.on('request', (request) => {
-      if (request.isNavigationRequest()) {
-        void request.respond({
-          status: 200,
-          contentType: 'text/html; charset=utf-8',
-          body: '<!doctype html><html><body><main>x</main></body></html>'
-        });
-        return;
-      }
-      void request.abort();
-    });
-    await page.goto(EXAM_URL);
     // 故意写入与当前实体结构不符的旧格式（这些字段名已不存在）。
-    await page.evaluate(() => {
-      localStorage.clear();
-      localStorage.setItem('common.work-results.results', JSON.stringify([
-        { title: '旧格式题目', qid: 'legacy', options: ['A'], answer: 'A', status: 'success' }
-      ]));
-    });
-    await page.addScriptTag({ content: extensionBundle });
-    await page.waitForSelector(PANEL, { timeout: 20000 });
+    await openExtensionPanel(page, [
+      { title: '旧格式题目', qid: 'legacy', options: ['A'], answer: 'A', status: 'success' }
+    ]);
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 800));
 
     const state = await page.evaluate((selector) => {
@@ -271,7 +265,7 @@ test('坏数据时面板给出可恢复的错误界面，而不是空白', async
     await page.click('[data-cx-panel-render-failure] button');
     await page.waitForSelector(`${PANEL} [data-cx-panel-tab]`, { timeout: 5000 });
   } finally {
-    await context.close();
+    await page.close();
     await browser?.close();
   }
 });

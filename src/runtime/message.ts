@@ -56,8 +56,29 @@ function ensureSwalStyleReset(targetDocument: Document) {
 #${swalTargetId} .swal2-popup {
   font-size: 16px !important;
   line-height: 1.5 !important;
-  --swal2-border-radius: 5px;
+  font-family: system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  --swal2-border-radius: 16px;
+  --swal2-border: 1px solid #e3e3e3;
+  --swal2-color: #1c1c1c;
+  --swal2-background: #fff;
+  --swal2-outline: 0 0 0 2px #fff, 0 0 0 4px #1c1c1c;
+  --swal2-confirm-button-background-color: #1c1c1c;
+  --swal2-cancel-button-background-color: #f2f2f2;
+  --swal2-cancel-button-color: #1c1c1c;
+  --swal2-deny-button-background-color: #f2f2f2;
+  --swal2-deny-button-color: #1c1c1c;
+  --swal2-close-button-color: #646464;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .12);
 }
+#${swalTargetId} .swal2-title { font-size: 21px; line-height: 1.45; color: #1c1c1c; }
+#${swalTargetId} .swal2-html-container { font-size: 15px; color: #424242; line-height: 1.75; overflow-wrap: break-word; }
+#${swalTargetId} .swal2-styled {
+  min-height: 40px; border-radius: 9px; font-family: inherit; font-size: 14px; font-weight: 600;
+}
+#${swalTargetId} .swal2-icon.swal2-info, #${swalTargetId} .swal2-icon.swal2-question {
+  border-color: #c6c6c6; color: #525252;
+}
+#${swalTargetId} .swal2-close:focus-visible { outline: 2px solid #1c1c1c; outline-offset: -3px; }
 `;
       (targetDocument.head || targetDocument.documentElement).appendChild(style);
     }
@@ -341,9 +362,9 @@ function offerHeldNotice(content: string, options: {
     overflow: 'auto',
     boxSizing: 'border-box',
     padding: '16px',
-    borderRadius: '12px',
-    border: '1px solid #ddd',
-    boxShadow: '0 6px 24px rgba(0,0,0,.18)',
+    borderRadius: '14px',
+    border: '1px solid #e3e3e3',
+    boxShadow: '0 6px 20px rgba(0,0,0,.12)',
     background: '#fff',
     color: '#1f1f1f',
     fontSize: '16px',
@@ -361,7 +382,11 @@ function offerHeldNotice(content: string, options: {
     const node = card.ownerDocument.createElement('button');
     node.type = 'button';
     node.textContent = label;
-    node.style.margin = '10px 8px 0 0';
+    Object.assign(node.style, {
+      margin: '12px 8px 0 0', minHeight: '36px', padding: '6px 12px', border: '1px solid #d8d8d8',
+      borderRadius: '8px', fontSize: '14px', fontWeight: '600', cursor: 'pointer',
+      background: action ? '#fff' : '#1c1c1c', color: action ? '#1c1c1c' : '#fff'
+    });
     node.addEventListener('click', () => {
       card.remove();
       if (action) void Promise.resolve().then(action).catch(() => {});

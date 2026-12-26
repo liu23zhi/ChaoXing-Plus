@@ -72,7 +72,7 @@ test('packaged MV3 opens a trusted, narrow in-tab Swal choice after agreement; o
   let accepted = false;
   const server = createServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Agreement-Device');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Agreement-Device, X-Client-Mode');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     const route = new URL(req.url, 'https://127.0.0.1').pathname;

@@ -73,12 +73,12 @@ export function createPanelRoot(id = 'chaoxing-plus-runtime-panel'): ScriptPanel
     root.style.width = '360px';
     root.style.maxHeight = '80vh';
     root.style.overflow = 'auto';
-    root.dataset.chaoxingPlusTheme = 'pink';
+    root.dataset.chaoxingPlusTheme = 'neutral';
     // 不透明底色 + 紧凑阴影：半透明 + 大半径阴影在 CEF75/软件渲染下会在面板周围形成模糊光晕。
-    root.style.background = 'linear-gradient(145deg, #fff0f7 0%, #fffafd 48%, #ffecf4 100%)';
-    root.style.border = '1px solid rgba(244, 114, 182, 0.30)';
-    root.style.boxShadow = '0 10px 28px rgba(190, 24, 93, 0.16), 0 2px 8px rgba(190, 24, 93, 0.10)';
-    root.style.borderRadius = '24px';
+    root.style.background = 'linear-gradient(180deg, #fafafa, #f6f6f6)';
+    root.style.border = '1px solid #c6c6c6';
+    root.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.10), 0 2px 5px rgba(0, 0, 0, 0.05)';
+    root.style.borderRadius = '16px';
     root.style.padding = '12px';
     if (!claimTopWindowPanelOwnership()) {
       root.style.display = 'none';

@@ -1084,6 +1084,8 @@ function createSearchStatusCard(
   footer.style.gap = '8px';
   footer.style.minWidth = '0';
   footer.style.flexWrap = 'wrap';
+  footer.style.paddingTop = '10px';
+  footer.style.borderTop = '1px solid ' + theme.border;
   footer.append(createHintLine(theme, snapshot
     ? snapshot.searchSummaryAsOfMs != null ? '服务器统计截至 ' + historyTime(snapshot.searchSummaryAsOfMs, true) + '（北京时间）'
       : '本机读取时间 ' + historyTime(snapshot.updatedAt, true) + '（北京时间）'
@@ -1092,7 +1094,7 @@ function createSearchStatusCard(
   const refresh = el('button');
   refresh.type = 'button';
   refresh.textContent = '立即刷新';
-  refresh.style.minHeight = '28px';
+  refresh.style.minHeight = '36px';
   refresh.style.padding = '0 10px';
   refresh.style.borderRadius = '9px';
   refresh.style.border = `1px solid ${theme.borderStrong}`;
@@ -1209,20 +1211,25 @@ function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: 
   layer.setAttribute('aria-label', '放大时段与分钟样本');
   Object.assign(layer.style, {
     minWidth: '0', maxWidth: '100%', boxSizing: 'border-box',
-    border: '1px solid ' + theme.border, borderRadius: '8px', padding: '8px', overflowWrap: 'anywhere'
+    background: theme.surface, borderRadius: '10px', padding: '12px', overflowWrap: 'anywhere',
+    fontVariantNumeric: 'tabular-nums'
   });
   const zoomHeading = createSectionTitle(theme, '放大时段');
   const axisText = createHintLine(theme, '');
   const zoomSummary = createHintLine(theme, '');
+  axisText.style.marginTop = '5px';
+  zoomSummary.style.marginTop = '10px';
   const navigation = el('div');
-  Object.assign(navigation.style, { display: 'flex', justifyContent: 'space-between', gap: '4px', flexWrap: 'wrap' });
+  Object.assign(navigation.style, {
+    display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr)) auto', gap: '6px', margin: '12px 0 8px'
+  });
   const zoomButton = (label: string): HTMLButtonElement => {
     const button = el('button');
     button.type = 'button';
     button.textContent = label;
     Object.assign(button.style, {
       minHeight: '44px', minWidth: '0', border: '1px solid ' + theme.border,
-      borderRadius: '6px', padding: '4px 6px', background: theme.surface, color: theme.text, font: 'inherit',
+      borderRadius: '8px', padding: '4px 6px', background: theme.surfaceStrong, color: theme.text, font: 'inherit',
       fontSize: '12px', cursor: 'pointer'
     });
     return button;
@@ -1234,10 +1241,17 @@ function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: 
   const choices = el('div');
   Object.assign(choices.style, { display: 'grid', gridTemplateColumns: 'repeat(5,minmax(0,1fr))', gap: '3px' });
   const choiceButtons = Array.from({ length: 5 }, () => zoomButton(''));
+  for (const button of choiceButtons) {
+    button.style.padding = '4px 0';
+    button.style.fontVariantNumeric = 'tabular-nums';
+  }
   choices.append(...choiceButtons);
   const minuteRows = Array.from({ length: 5 }, () => createHintLine(theme, ''));
   const minutes = el('div');
   minutes.setAttribute('aria-label', '真实分钟观测');
+  Object.assign(minutes.style, {
+    display: 'grid', gap: '4px', marginTop: '10px', paddingTop: '10px', borderTop: '1px solid ' + theme.border
+  });
   minutes.append(...minuteRows);
   layer.append(zoomHeading, axisText, navigation, choices, zoomSummary, minutes);
 
@@ -1272,12 +1286,18 @@ function createSearchHistoryBand(snapshot: ServiceStatusSnapshot | null, theme: 
       button.textContent = historyTime(choice.startMs).slice(-5);
       button.setAttribute('aria-label', searchHistoryInterval(view, choice) + ' · ' + searchHistoryLabel(view, choice));
       button.setAttribute('aria-pressed', String(slot === selected));
-      button.style.background = slot === selected ? theme.surfaceStrong : theme.surface;
+      button.style.background = slot === selected ? theme.primaryDeep : theme.surfaceStrong;
+      button.style.color = slot === selected ? theme.surfaceStrong : theme.text;
       button.style.borderBottom = '4px solid ' + resolveServiceStatusTier(choice.successRate).color;
       button.onclick = () => choose(slot);
     }
     previous.disabled = selected === 0;
     next.disabled = selected === last;
+    for (const button of [previous, next]) {
+      button.style.color = button.disabled ? theme.subtle : theme.text;
+      button.style.background = button.disabled ? theme.surface : theme.surfaceStrong;
+      button.style.cursor = button.disabled ? 'not-allowed' : 'pointer';
+    }
     const generation = view.restartMs === null ? '' : ' · 重启采样自 ' + historyTime(view.restartMs, true);
     const coverage = !view.available ? '' : expected === 0 ? ' · 重启前暂无采样'
       : ' · 已采样 ' + bucket.points.length + '/' + expected + ' 分钟';

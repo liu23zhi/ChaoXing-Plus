@@ -470,7 +470,7 @@ function showTopCenterNotice(
   card.style.padding = '18px 24px';
   card.style.borderRadius = '14px';
   card.style.background = 'rgba(255,255,255,0.98)';
-  card.style.boxShadow = '0 18px 48px rgba(0,0,0,0.2)';
+  card.style.boxShadow = '0 8px 24px rgba(0,0,0,0.12)';
   card.style.border = '1px solid rgba(0,0,0,0.08)';
   card.style.fontSize = '18px';
   card.style.lineHeight = '1.6';
@@ -1813,7 +1813,7 @@ function createDebugLogPanelEntryElement(
   { level, prefix, content: entryText, timestamp }: PendingDebugLogPanelEntry
 ) {
   const row = targetDocument.createElement('div');
-  row.style.borderLeft = `3px solid ${level === 'error' ? '#ff7b72' : level === 'warn' ? '#d29922' : level === 'info' ? '#58a6ff' : '#8b949e'}`;
+  row.style.borderLeft = `3px solid ${level === 'error' ? '#ff7b72' : level === 'warn' ? '#d29922' : level === 'info' ? '#d4d4d4' : '#858585'}`;
   row.style.padding = '6px 8px';
   row.style.background = 'rgba(255,255,255,0.05)';
   row.style.borderRadius = '8px';
@@ -1822,7 +1822,7 @@ function createDebugLogPanelEntryElement(
 
   const title = targetDocument.createElement('div');
   title.textContent = `${new Date(timestamp).toLocaleTimeString()} ${prefix}`;
-  title.style.color = level === 'error' ? '#ffb4ad' : level === 'warn' ? '#f2cc60' : '#c9d1d9';
+  title.style.color = level === 'error' ? '#ffb4ad' : level === 'warn' ? '#f2cc60' : '#dadada';
   title.style.fontWeight = '700';
   row.append(title);
 
@@ -1833,7 +1833,7 @@ function createDebugLogPanelEntryElement(
     content.textContent = boundedText.length < text.length ? `${boundedText}\n...[内容已截断]` : boundedText;
     content.style.margin = '4px 0 0';
     content.style.whiteSpace = 'pre-wrap';
-    content.style.color = '#adbac7';
+    content.style.color = '#c6c6c6';
     content.style.fontFamily = 'inherit';
     content.style.fontSize = '11px';
     row.append(content);
@@ -2055,9 +2055,9 @@ function ensureDebugLogPanel() {
   panel.style.flexDirection = 'column';
   panel.style.borderRadius = '12px';
   panel.style.overflow = 'hidden';
-  panel.style.background = 'rgba(13, 17, 23, 0.96)';
-  panel.style.color = '#e6edf3';
-  panel.style.boxShadow = '0 18px 48px rgba(0,0,0,0.32)';
+  panel.style.background = '#1c1c1c';
+  panel.style.color = '#f2f2f2';
+  panel.style.boxShadow = '0 8px 24px rgba(0,0,0,0.22)';
   panel.style.border = '1px solid rgba(255,255,255,0.16)';
   panel.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, monospace';
   panel.style.fontSize = '12px';
@@ -2069,7 +2069,7 @@ function ensureDebugLogPanel() {
   header.style.justifyContent = 'space-between';
   header.style.gap = '8px';
   header.style.padding = '8px 10px';
-  header.style.background = 'rgba(33, 38, 45, 0.98)';
+  header.style.background = '#292929';
   header.style.borderBottom = '1px solid rgba(255,255,255,0.12)';
   header.style.cursor = 'move';
   header.style.userSelect = 'none';
@@ -2092,9 +2092,10 @@ function ensureDebugLogPanel() {
   clearButton.style.border = '1px solid rgba(255,255,255,0.22)';
   clearButton.style.borderRadius = '6px';
   clearButton.style.background = 'rgba(255,255,255,0.08)';
-  clearButton.style.color = '#e6edf3';
+  clearButton.style.color = '#f2f2f2';
   clearButton.style.cursor = 'pointer';
-  clearButton.style.padding = '2px 8px';
+  clearButton.style.padding = '5px 10px';
+  clearButton.style.minHeight = '32px';
 
   const copyButton = targetDocument.createElement('button');
   copyButton.type = 'button';
@@ -2105,6 +2106,7 @@ function ensureDebugLogPanel() {
   copyButton.style.color = clearButton.style.color;
   copyButton.style.cursor = clearButton.style.cursor;
   copyButton.style.padding = clearButton.style.padding;
+  copyButton.style.minHeight = clearButton.style.minHeight;
 
   const hideButton = targetDocument.createElement('button');
   hideButton.type = 'button';
@@ -2115,6 +2117,7 @@ function ensureDebugLogPanel() {
   hideButton.style.color = clearButton.style.color;
   hideButton.style.cursor = clearButton.style.cursor;
   hideButton.style.padding = clearButton.style.padding;
+  hideButton.style.minHeight = clearButton.style.minHeight;
 
   const debugLogPanelBody = targetDocument.createElement('div');
   debugLogPanelBody.dataset.cxDebugLogPanelBody = 'true';

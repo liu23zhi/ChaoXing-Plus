@@ -132,7 +132,6 @@ if (window.parent !== window && window.parent === window.top
         width: 'min(464px, calc(100vw - 32px))',
         heightAuto: false,
         confirmButtonText: '立即开启',
-        confirmButtonColor: '#452bb3',
         showDenyButton: true,
         denyButtonText: state.prompted ? '关闭深度思考' : '暂不开启',
         showCloseButton: true,

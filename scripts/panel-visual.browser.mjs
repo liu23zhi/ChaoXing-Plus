@@ -1,3 +1,4 @@
+import { launchPanelBrowser, openExtensionPanel } from './test-helpers/extension-panel-page.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -6,7 +7,7 @@ import { resolve, join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 // 面板视觉回归：真实 Chromium + 真实构建产物 + 真实截图。
-// 覆盖 3 主题 × {Windows 折叠态, 扩展展开态} × {桌面宽度, 小屏宽度}，共 12 张截图。
+// 覆盖 4 主题 × {Windows 折叠态, 扩展展开态} × {桌面宽度, 小屏宽度}，共 16 张截图。
 // 把「不能只靠源码字符串」的几条红线变成可测量的 DOM 断言：
 // 无 backdrop-filter、近不透明底色、紧凑阴影、像素网格吸附、长列表内部滚动、
 // 触控目标 ≥ 32px、小屏不溢出视口、Windows 折叠 / 扩展展开。
@@ -17,10 +18,9 @@ const puppeteer = browserRequire('puppeteer');
 const screenshotDir = join(tmpdir(), 'cxplus-panel-ui-polish');
 const WINDOWS_BUNDLE = 'dist-windows/chaoxing-plus.windows.js';
 const BOOTSTRAP = 'windows/share-file/windows-bootstrap.js';
-const EXTENSION_BUNDLE = 'dist/chaoxing-plus.js';
 
 const PANEL = '#panel-common-work-results';
-const THEMES = ['pink', 'blue', 'green'];
+const THEMES = ['neutral', 'pink', 'blue', 'green'];
 const VIEWPORTS = [
   { label: 'desktop', width: 1100, height: 900 },
   { label: 'narrow', width: 360, height: 720 }
@@ -75,37 +75,32 @@ const FIXTURE_RESULTS = (() => {
 
 let browser;
 let windowsBundle;
-let extensionBundle;
 let bootstrapSource;
 
 before(async () => {
   await mkdir(screenshotDir, { recursive: true });
   windowsBundle = await readFile(WINDOWS_BUNDLE, 'utf8');
-  extensionBundle = await readFile(EXTENSION_BUNDLE, 'utf8');
   bootstrapSource = await readFile(BOOTSTRAP, 'utf8');
-  browser = await puppeteer.launch({
-    headless: true,
-    executablePath: process.env.CX_BROWSER_EXECUTABLE,
-    protocolTimeout: 30000,
-    args: ['--no-first-run', '--no-default-browser-check', '--no-proxy-server', '--disable-background-networking']
-  });
+  browser = await launchPanelBrowser(puppeteer, process.env.CX_BROWSER_EXECUTABLE);
 });
 
 after(async () => { await browser?.close(); });
 
 async function openPanelPage(t, { theme, mode, viewport }) {
-  // 每个用例用独立 browser context：localStorage 天然隔离，
-  // 不会出现上一个用例的主题残留在下一个截图里（实测踩过）。
-  const context = await browser.createBrowserContext();
-  // context 关闭会连带关掉 page，不要再单独注册 page.close（会抛 Target.closeTarget）。
-  t.after(() => context.close());
-  const page = await context.newPage();
+  // 扩展只在默认上下文工作。Windows 测试沿用独立上下文，避免扩展也在此页启动。
+  const context = mode === 'windows' ? await browser.createBrowserContext() : undefined;
+  const page = await (context ?? browser).newPage();
+  t.after(() => context ? context.close() : page.close());
   page.setDefaultTimeout(20000);
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(String(error.message)));
   t.after(() => assert.deepEqual(pageErrors, [], 'panel page must not throw'));
 
   await page.setViewport({ width: viewport.width, height: viewport.height, deviceScaleFactor: 1 });
+  if (mode === 'extension') {
+    await openExtensionPanel(page, FIXTURE_RESULTS, theme);
+    return page;
+  }
   await page.setRequestInterception(true);
   page.on('request', (request) => {
     if (request.isNavigationRequest()) {
@@ -126,36 +121,26 @@ async function openPanelPage(t, { theme, mode, viewport }) {
   // 不清理会让上一个用例的 --panel-theme 残留，截图主题与用例名不符（实测踩过）。
   await page.evaluate(() => { localStorage.clear(); });
 
-  if (mode === 'windows') {
-    // Windows 分支：bootstrap 注入 __CX_WIN_HOST__，并保持默认折叠。
-    await page.evaluate(({ bootstrap, config, results }) => {
-      window.__CX_WIN_INSTANCE__ = 'panel-visual';
-      window.__CX_WIN_CONFIG_JSON__ = config;
-      (0, eval)(bootstrap);
-      // 面板结果走 runtimeStore（localStorage），这里预置一份固定内容。
-      localStorage.setItem('common.work-results.results', JSON.stringify(results));
-    }, {
-      bootstrap: bootstrapSource,
-      config: {
-        'common.settings.extension-enabled': true,
-        'common.settings.windows-panel-enabled': true,
-        'common.settings.windows-no-disk-write': false,
-        'common.settings.windows-panel-theme': theme,
-        'common.settings.windows-panel-collapsed': true,
-        'cx.new.study.enableAnswer': false
-      },
-      results: FIXTURE_RESULTS
-    });
-    await page.addScriptTag({ content: windowsBundle });
-  } else {
-    // 扩展分支：不注入 __CX_WIN_HOST__，必须保持完整面板 + 默认展开。
-    // 主题仍写入同一个共享键，这样扩展分支也能用同一套三主题截图。
-    await page.evaluate(({ results, theme }) => {
-      localStorage.setItem('common.work-results.results', JSON.stringify(results));
-      localStorage.setItem('common.settings.windows-panel-theme', JSON.stringify(theme));
-    }, { results: FIXTURE_RESULTS, theme });
-    await page.addScriptTag({ content: extensionBundle });
-  }
+  // Windows 分支：bootstrap 注入 __CX_WIN_HOST__，并保持默认折叠。
+  await page.evaluate(({ bootstrap, config, results }) => {
+    window.__CX_WIN_INSTANCE__ = 'panel-visual';
+    window.__CX_WIN_CONFIG_JSON__ = config;
+    (0, eval)(bootstrap);
+    // 面板结果走 runtimeStore（localStorage），这里预置一份固定内容。
+    localStorage.setItem('common.work-results.results', JSON.stringify(results));
+  }, {
+    bootstrap: bootstrapSource,
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-panel-enabled': true,
+      'common.settings.windows-no-disk-write': false,
+      'common.settings.windows-panel-theme': theme,
+      'common.settings.windows-panel-collapsed': true,
+      'cx.new.study.enableAnswer': false
+    },
+    results: FIXTURE_RESULTS
+  });
+  await page.addScriptTag({ content: windowsBundle });
 
   await page.waitForSelector(`${PANEL}[data-chaoxing-plus-theme]`, { timeout: 20000 });
   return page;
@@ -167,6 +152,7 @@ async function measure(page, selector) {
     const style = getComputedStyle(root);
     const rect = root.getBoundingClientRect();
 
+    const tabs = root.querySelector('[role="tablist"]');
     const tooSmallTargets = [];
     for (const element of root.querySelectorAll('button, input, select, a')) {
       const box = element.getBoundingClientRect();
@@ -214,6 +200,7 @@ async function measure(page, selector) {
       viewportHeight: window.innerHeight,
       devicePixelRatio: window.devicePixelRatio,
       visibleButtons,
+      tabOverflow: tabs ? tabs.scrollWidth - tabs.clientWidth : 0,
       tooSmallTargets,
       scrollPanes,
       hasStatusStrip: Boolean(root.querySelector('[data-cx-panel-status]')),
@@ -261,6 +248,7 @@ test('panel visual regression across themes, branches and viewport widths', { ti
         assert.ok(measurements.right <= measurements.viewportWidth + 0.5,
           `${name} 右边缘 ${measurements.right} 超出视口 ${measurements.viewportWidth}`);
         assert.ok(measurements.left >= -0.5, `${name} 左边缘 ${measurements.left} 越界`);
+        assert.ok(measurements.tabOverflow <= 1, name + ' 页签应在同一屏内完整排列');
         // 触控目标 ≥ 32px。
         assert.deepEqual(measurements.tooSmallTargets, [], `${name} 存在 < 32px 的触控目标`);
         // 长内容：滚动容器必须限高 + 内部滚动 + 细滚动条。

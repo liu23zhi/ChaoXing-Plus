@@ -85,7 +85,7 @@ export function mountWindowsHostLogPanel(root: HTMLElement, enabled: boolean): H
   const section = document.createElement('section');
   section.dataset.windowsHostLog = 'true';
   section.setAttribute('aria-label', '连接与注入日志');
-  section.style.cssText = 'padding:10px 12px;border:1px solid rgba(148,163,184,.3);border-radius:12px;background:rgba(255,255,255,.85);font-size:12px;line-height:1.5;color:#475569;';
+  section.style.cssText = 'padding:10px 12px;border:1px solid #e3e3e3;border-radius:12px;background:#fff;font-size:12px;line-height:1.5;color:#525252;';
   const title = document.createElement('div');
   title.textContent = '连接与注入日志 · 最近 100 条';
   title.style.cssText = 'font-size:12px;font-weight:700;margin-bottom:6px;';
@@ -118,7 +118,7 @@ export function mountWindowsHostLogPanel(root: HTMLElement, enabled: boolean): H
       row.dataset.sequence = String(entry.sequence);
       row.dataset.level = entry.level;
       row.style.cssText = 'padding:2px 0;overflow-wrap:break-word;font-size:12px;';
-      row.style.color = entry.level === 'error' ? '#b91c1c' : entry.level === 'warn' ? '#986400' : '#475569';
+      row.style.color = entry.level === 'error' ? '#b91c1c' : entry.level === 'warn' ? '#986400' : '#525252';
       row.textContent = `+${(entry.elapsedMs / 1000).toFixed(1)}s  ${hostDiagnosticMessages[entry.code]}`;
       fragment.append(row);
     }

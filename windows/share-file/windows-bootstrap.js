@@ -1182,27 +1182,26 @@ function isExamRelatedUrl(url) {
     header.style.alignItems = 'center';
     header.style.justifyContent = 'space-between';
     header.style.gap = '12px';
-    header.style.margin = '-14px -14px 0';
+    header.style.margin = '-14px';
     header.style.padding = '14px 14px 12px';
-    // 先用 pink 占位；applyPanelShellTheme 会按当前 --panel-theme 覆盖为同主题色，
-    // 避免蓝/绿主题下展开前后出现粉色头。
-    header.style.borderBottom = '1px solid rgba(244, 114, 182, 0.24)';
-    header.style.background = '#fffafd';
-    header.style.boxShadow = '0 6px 16px rgba(190, 24, 93, 0.08)';
-    header.style.borderRadius = '24px 24px 0 0';
+    // 有指定主题时由 applyPanelShellTheme 覆盖头部颜色。
+    header.style.borderBottom = '1px solid #e3e3e3';
+    header.style.background = '#f6f6f6';
+    header.style.boxShadow = '0 1px 3px rgba(0, 0, 0, 0.04)';
+    header.style.borderRadius = '16px 16px 0 0';
     header.style.cursor = 'pointer';
 
     var title = doc.createElement('div');
     title.textContent = '超星学习助手';
-    title.style.fontSize = '13px';
-    title.style.fontWeight = '800';
-    title.style.color = '#7a1039';
+    title.style.fontSize = '14px';
+    title.style.fontWeight = '700';
+    title.style.color = '#1c1c1c';
     title.style.letterSpacing = '0.02em';
 
     var hint = doc.createElement('div');
     hint.textContent = '点击展开 · 可拖动';
     hint.style.fontSize = '12px';
-    hint.style.color = '#8a1a4d';
+    hint.style.color = '#525252';
 
     header.appendChild(title);
     header.appendChild(hint);
@@ -1240,8 +1239,9 @@ function isExamRelatedUrl(url) {
       root.style.maxWidth = 'calc(100vw - 24px)';
       root.style.padding = '14px';
       root.style.boxSizing = 'border-box';
-      root.style.borderRadius = '24px';
-      root.style.fontFamily = '"Microsoft YaHei", "PingFang SC", -apple-system, sans-serif';
+      root.style.borderRadius = '16px';
+      root.style.fontFamily = 'system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif';
+      root.style.lineHeight = '1.55';
       root.appendChild(createShellHeader());
       // 主题必须在 header 挂上之后再应用：头部颜色也由色板决定。
       applyPanelShellTheme(root);
@@ -1309,7 +1309,7 @@ function isExamRelatedUrl(url) {
     function snapshot() {
       var panels = [];
       try {
-        panels = Array.prototype.slice.call(doc.querySelectorAll('[id^="panel-"], [data-chaoxing-plus-theme="pink"]'));
+        panels = Array.prototype.slice.call(doc.querySelectorAll('[id^="panel-"], [data-chaoxing-plus-theme]'));
       } catch (error) {
         panels = [];
       }
@@ -1412,10 +1412,18 @@ function isExamRelatedUrl(url) {
     return Math.max(minimum, Math.min(maximum, value));
   }
 
-  // 与 src/projects/common.ts 的 pink/blue/green 色板保持一致；bootstrap 先于业务包
-  // 挂载折叠壳，必须用当前主题着色，避免展开前出现粉色闪壳。未知名称回退 pink。
+  // 与 src/projects/common.ts 的中性灰和三套可选色板保持一致；bootstrap 先于业务包
+  // 挂载折叠壳，必须用当前主题着色，避免展开前后跳色。未知名称继续回退 pink。
   // text/muted 必须与业务侧同值：折叠壳在展开前是唯一的可见文字面。
   var PANEL_THEME_STYLES = {
+    neutral: {
+      gradient: 'linear-gradient(180deg, #fafafa, #f6f6f6)',
+      border: '1px solid #c6c6c6',
+      shadow: '0 8px 24px rgba(0, 0, 0, 0.10), 0 2px 5px rgba(0, 0, 0, 0.05)',
+      text: '#1c1c1c',
+      muted: '#525252',
+      headerBackground: '#f6f6f6'
+    },
     pink: {
       gradient: 'linear-gradient(145deg, #fff0f7 0%, #fffafd 48%, #ffecf4 100%)',
       border: '1px solid rgba(219, 39, 119, 0.34)',
@@ -1443,6 +1451,7 @@ function isExamRelatedUrl(url) {
   };
 
   function getPanelThemeName() {
+    if (!hasOwn(config, PANEL_THEME_KEY)) return 'neutral';
     var raw = typeof config[PANEL_THEME_KEY] === 'string' ? config[PANEL_THEME_KEY].trim().toLowerCase() : '';
     return hasOwn(PANEL_THEME_STYLES, raw) ? raw : 'pink';
   }

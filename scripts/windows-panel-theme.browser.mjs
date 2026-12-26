@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs';
 
-// 使用真实构建产物验证 --panel-theme：pink（默认）/ blue / green 会切换面板
+// 使用真实构建产物验证 --panel-theme：pink / blue / green 会切换面板
 // 色板并在配置热更新后重新取色；未知主题回退 pink，不能静默保留任意色板。
 const browserRequire = createRequire(resolve(process.env.CX_BROWSER_DEPENDENCIES ?? '.', 'package.json'));
 const puppeteer = browserRequire('puppeteer');
@@ -19,7 +20,7 @@ before(async () => {
     headless: true,
     executablePath: process.env.CX_BROWSER_EXECUTABLE,
     protocolTimeout: 20000,
-    args: ['--no-first-run', '--no-default-browser-check', '--no-proxy-server']
+    args: diagnosticBrowserArgs
   });
 });
 
@@ -72,7 +73,12 @@ async function panelThemeState(page) {
   }, PANEL);
 }
 
-test('真实构建包按 --panel-theme 应用蓝/绿主题并回退未知值', { timeout: 30000 }, async (t) => {
+test('完整宿主默认中性灰，保留三套显式配色与无效值回退', { timeout: 30000 }, async (t) => {
+  const defaultPage = await openPanelPage(t, 'neutral');
+  assert.deepEqual(await panelThemeState(defaultPage), { theme: 'neutral', border: 'rgb(198, 198, 198)' });
+  const pinkPage = await openPanelPage(t, 'pink');
+  assert.deepEqual(await panelThemeState(pinkPage), { theme: 'pink', border: 'rgba(219, 39, 119, 0.34)' });
+
   const bluePage = await openPanelPage(t, 'blue');
   assert.deepEqual(await panelThemeState(bluePage), { theme: 'blue', border: 'rgba(37, 99, 235, 0.34)' });
 
@@ -107,3 +113,24 @@ test('运行中热更新 --panel-theme 会重新取色并保持默认回退', { 
   assert.deepEqual(await panelThemeState(page), { theme: 'pink', border: 'rgba(219, 39, 119, 0.34)' });
 });
 
+
+test('中性灰面板保留点击收起、键盘展开与拖动操作', async t => {
+  const page = await openPanelPage(t, 'neutral');
+  const handle = PANEL + ' [role="button"][aria-expanded]';
+  await page.waitForSelector(handle + '[aria-expanded="true"]');
+  await page.click(handle);
+  await page.waitForSelector(handle + '[aria-expanded="false"]');
+  await page.focus(handle);
+  await page.keyboard.press('Enter');
+  await page.waitForSelector(handle + '[aria-expanded="true"]');
+  const rect = await page.$eval(handle, node => node.getBoundingClientRect().toJSON());
+  await page.mouse.move(rect.left + 40, rect.top + 20);
+  await page.mouse.down();
+  await page.mouse.move(rect.left - 20, rect.top + 50, { steps: 5 });
+  await page.mouse.up();
+  const moved = await page.$eval(handle, node => ({
+    left: node.getBoundingClientRect().left, expanded: node.getAttribute('aria-expanded')
+  }));
+  assert.ok(moved.left < rect.left - 40);
+  assert.equal(moved.expanded, 'true');
+});

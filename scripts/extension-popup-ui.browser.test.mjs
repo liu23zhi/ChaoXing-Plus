@@ -46,6 +46,32 @@ async function measurePopup(page, scenario) {
   return layout;
 }
 
+test('short viewports keep the agreement heading and actions reachable', async t => {
+  const browser = await puppeteer.launch({ headless: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
+    args: chromeArgs, defaultViewport: { width: 320, height: 360 } });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addScriptTag({ path: join(dist, 'extension-agreement-view.js') });
+  const bounds = await page.evaluate(() => {
+    const view = mountCxAgreement({ internal: false, send: async () => null });
+    view.render({ phase: 'pending', pendingVersion: '1', canSign: true, document: {
+      version: '1', summary: '本次更新涉及权限范围、附加说明、日志回传、隐私处理和协议撤回流程的变更。',
+      hash: 'sample', body: '本机测试协议。\n'.repeat(50)
+    } });
+    const shadow = document.querySelector('#cx-plus-agreement').shadowRoot;
+    const card = shadow.querySelector('.card');
+    const headingTop = shadow.querySelector('h2').getBoundingClientRect().top;
+    card.scrollTop = card.scrollHeight;
+    const button = shadow.querySelector('.accept');
+    const rect = button.getBoundingClientRect();
+    const content = shadow.querySelector('.body');
+    return { headingTop, top: rect.top, bottom: rect.bottom, disabled: button.disabled,
+      scrollable: content.scrollHeight > content.clientHeight, read: content.scrollTop };
+  });
+  assert.ok(bounds.headingTop >= 0 && bounds.top >= 0 && bounds.bottom <= 360, JSON.stringify(bounds));
+  assert.ok(bounds.scrollable && bounds.disabled && bounds.read === 0, '滚动卡片不能计为已读完正文');
+});
+
 test('ordinary packaged popup rendering distinguishes pending, saved, unavailable and permission states', { timeout: 55_000 }, async t => {
   const assets = {};
   for (const name of ['popup.html', 'popup.js', 'extension-agreement-core.js', 'extension-deep-thinking.js', 'ordinary-provider.js']) {
