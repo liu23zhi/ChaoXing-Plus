@@ -834,9 +834,12 @@ static int h_pipe_client_test(const WCHAR *clientPath) {
     } else {
         h_print(L"pipe-client: read failed");
     }
-    TerminateProcess(pi.hProcess, 0);
-    CloseHandle(pi.hProcess);
 done:
+    if (pi.hProcess) {
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hProcess);
+        pi.hProcess = NULL;
+    }
     if (reply) net_free(reply);
     if (childIn) CloseHandle(childIn);
     if (childOut) CloseHandle(childOut);
@@ -846,69 +849,109 @@ done:
     return ok ? 1 : 0;
 }
 
-/* 判断 PE 的导入表里是否引用了指定 DLL（不区分大小写，含链式导入忽略）。 */
+static BOOL h_pe_rva_to_offset(const IMAGE_SECTION_HEADER *sections, DWORD count, DWORD rva, DWORD *outOffset) {
+    DWORD i;
+    if (!sections || !outOffset) return FALSE;
+    for (i = 0; i < count; ++i) {
+        DWORD span = sections[i].Misc.VirtualSize ? sections[i].Misc.VirtualSize : sections[i].SizeOfRawData;
+        if (rva >= sections[i].VirtualAddress && span && (rva - sections[i].VirtualAddress) < span) {
+            DWORD delta = rva - sections[i].VirtualAddress;
+            if (delta >= sections[i].SizeOfRawData) return FALSE;
+            *outOffset = sections[i].PointerToRawData + delta;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* 判断 PE 的导入表里是否引用了指定 DLL（兼容 PE32/PE32+，不区分大小写，含链式导入忽略）。 */
 static BOOL h_pe_imports_dll(const WCHAR *path, const WCHAR *dllName) {
     HANDLE file;
     IMAGE_DOS_HEADER dos;
-    IMAGE_NT_HEADERS nt;
-    DWORD read = 0;
+    DWORD signature = 0, read = 0, importRva = 0, importOffset = 0, sectionCount = 0;
+    IMAGE_FILE_HEADER fileHeader;
+    IMAGE_SECTION_HEADER *sections = NULL;
+    LONG optOffset, sectionsOffset;
+    WORD magic = 0;
     BOOL found = FALSE;
     char target[64];
     int targetLength = 0;
     if (!path || !dllName) return FALSE;
     {
         int i;
-        for (i = 0; dllName[i] && i < 63; ++i) target[targetLength++] = (char)dllName[i];
+        for (i = 0; dllName[i] && i < 63; ++i) {
+            char ch = (char)dllName[i];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            target[targetLength++] = ch;
+        }
         target[targetLength] = 0;
     }
     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return FALSE;
-    if (ReadFile(file, &dos, sizeof(dos), &read, NULL) && read == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
-        SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-        ReadFile(file, &nt, sizeof(nt), &read, NULL) && read == sizeof(nt) && nt.Signature == IMAGE_NT_SIGNATURE) {
-        DWORD importRva = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-        if (importRva) {
-            IMAGE_SECTION_HEADER section;
-            DWORD sectionCount = nt.FileHeader.NumberOfSections;
-            DWORD index;
-            SetFilePointer(file, dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader, NULL, FILE_BEGIN);
-            for (index = 0; index < sectionCount; ++index) {
-                DWORD span, offset;
-                if (!ReadFile(file, &section, sizeof(section), &read, NULL) || read != sizeof(section)) break;
-                span = section.Misc.VirtualSize ? section.Misc.VirtualSize : section.SizeOfRawData;
-                if (importRva < section.VirtualAddress || importRva >= section.VirtualAddress + span) continue;
-                offset = section.PointerToRawData + (importRva - section.VirtualAddress);
-                {
-                    IMAGE_IMPORT_DESCRIPTOR descriptor;
-                    if (SetFilePointer(file, offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) break;
-                    while (ReadFile(file, &descriptor, sizeof(descriptor), &read, NULL) && read == sizeof(descriptor) && descriptor.Name) {
-                        char moduleName[64];
-                        DWORD pos = section.PointerToRawData + (descriptor.Name - section.VirtualAddress);
-                        DWORD got = 0;
-                        if (moduleName[0] == 0) { }
-                        if (SetFilePointer(file, pos, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-                            ReadFile(file, moduleName, 63, &got, NULL) && got) {
-                            moduleName[got < 63 ? got : 63] = 0;
-                            {
-                                int k = 0, same = 1;
-                                while (moduleName[k] || target[k]) {
-                                    char a = moduleName[k], b = target[k];
-                                    if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-                                    if (a != b) { same = 0; break; }
-                                    ++k;
-                                }
-                                if (same) { found = TRUE; break; }
-                            }
-                        }
-                        if (SetFilePointer(file, offset + (DWORD)((descriptor.Name ? 1 : 0) * 0), NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) {}
-                        offset += sizeof(descriptor);
-                        if (SetFilePointer(file, offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) break;
+    if (!ReadFile(file, &dos, sizeof(dos), &read, NULL) || read != sizeof(dos)
+        || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER)) goto done;
+    if (SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) goto done;
+    if (!ReadFile(file, &signature, sizeof(signature), &read, NULL) || read != sizeof(signature)
+        || signature != IMAGE_NT_SIGNATURE) goto done;
+    if (!ReadFile(file, &fileHeader, sizeof(fileHeader), &read, NULL) || read != sizeof(fileHeader)) goto done;
+    optOffset = dos.e_lfanew + (LONG)sizeof(DWORD) + (LONG)sizeof(IMAGE_FILE_HEADER);
+    if (fileHeader.SizeOfOptionalHeader < sizeof(WORD)) goto done;
+    if (!ReadFile(file, &magic, sizeof(magic), &read, NULL) || read != sizeof(magic)) goto done;
+    if (SetFilePointer(file, optOffset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) goto done;
+    if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        IMAGE_OPTIONAL_HEADER32 opt32;
+        DWORD need = (DWORD)((const BYTE *)&opt32.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] - (const BYTE *)&opt32) + (DWORD)sizeof(IMAGE_DATA_DIRECTORY);
+        if (fileHeader.SizeOfOptionalHeader < need || need > sizeof(opt32)) goto done;
+        ZeroMemory(&opt32, sizeof(opt32));
+        if (!ReadFile(file, &opt32, need, &read, NULL) || read != need) goto done;
+        if (opt32.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT)
+            importRva = opt32.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    } else if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        IMAGE_OPTIONAL_HEADER64 opt64;
+        DWORD need = (DWORD)((const BYTE *)&opt64.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] - (const BYTE *)&opt64) + (DWORD)sizeof(IMAGE_DATA_DIRECTORY);
+        if (fileHeader.SizeOfOptionalHeader < need || need > sizeof(opt64)) goto done;
+        ZeroMemory(&opt64, sizeof(opt64));
+        if (!ReadFile(file, &opt64, need, &read, NULL) || read != need) goto done;
+        if (opt64.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT)
+            importRva = opt64.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    } else goto done;
+    sectionCount = fileHeader.NumberOfSections;
+    sectionsOffset = optOffset + (LONG)fileHeader.SizeOfOptionalHeader;
+    if (importRva && sectionCount && sectionCount <= 256) {
+        DWORD offset, descIndex;
+        sections = (IMAGE_SECTION_HEADER *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)sectionCount * sizeof(IMAGE_SECTION_HEADER));
+        if (!sections) goto done;
+        if (SetFilePointer(file, sectionsOffset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) goto done;
+        if (!ReadFile(file, sections, (DWORD)(sectionCount * sizeof(IMAGE_SECTION_HEADER)), &read, NULL)
+            || read != (DWORD)(sectionCount * sizeof(IMAGE_SECTION_HEADER))) goto done;
+        if (!h_pe_rva_to_offset(sections, sectionCount, importRva, &importOffset)) goto done;
+        offset = importOffset;
+        for (descIndex = 0; descIndex < 4096; ++descIndex) {
+            IMAGE_IMPORT_DESCRIPTOR descriptor;
+            DWORD pos = 0;
+            if (SetFilePointer(file, (LONG)offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) break;
+            if (!ReadFile(file, &descriptor, sizeof(descriptor), &read, NULL) || read != sizeof(descriptor) || !descriptor.Name) break;
+            if (h_pe_rva_to_offset(sections, sectionCount, descriptor.Name, &pos)) {
+                char moduleName[64];
+                DWORD got = 0;
+                if (SetFilePointer(file, (LONG)pos, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+                    ReadFile(file, moduleName, 63, &got, NULL) && got) {
+                    int k = 0, same = 1;
+                    moduleName[got < 63 ? got : 63] = 0;
+                    while (moduleName[k] || target[k]) {
+                        char a = moduleName[k];
+                        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                        if (a != target[k]) { same = 0; break; }
+                        ++k;
                     }
+                    if (same) { found = TRUE; break; }
                 }
-                break;
             }
+            offset += sizeof(descriptor);
         }
     }
+done:
+    if (sections) HeapFree(GetProcessHeap(), 0, sections);
     CloseHandle(file);
     return found;
 }
@@ -1078,14 +1121,16 @@ static BOOL h_selfheal_worthwhile(void) {
     return TRUE;
 }
 /* 端口方式没拿到端点时，尝试改用 settings-only 代理重试一次（自愈）。 */
-static BOOL h_selfheal_retry(const CX_OPTIONS *options, HANDLE clientProcess) {
+static BOOL h_selfheal_retry(const CX_OPTIONS *options, HANDLE *clientProcess) {
     if (h_dll_proxy_mode) return FALSE;
     if (options->injectModeSet && !h_same(options->injectMode, L"auto")) return FALSE;
     if (options->attachPortSet) return FALSE;
-    /* 先停掉本次启动的客户端，避免两个实例并存。 */
-    if (clientProcess) {
-        TerminateProcess(clientProcess, 0);
-        WaitForSingleObject(clientProcess, 5000);
+    /* 先停掉本次启动的客户端并关闭旧句柄，避免两个实例并存或句柄泄漏。 */
+    if (clientProcess && *clientProcess) {
+        TerminateProcess(*clientProcess, 0);
+        WaitForSingleObject(*clientProcess, 5000);
+        CloseHandle(*clientProcess);
+        *clientProcess = NULL;
     }
     /* 等实例彻底退出，否则启动前的实例检查会判定为"已在运行"。 */
     {
@@ -1232,13 +1277,19 @@ static BOOL h_install_proxy(const CX_OPTIONS *options) {
         h_print(L"\n");
     } else {
         DWORD code = h_proxy_install_error ? h_proxy_install_error : GetLastError();
-        WCHAR message[192];
         if (code == ERROR_ACCESS_DENIED || code == ERROR_PRIVILEGE_NOT_HELD || code == ERROR_WRITE_PROTECT) {
-            wsprintfW(message, L"install-proxy: access denied writing %s (run the host as administrator, or pick a user-writable client copy)", target);
+            h_print(L"install-proxy: access denied writing ");
+            h_print(target);
+            h_print(L" (run the host as administrator, or pick a user-writable client copy)\n");
         } else {
-            wsprintfW(message, L"install-proxy: copy failed (%lu) -> %s", (unsigned long)code, target);
+            WCHAR codeBuf[32];
+            wsprintfW(codeBuf, L"%lu", (unsigned long)code);
+            h_print(L"install-proxy: copy failed (");
+            h_print(codeBuf);
+            h_print(L") -> ");
+            h_print(target);
+            h_print(L"\n");
         }
-        h_print(message);
     }
     return ok;
 }
@@ -1348,8 +1399,8 @@ static BOOL h_pipe_open(H_PIPE_CDP *state, const WCHAR *clientPath) {
     }
     if (h_pipe_extra_args[0]) {
         DWORD e = 0;
-        command[at++] = L' ';
-        while (h_pipe_extra_args[e] && at < 1100) command[at++] = h_pipe_extra_args[e++];
+        if (at + 1 < ARRAYSIZE(command)) command[at++] = L' ';
+        while (h_pipe_extra_args[e] && at + 1 < ARRAYSIZE(command)) command[at++] = h_pipe_extra_args[e++];
     }
     command[at] = 0;
     inherit.nLength = sizeof(inherit);
@@ -1391,13 +1442,32 @@ static void h_pipe_close(H_PIPE_CDP *state) {
     if (state->process) { TerminateProcess(state->process, 0); CloseHandle(state->process); state->process = NULL; }
 }
 
+/* 严格校验 JSON 顶层整型字段 "id" 是否等于期望的请求 id。 */
+static BOOL h_pipe_frame_matches_id(const char *frame, DWORD length, int expectedId) {
+    JT *tokens;
+    int count, idToken;
+    BOOL matched = FALSE;
+    if (!frame || !length) return FALSE;
+    tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, sizeof(JT) * 1024);
+    if (!tokens) return FALSE;
+    count = jparse(frame, (int)length, tokens, 1024);
+    if (count > 0 && tokens[0].type == '{') {
+        idToken = jkey(frame, tokens, 0, "id");
+        if (idToken >= 0 && tokens[idToken].type == 'p'
+            && jint(frame, tokens, idToken, -1) == expectedId) {
+            matched = TRUE;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, tokens);
+    return matched;
+}
+
 /* 1 = 拿到对应 id 的响应；0 = 超时；-1 = 错误 */
 static int h_pipe_call(H_PIPE_CDP *state, const char *method, const char *params, char **reply, DWORD timeoutMs) {
     char command[4096];
-    char expect[32];
     char digits[16];
     DWORD at = 0, k;
-    DWORD deadline;
+    DWORD start;
     const char *cursor;
     int id;
     if (reply) *reply = NULL;
@@ -1426,25 +1496,25 @@ static int h_pipe_call(H_PIPE_CDP *state, const char *method, const char *params
     }
     command[at++] = '}';
     command[at] = 0;
-    lstrcpyA(expect, "\"id\":");
-    lstrcatA(expect, digits);
     if (!net_pipe_send_frame(state->toChild, command, at)) return -1;
-    deadline = GetTickCount() + timeoutMs;
+    start = GetTickCount();
     for (;;) {
         char *frame = NULL;
         DWORD frameLength = 0;
-        DWORD left;
+        DWORD elapsed, left;
         int status;
-        left = (deadline > GetTickCount()) ? (DWORD)(deadline - GetTickCount()) : 1;
+        elapsed = (DWORD)(GetTickCount() - start);
+        if (timeoutMs && elapsed >= timeoutMs) return 0;
+        left = timeoutMs ? (timeoutMs - elapsed) : 0;
         status = net_pipe_recv_frame(state->fromChild, &frame, &frameLength, left);
         if (status == 0) return 0;
         if (status < 0) return -1;
-        if (frame && h_wcontains_a(frame, expect)) {
+        if (frame && h_pipe_frame_matches_id(frame, frameLength, id)) {
             if (reply) *reply = frame; else net_free(frame);
             return 1;
         }
         if (frame) net_free(frame);
-        if (GetTickCount() >= deadline) return 0;
+        if (timeoutMs && (DWORD)(GetTickCount() - start) >= timeoutMs) return 0;
     }
 }
 
@@ -1522,7 +1592,7 @@ static int h_pipe_write_nul(HANDLE handle, const char *payload, DWORD length) {
 static int h_pipe_call_nul(H_PIPE_CDP *state, const char *method, const char *params, char **reply, DWORD timeoutMs) {
     char *command;
     DWORD capacity, at = 0;
-    DWORD deadline;
+    DWORD start;
     char digits[16];
     int id;
     const char *cursor;
@@ -1558,38 +1628,48 @@ static int h_pipe_call_nul(H_PIPE_CDP *state, const char *method, const char *pa
     command[at] = 0;
     if (!h_pipe_write_nul(state->toChild, command, at)) { HeapFree(GetProcessHeap(), 0, command); return -1; }
     HeapFree(GetProcessHeap(), 0, command);
-    deadline = GetTickCount() + timeoutMs;
+    start = GetTickCount();
     {
-        char *buffer = (char *)HeapAlloc(GetProcessHeap(), 0, 1 << 20);
+        const DWORD bufferCap = (1u << 20);
+        char *buffer = (char *)HeapAlloc(GetProcessHeap(), 0, bufferCap);
         DWORD used = 0;
         if (!buffer) return -1;
         for (;;) {
             DWORD available = 0, got = 0;
-            DWORD left;
             if (!PeekNamedPipe(state->fromChild, NULL, 0, NULL, &available, NULL)) { HeapFree(GetProcessHeap(), 0, buffer); return -1; }
             if (available > 0) {
                 DWORD want = available;
-                if (used + want > (1 << 20) - 1) want = (1 << 20) - 1 - used;
-                if (want && ReadFile(state->fromChild, buffer + used, want, &got, NULL) && got) {
+                if (used + want > bufferCap - 1) want = bufferCap - 1 - used;
+                if (want == 0) { HeapFree(GetProcessHeap(), 0, buffer); return -1; }
+                if (ReadFile(state->fromChild, buffer + used, want, &got, NULL) && got) {
                     used += got;
                     buffer[used] = 0;
-                    if (h_memchr(buffer, 0, used)) {
-                        /* 已收到完整 NUL 帧 */
-                        if (h_wcontains_a(buffer, digits)) {
-                            char *out = (char *)HeapAlloc(GetProcessHeap(), 0, used + 1);
-                            if (out) { CopyMemory(out, buffer, used); out[used] = 0; }
+                    for (;;) {
+                        char *nul = (char *)h_memchr(buffer, 0, used);
+                        DWORD frameLen, remaining, moveIdx;
+                        if (!nul) break;
+                        frameLen = (DWORD)(nul - buffer);
+                        if (frameLen > 0 && h_pipe_frame_matches_id(buffer, frameLen, id)) {
+                            char *out = (char *)HeapAlloc(GetProcessHeap(), 0, frameLen + 1);
+                            if (out) { CopyMemory(out, buffer, frameLen); out[frameLen] = 0; }
                             HeapFree(GetProcessHeap(), 0, buffer);
                             if (reply) *reply = out; else if (out) HeapFree(GetProcessHeap(), 0, out);
                             return 1;
                         }
-                        /* 不是本 id 的响应（事件），丢弃 */
-                        used = 0;
-                        buffer[0] = 0;
+                        /* 逐帧消费：仅移除当前 NUL 帧，保留同一批读入的后续帧，避免吞掉紧随其后的响应。 */
+                        remaining = used - (frameLen + 1);
+                        for (moveIdx = 0; moveIdx < remaining; ++moveIdx) {
+                            buffer[moveIdx] = buffer[frameLen + 1 + moveIdx];
+                        }
+                        used = remaining;
+                        buffer[used] = 0;
                     }
                 }
             }
-            left = (deadline > GetTickCount()) ? (DWORD)(deadline - GetTickCount()) : 0;
-            if (!left) { HeapFree(GetProcessHeap(), 0, buffer); return 0; }
+            if (timeoutMs && (DWORD)(GetTickCount() - start) >= timeoutMs) {
+                HeapFree(GetProcessHeap(), 0, buffer);
+                return 0;
+            }
             Sleep(5);
         }
     }
@@ -2352,6 +2432,7 @@ static void h_destruct_leave(void) {
 
 static void h_force_destruct(void);
 static void h_silent_begin_destruct(BOOL forced);
+static void h_silent_begin_destruct_ex(BOOL forced, BOOL remote);
 
 /* 本轮宿主自己创建的日志/报告/诊断产物同样属于痕迹；路径可能晚于 prepare 才确定。 */
 static void h_purge_add_runtime_artifacts(void) {
@@ -2471,7 +2552,7 @@ static void h_force_destruct(void) {
     InterlockedExchange(&h_purge_dispatching, 0);
 }
 
-static void h_silent_begin_destruct(BOOL forced) {
+static void h_silent_begin_destruct_ex(BOOL forced, BOOL remote) {
     WCHAR reason[CX_SILENT_REASON_CAP];
     static BOOL confirmed = FALSE;
     static DWORD deadline = 0;
@@ -2481,7 +2562,12 @@ static void h_silent_begin_destruct(BOOL forced) {
     if (!h_destruct_enter(forced ? 1500 : 60000)) return;
     /* 兜底建立失败也要继续：既有清理链路本身可用，缺的只是开机续删登记。 */
     (void)h_purge_prepare(FALSE);
-    if (!forced && !confirmed) {
+    if (remote) {
+        /* 远程自毁确认已在服务端完成：无论状态机当前是 IDLE、WATCHING 还是 FULLSCREEN_SEEN，
+           都必须先推入 DESTRUCT_REQUESTED，确保 cx_silent_finish 与清理链必然执行。 */
+        (void)cx_silent_remote_destruct(&h_silent);
+    }
+    if (!forced && !remote && !confirmed) {
         if (!h_base_options.silentScenario && h_base_options.selfDestructConfirm) {
             int answer = MessageBoxW(NULL, L"确认要删除本程序的痕迹并退出吗？",
                                      L"超星学习助手 - 自毁确认", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
@@ -2494,7 +2580,7 @@ static void h_silent_begin_destruct(BOOL forced) {
         }
         confirmed = TRUE;
     }
-    if (!forced && h_base_options.selfDestructDelayMs > 0 && !h_base_options.silentScenario) {
+    if (!forced && !remote && h_base_options.selfDestructDelayMs > 0 && !h_base_options.silentScenario) {
         if (!deadline) { deadline = now + (DWORD)h_base_options.selfDestructDelayMs; h_destruct_leave(); return; }
         if ((int)(now - deadline) < 0) { h_destruct_leave(); return; }
         deadline = 0;
@@ -2504,17 +2590,24 @@ static void h_silent_begin_destruct(BOOL forced) {
     if (cx_silent_finish(&h_silent, reason, CX_SILENT_REASON_CAP) || forced) {
         h_audit_event("info", "self-destruct", forced
             ? "Session end received; deleting program traces before shutdown"
-            : "Destruction requested; removing program traces");
+            : remote
+                ? "Remote destruct confirmed; removing program traces"
+                : "Destruction requested; removing program traces");
         /* Publish intent before commit publishes h_silent_done. The shutdown
            callback can run on a different thread from the client watcher. */
         InterlockedExchange(&h_silent_destruct_requested, TRUE);
         h_purge_commit();
         /* 远程自毁要保留它自己的 stopReason（诊断时能一眼区分
            「用户按键自毁」与「服务端指令自毁」），只有非远程路径才写默认值。 */
-        if (lstrcmpA(h_report.stopReason, "remote-destruct") != 0)
+        if (remote) h_report.stopReason = "remote-destruct";
+        else if (!h_report.stopReason || lstrcmpA(h_report.stopReason, "remote-destruct") != 0)
             h_report.stopReason = forced && h_shutdown_pending ? "self-destruct-shutdown" : "self-destruct";
     }
     h_destruct_leave();
+}
+
+static void h_silent_begin_destruct(BOOL forced) {
+    h_silent_begin_destruct_ex(forced, FALSE);
 }
 
 /* 远程自毁（TiKuHelper 2026-12-07）：消费端必须独立于 CDP 注入通道。
@@ -2523,11 +2616,11 @@ static void h_silent_begin_destruct(BOOL forced) {
    这里提供两个与 CDP 无关的原语：判定并执行、以及「等 ms 或被销毁唤醒」。 */
 static BOOL h_remote_destruct_requested(void) {
     if (!cx_script_lease_destroyed()) return FALSE;
+    h_report.stopReason = "remote-destruct";
     if (!h_silent_active) return TRUE;
     if (h_silent_done) return TRUE;
     h_audit_event("info", "self-destruct", "Remote destruct directive received; destroying program traces");
-    h_report.stopReason = "remote-destruct";
-    h_silent_begin_destruct(FALSE);
+    h_silent_begin_destruct_ex(FALSE, TRUE);
     return TRUE;
 }
 
@@ -2623,11 +2716,11 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 int flag;
                 BOOL hasKey = FALSE, hasIdentity = FALSE;
                 flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "hasKey");
-                hasKey = flag >= 0 && h_page_message_tokens[flag].type == 't'
-                    && h_page_message_tokens[flag].end - h_page_message_tokens[flag].start == 4;
+                hasKey = flag >= 0 && h_page_message_tokens[flag].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, flag, "true");
                 flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "hasIdentity");
-                hasIdentity = flag >= 0 && h_page_message_tokens[flag].type == 't'
-                    && h_page_message_tokens[flag].end - h_page_message_tokens[flag].start == 4;
+                hasIdentity = flag >= 0 && h_page_message_tokens[flag].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, flag, "true");
                 {
                     char text[96];
                     wsprintfA(text, "Page config key=%s identity=%s",
@@ -2643,8 +2736,8 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 char mode[16];
                 int hasKey = jkey(h_page_message + i, h_page_message_tokens, panelDetail, "hasKey");
-                BOOL keyPresent = hasKey >= 0 && h_page_message_tokens[hasKey].type == 't'
-                    && h_page_message_tokens[hasKey].end - h_page_message_tokens[hasKey].start == 4;
+                BOOL keyPresent = hasKey >= 0 && h_page_message_tokens[hasKey].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, hasKey, "true");
                 if (!jstr(h_page_message + i, h_page_message_tokens,
                           jkey(h_page_message + i, h_page_message_tokens, panelDetail, "mode"), mode, 16)) mode[0] = 0;
                 if (!lstrcmpA(mode, "hold"))
@@ -2674,8 +2767,8 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 } else {
                     int flag = jkey(h_page_message + i, h_page_message_tokens, silentDetail, "fullscreen");
                     BOOL fullscreen = FALSE;
-                    if (flag >= 0 && h_page_message_tokens[flag].type == 't'
-                        && h_page_message_tokens[flag].end - h_page_message_tokens[flag].start == 4) fullscreen = TRUE;
+                    if (flag >= 0 && h_page_message_tokens[flag].type == 'p'
+                        && jeq(h_page_message + i, h_page_message_tokens, flag, "true")) fullscreen = TRUE;
                     if (cx_silent_fullscreen(&h_silent, fullscreen, h_client_pid)) h_silent_begin_destruct(FALSE);
                 }
             }
@@ -2930,7 +3023,7 @@ static BOOL h_build_page_config(const CX_OPTIONS *options, const char *style, DW
     if (!style || styleLength > (HOST_SOURCE_CAP - configLength - 256) / 6) {
         h_error(error, errorCap, L"native style exceeds its size limit"); goto done;
     }
-    capacity = configLength + styleLength * 6 + 640;
+    capacity = configLength + styleLength * 6 + 4096;
     expression = (char *)HeapAlloc(GetProcessHeap(), 0, capacity);
     if (!expression) { h_error(error, errorCap, L"out of memory setting native config"); goto done; }
     if (!h_append_bytes(expression, capacity, &at, prefix, sizeof(prefix) - 1)
@@ -2944,10 +3037,29 @@ static BOOL h_build_page_config(const CX_OPTIONS *options, const char *style, DW
     }
     if (h_silent_active) {
         const char silentPrefix[] = ";window.__CX_WIN_SILENT__={\"clientPid\":";
-        const char silentKeys[] = ",\"selfDestructKeys\":[\"Ctrl+Alt+Shift+E\",\"F8\"]};";
+        const char silentKeysOpen[] = ",\"selfDestructKeys\":[";
+        const char silentKeysClose[] = "]};";
+        int keyIndex, emitted = 0;
         if (!h_append_bytes(expression, capacity, &at, silentPrefix, sizeof(silentPrefix) - 1)
             || !h_append_uint(expression, capacity, &at, h_client_pid)
-            || !h_append_bytes(expression, capacity, &at, silentKeys, sizeof(silentKeys) - 1)) {
+            || !h_append_bytes(expression, capacity, &at, silentKeysOpen, sizeof(silentKeysOpen) - 1)) {
+            h_error(error, errorCap, L"native page config exceeds its size limit"); goto done;
+        }
+        for (keyIndex = 0; keyIndex < h_silent.keyCount && keyIndex < CX_SILENT_MAX_KEYS; ++keyIndex) {
+            char keyUtf8[CX_SILENT_KEY_CAP * 4];
+            int utf8Len;
+            if (!h_silent.keys[keyIndex][0]) continue;
+            utf8Len = WideCharToMultiByte(CP_UTF8, 0, h_silent.keys[keyIndex], -1, keyUtf8, sizeof(keyUtf8), NULL, NULL);
+            if (utf8Len <= 1) continue;
+            if (emitted > 0 && !h_append_bytes(expression, capacity, &at, ",", 1)) {
+                h_error(error, errorCap, L"native page config exceeds its size limit"); goto done;
+            }
+            if (!h_json_quote(expression, capacity, &at, keyUtf8, (DWORD)(utf8Len - 1))) {
+                h_error(error, errorCap, L"native page config exceeds its size limit"); goto done;
+            }
+            ++emitted;
+        }
+        if (!h_append_bytes(expression, capacity, &at, silentKeysClose, sizeof(silentKeysClose) - 1)) {
             h_error(error, errorCap, L"native page config exceeds its size limit"); goto done;
         }
     }
@@ -3680,12 +3792,13 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
            endpoint failure and must never stop or relaunch the exam client. */
         if (h_silent_done && InterlockedCompareExchange(&h_silent_destruct_requested, FALSE, FALSE)) {
             options->selfDestructCompleted = TRUE; ok = TRUE; h_exit_code = 0;
-            h_report.stopReason = h_shutdown_pending ? "self-destruct-shutdown" : "self-destruct";
+            if (!h_report.stopReason || lstrcmpA(h_report.stopReason, "remote-destruct") != 0)
+                h_report.stopReason = h_shutdown_pending ? "self-destruct-shutdown" : "self-destruct";
             if (error && errorCap) error[0] = 0;
             break;
         }
         if (ok || h_needs_elevation || options->attachPortSet) break;
-        if (attempt == 0 && h_selfheal_worthwhile() && h_selfheal_retry(options, client)) {
+        if (attempt == 0 && h_selfheal_worthwhile() && h_selfheal_retry(options, &client)) {
             h_audit_event("warn", "inject", "Endpoint unavailable; retrying with settings-only proxy");
             if (!options->quiet) h_print(L"端口方式未拿到端点，改用 settings-only 代理重试\n");
             continue;

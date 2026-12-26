@@ -373,7 +373,8 @@ BOOL cx_options_is_ordinary_export_cli(int argc, WCHAR **argv) {
         && cx_streq(argv[6], L"--panel-right") && cx_int_arg(argv[7], 0, 10000, &value, NULL, 0)
         && cx_streq(argv[8], L"--panel-width") && cx_int_arg(argv[9], 320, 800, &value, NULL, 0)
         && cx_streq(argv[10], L"--panel-theme")
-        && (cx_streq(argv[11], L"pink") || cx_streq(argv[11], L"blue") || cx_streq(argv[11], L"green"));
+        && (cx_streq(argv[11], L"pink") || cx_streq(argv[11], L"blue")
+            || cx_streq(argv[11], L"green") || cx_streq(argv[11], L"neutral"));
 }
 
 BOOL cx_options_ordinary_export_config_ok(const CX_OPTIONS *o) {
@@ -974,11 +975,13 @@ static BOOL cx_options_apply_object(CX_OPTIONS *o, const char *json,
 
 BOOL cx_options_apply_json_utf8(CX_OPTIONS *o, const char *json, int length,
                                 WCHAR *error, DWORD errorCap) {
-    JT *tokens; CX_OPTIONS *layer; int count; BOOL ok;
+    JT *tokens; CX_OPTIONS *layer; int count, tokenCap; BOOL ok;
     if (!o || !json || length < 0 || length > CX_OPTIONS_JSON_CAP - 1) { cx_error(error, errorCap, L"JSON is missing or too large"); return FALSE; }
-    tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, sizeof(JT) * 1024);
+    tokenCap = length + 1;
+    if (tokenCap < 1024) tokenCap = 1024;
+    tokens = (JT *)HeapAlloc(GetProcessHeap(), 0, sizeof(JT) * (SIZE_T)tokenCap);
     if (!tokens) { cx_error(error, errorCap, L"out of memory while parsing JSON"); return FALSE; }
-    count = jparse(json, length, tokens, 1024);
+    count = jparse(json, length, tokens, tokenCap);
     if (count < 1) { cx_error(error, errorCap, L"invalid JSON"); HeapFree(GetProcessHeap(), 0, tokens); return FALSE; }
     if (!cx_json_reject_unsupported(json, tokens, count, length, error, errorCap)
         || !cx_reject_unknown_top(json, tokens, 0, error, errorCap)) { HeapFree(GetProcessHeap(), 0, tokens); return FALSE; }
@@ -1021,7 +1024,17 @@ BOOL cx_options_load_file(CX_OPTIONS *o, const WCHAR *path,
     data = (char *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)size + 1);
     if (!data) { CloseHandle(file); cx_error(error, errorCap, L"out of memory while reading configuration"); return FALSE; }
     read = 0; ok = ReadFile(file, data, size, &read, 0) && read == size; CloseHandle(file);
-    if (ok) { data[size] = 0; ok = cx_options_apply_json_utf8(o, data, (int)size, error, errorCap); }
+    if (ok) {
+        const char *payload = data;
+        DWORD payloadSize = size;
+        data[size] = 0;
+        if (payloadSize >= 3 && (unsigned char)payload[0] == 0xEF
+            && (unsigned char)payload[1] == 0xBB && (unsigned char)payload[2] == 0xBF) {
+            payload += 3;
+            payloadSize -= 3;
+        }
+        ok = cx_options_apply_json_utf8(o, payload, (int)payloadSize, error, errorCap);
+    }
     else cx_error(error, errorCap, L"cannot read configuration file");
     HeapFree(GetProcessHeap(), 0, data); return ok;
 }

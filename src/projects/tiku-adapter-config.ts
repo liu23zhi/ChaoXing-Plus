@@ -1108,7 +1108,11 @@ const staticTikuFields = {
                 ? 3
                 : value === 'completion' || value === 'fill' || value === 'line'
                   ? 2
-                  : value === 'reader' ? 4 : -1;
+                  : value === 'reader'
+                    ? 4
+                    : value === '15'
+                      ? 15
+                      : -1;
         },
   skipCache: (env: Record<string, any>) => typeof env.skipCache === 'boolean' ? env.skipCache : undefined,
   deepThinking: (env: Record<string, any>) => env.deepThinking === true ? true : undefined,
@@ -1225,7 +1229,11 @@ export function createTikuAdapterAnswererWrapper(config: TikuAdapterConfig): Ans
                 ? 3
                 : value === 'completion' || value === 'fill' || value === 'line'
                   ? 2
-                  : value === 'reader' ? 4 : -1;
+                  : value === 'reader'
+                    ? 4
+                    : value === '15'
+                      ? 15
+                      : -1;
         }`
       },
       courseName: '',

@@ -345,6 +345,10 @@ static void home_open_practice_window(HOME_STATE *state) {
     CX_SIM_WINDOW *sim;
     WCHAR error[256] = {0};
     if (!state->localExam || state->closing || state->pagePrompt) return;
+    if (state->options && state->options->noDiskWrite) {
+        home_status(state, L"当前处于不落盘模式（--no-disk-write），模拟页需要写入 WebView2 缓存，已跳过。");
+        return;
+    }
     home_practice_reap(state);
     if (state->practiceWindow && IsWindow(state->practiceWindow)) {
         SetForegroundWindow(state->practiceWindow);
@@ -371,6 +375,10 @@ static void home_open_practice_window(HOME_STATE *state) {
 
 static void home_open_practice_page(HOME_STATE *state) {
     if (!state->localExam || state->closing || state->worker || state->pagePrompt || cx_script_lease_active()) return;
+    if (state->options && state->options->noDiskWrite) {
+        home_status(state, L"当前处于不落盘模式（--no-disk-write），模拟页需要写入 WebView2 缓存，已跳过。");
+        return;
+    }
     home_practice_reap(state);
     if (state->practiceWindow && IsWindow(state->practiceWindow)) {
         SetForegroundWindow(state->practiceWindow);

@@ -1311,6 +1311,13 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
       button.style.borderBottom = '4px solid ' + resolveServiceStatusTier(choice.successRate).color;
       button.onclick = () => choose(slot);
     }
+    const focused = card.ownerDocument?.activeElement;
+    if ((focused === previous && selected === 0) || (focused === next && selected === last)) {
+      // Disabling the focused navigation button would blur it and close a keyboard-opened layer.
+      restoringFocus = true;
+      band.focus?.({ preventScroll: true });
+      restoringFocus = false;
+    }
     previous.disabled = selected === 0;
     next.disabled = selected === last;
     for (const button of [previous, next]) {
@@ -1429,12 +1436,6 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
       selectedStart = undefined;
     }
     const index = selectedStart === undefined ? last : nearest(selectedStart);
-    if ((focused === previous && index === 0) || (focused === next && index === last)) {
-      // Disabling the focused navigation button would blur it and close a keyboard-opened layer.
-      restoringFocus = true;
-      band.focus({ preventScroll: true });
-      restoringFocus = false;
-    }
     choose(index, false);
     if (openedBy && focusedStart !== undefined && card.ownerDocument.activeElement === focused) {
       const slot = focusedSelection ? selected : nearest(focusedStart);

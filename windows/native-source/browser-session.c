@@ -95,6 +95,14 @@ static BOOL bs_prefix(const char *s, const char *prefix) {
     return TRUE;
 }
 
+static BOOL bs_allowed_setting_key(const char *key) {
+    if (lstrcmpA(key, "common.work-results.results") == 0) return FALSE;
+    return bs_prefix(key, "common.settings.") || bs_prefix(key, "cx.new.")
+        || lstrcmpA(key, "common.apps.question-caches") == 0
+        || lstrcmpA(key, "script.ui.panelMode") == 0
+        || lstrcmpA(key, "script.ui.panelShortcut") == 0;
+}
+
 static BOOL bs_settings(const char *json) {
     JT *tokens; int count, i; char key[512]; BOOL ok = FALSE;
     if (!json || !*json) return TRUE;
@@ -104,7 +112,7 @@ static BOOL bs_settings(const char *json) {
     if (count > 0 && tokens[0].type == '{') {
         ok = TRUE;
         for (i = 1; i < tokens[0].next;) {
-            if (!jstr(json, tokens, i, key, sizeof(key)) || tokens[i].end - tokens[i].start != lstrlenA(key) || (!bs_prefix(key, "common.settings.") && !bs_prefix(key, "cx.new."))) { ok = FALSE; break; }
+            if (!jstr(json, tokens, i, key, sizeof(key)) || tokens[i].end - tokens[i].start != lstrlenA(key) || !bs_allowed_setting_key(key)) { ok = FALSE; break; }
             i = tokens[i + 1].next;
         }
     }

@@ -263,20 +263,78 @@ typedef struct SELECTION_CAPS {
     DWORD reasons;      /* 灰化原因：CX_SELECTION_REASON_* 组合 */
 } SELECTION_CAPS;
 
+/* 按 OptionalHeader.Magic 兼容读取 PE32 与 PE32+ 的头部信息与数据目录。 */
+static BOOL selection_pe_read_header(HANDLE file, IMAGE_DOS_HEADER *dosOut,
+    IMAGE_FILE_HEADER *fileHeaderOut, DWORD directoryIndex, DWORD *dirRvaOut, LONG *sectionsOffsetOut) {
+    IMAGE_DOS_HEADER dos;
+    DWORD signature = 0, read = 0;
+    IMAGE_FILE_HEADER fileHeader;
+    LONG optOffset;
+    WORD magic = 0;
+    DWORD dirRva = 0;
+    if (dirRvaOut) *dirRvaOut = 0;
+    if (!ReadFile(file, &dos, sizeof(dos), &read, NULL) || read != sizeof(dos)
+        || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER)) return FALSE;
+    if (SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) return FALSE;
+    if (!ReadFile(file, &signature, sizeof(signature), &read, NULL) || read != sizeof(signature)
+        || signature != IMAGE_NT_SIGNATURE) return FALSE;
+    if (!ReadFile(file, &fileHeader, sizeof(fileHeader), &read, NULL) || read != sizeof(fileHeader)) return FALSE;
+    optOffset = dos.e_lfanew + (LONG)sizeof(DWORD) + (LONG)sizeof(IMAGE_FILE_HEADER);
+    if (dirRvaOut) {
+        if (directoryIndex >= IMAGE_NUMBEROF_DIRECTORY_ENTRIES || fileHeader.SizeOfOptionalHeader < sizeof(WORD)) return FALSE;
+        if (!ReadFile(file, &magic, sizeof(magic), &read, NULL) || read != sizeof(magic)) return FALSE;
+        if (SetFilePointer(file, optOffset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) return FALSE;
+        if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+            IMAGE_OPTIONAL_HEADER32 opt32;
+            DWORD need = (DWORD)((const BYTE *)&opt32.DataDirectory[directoryIndex] - (const BYTE *)&opt32) + (DWORD)sizeof(IMAGE_DATA_DIRECTORY);
+            if (fileHeader.SizeOfOptionalHeader < need || need > sizeof(opt32)) return FALSE;
+            ZeroMemory(&opt32, sizeof(opt32));
+            if (!ReadFile(file, &opt32, need, &read, NULL) || read != need) return FALSE;
+            if (opt32.NumberOfRvaAndSizes > directoryIndex) dirRva = opt32.DataDirectory[directoryIndex].VirtualAddress;
+        } else if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            IMAGE_OPTIONAL_HEADER64 opt64;
+            DWORD need = (DWORD)((const BYTE *)&opt64.DataDirectory[directoryIndex] - (const BYTE *)&opt64) + (DWORD)sizeof(IMAGE_DATA_DIRECTORY);
+            if (fileHeader.SizeOfOptionalHeader < need || need > sizeof(opt64)) return FALSE;
+            ZeroMemory(&opt64, sizeof(opt64));
+            if (!ReadFile(file, &opt64, need, &read, NULL) || read != need) return FALSE;
+            if (opt64.NumberOfRvaAndSizes > directoryIndex) dirRva = opt64.DataDirectory[directoryIndex].VirtualAddress;
+        } else return FALSE;
+        *dirRvaOut = dirRva;
+    }
+    if (dosOut) *dosOut = dos;
+    if (fileHeaderOut) *fileHeaderOut = fileHeader;
+    if (sectionsOffsetOut) *sectionsOffsetOut = optOffset + (LONG)fileHeader.SizeOfOptionalHeader;
+    return TRUE;
+}
+
+static BOOL selection_pe_rva_to_offset(const IMAGE_SECTION_HEADER *sections, DWORD count, DWORD rva, DWORD *outOffset) {
+    DWORD i;
+    if (!sections || !outOffset) return FALSE;
+    for (i = 0; i < count; ++i) {
+        DWORD span = sections[i].Misc.VirtualSize ? sections[i].Misc.VirtualSize : sections[i].SizeOfRawData;
+        if (rva >= sections[i].VirtualAddress && span && (rva - sections[i].VirtualAddress) < span) {
+            DWORD delta = rva - sections[i].VirtualAddress;
+            if (delta >= sections[i].SizeOfRawData) return FALSE;
+            *outOffset = sections[i].PointerToRawData + delta;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static BOOL selection_pe_section(const WCHAR *path, const char *sectionName) {
     HANDLE file;
-    IMAGE_DOS_HEADER dos;
-    IMAGE_NT_HEADERS nt;
+    IMAGE_FILE_HEADER fileHeader;
+    LONG sectionsOffset = 0;
     DWORD read = 0, i;
     BOOL found = FALSE;
     if (!path || !sectionName) return FALSE;
     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return FALSE;
-    if (ReadFile(file, &dos, sizeof(dos), &read, NULL) && read == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
-        SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-        ReadFile(file, &nt, sizeof(nt), &read, NULL) && read == sizeof(nt) && nt.Signature == IMAGE_NT_SIGNATURE) {
+    if (selection_pe_read_header(file, NULL, &fileHeader, 0, NULL, &sectionsOffset) &&
+        SetFilePointer(file, sectionsOffset, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER) {
         IMAGE_SECTION_HEADER section;
-        for (i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
+        for (i = 0; i < fileHeader.NumberOfSections; ++i) {
             int k = 0, same = 1;
             if (!ReadFile(file, &section, sizeof(section), &read, NULL) || read != sizeof(section)) break;
             while (k < 8) {
@@ -295,57 +353,57 @@ static BOOL selection_pe_section(const WCHAR *path, const char *sectionName) {
 
 static BOOL selection_pe_imports(const WCHAR *path, const WCHAR *dllName) {
     HANDLE file;
-    IMAGE_DOS_HEADER dos;
-    IMAGE_NT_HEADERS nt;
-    DWORD read = 0;
+    IMAGE_FILE_HEADER fileHeader;
+    IMAGE_SECTION_HEADER *sections = NULL;
+    LONG sectionsOffset = 0;
+    DWORD read = 0, importRva = 0, importOffset = 0, count;
     BOOL found = FALSE;
     char target[64];
     int targetLength = 0, i;
     if (!path || !dllName) return FALSE;
-    for (i = 0; dllName[i] && i < 63; ++i) target[targetLength++] = (char)dllName[i];
+    for (i = 0; dllName[i] && i < 63; ++i) {
+        char ch = (char)dllName[i];
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        target[targetLength++] = ch;
+    }
     target[targetLength] = 0;
     file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return FALSE;
-    if (ReadFile(file, &dos, sizeof(dos), &read, NULL) && read == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
-        SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-        ReadFile(file, &nt, sizeof(nt), &read, NULL) && read == sizeof(nt) && nt.Signature == IMAGE_NT_SIGNATURE) {
-        DWORD importRva = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-        if (importRva) {
-            IMAGE_SECTION_HEADER section;
-            DWORD count = nt.FileHeader.NumberOfSections, index;
-            SetFilePointer(file, dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + nt.FileHeader.SizeOfOptionalHeader, NULL, FILE_BEGIN);
-            for (index = 0; index < count; ++index) {
-                DWORD span, offset;
-                if (!ReadFile(file, &section, sizeof(section), &read, NULL) || read != sizeof(section)) break;
-                span = section.Misc.VirtualSize ? section.Misc.VirtualSize : section.SizeOfRawData;
-                if (importRva < section.VirtualAddress || importRva >= section.VirtualAddress + span) continue;
-                offset = section.PointerToRawData + (importRva - section.VirtualAddress);
-                for (;;) {
-                    IMAGE_IMPORT_DESCRIPTOR descriptor;
-                    if (SetFilePointer(file, offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) break;
-                    if (!ReadFile(file, &descriptor, sizeof(descriptor), &read, NULL) || read != sizeof(descriptor) || !descriptor.Name) break;
-                    {
-                        char moduleName[64];
-                        DWORD got = 0, pos = section.PointerToRawData + (descriptor.Name - section.VirtualAddress);
-                        if (SetFilePointer(file, pos, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
-                            ReadFile(file, moduleName, 63, &got, NULL) && got) {
-                            int k = 0, same = 1;
-                            moduleName[got] = 0;
-                            while (moduleName[k] || target[k]) {
-                                char a = moduleName[k];
-                                if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-                                if (a != target[k]) { same = 0; break; }
-                                ++k;
-                            }
-                            if (same) { found = TRUE; break; }
+    if (selection_pe_read_header(file, NULL, &fileHeader, IMAGE_DIRECTORY_ENTRY_IMPORT, &importRva, &sectionsOffset)
+        && importRva && fileHeader.NumberOfSections && fileHeader.NumberOfSections <= 256) {
+        count = fileHeader.NumberOfSections;
+        sections = (IMAGE_SECTION_HEADER *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)count * sizeof(IMAGE_SECTION_HEADER));
+        if (sections && SetFilePointer(file, sectionsOffset, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER
+            && ReadFile(file, sections, (DWORD)(count * sizeof(IMAGE_SECTION_HEADER)), &read, NULL)
+            && read == (DWORD)(count * sizeof(IMAGE_SECTION_HEADER))
+            && selection_pe_rva_to_offset(sections, count, importRva, &importOffset)) {
+            DWORD offset = importOffset, descIndex;
+            for (descIndex = 0; descIndex < 4096; ++descIndex) {
+                IMAGE_IMPORT_DESCRIPTOR descriptor;
+                DWORD pos = 0;
+                if (SetFilePointer(file, (LONG)offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) break;
+                if (!ReadFile(file, &descriptor, sizeof(descriptor), &read, NULL) || read != sizeof(descriptor) || !descriptor.Name) break;
+                if (selection_pe_rva_to_offset(sections, count, descriptor.Name, &pos)) {
+                    char moduleName[64];
+                    DWORD got = 0;
+                    if (SetFilePointer(file, (LONG)pos, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER &&
+                        ReadFile(file, moduleName, 63, &got, NULL) && got) {
+                        int k = 0, same = 1;
+                        moduleName[got] = 0;
+                        while (moduleName[k] || target[k]) {
+                            char a = moduleName[k];
+                            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+                            if (a != target[k]) { same = 0; break; }
+                            ++k;
                         }
+                        if (same) { found = TRUE; break; }
                     }
-                    offset += sizeof(descriptor);
                 }
-                break;
+                offset += sizeof(descriptor);
             }
         }
     }
+    if (sections) HeapFree(GetProcessHeap(), 0, sections);
     CloseHandle(file);
     return found;
 }
@@ -712,28 +770,23 @@ static BOOL selection_external_manifest_level(const WCHAR *clientPath, int *leve
 
 int cx_selection_client_execution_level(const WCHAR *clientPath) {
     HANDLE file = INVALID_HANDLE_VALUE;
-    IMAGE_DOS_HEADER dos;
-    IMAGE_NT_HEADERS nt;
+    IMAGE_FILE_HEADER fileHeader;
     IMAGE_SECTION_HEADER *sections = NULL;
-    DWORD read = 0, sectionCount = 0, resourceRva, resourceOffset = 0;
+    LONG sectionsOffset = 0;
+    DWORD read = 0, sectionCount = 0, resourceRva = 0, resourceOffset = 0;
     int level = 0;
     BOOL manifestSeen = FALSE;
     if (!clientPath || !*clientPath) return 0;
     file = CreateFileW(clientPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
-    if (!ReadFile(file, &dos, sizeof(dos), &read, NULL) || read != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE
-        || SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER
-        || !ReadFile(file, &nt, sizeof(nt), &read, NULL) || read != sizeof(nt)
-        || nt.Signature != IMAGE_NT_SIGNATURE) goto done;
-    resourceRva = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
-    sectionCount = nt.FileHeader.NumberOfSections;
+    if (!selection_pe_read_header(file, NULL, &fileHeader, IMAGE_DIRECTORY_ENTRY_RESOURCE, &resourceRva, &sectionsOffset)) goto done;
+    sectionCount = fileHeader.NumberOfSections;
     if (resourceRva && sectionCount && sectionCount <= 256) {
         sections = (IMAGE_SECTION_HEADER *)HeapAlloc(GetProcessHeap(), 0,
             (SIZE_T)sectionCount * sizeof(IMAGE_SECTION_HEADER));
         if (!sections) goto done;
-        if (SetFilePointer(file, dos.e_lfanew + (LONG)sizeof(DWORD) + (LONG)sizeof(IMAGE_FILE_HEADER)
-                + (LONG)nt.FileHeader.SizeOfOptionalHeader, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER
+        if (SetFilePointer(file, sectionsOffset, NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER
             && ReadFile(file, sections, (DWORD)(sectionCount * sizeof(IMAGE_SECTION_HEADER)), &read, NULL)
             && read == (DWORD)(sectionCount * sizeof(IMAGE_SECTION_HEADER))
             && selection_resource_rva(sections, sectionCount, resourceRva, &resourceOffset))
@@ -823,11 +876,25 @@ static BOOL selection_acl_denies_elevated_write(const WCHAR *clientPath) {
     ZeroMemory(&info, sizeof(info));
     if (GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation)) {
         for (i = 0; i < info.AceCount && !denied; ++i) {
-            if (!GetAce(dacl, i, (void **)&ace) || !ace) continue;
-            if (ace->Header.AceType != ACCESS_DENIED_ACE_TYPE
-                && ace->Header.AceType != ACCESS_DENIED_OBJECT_ACE_TYPE) continue;
-            if (!(ace->Mask & mask)) continue;
-            if (selection_ace_sid_matches(&ace->SidStart, (const SID *const *)targets, 5)) denied = 1;
+            PACE_HEADER header = NULL;
+            if (!GetAce(dacl, i, (void **)&header) || !header) continue;
+            if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
+                ace = (ACCESS_DENIED_ACE *)header;
+                if (header->AceSize < sizeof(ACCESS_DENIED_ACE) || !(ace->Mask & mask)) continue;
+                if (selection_ace_sid_matches(&ace->SidStart, (const SID *const *)targets, 5)) denied = 1;
+            } else if (header->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE) {
+                ACCESS_DENIED_OBJECT_ACE *oace = (ACCESS_DENIED_OBJECT_ACE *)header;
+                DWORD sidOffset = (DWORD)((const BYTE *)&oace->ObjectType - (const BYTE *)oace);
+                PSID aceSid;
+                if (header->AceSize < sidOffset || !(oace->Mask & mask)) continue;
+                if (oace->Flags & ACE_OBJECT_TYPE_PRESENT) sidOffset += sizeof(GUID);
+                if (oace->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) sidOffset += sizeof(GUID);
+                if (sidOffset + 8u > header->AceSize) continue;
+                aceSid = (PSID)((const BYTE *)oace + sidOffset);
+                if (IsValidSid(aceSid) && sidOffset + GetLengthSid(aceSid) <= header->AceSize
+                    && selection_ace_sid_matches(aceSid, (const SID *const *)targets, 5))
+                    denied = 1;
+            }
         }
     }
     if (tokenInfo) HeapFree(GetProcessHeap(), 0, tokenInfo);

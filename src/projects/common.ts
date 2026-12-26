@@ -141,6 +141,7 @@ interface QuestionCache {
   ai?: boolean;
   mode?: SearchCacheMode;
   identity?: NormalizedQuestionCacheIdentity;
+  providerScope?: string;
 }
 
 const WORK_RESULTS_PANEL_POSITION_KEY = 'common.work-results.panel-position';
@@ -1236,16 +1237,41 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
       applyPanelVisual(root === state.panels.workResults?.root ? state.panels.workResults : undefined, 'workResults');
     };
 
-    const onUp = () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
+      try {
+        handle.releasePointerCapture?.(event.pointerId);
+      } catch {
+        // Pointer capture may not be active on synthetic or lost pointers.
+      }
+    };
+
+    const onUp = () => {
+      cleanup();
       if (!dragged) {
         toggleWorkResultsPanelVisibility();
       }
     };
 
+    const onCancel = () => {
+      cleanup();
+    };
+
+    try {
+      handle.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Synthetic PointerEvent without an active pointer id.
+    }
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   });
 }
 
@@ -1513,36 +1539,83 @@ function questionCacheIdentityKey(
   return normalized ? JSON.stringify([normalized.title, normalized.type, normalized.options, normalized.questionEvidence ?? null]) : undefined;
 }
 
+function hashQuestionCacheScope(input: string): string {
+  // Deterministic 64-bit FNV-1a (two independent 32-bit lanes) so raw tokens never enter storage.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `v1:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function getQuestionCacheProviderScope(): string | undefined {
+  if (typeof getStoredTikuAdapterConfig !== 'function' || typeof resolveTikuAdapterBaseUrl !== 'function') {
+    return undefined;
+  }
+  const config = getStoredTikuAdapterConfig();
+  const baseurl = resolveTikuAdapterBaseUrl(config.baseurl, DEFAULT_TIKU_BASE_URL);
+  const key = String(config.key ?? '').trim();
+  if (!baseurl && !key) {
+    return undefined;
+  }
+  return hashQuestionCacheScope(JSON.stringify([baseurl, key]));
+}
+
 function answerCacheKey(
   title: string,
   mode: SearchCacheMode,
   identity?: QuestionCacheIdentity
 ): string {
   const identityKey = questionCacheIdentityKey(title, identity);
+  const scope = typeof getQuestionCacheProviderScope === 'function' ? getQuestionCacheProviderScope() : undefined;
+  const providerRevision = typeof runtimeStore?.getProviderConfigRevision === 'function'
+    ? runtimeStore.getProviderConfigRevision()
+    : undefined;
+  const scopePrefix = scope !== undefined || providerRevision !== undefined
+    ? [scope ?? '', providerRevision ?? '']
+    : undefined;
+  if (scopePrefix) {
+    return identityKey === undefined
+      ? JSON.stringify([mode, 'scoped', scopePrefix, title])
+      : JSON.stringify([mode, 'scoped-identity', scopePrefix, identityKey]);
+  }
   return identityKey === undefined
     ? JSON.stringify([mode, title])
     : JSON.stringify([mode, 'identity', identityKey]);
 }
 
 function addQuestionCaches(...items: QuestionCache[]) {
+  if (!isLocalQuestionCacheEnabled()) {
+    return;
+  }
   if (typeof nativeQuestions !== 'undefined' && nativeQuestions) {
     nativeQuestions.append(items.filter(item => item.title.trim() && item.answer.trim()));
     return;
   }
+  const scope = typeof getQuestionCacheProviderScope === 'function' ? getQuestionCacheProviderScope() : undefined;
   for (const item of items) {
     if (!item.title.trim() || !item.answer.trim()) {
       continue;
     }
+    const scopedItem: QuestionCache = scope && item.providerScope === undefined
+      ? { ...item, providerScope: scope }
+      : item;
 
     if (
       state.apps.localQuestionCaches.find((cache) =>
-        cache.title === item.title &&
-        cache.answer === item.answer &&
-        questionCacheMode(cache) === questionCacheMode(item) &&
-        questionCacheIdentityKey(cache.title, cache.identity) === questionCacheIdentityKey(item.title, item.identity)
+        cache.title === scopedItem.title &&
+        cache.answer === scopedItem.answer &&
+        questionCacheMode(cache) === questionCacheMode(scopedItem) &&
+        (cache.providerScope ?? undefined) === (scopedItem.providerScope ?? undefined) &&
+        questionCacheIdentityKey(cache.title, cache.identity) === questionCacheIdentityKey(scopedItem.title, scopedItem.identity)
       ) === undefined
     ) {
-      state.apps.localQuestionCaches.unshift(item);
+      state.apps.localQuestionCaches.unshift(scopedItem);
     }
   }
 
@@ -1558,8 +1631,13 @@ function questionCachesToSearchInfos(
   identity?: QuestionCacheIdentity
 ): SearchInformation[] {
   const identityKey = questionCacheIdentityKey(title, identity);
+  const useNative = typeof nativeQuestions !== 'undefined' && Boolean(nativeQuestions);
+  const scope = !useNative && typeof getQuestionCacheProviderScope === 'function'
+    ? getQuestionCacheProviderScope()
+    : undefined;
   const matched = state.apps.localQuestionCaches.filter((cache) =>
     questionCacheMode(cache) === mode &&
+    (useNative || (scope === undefined ? cache.providerScope === undefined : cache.providerScope === scope)) &&
     (identityKey === undefined
       ? cache.identity === undefined && cache.title.trim() === title.trim()
       : questionCacheIdentityKey(cache.title, cache.identity) === identityKey)
@@ -1964,16 +2042,33 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined, display
     }
 
     if (info.homepage) {
-      const link = document.createElement('a');
-      link.href = info.homepage;
-      link.target = '_blank';
-      link.rel = 'noreferrer';
-      link.textContent = info.homepage;
-      link.style.display = 'block';
-      link.style.fontSize = '12px';
-      link.style.color = panelPinkTheme.link;
-      link.style.wordBreak = 'break-all';
-      block.append(link);
+      let safeHomepage: string | undefined;
+      try {
+        const parsed = new URL(info.homepage);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          safeHomepage = parsed.href;
+        }
+      } catch {
+        // Ignore malformed or non-HTTP(S) URLs.
+      }
+      if (safeHomepage) {
+        const link = document.createElement('a');
+        link.href = safeHomepage;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = info.homepage;
+        link.style.display = 'block';
+        link.style.fontSize = '12px';
+        link.style.color = panelPinkTheme.link;
+        link.style.wordBreak = 'break-all';
+        block.append(link);
+      } else {
+        const label = createElement('div', { text: info.homepage });
+        label.style.fontSize = '12px';
+        label.style.color = panelPinkTheme.muted;
+        label.style.wordBreak = 'break-all';
+        block.append(label);
+      }
     }
 
     if (info.results.length) {
@@ -2919,6 +3014,9 @@ function createTikuAdapterConfigSection() {
       if (!enteredBaseurl && config.baseurl) baseurlInput.value = config.baseurl;
       setRuntimeStoreValueFromPanel(TIKU_ADAPTER_BASEURL_KEY, config.baseurl);
       setRuntimeStoreValueFromPanel(TIKU_ADAPTER_KEY_KEY, config.key);
+      if (typeof answerCache !== 'undefined') {
+        answerCache.clear();
+      }
       // 两项配置落盘后再重建状态页 fetcher，避免继续请求旧地址。
       try {
         mountServiceStatusHttpFetcher();
@@ -3562,7 +3660,6 @@ function createWorkResultsPanel() {
 
   container.append(resultsSection);
   const tikuSettings = locked ? null : createTikuAdapterConfigSection();
-  if (tikuSettings && tikuSettings.dataset.cxBrowserTikuSettings !== 'true') container.append(createTikuAdapterConfigSection());
 
   const cacheSection = createElement('div');
   applySectionCardStyle(cacheSection, {
@@ -3876,18 +3973,22 @@ function renderWorkResultsPanel() {
   if (rendered) {
     const current = panel.body.firstElementChild;
     const retained = new Map<HTMLElement, HTMLElement>();
-    for (const tab of ['tiku', 'agreement']) {
+    for (const tab of ['tiku', 'agreement', 'status']) {
       const selector = `[data-cx-panel-tab-panel="${tab}"]`;
       const oldTab = current?.querySelector<HTMLElement>(selector);
       if (!oldTab || oldTab.parentElement !== current) continue;
       const newTab: HTMLElement | null = rendered.querySelector<HTMLElement>(selector);
       if (!newTab || newTab.parentElement !== rendered) continue;
-      const frame = tab === 'tiku' ? '[data-cx-tiku-settings-frame]' : '[data-cx-agreement-frame]';
-      if (oldTab.querySelector(frame) && (tab === 'agreement' || newTab.querySelector(frame))) retained.set(newTab, oldTab);
+      const marker = tab === 'tiku'
+        ? '[data-cx-tiku-settings-frame]'
+        : tab === 'agreement'
+          ? '[data-cx-agreement-frame]'
+          : '[data-cx-status-panel="true"]';
+      if (oldTab.querySelector(marker) && (tab === 'agreement' || newTab.querySelector(marker))) retained.set(newTab, oldTab);
     }
     if (current && retained.size) {
-      // Keep extension frames connected to preserve inputs, scroll and the
-      // reader lifetime. Move only the newly rendered siblings around them.
+      // Keep mounted extension frames and status panel connected to preserve inputs,
+      // scroll, search-history period selection, keyboard focus and reader lifetime.
       const keep = new Set(retained.values());
       for (const child of Array.from(current.children)) if (!keep.has(child as HTMLElement)) child.remove();
       const insert: Element[] = [];
@@ -3897,6 +3998,12 @@ function renderWorkResultsPanel() {
         else {
           saved.before(...insert.splice(0));
           saved.style.display = (child as HTMLElement).style.display;
+          if (saved.dataset.cxPanelTabPanel === 'status'
+            && typeof updateStatusPanelSection === 'function'
+            && typeof readCachedServiceStatusSnapshot === 'function') {
+            const section = saved.querySelector<HTMLElement>('[data-cx-status-panel="true"]');
+            if (section) updateStatusPanelSection(section, readCachedServiceStatusSnapshot());
+          }
         }
       }
       current.append(...insert);
@@ -4023,17 +4130,35 @@ function createAppsPanel() {
     item.append(title, answer);
 
     if (cache.homepage) {
-      const link = document.createElement('a');
-      link.href = cache.homepage;
-      link.target = '_blank';
-      link.rel = 'noreferrer';
-      link.textContent = cache.homepage;
-      link.style.display = 'block';
-      link.style.fontSize = '12px';
-      link.style.marginTop = '4px';
-      link.style.color = panelPinkTheme.link;
-      applyQuestionTextWrapStyle(link);
-      item.append(link);
+      let safeHomepage: string | undefined;
+      try {
+        const parsed = new URL(cache.homepage);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          safeHomepage = parsed.href;
+        }
+      } catch {
+        // Ignore malformed or non-HTTP(S) URLs.
+      }
+      if (safeHomepage) {
+        const link = document.createElement('a');
+        link.href = safeHomepage;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = cache.homepage;
+        link.style.display = 'block';
+        link.style.fontSize = '12px';
+        link.style.marginTop = '4px';
+        link.style.color = panelPinkTheme.link;
+        applyQuestionTextWrapStyle(link);
+        item.append(link);
+      } else {
+        const label = createElement('div', { text: cache.homepage });
+        label.style.fontSize = '12px';
+        label.style.marginTop = '4px';
+        label.style.color = panelPinkTheme.muted;
+        applyQuestionTextWrapStyle(label);
+        item.append(label);
+      }
     }
 
     list.append(item);
@@ -4136,6 +4261,11 @@ window.addEventListener('storage', (event) => {
     return;
   }
 
+  if (event.key === TIKU_ADAPTER_BASEURL_KEY || event.key === TIKU_ADAPTER_KEY_KEY) {
+    answerCache.clear();
+    return;
+  }
+
   if (!nativeCacheMode && event.key === QUESTION_CACHE_KEY) {
     if (applyQuestionCaches(parseStoredValue(event.newValue, [] as QuestionCache[]))) {
       renderWorkResultsPanel();
@@ -4147,6 +4277,7 @@ if (usesBrowserAgreementGate()) {
   onBrowserDeepThinkingChanged(renderWorkResultsPanel);
   onBrowserSettingsLockChanged(() => {
     invalidateServiceStatusSnapshot();
+    answerCache.clear();
     if (nativeQuestions) {
       nativeQuestions.reset();
       if (!browserSettingsLocked()) void nativeQuestions.refresh();
@@ -4184,6 +4315,7 @@ document.addEventListener('chaoxing-plus:shared-store-hydrate', (event) => {
   const statusProviderRevision = runtimeStore.getProviderConfigRevision();
   if (statusProviderRevision !== lastStatusProviderRevision) {
     lastStatusProviderRevision = statusProviderRevision;
+    answerCache.clear();
     shouldRefreshWorkResultsPanel = true;
   }
 
@@ -4424,17 +4556,10 @@ export const CommonProject = Project.create({
             mode: SearchCacheMode = 'normal',
             identity?: QuestionCacheIdentity
           ) {
-            const cacheKey = answerCacheKey(title, mode, identity);
             if (!isLocalQuestionCacheEnabled()) {
-              return provider().then((result) => {
-                if (Array.isArray(result)) {
-                  if (shouldCacheSearchInfos(result)) {
-                    answerCache.set(cacheKey, result as SearchInformation[]);
-                  }
-                }
-                return result;
-              });
+              return provider();
             }
+            const cacheKey = answerCacheKey(title, mode, identity);
 
             if (typeof nativeQuestions !== 'undefined' && nativeQuestions) await nativeQuestions.refresh();
             if (answerCache.has(cacheKey)) {

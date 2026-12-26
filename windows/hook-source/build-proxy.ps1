@@ -29,20 +29,24 @@ $sdkInc = Join-Path $sdkRoot ('Include/' + $sdkVer.Name + '/um')
 $sdkShared = Join-Path $sdkRoot ('Include/' + $sdkVer.Name + '/shared')
 $ucrt = Join-Path $sdkRoot ('Include/' + $sdkVer.Name + '/ucrt')
 $msvcInc = Join-Path $msvc.FullName 'include'
-$systemWinmm = Join-Path $env:WINDIR ('System32/' + $Target + '.dll')
+$sysWow64Dll = Join-Path $env:WINDIR ('SysWOW64/' + $Target + '.dll')
+$system32Dll = Join-Path $env:WINDIR ('System32/' + $Target + '.dll')
+$systemWinmm = if (Test-Path -LiteralPath $sysWow64Dll -PathType Leaf) { $sysWow64Dll } else { $system32Dll }
 
 $exportText = & $dumpbin /exports $systemWinmm 2>&1 | Out-String
 $names = @()
-foreach ($m in [regex]::Matches($exportText, '(?m)^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)\s*$')) {
+foreach ($m in [regex]::Matches($exportText, '(?m)^\s+\d+\s+[0-9A-Fa-f]+\s+(?:[0-9A-Fa-f]+\s+)?([A-Za-z_@?$][A-Za-z0-9_@?$]*)(?:\s+\(forwarded to [^\r\n]+\))?\s*$')) {
   $names += $m.Groups[1].Value
 }
 $names = @($names | Sort-Object -Unique)
 if ($names.Count -lt 2) { throw ('unexpected ' + $Target + ' export count: ' + $names.Count) }
 
-# Generated stub source: one naked jump per export through a table filled in DllMain.
+# Generated stub source: lazy-initialized naked jump per export so DllMain
+# never calls LoadLibraryW under the loader lock.
 $stubLines = New-Object System.Collections.Generic.List[string]
 $stubLines.Add('#include <windows.h>')
 $stubLines.Add('')
+$stubLines.Add('extern void __cdecl proxy_ensure(void);')
 $stubLines.Add('FARPROC g_winmm_table[' + $names.Count + '];')
 $stubLines.Add('const char *g_winmm_names[' + $names.Count + '] = {')
 for ($i = 0; $i -lt $names.Count; ++$i) {
@@ -54,7 +58,8 @@ $stubLines.Add('int g_winmm_count = ' + $names.Count + ';')
 $stubLines.Add('int __cdecl winmm_missing(void) { return 0; }')
 $stubLines.Add('')
 for ($i = 0; $i -lt $names.Count; ++$i) {
-  $stubLines.Add('__declspec(naked) void winmm_stub_' + $i + '(void) { __asm { jmp dword ptr [g_winmm_table + ' + ($i * 4) + '] } }')
+  $offset = $i * 4
+  $stubLines.Add('__declspec(naked) void winmm_stub_' + $i + '(void) { __asm { cmp dword ptr [g_winmm_table + ' + $offset + '], 0 } __asm { jne ready_' + $i + ' } __asm { pushfd } __asm { pushad } __asm { call proxy_ensure } __asm { popad } __asm { popfd } __asm { ready_' + $i + ': jmp dword ptr [g_winmm_table + ' + $offset + '] } }')
 }
 Set-Content -LiteralPath (Join-Path $out ($Target + '-stubs.c')) -Value $stubLines -Encoding ascii
 

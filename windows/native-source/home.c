@@ -337,6 +337,8 @@ struct HOME_NATIVE_SCOPE {
     volatile LONG cacheAllowed;
     volatile LONG revoked;
 };
+static BOOL home_notice_changed(HOME_STATE *state);
+static BOOL home_agreement_withdrawal_held(HOME_STATE *state);
 #include "home-run-log.inc"
 static HOME_NATIVE_DECISION home_ordinary_owner_decision(const HA_NATIVE_OWNER *owner, HANDLE stop);
 static HOME_NATIVE_DECISION home_ordinary_consent_decision(const HA_NATIVE_OWNER *owner, HANDLE stop);
@@ -562,7 +564,7 @@ static DWORD WINAPI home_script_receipt_work(LPVOID data) {
 
 static void home_report_script_ready(const CX_OWNED_RUN_GRANT *grant) {
     CX_OWNED_RUN_GRANT *copy;
-    if (!grant || (CompareStringOrdinal(grant->service, 8, L"https://", 8, TRUE) != CSTR_EQUAL && !cx_adapter_private_http(grant->service))
+    if (!grant || (CompareStringOrdinal(grant->service, 8, L"https://", 8, TRUE) != CSTR_EQUAL && !cx_adapter_script_http_allowed(grant->service))
         || !home_script_receipt_current(NULL, grant)) return;
     /* User interface, short-lived issuer credentials and the lease worker
        have independent lifetimes. Never block startup on a diagnostic. */
@@ -601,11 +603,13 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
         home_copy(error, errorCap, L"脚本会话地址无效，无法激活。"); goto done;
     }
     if (preflight) {
-        DWORD pathLength = (DWORD)lstrlenW(path);
+        DWORD pathLength = (DWORD)lstrlenW(path), q;
+        BOOL hasQuery = FALSE;
         if (pathLength + 13 > CX_OPTIONS_PATH_CAP) {
             home_copy(error, errorCap, L"脚本会话地址过长，无法预检。"); goto done;
         }
-        wsprintfW(preflightPath, L"%s?preflight=1", path);
+        for (q = 0; q < pathLength; ++q) if (path[q] == L'?') { hasQuery = TRUE; break; }
+        wsprintfW(preflightPath, hasQuery ? L"%s&preflight=1" : L"%s?preflight=1", path);
     }
     if (!home_build_script_identity(identity, CX_HOME_SCRIPT_IDENTITY_CAP)) {
         home_copy(error, errorCap, L"无法生成安全的脚本身份码，未继续启动。"); goto done;
@@ -1283,6 +1287,10 @@ BOOL cx_home_config_resolve_script(CX_HOME_CONFIG *config, const WCHAR *input,
         || !home_json_append_pair(json, 16384, &n, "address", url, &first)
         || !home_json_append_pair(json, 16384, &n, "identity", identity, &first)
         || !home_json_append_char(json, 16384, &n, '}')) goto done;
+    /* Allow resolving a script from an explicitly pasted private LAN HTTP origin,
+       aligned with home_activate_script and TiKuHelper IsPrivateScriptHost.
+       Public HTTP origins are never approved. */
+    cx_adapter_approve_lan(origin);
     if (!cx_adapter_request(origin, L"POST", L"/api/script-launch/resolve", NULL, json,
         15000, CX_OPTIONS_JSON_CAP, &reply, error, errorCap)) goto done;
     if (reply.status < 200 || reply.status >= 300) {
@@ -2288,10 +2296,12 @@ static DWORD WINAPI home_work(LPVOID context) {
             if (!state->sessions[i].session) continue;
             home_run_log_event(state->sessions[i].runLog, "info", "stop", state->operation == HOME_CLOSE_SESSION
                 ? "Browser session close requested by user" : "Browser session close requested by application");
-            home_ordinary_close_channel(&state->sessions[i]);
             if (cx_browser_close(state->sessions[i].session, state->error, 512)) {
+                home_ordinary_close_channel(&state->sessions[i]);
                 cx_browser_destroy(state->sessions[i].session); state->sessions[i].session = NULL;
-                home_run_log_finish(state->sessions[i].runLog);
+                state->sessions[i].instance[0] = 0;
+                if (state->operation == HOME_EXIT) home_run_log_finish_sync(state->sessions[i].runLog);
+                else home_run_log_finish(state->sessions[i].runLog);
                 state->sessions[i].runLog = NULL;
             } else {
                 home_run_log_event(state->sessions[i].runLog, "warn", "stop", "Browser did not close; session kept active");
@@ -2652,7 +2662,7 @@ static BOOL settings_make_patch(SETTINGS_STATE *state, char *patch, DWORD cap, D
     theme = (int)SendMessageW(state->panelTheme, CB_GETCURSEL, 0, 0);
     asyncMode = (int)SendMessageW(state->asyncSearch, CB_GETCURSEL, 0, 0);
     failureMode = (int)SendMessageW(state->aiFailure, CB_GETCURSEL, 0, 0);
-    if (theme < 0 || theme > 2 || asyncMode < 0 || asyncMode > 1 || failureMode < 0 || failureMode > 1) {
+    if (theme < 0 || theme > 3 || asyncMode < 0 || asyncMode > 1 || failureMode < 0 || failureMode > 1) {
         settings_set_status(state, L"请检查面板主题和搜题设置。"); return FALSE;
     }
     panel = SendMessageW(state->panelEnabled, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -2682,7 +2692,7 @@ static BOOL settings_make_patch(SETTINGS_STATE *state, char *patch, DWORD cap, D
         !settings_patch_int(patch, cap, &at, &first, L"common.settings.windows-panel-right", right) ||
         !settings_patch_int(patch, cap, &at, &first, L"common.settings.windows-panel-width", width) ||
         !settings_patch_string(patch, cap, &at, &first, L"common.settings.windows-panel-theme",
-            theme == 1 ? L"blue" : theme == 2 ? L"green" : L"pink") ||
+            theme == 0 ? L"pink" : theme == 1 ? L"blue" : theme == 2 ? L"green" : L"neutral") ||
         !settings_patch_int(patch, cap, &at, &first, L"common.settings.windows-answer-threads", threads) ||
         !settings_patch_bool(patch, cap, &at, &first, L"common.settings.windows-show-answer-dialog", dialog) ||
         !settings_patch_int(patch, cap, &at, &first, L"common.settings.windows-answer-countdown", countdown) ||
@@ -2701,8 +2711,11 @@ static BOOL settings_populate(SETTINGS_STATE *state) {
     BOOL deepThinking = FALSE, examSubmit = FALSE, localCache = TRUE;
     int failureMode = 0;
     int theme = state->home->ordinaryLayout
-        ? (!lstrcmpiW(options->panelTheme, L"blue") ? 1 : !lstrcmpiW(options->panelTheme, L"green") ? 2 : 0)
-        : -1;
+        ? (!options->panelThemeSet ? 3
+            : !lstrcmpiW(options->panelTheme, L"pink") ? 0
+            : !lstrcmpiW(options->panelTheme, L"blue") ? 1
+            : !lstrcmpiW(options->panelTheme, L"green") ? 2 : 3)
+        : 3;
     int top = options->panelTop, right = options->panelRight, width = options->panelWidth;
     int threads = options->answerThreads, countdown = options->answerCountdown, retry = options->answerRetry;
     json = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_OPTIONS_JSON_CAP);
@@ -2735,7 +2748,8 @@ static BOOL settings_populate(SETTINGS_STATE *state) {
                 if (!lstrcmpiW(text, L"pink")) theme = 0;
                 else if (!lstrcmpiW(text, L"blue")) theme = 1;
                 else if (!lstrcmpiW(text, L"green")) theme = 2;
-                else if (!state->home->ordinaryLayout) theme = 0;
+                else if (!lstrcmpiW(text, L"neutral")) theme = 3;
+                else if (!state->home->ordinaryLayout) theme = 3;
             }
             value = jkey(json, tokens, 0, "cx.new.study.aiFallbackFailureAction");
             if (value >= 0 && jwstr(json, tokens, value, text, 32)) failureMode = lstrcmpiW(text, L"skip") == 0 ? 1 : 0;
@@ -2871,7 +2885,7 @@ static BOOL home_settings_dialog(HOME_STATE *home, BOOL persist, const WCHAR *br
                                  CX_HOME_CONFIG *out, WCHAR *browserOut, DWORD browserCap) {
     SETTINGS_STATE *state; MSG message; HWND parent = home->window; BOOL accepted = FALSE; int got = 1;
     HWND ownerFocus = GetFocus();
-    if (home->ordinaryLayout && !(persist ? home_signed_here(home) : home_ordinary_ready(home))) return FALSE;
+    if (home->ordinaryLayout && !(persist ? home_signed_here(home) : (home_ordinary_ready(home) || home_tokenless_ready(home)))) return FALSE;
     ZeroMemory(&message, sizeof(message));
     state = (SETTINGS_STATE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state) return FALSE;
@@ -4079,10 +4093,11 @@ message_loop:
         if (state->sessions[i].session) cx_browser_destroy(state->sessions[i].session);
         if (state->sessions[i].runLog) {
             home_run_log_event(state->sessions[i].runLog, "info", "stop", "Application exited while browser session was active");
-            (void)home_run_log_upload_work(state->sessions[i].runLog);
+            home_run_log_finish_sync(state->sessions[i].runLog);
             state->sessions[i].runLog = NULL;
         }
     }
+    home_run_log_drain(10000);
     home_free_tables(state);
     if (state->pendingSession) cx_browser_destroy(state->pendingSession);
     if (IsWindow(window)) DestroyWindow(window);

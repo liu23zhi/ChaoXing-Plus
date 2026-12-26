@@ -6443,8 +6443,9 @@ const JobRunner = {
                 if (text) {
                   text.value = answer;
                 }
-                if (textareaFrame?.contentDocument) {
-                  textareaFrame.contentDocument.body.innerHTML = answer;
+                const frameBody = textareaFrame?.contentDocument?.body;
+                if (frameBody) {
+                  frameBody.textContent = answer;
                 }
                 const saveButton = option.parentElement?.parentElement?.querySelector<HTMLElement>('[onclick*=saveQuestion]');
                 saveButton?.click();
@@ -6479,9 +6480,17 @@ const JobRunner = {
               if (ans.filter(Boolean).length !== 0 && elements.lineAnswerInput) {
                 for (let index = 0; index < elements.lineSelectBox.length; index++) {
                   const box = elements.lineSelectBox[index];
-                  if (ans[index]) {
+                  const targetAnswer = ans[index];
+                  if (targetAnswer) {
                     await waitForAuthorizedWrite();
-                    box.querySelector<HTMLElement>(`li[data="${ans[index]}"] a`)?.click();
+                    let matchedLink: HTMLElement | null = null;
+                    for (const li of Array.from(box.querySelectorAll<HTMLElement>('li[data]'))) {
+                      if (li.getAttribute('data') === targetAnswer) {
+                        matchedLink = li.querySelector<HTMLElement>('a');
+                        if (matchedLink) break;
+                      }
+                    }
+                    matchedLink?.click();
                     await sleep(200);
                   }
                 }
@@ -7740,8 +7749,9 @@ function workOrExam(
               if (text) {
                 text.value = answer;
               }
-              if (textareaFrame?.contentDocument) {
-                textareaFrame.contentDocument.body.innerHTML = answer;
+              const frameBody = textareaFrame?.contentDocument?.body;
+              if (frameBody) {
+                frameBody.textContent = answer;
               }
               const saveButton = option.parentElement?.parentElement?.querySelector('[onclick*=saveQuestion]');
               if (saveButton instanceof HTMLElement) {
@@ -7774,9 +7784,17 @@ function workOrExam(
             if (ans.filter(Boolean).length !== 0 && elements.lineAnswerInput) {
               for (let index = 0; index < elements.lineSelectBox.length; index++) {
                 const box = elements.lineSelectBox[index];
-                if (ans[index]) {
+                const targetAnswer = ans[index];
+                if (targetAnswer) {
                   await waitForAuthorizedWrite();
-                  box.querySelector<HTMLElement>(`li[data="${ans[index]}"] a`)?.click();
+                  let matchedLink: HTMLElement | null = null;
+                  for (const li of Array.from(box.querySelectorAll<HTMLElement>('li[data]'))) {
+                    if (li.getAttribute('data') === targetAnswer) {
+                      matchedLink = li.querySelector<HTMLElement>('a');
+                      if (matchedLink) break;
+                    }
+                  }
+                  matchedLink?.click();
                   await sleep(200);
                 }
               }
@@ -8563,13 +8581,17 @@ function resolveAnswerSearchType(root: ParentNode, logType = true): ReturnType<t
   return type === 'unknown' ? undefined : type;
 }
 
-function resolveQuestionTypeForWork(root: ParentNode, ctx?: { elements?: { options?: HTMLElement[] } }, logType = true): QuestionTypes {
+function resolveQuestionTypeForWork(
+  root: ParentNode,
+  ctx?: { elements?: { options?: HTMLElement[] } },
+  logType = true
+): ReturnType<typeof getQuestionType> {
   const directType = resolveAnswerSearchType(root, logType);
-  if (directType === 'single' || directType === 'multiple' || directType === 'judgement' || directType === 'completion') {
+  if (directType) {
     return directType;
   }
 
-  if (ctx?.elements?.options?.length) return inferQuestionTypeFromOptionElements(ctx.elements.options) as QuestionTypes;
+  if (ctx?.elements?.options?.length) return inferQuestionTypeFromOptionElements(ctx.elements.options) as ReturnType<typeof getQuestionType>;
 
   return undefined;
 }
@@ -8587,11 +8609,11 @@ function isChapterQuestionTypeReady(root: HTMLElement) {
 function resolveChapterQuestionType(
   root: HTMLElement,
   elements: { type?: HTMLElement[]; options?: HTMLElement[] }
-): QuestionTypes {
+): ReturnType<typeof getQuestionType> {
   const typeInput = elements.type?.[0] as HTMLInputElement | undefined;
   const rawType = typeInput?.value?.trim() ?? '';
   const inputType = /^-?\d+$/u.test(rawType) ? getQuestionType(Number(rawType)) : undefined;
-  return normalizeResultQuestionType(inputType) ?? inferQuestionTypeFromOptionElements(elements.options ?? getChapterQuestionOptions(root)) as QuestionTypes;
+  return inputType ?? inferQuestionTypeFromOptionElements(elements.options ?? getChapterQuestionOptions(root)) as ReturnType<typeof getQuestionType>;
 }
 
 async function waitForChapterQuestionTypeReadiness(
@@ -8635,9 +8657,12 @@ async function readerAndFillHandle(searchInfos: SearchInformation[], list: HTMLE
     if (ans.filter(Boolean).length !== 0 && list.length !== 0) {
       for (let index = 0; index < ans.length; index++) {
         const item = list[index];
-        if (item) {
+        const targetAnswer = ans[index];
+        if (item && targetAnswer) {
           await waitForContinue?.();
-          item.querySelector<HTMLElement>(`span.saveSingleSelect[data="${ans[index]}"]`)?.click();
+          const matchedOption = Array.from(item.querySelectorAll<HTMLElement>('span.saveSingleSelect[data]'))
+            .find((span) => span.getAttribute('data') === targetAnswer);
+          matchedOption?.click();
           await sleep(200);
         }
       }
@@ -8653,8 +8678,17 @@ async function mappingRecognize(doc: Document = document) {
   let typrMapping: Record<string, number> = Object.create({});
   try {
     const unsafeTop = topWindow as Window & Record<string, any>;
-    unsafeTop.typrMapping = unsafeTop.typrMapping || (await loadTyprMapping());
-    typrMapping = unsafeTop.typrMapping || Object.create({});
+    const existing = unsafeTop.typrMapping && typeof unsafeTop.typrMapping === 'object'
+      && Object.keys(unsafeTop.typrMapping).length > 0
+      ? (unsafeTop.typrMapping as Record<string, number>)
+      : undefined;
+    const loaded = existing ?? (await loadTyprMapping());
+    if (loaded && Object.keys(loaded).length > 0) {
+      unsafeTop.typrMapping = loaded;
+      typrMapping = loaded;
+    } else {
+      typrMapping = Object.create({});
+    }
   } catch {
     typrMapping = (await loadTyprMapping()) || Object.create({});
   }
@@ -8695,28 +8729,62 @@ async function mappingRecognize(doc: Document = document) {
       $console.log('正在识别繁体字');
       const bytes = base64ToUint8Array(font);
       const code = new Font(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
-      const match: Record<string, number> = {};
+      const match = new Map<number, string>();
       for (let i = 19968; i < 40870; i++) {
         const glyph = code.codeToGlyph(i);
         if (!glyph) continue;
         const path = code.glyphToPath(glyph);
         const hex = md5(JSON.stringify(path)).slice(24);
-        match[i.toString()] = typrMapping[hex];
+        const mappedCode = typrMapping[hex];
+        if (typeof mappedCode === 'number' && Number.isFinite(mappedCode) && mappedCode > 0 && mappedCode !== i) {
+          match.set(i, String.fromCharCode(mappedCode));
+        }
       }
 
-      const fonts = CXAnalyses.getSecretFont(doc);
-      fonts.forEach((el) => {
-        let html = el.innerHTML;
-        for (const key in match) {
-          if (!match[key]) continue;
-          const word = String.fromCharCode(parseInt(key));
-          const value = String.fromCharCode(match[key]);
-          if (word === value) continue;
-          while (html.indexOf(word) !== -1) {
-            html = html.replace(word, value);
+      const decodeTextNode = (textNode: Text) => {
+        const raw = textNode.data;
+        if (!raw) return;
+        let changed = false;
+        let next = '';
+        for (let idx = 0; idx < raw.length; idx++) {
+          const replacement = match.get(raw.charCodeAt(idx));
+          if (replacement !== undefined) {
+            next += replacement;
+            changed = true;
+          } else {
+            next += raw[idx];
           }
         }
-        el.innerHTML = html;
+        if (changed) {
+          textNode.data = next;
+        }
+      };
+
+      const fonts = CXAnalyses.getSecretFont(doc);
+      const showTextFilter = typeof NodeFilter !== 'undefined' ? NodeFilter.SHOW_TEXT : 4;
+      fonts.forEach((el) => {
+        if (match.size > 0) {
+          if (typeof doc.createTreeWalker === 'function') {
+            const walker = doc.createTreeWalker(el, showTextFilter);
+            let current = walker.nextNode();
+            while (current) {
+              decodeTextNode(current as Text);
+              current = walker.nextNode();
+            }
+          } else {
+            const stack: Node[] = Array.from(el.childNodes ?? []);
+            while (stack.length > 0) {
+              const node = stack.pop()!;
+              if (node.nodeType === 3) {
+                decodeTextNode(node as Text);
+              } else if (node.childNodes?.length) {
+                for (let idx = node.childNodes.length - 1; idx >= 0; idx--) {
+                  stack.push(node.childNodes[idx]);
+                }
+              }
+            }
+          }
+        }
         el.classList.remove('font-cxsecret');
       });
       $console.log('识别繁体字完成。');
@@ -8727,7 +8795,7 @@ async function mappingRecognize(doc: Document = document) {
 async function loadTyprMapping(): Promise<Record<string, number> | undefined> {
   try {
     $console.log('正在加载繁体字库。');
-    return await request('https://cdn.ocsjs.com/resources/font/table.json', {
+    const result = await request('https://cdn.ocsjs.com/resources/font/table.json', {
       authorize: usesBrowserAgreementGate() ? isTikuWorkAllowed : undefined,
       type: 'fetch',
       method: 'get',
@@ -8735,11 +8803,14 @@ async function loadTyprMapping(): Promise<Record<string, number> | undefined> {
       timeoutMs: 15000,
       retry: { maxAttempts: 3, delayMs: 500 }
     });
+    return result && typeof result === 'object' && Object.keys(result).length > 0
+      ? (result as Record<string, number>)
+      : undefined;
   } catch (err) {
-    // A denied lookup must not cache an empty mapping after re-consent.
+    // A denied or transiently failed lookup must not cache an empty mapping.
     if (err instanceof AgreementRequiredError) return undefined;
     $console.error('繁体字库加载失败，请刷新页面重试：', String(err));
-    return Object.create({});
+    return undefined;
   }
 }
 

@@ -190,6 +190,8 @@ static BOOL settings_create_fields(SETTINGS_STATE *state) {
     state->panelWidth = settings_edit(w, SETTINGS_PANEL_WIDTH, SETTINGS_WIDTH_LABEL, L"宽度", 3);
     state->panelTheme = settings_combo(w, SETTINGS_PANEL_THEME, SETTINGS_THEME_LABEL, L"主题",
         L"粉色", L"蓝色", L"绿色");
+    if (state->panelTheme && SendMessageW(state->panelTheme, CB_ADDSTRING, 0, (LPARAM)L"中性灰") != 3)
+        state->panelTheme = NULL;
 
     state->answerThreads = settings_edit(w, SETTINGS_ANSWER_THREADS, SETTINGS_THREADS_LABEL, L"线程数", 1);
     state->answerCountdown = settings_edit(w, SETTINGS_ANSWER_COUNTDOWN, SETTINGS_COUNTDOWN_LABEL, L"倒计时 / 秒", 4);

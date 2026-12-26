@@ -69,13 +69,13 @@ if (window.parent !== window && window.parent === window.top
       ? view.document : null;
     let phase = view?.phase;
     if (view?.consentPending === true) phase = 'sync-pending';
-    if (!navigator.onLine && phase !== 'sync-pending') {
+    if (!navigator.onLine && phase !== 'sync-pending' && phase !== 'withdrawn' && phase !== 'withdrawal-unconfirmed') {
       phase = doc && (phase === 'accepted' || phase === 'accepted-offline') ? 'accepted-offline' : 'offline';
     }
     status.textContent = Object.hasOwn(messages, phase) ? messages[phase]
       : loading ? '正在获取当前协议…' : '暂时无法核实当前协议，请重新获取。';
 
-    retry.hidden = view?.phase === 'withdrawn' || view?.phase === 'withdrawal-unconfirmed';
+    retry.hidden = phase === 'withdrawn' || phase === 'withdrawal-unconfirmed';
     summary.textContent = doc ? '版本 ' + doc.version + ' · ' + doc.summary : '';
     summary.hidden = !doc;
     const text = doc?.body ?? '';

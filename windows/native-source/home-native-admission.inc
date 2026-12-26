@@ -157,11 +157,15 @@ static void home_ordinary_stop_after_withdrawal(HOME_STATE *home) {
     const HA_NATIVE_OWNER *owner = &home->admittedOwner;
     DWORD i;
     InterlockedExchange(&home->agreementWithdrawalHold, 1);
+    home_run_log_revoke_all();
     for (i = 0; i < home->sessionCapacity; ++i) {
         HOME_NATIVE_SCOPE *scope = home->sessions[i].native;
         if (scope && home_ordinary_same_owner(&scope->owner, owner)
             && !lstrcmpW(scope->owner.device, owner->device)
-            && !lstrcmpW(scope->owner.logicalDevice, owner->logicalDevice)) InterlockedExchange(&scope->revoked, 1);
+            && !lstrcmpW(scope->owner.logicalDevice, owner->logicalDevice)) {
+            InterlockedExchange(&scope->revoked, 1);
+            home_run_log_revoke(home->sessions[i].runLog);
+        }
     }
     if (ha_memory_only(home)) InterlockedIncrement(&home->diagnosticEpoch);
     else home_diagnostic_revoke(home);

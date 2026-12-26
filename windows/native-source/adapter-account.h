@@ -11,6 +11,7 @@
 /* LAN HTTP requires a user decision for the exact origin, held only in memory. */
 void cx_adapter_approve_lan(const WCHAR *base);
 BOOL cx_adapter_private_http(const WCHAR *base);
+BOOL cx_adapter_script_http_allowed(const WCHAR *base);
 
 // API 路径前缀（2026-11-14 后端改名 /adapter-service → /api）。
 //

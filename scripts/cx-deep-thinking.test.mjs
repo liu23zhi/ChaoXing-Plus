@@ -235,7 +235,7 @@ test('enabling deep thinking asks for confirmation before persisting the setting
   assert.notEqual(clickHandlerStart, -1);
   assert.match(clickHandler, /\$modal\.confirm\(/);
   assert.match(clickHandler, /费用(?:也)?可能更高/);
-  assert.match(clickHandler, /if \(confirmed\)/);
+  assert.match(clickHandler, /if \(confirmed && editable\(\)\)/);
   assert.match(clickHandler, /setStudySettingValue\(script, key, true\)/);
   assert.match(clickHandler, /return;/);
   const localSwal = messageSource.match(/function fireLocalSwal\(options: SwalFireOptions\) \{([\s\S]*?)\n\}/)?.[1];

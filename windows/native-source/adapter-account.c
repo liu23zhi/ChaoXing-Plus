@@ -264,8 +264,7 @@ BOOL cx_adapter_script_address_parts(const WCHAR *address, WCHAR *url, DWORD url
         || parts.dwUserNameLength || parts.dwPasswordLength) goto invalid;
     host[parts.dwHostNameLength] = 0;
     if (parts.nScheme != INTERNET_SCHEME_HTTPS && (parts.nScheme != INTERNET_SCHEME_HTTP
-        || (lstrcmpiW(host, L"localhost") && lstrcmpW(host, L"127.0.0.1")
-            && lstrcmpW(host, L"[::1]") && lstrcmpW(host, L"::1")))) goto invalid;
+        || cx_script_host_network(host, parts.dwHostNameLength) == CX_PUBLIC)) goto invalid;
     n = parts.nScheme == INTERNET_SCHEME_HTTPS ? 8 : 7;
     while (url[n] && url[n] != L'/') ++n;
     if (n >= originCap) goto invalid;
@@ -393,22 +392,80 @@ done:
 static SRWLOCK cx_lan_lock = SRWLOCK_INIT;
 static WCHAR cx_approved_lan[256];
 
+/* Canonicalize a private LAN HTTP origin (lowercase scheme/host, omit default
+   :80, strip trailing slashes and optional historical API suffix) so approval
+   and lookup never diverge on http://192.168.1.8:8680/ vs http://192.168.1.8:8680. */
+static BOOL cx_lan_http_origin(const WCHAR *base, WCHAR *out, DWORD cap) {
+    const WCHAR *host, *p, *hostEnd;
+    DWORD port = 0, used = 0, i;
+    if (!base || !out || cap < 16) return FALSE;
+    if (CompareStringOrdinal(base, 7, L"http://", 7, TRUE) != CSTR_EQUAL) return FALSE;
+    if (cx_script_http_network(base) != CX_LAN) return FALSE;
+    host = base + 7;
+    if (*host == L'[') {
+        for (p = host + 1; *p && *p != L']' && *p != L'/'; ++p) { }
+        if (*p != L']') return FALSE;
+        hostEnd = p + 1;
+        p = hostEnd;
+    } else {
+        for (p = host; *p && *p != L':' && *p != L'/'; ++p) { }
+        hostEnd = p;
+    }
+    if (*p == L':') {
+        if (*++p < L'1' || *p > L'9') return FALSE;
+        while (*p >= L'0' && *p <= L'9') {
+            port = port * 10 + (DWORD)(*p++ - L'0');
+            if (port > 65535) return FALSE;
+        }
+    }
+    if (*p && *p != L'/') return FALSE;
+    if (!cx_append_w(out, cap, &used, L"http://")) return FALSE;
+    if ((DWORD)(hostEnd - host) >= cap - used) return FALSE;
+    for (i = 0; i < (DWORD)(hostEnd - host); ++i) {
+        WCHAR ch = host[i];
+        out[used++] = (ch >= L'A' && ch <= L'Z') ? (WCHAR)(ch - L'A' + L'a') : ch;
+    }
+    out[used] = 0;
+    if (port && port != 80) {
+        WCHAR portBuf[12];
+        wsprintfW(portBuf, L":%u", (UINT)port);
+        if (!cx_append_w(out, cap, &used, portBuf)) return FALSE;
+    }
+    return TRUE;
+}
+
 void cx_adapter_approve_lan(const WCHAR *base) {
+    WCHAR canonical[256];
     AcquireSRWLockExclusive(&cx_lan_lock);
     cx_approved_lan[0] = 0;
-    if (cx_test_network(base) == CX_LAN && lstrlenW(base) < (int)ARRAYSIZE(cx_approved_lan)
-        && CompareStringOrdinal(base,7,L"http://",7,TRUE) == CSTR_EQUAL)
-        lstrcpyW(cx_approved_lan, base);
+    if (cx_lan_http_origin(base, canonical, ARRAYSIZE(canonical)))
+        lstrcpyW(cx_approved_lan, canonical);
     ReleaseSRWLockExclusive(&cx_lan_lock);
 }
 
 BOOL cx_adapter_private_http(const WCHAR *base) {
     CX_NETWORK network = cx_test_network(base);
+    WCHAR canonical[256];
     BOOL approved;
-    if (network == CX_PUBLIC || CompareStringOrdinal(base,7,L"http://",7,TRUE) != CSTR_EQUAL) return FALSE;
+    if (network == CX_PUBLIC || CompareStringOrdinal(base, 7, L"http://", 7, TRUE) != CSTR_EQUAL) return FALSE;
     if (network == CX_LOOPBACK) return TRUE;
+    if (!cx_lan_http_origin(base, canonical, ARRAYSIZE(canonical))) return FALSE;
     AcquireSRWLockShared(&cx_lan_lock);
-    approved = CompareStringOrdinal(cx_approved_lan,-1,base,-1,TRUE) == CSTR_EQUAL;
+    approved = cx_approved_lan[0] && CompareStringOrdinal(cx_approved_lan, -1, canonical, -1, FALSE) == CSTR_EQUAL;
+    ReleaseSRWLockShared(&cx_lan_lock);
+    return approved;
+}
+
+BOOL cx_adapter_script_http_allowed(const WCHAR *base) {
+    CX_NETWORK network;
+    WCHAR canonical[256];
+    BOOL approved;
+    if (!base || CompareStringOrdinal(base, 7, L"http://", 7, TRUE) != CSTR_EQUAL) return FALSE;
+    network = cx_script_http_network(base);
+    if (network == CX_LOOPBACK) return TRUE;
+    if (network != CX_LAN || !cx_lan_http_origin(base, canonical, ARRAYSIZE(canonical))) return FALSE;
+    AcquireSRWLockShared(&cx_lan_lock);
+    approved = cx_approved_lan[0] && CompareStringOrdinal(cx_approved_lan, -1, canonical, -1, FALSE) == CSTR_EQUAL;
     ReleaseSRWLockShared(&cx_lan_lock);
     return approved;
 }
@@ -496,15 +553,21 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
     if (scriptAddressProbe && !parts.dwUrlPathLength) { lstrcpyW(object, L"/"); parts.dwUrlPathLength = 1; }
     used = parts.dwUrlPathLength; if (parts.dwExtraInfoLength && !cx_append_w(object, 8192, &used, extra)) { cx_error(error, errorCap, L"扩展服务查询参数过长。"); goto done; }
     if (parts.nScheme == INTERNET_SCHEME_HTTPS) flags = WINHTTP_FLAG_SECURE; else if (parts.nScheme != INTERNET_SCHEME_HTTP) { cx_error(error, errorCap, L"只支持 HTTP 或 HTTPS 扩展服务。"); goto done; }
-    if (scriptAddressProbe && parts.nScheme == INTERNET_SCHEME_HTTP && lstrcmpiW(host, L"localhost")
-        && lstrcmpW(host, L"127.0.0.1") && lstrcmpW(host, L"[::1]") && lstrcmpW(host, L"::1")) {
+    if (scriptAddressProbe && parts.nScheme == INTERNET_SCHEME_HTTP
+        && cx_script_host_network(host, parts.dwHostNameLength) == CX_PUBLIC) {
         cx_error(error, errorCap, L"请使用 HTTPS。"); goto done;
     }
-    if (policy == CX_HTTP_HTTPS_ONLY && parts.nScheme != INTERNET_SCHEME_HTTPS) goto done;
+    if (policy == CX_HTTP_HTTPS_ONLY && parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        cx_error(error, errorCap, L"请使用 HTTPS。"); goto done;
+    }
     if (parts.nScheme == INTERNET_SCHEME_HTTP && !scriptAddressProbe) {
         /* Shared transport must never forward credentials to a public HTTP
            origin, even through a less specific wrapper. */
-        if (!cx_adapter_private_http(base)) goto done;
+        if (policy == CX_HTTP_SERVICE || policy == CX_HTTP_SCRIPT_RECEIPT) {
+            if (!cx_adapter_script_http_allowed(base)) { cx_error(error, errorCap, L"请使用 HTTPS。"); goto done; }
+        } else {
+            if (!cx_adapter_private_http(base)) { cx_error(error, errorCap, L"请使用 HTTPS。"); goto done; }
+        }
         if (policy == CX_HTTP_ORDINARY && (runIdentity || diagnosticStop || !cx_ordinary_local_bearer(auth)
             || !cx_ordinary_target(base, path, &parts))) goto done;
         if (policy == CX_HTTP_DIAGNOSTIC && (runIdentity || !cx_ordinary_local_bearer(auth)
@@ -1288,7 +1351,7 @@ static const char cx_exam_version[] = "6.3.0";
    which normal service URL handling would otherwise silently strip). */
 static BOOL cx_script_ready_origin(const WCHAR *service, WCHAR *origin, DWORD cap) {
     DWORD end, i = 8, port = 0;
-    if (cx_adapter_private_http(service)) {
+    if (cx_adapter_script_http_allowed(service)) {
         end = cx_wlen(service);
         if (end && service[end-1] == L'/') --end;
         for (i = 7; i < end; ++i) if (service[i] == L'/') return FALSE;

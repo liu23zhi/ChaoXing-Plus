@@ -542,6 +542,11 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         h_silent_tick();
         if (h_wait_destroy(20)) break;
     } while (h_operation_active());
+    if (h_remote_destruct_requested()
+        || (h_silent_done && InterlockedCompareExchange(&h_silent_destruct_requested, FALSE, FALSE))) {
+        ok = TRUE;
+        goto done;
+    }
     ok = !h_config_enabled(options) || h_bundles_completed > 0;
     h_report.stopReason = h_duration && GetTickCount() - h_started >= h_duration ? "duration" : "client-exit";
     if (!ok) h_error(error, errorCap, L"native session ended without any completed business injection");

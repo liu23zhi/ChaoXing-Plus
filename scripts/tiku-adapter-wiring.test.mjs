@@ -61,8 +61,8 @@ test('common panel shows a tiku error summary while preserving the original erro
   const source = await readFile(commonPath, 'utf8');
 
   assert.equal(source.includes('text: info.error ? \'错误\' : `结果数：${info.results.length}`'), true);
-  assert.equal(source.includes('block.append(createErrorSummaryBlock(info.error));'), true);
-  assert.equal(source.includes('function createErrorSummaryBlock(errorText: string, extraDetails: string[] = [])'), true);
+  assert.equal(source.includes('block.append(createErrorSummaryBlock(info.error, [], displayOnly));'), true);
+  assert.equal(source.includes('function createErrorSummaryBlock(errorText: string, extraDetails: string[] = [], displayOnly = false)'), true);
   assert.equal(source.includes("text: `摘要：${summary.title}`"), true);
   // 原文默认折叠，并给出「下一步」提示（只显示错误码不够，用户不知道要做什么）。
   assert.equal(source.includes("createElement('summary', { text: '查看原始错误' })"), true);
@@ -74,7 +74,7 @@ test('common panel shows a tiku error summary while preserving the original erro
 test('common panel uses the error summary block for top-level errors and wraps app cache links', async () => {
   const source = await readFile(commonPath, 'utf8');
 
-  assert.equal(source.includes('container.append(createErrorSummaryBlock(result.error));'), true);
+  assert.equal(source.includes('container.append(createErrorSummaryBlock(result.error, [], displayOnly));'), true);
   assert.equal(source.includes('link.textContent = cache.homepage;'), true);
   assert.equal(source.includes('applyQuestionTextWrapStyle(link);'), true);
 });
