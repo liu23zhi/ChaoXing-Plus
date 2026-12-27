@@ -1,6 +1,6 @@
 import { createOrdinaryQuestionCache } from '../runtime/ordinary-question-cache.js';
 import {
-  browserExtensionRuntime, browserSettingsLocked, isBrowserAnswerSetting, onBrowserSettingsLockChanged, usesBrowserAgreementGate
+  browserExtensionRuntime, browserPanelSettingsLocked, isBrowserAnswerSetting, onBrowserSettingsLockChanged, usesBrowserAgreementGate
 } from '../runtime/agreement-gate.js';
 import {
   browserDeepThinkingEnabled, onBrowserDeepThinkingChanged, openBrowserDeepThinkingSettings
@@ -525,7 +525,7 @@ function applyControlChrome(element: HTMLElement) {
  * - 触控目标沿用 PANEL_TOUCH_TARGET_MIN_HEIGHT（≥32px），窄屏下页签换行，保留按钮文字与触控高度。
  */
 function createPanelTabBar(
-  tabs: Array<{ id: WorkResultsPanelTab; label: string; disabled?: boolean }>,
+  tabs: Array<{ id: WorkResultsPanelTab; label: string; disabled?: boolean; guideToAgreement?: boolean }>,
   active: WorkResultsPanelTab,
   onSelect: (tab: WorkResultsPanelTab) => void
 ) {
@@ -553,10 +553,12 @@ function createPanelTabBar(
     button.setAttribute('role', 'tab');
     button.setAttribute('aria-selected', selected ? 'true' : 'false');
     if (tab.disabled) {
-      button.disabled = true;
+      // Keep the browser's explanation reachable via click, Enter and Space.
+      // The native host owns its own consent UI and keeps disabled buttons.
+      button.disabled = !tab.guideToAgreement;
       button.setAttribute('aria-disabled', 'true');
       button.style.opacity = '0.6';
-      button.title = '确认用户协议后可用';
+      button.title = tab.guideToAgreement ? '签署后可用，点击查看用户协议' : '确认用户协议后可用';
     }
     // Keep all seven tabs readable at the default panel width.
     button.style.flex = tabs.length === 7 ? '1 0 auto' : '0 0 auto';
@@ -564,7 +566,7 @@ function createPanelTabBar(
     button.style.padding = tabs.length === 7 ? '0 4px' : '0 10px';
     button.style.border = 'none';
     button.style.borderRadius = '8px 8px 0 0';
-    button.style.cursor = tab.disabled ? 'not-allowed' : 'pointer';
+    button.style.cursor = tab.disabled && !tab.guideToAgreement ? 'not-allowed' : 'pointer';
     button.style.fontSize = tabs.length === 7 ? '12px' : '13px';
     button.style.fontWeight = selected ? '700' : '500';
     // 选中用 primaryDeep（不是 primary）：primary 在 green 主题下对白底只有 3.77:1，
@@ -575,7 +577,7 @@ function createPanelTabBar(
     button.style.borderBottom = selected
       ? `3px solid ${panelPinkTheme.primary}`
       : `3px solid transparent`;
-    if (!tab.disabled) button.onclick = () => { if (button.isConnected !== false) onSelect(tab.id); };
+    if (!button.disabled) button.onclick = () => { if (button.isConnected !== false) onSelect(tab.id); };
     bar.append(button);
   }
 
@@ -2311,8 +2313,8 @@ function createConfigField(
   const governed = typeof isBrowserAnswerSetting === 'function' && isBrowserAnswerSetting(key);
   const nativeThinking = key === 'deepThinking' && typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
   const revision = governed ? runtimeStore.getProviderConfigRevision() : undefined;
-  const readOnly = nativeThinking || (governed && browserSettingsLocked());
-  const editable = () => !readOnly && (!governed || (wrap.isConnected && !browserSettingsLocked() &&
+  const readOnly = nativeThinking || (governed && browserPanelSettingsLocked());
+  const editable = () => !readOnly && (!governed || (wrap.isConnected && !browserPanelSettingsLocked() &&
     revision === runtimeStore.getProviderConfigRevision()));
 
   if (definition.label) {
@@ -3258,8 +3260,9 @@ function createWorkResultsPanel() {
   // disclosure in both native builds (including the injected Windows bundle).
   const ordinaryBrowserTabs = !windowsExamOnly
     && typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && !__CXPLUS_ORDINARY_NATIVE__;
-  const locked = typeof browserSettingsLocked === 'function' && browserSettingsLocked();
-  const restrictedTab = (tab: WorkResultsPanelTab) => tab === 'tiku' || tab === 'status' || tab === 'answer';
+  const panelLocked = () => typeof browserPanelSettingsLocked === 'function' && browserPanelSettingsLocked();
+  const locked = panelLocked();
+  const restrictedTab = (tab: WorkResultsPanelTab) => (!ordinaryBrowserTabs && tab === 'tiku') || tab === 'status' || tab === 'answer';
 
   const stats = getWorkResultStats();
 
@@ -3659,7 +3662,7 @@ function createWorkResultsPanel() {
   }
 
   container.append(resultsSection);
-  const tikuSettings = locked ? null : createTikuAdapterConfigSection();
+  const tikuSettings = locked && !ordinaryBrowserTabs ? null : createTikuAdapterConfigSection();
 
   const cacheSection = createElement('div');
   applySectionCardStyle(cacheSection, {
@@ -3813,7 +3816,7 @@ function createWorkResultsPanel() {
   // 回归里不存在（与下面 allTabs 用字面量同一个原因），裸调用会 ReferenceError
   // 让整块面板渲染失败。失败时退化成一句文字说明，不能让状态页签变成空白。
   const statusPanel = createPanelTabPanel('status', activeTab);
-  const controlsAvailable = () => !locked && !(typeof browserSettingsLocked === 'function' && browserSettingsLocked());
+  const controlsAvailable = () => !locked && !panelLocked();
   const refreshStatus = () => {
     if (!controlsAvailable() || state.workResults.ui.activeTab !== 'status') return;
     void refreshServiceStatusSnapshot().then(() => {
@@ -3850,7 +3853,7 @@ function createWorkResultsPanel() {
 
   if (locked) {
     const notice = createElement('div', { text: ordinaryBrowserTabs
-      ? '请在「用户协议」中重新签收，恢复题库配置、题库状态和答题设置。'
+      ? '可先修改题库配置。使用题库状态和答题设置前，请在「用户协议」中点击「打开协议页」，完成签署并等待确认。'
       : '当前未获得 Windows 客户端授权。请在客户端确认协议和连接状态。' });
     notice.setAttribute('role', 'status');
     applyHintTextStyle(notice);
@@ -3860,17 +3863,27 @@ function createWorkResultsPanel() {
   container.append(
     hero,
     createPanelTabBar(
-      availableTabs.map((id) => ({ id, label: tabLabels[id], disabled: locked && restrictedTab(id) })),
+      availableTabs.map((id) => ({ id, label: tabLabels[id], disabled: locked && restrictedTab(id), guideToAgreement: ordinaryBrowserTabs })),
       activeTab,
       (tab) => {
-        if (restrictedTab(tab) && !controlsAvailable()) return;
+        const guide = restrictedTab(tab) && !controlsAvailable();
+        if (guide) {
+          if (!ordinaryBrowserTabs) return;
+          tab = 'agreement';
+        }
         if (tab === 'cache' && isShared) void nativeQuestions?.refresh();
-        if (tab === state.workResults.ui.activeTab) return;
+        if (!guide && tab === state.workResults.ui.activeTab) return;
         state.workResults.ui.activeTab = tab;
         // 切页签等于换了一屏内容：沿用旧 scrollTop 会让新页签停在中间，
         // 所以先标记「这是一次切页签」，让 renderWorkResultsPanel 放弃恢复滚动位置。
         state.workResults.ui.pendingTabScrollReset = true;
         renderWorkResultsPanel();
+        if (guide) {
+          const selected = state.panels.workResults?.body.querySelector<HTMLButtonElement>('[data-cx-panel-tab="agreement"]');
+          selected?.focus({ preventScroll: true });
+          selected?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          return;
+        }
         // 先显示缓存，异步返回时只更新状态数据，保留正在操作的控件。
         if (tab === 'status') refreshStatus();
       }
@@ -4280,9 +4293,9 @@ if (usesBrowserAgreementGate()) {
     answerCache.clear();
     if (nativeQuestions) {
       nativeQuestions.reset();
-      if (!browserSettingsLocked()) void nativeQuestions.refresh();
+      if (!browserPanelSettingsLocked()) void nativeQuestions.refresh();
     }
-    if (browserSettingsLocked()) state.workResults.ui.pendingTabScrollReset = true;
+    if (browserPanelSettingsLocked()) state.workResults.ui.pendingTabScrollReset = true;
     renderWorkResultsPanel();
   });
 }

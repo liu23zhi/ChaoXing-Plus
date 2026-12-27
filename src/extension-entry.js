@@ -199,12 +199,22 @@
   // Wait for that snapshot (or the host's authorization) before accepting edits.
   let settingsLocked = isolated, lockRead = 0;
   let nativeConfigured = false;
+  const presentation = !native && globalThis.__CXPLUS_AGREEMENT_PRESENTATION__;
+  const panelLocked = () => settingsLocked || Boolean(presentation && presentation.needsConsent?.());
+  let lastPanelLock = panelLocked();
+  function notifyPanelLock() {
+    const next = panelLocked();
+    if (lastPanelLock === next) return;
+    lastPanelLock = next;
+    for (const listener of lockObservers) listener();
+  }
+  if (presentation) presentation.addEventListener('change', notifyPanelLock);
   function lockSettings(locked) {
     if (settingsLocked === locked) return;
     settingsLocked = locked;
     // Invalidate cached status, queued reads and any previously rendered controls.
     providerRevision++;
-    for (const listener of lockObservers) listener();
+    notifyPanelLock();
     globalThis.__CXPLUS_AGREEMENT_PRESENTATION__?.dispatchEvent(new Event('change'));
   }
   function readLock() {
@@ -240,6 +250,7 @@
       has: key => privateKeys.has(key),
       revision: () => providerRevision,
       locked: () => settingsLocked,
+      panelLocked,
       isAnswerSetting: key => answerKeys.has(key),
       onLockChange: listener => lockObservers.add(listener),
       nativeAuthorization(allowed, revision) {
@@ -314,7 +325,7 @@
       // Native-owned browser sessions write this UUID in the extension's own storage before opening the site.
       // Page settings must not manufacture/change the host's browser identity or script authorization.
       if ((isolated && (privateKeys.has(key) || key === 'common.settings.work-options' ||
-          (settingsLocked && answerKeys.has(key))))
+          (panelLocked() && answerKeys.has(key))))
         || ['common.settings.device-instance','common.settings.tiku-adapter.script-identity',
         'common.settings.tiku-adapter.script-session-token'].includes(key) || !shouldShareStoreKey(key)) {
         return;

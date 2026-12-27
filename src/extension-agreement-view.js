@@ -88,7 +88,7 @@ const mountCxAgreement = ({ internal, send }) => {
   const withdrawPanel = internal ? create('section', 'withdraw-controls', '', card) : undefined;
   const withdrawStart = withdrawPanel ? create('button', 'withdraw-start', '撤回本设备协议同意', withdrawPanel) : undefined;
   const withdrawPrompt = withdrawPanel ? create('p', 'withdraw-prompt',
-    '撤回后，扩展将停止连接题库服务和回传诊断。题库配置、题库状态和答题设置将锁定，重新签署并经服务器确认后恢复。其他设备和历史记录不受影响。', withdrawPanel) : undefined;
+    '撤回后，扩展将停止自动连接题库服务和回传诊断。本机题库设置仍可编辑。重新签署并经服务器确认后，题库状态和答题设置恢复可用。其他设备和历史记录不受影响。', withdrawPanel) : undefined;
   const withdrawConfirm = withdrawPanel ? create('button', 'withdraw-confirm', '确认撤回本设备', withdrawPanel) : undefined;
   const withdrawCancel = withdrawPanel ? create('button', 'withdraw-cancel', '取消', withdrawPanel) : undefined;
   for (const button of [withdrawStart, withdrawConfirm, withdrawCancel]) if (button) button.type = 'button';
@@ -248,7 +248,8 @@ const mountCxAgreement = ({ internal, send }) => {
       : signedOffline ? '暂时无法复核协议，已保留此前签署状态。本地面板可用；联网功能仍需服务端确认。'
       : !navigator.onLine ? offlineStatus : ({
       accepted: '服务端已确认同意当前版本。',
-      pending: next?.acceptedVersion ? '协议已更新，请重新阅读并签署后再使用题库。' : '请完整阅读并同意后再使用题库。',
+      pending: (next?.acceptedVersion ? '协议已更新，请重新阅读并签署后再使用题库。' : '请完整阅读并同意后再使用题库。')
+        + '签署前可在扩展工具栏的「题库设置」中保存服务地址和令牌。',
       'not-published': '服务端尚未发布协议。请稍后重试；暂不能签署或使用受限功能。',
       'version-changed': '服务端版本已变更。保留原正文只读，请重新获取。',
       'submit-failed': '未能确认签署。请重新获取，并在确认后主动重试。',

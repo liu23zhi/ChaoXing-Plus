@@ -71,6 +71,7 @@ export function browserExtensionRuntime(): ExtensionRuntime | undefined {
 type PrivateAgreementState = {
   get?: (key: string) => unknown;
   locked?: () => boolean;
+  panelLocked?: () => boolean;
   isAnswerSetting?: (key: string) => boolean;
   revision?: () => number;
   onLockChange?: (listener: () => void) => void;
@@ -83,6 +84,12 @@ function privateState() {
 
 export function browserSettingsLocked(): boolean {
   return usesBrowserAgreementGate() && privateState()?.locked?.() === true;
+}
+
+// This extra restriction is only for the panel. Keep the live authorization
+// path able to refresh a pending or out-of-date agreement with the worker.
+export function browserPanelSettingsLocked(): boolean {
+  return usesBrowserAgreementGate() && (privateState()?.panelLocked?.() ?? browserSettingsLocked());
 }
 
 export function isBrowserAnswerSetting(key: string): boolean {

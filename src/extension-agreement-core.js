@@ -42,17 +42,11 @@ const splitNotice = (previous, version, hash) => previous?.version === 'v1.0' &&
   && (isAutomaticV1('v1.0', previous.hash) || previous.hash === ORIGINAL_V1_HASH);
 export const AGREEMENT_WITHDRAWAL_HOLD_KEY = 'agreement.withdrawal-hold.v1';
 // Explicit re-signing can resume receipt synchronization before the provider
-// confirms it. Keep settings closed across that interval and worker restarts.
+// confirms it. Keep protected operations closed across that interval and restarts.
 export const AGREEMENT_SETTINGS_LOCK_KEY = 'agreement.settings-locked.v1';
 export const SETTINGS_LOCK_KEYS = [AGREEMENT_WITHDRAWAL_HOLD_KEY, AGREEMENT_SETTINGS_LOCK_KEY];
 export const settingsLocked = values => !values || SETTINGS_LOCK_KEYS.some(key => values[key] !== undefined);
-const SOURCE_ACTIONS = new Set(['source-settings', 'configure-source', 'confirm-source', 'clear-source-key', 'diagnose']);
-function frozenSource(operation) {
-  if (operation === 'source-settings') return {locked:true, editable:false, serviceBase:'', hasToken:false, website:''};
-  if (operation === 'diagnose') return {state:'agreement-required'};
-  if (operation === 'clear-source-key') return {locked:true, cleared:false};
-  return {locked:true, sourceError:'题库设置已锁定，请重新签署用户协议。'};
-}
+const SOURCE_EDITS = new Set(['configure-source', 'confirm-source', 'clear-source-key']);
 export const DIAGNOSTICS_WITHDRAWAL_FENCE = 'agreement.diagnostics-withdrawal-fence.v1';
 const BASE = 'common.settings.tiku-adapter.baseurl';
 const KEY = 'common.settings.tiku-adapter.key';
@@ -1110,10 +1104,22 @@ export function createAgreementController({
     } catch { /* The local stop remains in effect even if the provider is unreachable. */ }
     return { ...await withdrawnView(cfg, localWithdrawal), withdrawResult: localWithdrawal === 'withdrawn' ? 'withdrawn' : 'unconfirmed' };
   }
-  async function dispatch(operation, data, reader) {
+  async function saveSource(cfg, updates, { hold, locked }) {
+    // A pending re-sign belongs to the original service and identity. Stop
+    // automatic retries in the same write that changes either of them.
+    const changedIdentity = updates[KEY] !== cfg.key || (BASE in updates && updates[BASE] !== cfg.base);
+    if (locked && !hold && changedIdentity) updates[AGREEMENT_WITHDRAWAL_HOLD_KEY] = 'withdrawal-unconfirmed';
+    await write(updates);
+    changed();
+    if (locked && changedIdentity) await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+  }
+  async function dispatch(operation, data, reader, received) {
     if (operation === 'abandon') { readers.delete(reader); return null; }
     const {hold, locked} = await withdrawalState();
-    if (locked && SOURCE_ACTIONS.has(operation)) return frozenSource(operation);
+    if (operation === 'diagnose' && (locked || received?.locked !== false)) return {state:'agreement-required'};
+    if (SOURCE_EDITS.has(operation) && (received?.locked !== locked || received.hold !== hold)) {
+      return operation === 'clear-source-key' ? {cleared:false} : {sourceError:'协议状态已变更，请核对设置后重试。'};
+    }
     if (operation === 'admit-device' || operation === 'authorize') {
       if (locked || (await read([LEARNING_ENABLED_KEY]))[LEARNING_ENABLED_KEY] === false) {
         return operation === 'authorize' ? { allowed: false } : null;
@@ -1136,10 +1142,10 @@ export function createAgreementController({
         || (lanApproved(cfg, provider) && provider?.base === cfg.base && provider.rawBase === cfg.rawBase && provider.key === cfg.key);
       // Expose neither the credential nor any API path in the navigation target.
       return { serviceBase: cfg.base || cfg.rawBase.trim(), editable, hasToken: editable && !!cfg.key,
-        website: editable && cfg.base && trusted ? new URL(cfg.base).origin + '/' : '' };
+        website: editable && !locked && cfg.base && trusted ? new URL(cfg.base).origin + '/' : '' };
     }
     const cfg = await context();
-    if (hold) {
+    if (hold && !SOURCE_EDITS.has(operation)) {
       const local = await withdrawnView(cfg, hold);
       if (operation === 'review-withdrawn') return reviewWithdrawn(cfg, reader, local);
       const prior = readers.get(reader);
@@ -1179,13 +1185,13 @@ export function createAgreementController({
       return lastView;
     }
     if (operation === 'diagnose') return diagnose(cfg);
-    if (operation === 'clear-source-key' && cfg.mode !== 'host') {
+    if (operation === 'clear-source-key') {
+      if (cfg.mode !== 'extension') return { cleared: false };
       const latest = await configuration();
       if (latest.rawBase !== cfg.rawBase || latest.mode !== cfg.mode || latest.key !== cfg.key || latest.sharedDevice !== cfg.sharedDevice || latest.scopeDevice !== cfg.scopeDevice) return { cleared: false };
       const approved = latest.approved;
       const confirmedBase = latest.base && lanApproved(latest, approved) && approved?.base === latest.base && approved?.rawBase === latest.rawBase;
-      await write({ [KEY]: '', [APPROVED_SOURCE]: confirmedBase ? { base: latest.base, rawBase: latest.rawBase, key: '', ...(approved.allowLAN && {allowLAN:true}) } : null });
-      changed();
+      await saveSource(cfg, { [KEY]: '', [APPROVED_SOURCE]: confirmedBase ? { base: latest.base, rawBase: latest.rawBase, key: '', ...(approved.allowLAN && {allowLAN:true}) } : null }, {hold, locked});
       return { cleared: true }; // The worker storage listener refreshes without the removed key.
     }
     if (operation === 'configure-source' || operation === 'confirm-source') {
@@ -1209,9 +1215,9 @@ export function createAgreementController({
         || original.sharedDevice !== cfg.sharedDevice || original.scopeDevice !== cfg.scopeDevice) {
         return { ...lastView, sourceError: '题库配置已变更，请核对后重试。' };
       }
-      await write({ [BASE]: newBase, [KEY]: newKey, [APPROVED_SOURCE]: { base: newBase, rawBase: newBase, key: newKey, ...(lan && {allowLAN:true}) },
-        ...(boundKey ? { [boundKey]: newBase } : {}) });
-      changed();
+      await saveSource(cfg, { [BASE]: newBase, [KEY]: newKey, [APPROVED_SOURCE]: { base: newBase, rawBase: newBase, key: newKey, ...(lan && {allowLAN:true}) },
+        ...(boundKey ? { [boundKey]: newBase } : {}) }, {hold, locked});
+      if (locked) return { serviceBase: newBase, sourceSaved: true };
       const configured = await context();
       if (configured.scope) await remove([names(configured).retryKey]).catch(() => {});
       const view = await refresh(configured).catch(() => null);
@@ -1284,11 +1290,10 @@ export function createAgreementController({
       for (const id of readers.keys()) if (id.startsWith(tab + ':')) readers.delete(id);
     },
     run(operation, data = {}, reader = '') {
-      // Check both at receipt and again inside dispatch. A command sent by
-      // an old open frame must not wait out a re-sign queued ahead of it.
-      const frozen = SOURCE_ACTIONS.has(operation) && withdrawalState().then(state => state.locked, () => true);
-      const task = queue.then(async () => frozen && await frozen
-        ? frozenSource(operation) : dispatch(operation, data, reader)).catch(() =>
+      // Reject stale edits across withdrawal/re-signing while allowing a
+      // newly opened settings form to make local changes in either state.
+      const received = (SOURCE_EDITS.has(operation) || operation === 'diagnose') && withdrawalState().catch(() => null);
+      const task = queue.then(async () => dispatch(operation, data, reader, await received)).catch(() =>
         operation === 'authorize' ? { allowed: false } : operation === 'admit-device' ? null
           : { phase: 'configuration', canSign: false, document: null, pendingVersion: null });
       queue = task;

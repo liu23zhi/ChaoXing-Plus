@@ -712,15 +712,10 @@ test('consent and deliberate same-device withdrawal use the pre-click epoch and 
   assert.equal((await f.run('authorize', {base,keyHash:proof})).allowed,false);
 });
 
-async function checkFrozenSource(f) {
+async function checkLocalOnlySource(f) {
   const stored = structuredClone(f.memory), hits = f.reads.length;
-  assert.deepEqual(await f.run('source-settings'), {locked:true, editable:false, serviceBase:'', hasToken:false, website:''});
-  for (const op of ['configure-source', 'confirm-source']) {
-    const blocked = await f.run(op, {base: op === 'confirm-source' ? base : 'https://other.fixture.test', key:'new-fixture-key'});
-    assert.equal(blocked.locked, true);
-    assert.notEqual(blocked.sourceSaved, true);
-  }
-  assert.deepEqual(await f.run('clear-source-key'), {locked:true, cleared:false});
+  assert.deepEqual(await f.run('source-settings'), {editable:true, serviceBase:base, hasToken:true, website:''});
+  assert.match((await f.run('configure-source', {base:'https://other.fixture.test', key})).sourceError, /当前服务/);
   assert.deepEqual(await f.run('diagnose'), {state:'agreement-required'});
   assert.deepEqual(await f.run('authorize', {base,keyHash:proof}), {allowed:false});
   assert.equal(await f.run('admit-device', {base,keyHash:proof,readOnly:true}), null);
@@ -755,14 +750,14 @@ test('withdrawal stops all passive HTTP even after a restart or an ambiguous POS
       assert.equal(await f.run('admit-device', {base, keyHash: proof}), null);
       assert.equal((await f.run('diagnose')).state, 'agreement-required');
       assert.equal((await f.authority()).state, expected);
-      await checkFrozenSource(f);
+      await checkLocalOnlySource(f);
       assert.equal((await f.run('prepare', doc)).canSign, false);
       assert.notEqual((await f.run('accept', doc)).phase, 'accepted');
       assert.equal(f.reads.length, after, 'no passive HTTP before a trusted reader action');
     }
     const preview = await f.run('review-withdrawn');
     assert.equal(preview.canSign, true);
-    await checkFrozenSource(f);
+    await checkLocalOnlySource(f);
     const readCount = f.reads.length;
     assert.equal((await f.run('refresh', {online:true}, 'other')).phase, expected);
     assert.equal((await f.run('prepare', doc, 'other')).canSign, false);
@@ -778,7 +773,54 @@ test('withdrawal stops all passive HTTP even after a restart or an ambiguous POS
   }
 });
 
-test('an older withdrawal stays locked while an explicit re-sign awaits its first confirmed receipt', async () => {
+test('withdrawn settings can change locally without transferring credentials or restarting traffic', async () => {
+  const f = fixture({decisions:true});
+  const doc = grip(await acceptCurrent(f));
+  await f.run('prepare-withdraw', doc);
+  assert.equal((await f.run('withdraw', doc)).phase, 'withdrawn');
+  const count = f.reads.length;
+  const lan = 'http://192.168.1.8:8680';
+  assert.match((await f.run('configure-source', {base:lan})).sourceError, /确认/);
+  assert.equal((await f.run('configure-source', {base:lan, allowLAN:true})).sourceSaved, true);
+  assert.deepEqual(await f.run('source-settings'), {editable:true, serviceBase:lan, hasToken:false, website:''});
+  assert.equal((await f.run('configure-source', {base:lan, allowLAN:true, key:'replacement'})).sourceSaved, true);
+  f.restart();
+  assert.deepEqual(await f.run('source-settings'), {editable:true, serviceBase:lan, hasToken:true, website:''});
+  assert.deepEqual(await f.run('clear-source-key'), {cleared:true});
+  assert.equal((await f.run('source-settings')).hasToken, false);
+  assert.equal((await f.run('refresh', {online:true})).phase, 'withdrawn');
+  assert.equal((await f.run('diagnose')).state, 'agreement-required');
+  assert.equal(f.reads.length, count);
+});
+
+test('changing a source during re-signing retires the old pending decision without contacting the new provider', async () => {
+  for (const op of ['configure-source', 'clear-source-key']) {
+    const f = fixture({decisions:true});
+    const doc = grip(await acceptCurrent(f));
+    await f.run('prepare-withdraw', doc);
+    await f.run('withdraw', doc);
+    await f.run('review-withdrawn');
+    await f.run('prepare', doc);
+    f.advance(5000);
+    f.failPost('before');
+    assert.equal((await f.run('accept', doc)).phase, 'sync-pending');
+    const before = f.reads.length;
+    const pending = structuredClone(f.memory['agreement.pending-consent.v1']);
+    assert.equal((await f.run('configure-source', {base})).sourceSaved, true);
+    assert.deepEqual(f.memory['agreement.pending-consent.v1'], pending, 'unchanged source retains the queued click');
+    const edit = await f.run(op, op === 'configure-source' ? {base:'https://other.fixture.test'} : {});
+    assert.ok(edit.cleared || edit.sourceSaved);
+    assert.equal(f.memory['agreement.pending-consent.v1'], undefined);
+    f.restart();
+    f.failPost(undefined);
+    f.advance(300001);
+    assert.equal((await f.run('refresh', {online:true})).phase, 'withdrawal-unconfirmed');
+    assert.equal((await f.run('diagnose')).state, 'agreement-required');
+    assert.equal(f.reads.length, before);
+  }
+});
+
+test('an older withdrawal keeps network operations locked until a re-sign receives confirmation', async () => {
   const f = fixture({decisions:true});
   const doc = grip(await acceptCurrent(f));
   await f.run('prepare-withdraw', doc);
@@ -787,10 +829,10 @@ test('an older withdrawal stays locked while an explicit re-sign awaits its firs
   assert.ok(f.writes.some(row => row[hold] === 'withdrawal-unconfirmed' && row[lock] === true));
   delete f.memory[lock]; // Earlier builds persisted only the hold.
   f.restart();
-  await checkFrozenSource(f);
+  await checkLocalOnlySource(f);
   f.offline();
   assert.equal((await f.run('review-withdrawn')).reviewFailed, true);
-  await checkFrozenSource(f);
+  await checkLocalOnlySource(f);
   f.online();
   assert.equal((await f.run('review-withdrawn')).canSign, true);
   await f.run('prepare', doc);
@@ -800,13 +842,13 @@ test('an older withdrawal stays locked while an explicit re-sign awaits its firs
   assert.equal(f.memory[hold], undefined);
   assert.equal(f.memory[lock], true);
   f.restart();
-  await checkFrozenSource(f);
+  await checkLocalOnlySource(f);
   f.failPost(undefined);
   f.advance(300001);
   const sync = f.run('refresh');
   const stale = f.run('clear-source-key');
   assert.equal((await sync).phase, 'accepted');
-  assert.deepEqual(await stale, {locked:true, cleared:false}, 'a stale write queued before confirmation remains blocked');
+  assert.deepEqual(await stale, {cleared:false}, 'a stale write queued before confirmation remains blocked');
   assert.equal(f.memory[lock], undefined);
   const restored = await f.run('source-settings');
   assert.equal(restored.editable, true);
