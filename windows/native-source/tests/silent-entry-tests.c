@@ -3,7 +3,7 @@
    counted, then hidden so a regression cannot leave UI on the developer desk. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <string.h>
+#include "../json.h"
 HWND WINAPI fixture_create_window(DWORD exStyle, LPCWSTR klass, LPCWSTR title,
     DWORD style, int x, int y, int width, int height, HWND parent, HMENU menu,
     HINSTANCE instance, LPVOID parameter);
@@ -61,11 +61,16 @@ static WCHAR scenario[32], outputPath[CX_OPTIONS_PATH_CAP];
 static BOOL fixture_preflight_request(const WCHAR *base, const WCHAR *method,
     const WCHAR *path, const WCHAR *authorization, const char *json,
     DWORD timeout, DWORD limit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap) {
+    JT fields[5]; /* object, activationToken, identity, and their two values */
+    int identity;
     (void)timeout; (void)limit; (void)error; (void)cap;
     ZeroMemory(reply, sizeof(*reply));
     if (lstrcmpW(base, L"https://fixture.invalid/") || lstrcmpW(method, L"POST") ||
         lstrcmpW(path, L"/api/script-command/fixture/activate?preflight=1") ||
-        authorization || !json || !strstr(json, "\"activationToken\":\"fixture\"")) {
+        authorization || !json || jparse(json, lstrlenA(json), fields, ARRAYSIZE(fields)) != 5 ||
+        !jeq(json, fields, jkey(json, fields, 0, "activationToken"), "fixture") ||
+        (identity = jkey(json, fields, 0, "identity")) < 0 ||
+        fields[identity].type != 's' || fields[identity].end == fields[identity].start) {
         ++unexpectedRequests;
         return FALSE;
     }
