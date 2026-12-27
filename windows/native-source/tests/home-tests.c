@@ -3096,10 +3096,28 @@ static BOOL ordinary_button_text_fits(HWND button) {
 
 static RECT ordinary_resize(HWND window, int width, int height) {
     RECT frame = { 0 }, client = { 0 };
-    GetWindowRect(window, &frame); GetClientRect(window, &client);
-    SetWindowPos(window, NULL, 0, 0, width + frame.right - frame.left - client.right,
-        height + frame.bottom - frame.top - client.bottom, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    GetClientRect(window, &client);
+    UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    int outerWidth, outerHeight;
+    BOOL resized;
+    if (!GetWindowRect(window, &frame) || !GetClientRect(window, &client)) {
+        check(FALSE, "ordinary fixture can measure the frame before resizing");
+        return client;
+    }
+    outerWidth = width + frame.right - frame.left - client.right;
+    outerHeight = height + frame.bottom - frame.top - client.bottom;
+    resized = SetWindowPos(window, NULL, 0, 0, outerWidth, outerHeight, flags) && GetClientRect(window, &client);
+    /* A 930-wide client at 192 layout DPI needs 1860 pixels on a 1024-wide
+       runner. If DefWindowProc capped the frame, bypass its tracking limit
+       for this resize only. WM_SIZE still reflows the real child HWNDs. */
+    if (resized && ((client.right < width && outerWidth > GetSystemMetrics(SM_CXMAXTRACK)) ||
+                    (client.bottom < height && outerHeight > GetSystemMetrics(SM_CYMAXTRACK)))) {
+        ordinary_geometry("track-limited-client", 0, client);
+        resized = SetWindowPos(window, NULL, 0, 0, outerWidth, outerHeight, flags | SWP_NOSENDCHANGING)
+            && GetClientRect(window, &client);
+    }
+    ordinary_geometry("reflow-client", 0, client);
+    check(resized && client.right == width && client.bottom == height,
+        "ordinary fixture reaches the requested client size before checking controls");
     return client;
 }
 
