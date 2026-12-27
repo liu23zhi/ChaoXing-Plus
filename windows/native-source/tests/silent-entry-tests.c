@@ -3,6 +3,7 @@
    counted, then hidden so a regression cannot leave UI on the developer desk. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <string.h>
 HWND WINAPI fixture_create_window(DWORD exStyle, LPCWSTR klass, LPCWSTR title,
     DWORD style, int x, int y, int width, int height, HWND parent, HMENU menu,
     HINSTANCE instance, LPVOID parameter);
@@ -52,8 +53,30 @@ static BOOL fixture_current_grant(const CX_OWNED_RUN_GRANT *grant) {
 #undef WinMainCRTStartup
 #undef cx_home_config_apply_options
 #undef cx_script_lease_current_grant
+/* Keep the production preflight and same-origin checks. Only replace the
+   test's network boundary, and reject every operation except this probe. */
+#include "../adapter-account.h"
+static DWORD preflights, unexpectedRequests;
+static WCHAR scenario[32], outputPath[CX_OPTIONS_PATH_CAP];
+static BOOL fixture_preflight_request(const WCHAR *base, const WCHAR *method,
+    const WCHAR *path, const WCHAR *authorization, const char *json,
+    DWORD timeout, DWORD limit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD cap) {
+    (void)timeout; (void)limit; (void)error; (void)cap;
+    ZeroMemory(reply, sizeof(*reply));
+    if (lstrcmpW(base, L"https://fixture.invalid/") || lstrcmpW(method, L"POST") ||
+        lstrcmpW(path, L"/api/script-command/fixture/activate?preflight=1") ||
+        authorization || !json || !strstr(json, "\"activationToken\":\"fixture\"")) {
+        ++unexpectedRequests;
+        return FALSE;
+    }
+    ++preflights;
+    reply->status = !lstrcmpW(scenario, L"busy") ? 409 : 204;
+    return TRUE;
+}
 /* Keep the actual window procedure and HWND construction in this fixture. */
+#define cx_adapter_request fixture_preflight_request
 #include "../home.c"
+#undef cx_adapter_request
 #undef CreateWindowExW
 #undef ShowWindow
 #undef AllocConsole
@@ -64,7 +87,6 @@ static DWORD windowsCreated, windowShows, scans, launches, consoleAllocations;
 static DWORD targetLists, fixtureStarted;
 static BOOL clientAlive;
 static HWND homeWindow;
-static WCHAR scenario[32], outputPath[CX_OPTIONS_PATH_CAP];
 
 HWND WINAPI fixture_create_window(DWORD exStyle, LPCWSTR klass, LPCWSTR title,
     DWORD style, int x, int y, int width, int height, HWND parent, HMENU menu,
@@ -193,8 +215,8 @@ void __stdcall SilentEntryTestMain(void) {
     result = HostWinMain(GetModuleHandleW(NULL), NULL, NULL, SW_HIDE);
     if (timer) KillTimer(NULL, timer);
     CloseHandle(log);
-    wsprintfA(json, "{\"hostExit\":%d,\"windowsCreated\":%lu,\"windowShows\":%lu,\"scans\":%lu,\"launches\":%lu,\"targetLists\":%lu,\"consoleAllocations\":%lu,\"stopReason\":\"%s\"}",
-        result, windowsCreated, windowShows, scans, launches, targetLists, consoleAllocations,
+    wsprintfA(json, "{\"hostExit\":%d,\"windowsCreated\":%lu,\"windowShows\":%lu,\"scans\":%lu,\"launches\":%lu,\"targetLists\":%lu,\"consoleAllocations\":%lu,\"preflights\":%lu,\"unexpectedRequests\":%lu,\"stopReason\":\"%s\"}",
+        result, windowsCreated, windowShows, scans, launches, targetLists, consoleAllocations, preflights, unexpectedRequests,
         h_report.stopReason ? h_report.stopReason : "none");
     output = CreateFileW(outputPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (output == INVALID_HANDLE_VALUE) ExitProcess(92);
