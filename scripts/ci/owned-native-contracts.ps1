@@ -184,13 +184,25 @@ try {
         }
     } finally { $env:CXPLUS_NATIVE_UI_DPI = $previousHomeDpi }
 
+    # The local shortcut fixture records launch requests. Keep asset lookup
+    # real but embed only inert comments, never release scripts or binaries.
+    $shortcutRc = Join-Path $scratch.FullName 'shortcut.rc'
+    $shortcutRes = Join-Path $scratch.FullName 'shortcut.res'
+    @(
+        '#include "resource.h"'
+        'CX_RESOURCE_BOOTSTRAP RCDATA BEGIN "/* fixture */" END'
+        'CX_RESOURCE_BUNDLE RCDATA BEGIN "/* fixture */" END'
+        'CX_RESOURCE_TRAMPOLINE RCDATA BEGIN "/* fixture */" END'
+        'CX_RESOURCE_SWAL_STYLE RCDATA BEGIN "/* fixture */" END'
+    ) | Set-Content -LiteralPath $shortcutRc -Encoding Unicode
+    Invoke-Checked 'embed inert shortcut test resources' $rc @('/nologo', ('/i' + $src), ('/fo' + $shortcutRes), $shortcutRc)
     Build-OwnedFixture 'owned-read-only-script-url' @(
         'tests/elevation-host-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c',
         'assets.c', 'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c',
         'elevation.c', 'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c',
         'browser-session.c', 'adapter-account.c', 'account-window.c', 'home.c', 'device-quota.c',
         'script-lease.c', 'json.c', 'memory.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
+    ) @($shortcutRes, '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
         'shell32.lib', 'comdlg32.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib'
     ) @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'read-only script URL and local shortcuts (private roots and recorded open requests)' (Join-Path $scratch.FullName 'owned-read-only-script-url.exe') @()
