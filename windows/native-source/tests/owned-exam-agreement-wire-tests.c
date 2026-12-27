@@ -23,7 +23,7 @@ static const char badAction[] = DECISION_PREFIX
 static const char badEpoch[] = DECISION_PREFIX
     "\"epoch\":9007199254740991,\"request_id\":\"40000000-0000-4000-8000-000000000004\",\"action\":\"accept\"}";
 
-static const WCHAR *expectedMethod, *expectedPath;
+static const WCHAR *expectedMethod, *expectedPath, *expectedLocalHost;
 static const char *expectedBody;
 static BOOL expectedAuth, expectedProofOnly;
 static INTERNET_PORT expectedLocalPort;
@@ -41,7 +41,7 @@ static HINTERNET WINAPI fake_open(LPCWSTR a,DWORD access,LPCWSTR p,LPCWSTR b,DWO
 }
 static HINTERNET WINAPI fake_connect(HINTERNET h,LPCWSTR host,INTERNET_PORT port,DWORD r) {
     (void)h;(void)r;
-    if (expectedLocalPort ? (lstrcmpW(host,L"127.0.0.1") || port!=expectedLocalPort)
+    if (expectedLocalPort ? (lstrcmpW(host,expectedLocalHost) || port!=expectedLocalPort)
                           : (lstrcmpW(host,L"owned.fixture.test") || port!=443)) ++issues;
     return (HINTERNET)2;
 }
@@ -69,7 +69,7 @@ static BOOL WINAPI fake_headers(HINTERNET r,LPCWSTR h,DWORD n,DWORD f) {
     const WCHAR *run = wcsstr(h,L"X-Script-Identity:");
     (void)r;(void)n;(void)f;
     if (wcsstr(h,L"Cookie:") || wcsstr(h,L"X-Device-Id:")) ++issues;
-    if (expectedLocalPort) {
+    if (expectedLocalPort && !expectedProofOnly) {
         if (!auth || !wcsstr(auth,L"Authorization: Bearer tk_fixture\r\n") || run ||
             !scope || !wcsstr(scope,L"X-Agreement-Device: agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n")) ++issues;
     } else if (expectedProofOnly) {
@@ -101,15 +101,22 @@ static BOOL WINAPI fake_read(HINTERNET r,LPVOID out,DWORD cap,LPDWORD got) {
 static BOOL WINAPI fake_close(HINTERNET h) { (void)h;return TRUE; }
 static void expect_request(const WCHAR *m,const WCHAR *p,const char *b,BOOL a,DWORD status,DWORD size) {
     expectedMethod=m;expectedPath=p;expectedBody=b;expectedAuth=a;
-    expectedProofOnly=FALSE;expectedLocalPort=0;
+    expectedProofOnly=FALSE;expectedLocalPort=0;expectedLocalHost=NULL;
     responseCode=status;remaining=size;limit=8500;opened=sent=issues=0;
 }
 static void ordinary_device_agreements(void) {
     static const WCHAR bearer[] = L"Bearer tk_fixture";
     static const WCHAR device[] = L"12345678-1234-4234-8234-123456789abc";
+    static const struct { const WCHAR *url, *host; INTERNET_PORT port; } loopback[] = {
+        { L"http://127.0.0.1", L"127.0.0.1", 80 },
+        { L"http://127.0.0.1:65535", L"127.0.0.1", 65535 },
+        { L"http://[::1]", L"[::1]", 80 },
+        { L"http://[::1]:8060", L"[::1]", 8060 }
+    };
     static const WCHAR *invalidBase[] = {
         L"http://owned.fixture.test", L"http://2130706433", L"http://127.0.0.1:0080", L"http://127.0.0.1:65536",
-        L"http://localhost", L"http://[::1]", L"http://127.1", L"http://127.0.0.2", L"http://127.0.0.1.invalid",
+        L"http://localhost", L"http://[::]", L"http://[2001:db8::1]", L"http://[fd00::1]", L"http://[::1]:0",
+        L"http://[::1]:080", L"http://127.1", L"http://127.0.0.2", L"http://127.0.0.1.invalid",
         L"http://127.0.0.1@owned.fixture.test", L"http://owned.fixture.test@127.0.0.1", L"http://127.0.0.1:0",
         L"http://127.0.0.1:", L"http://127.0.0.1:65537", L"http://127.0.0.1:80:80", L"http://127.0.0.1:80x",
         L"http://127.0.0.1/prefix", L"http://127.0.0.1?query", L"http://127.0.0.1/#fragment",
@@ -180,10 +187,19 @@ static void ordinary_device_agreements(void) {
         }
     }
     /* Use real WinHttpCrackUrl, but no actual port 80/65535 or non-local connection. */
-    for (i = 0; i < 2; ++i) {
-        const WCHAR *base = i ? L"http://127.0.0.1:65535" : L"http://127.0.0.1";
+    for (i = 0; i < ARRAYSIZE(loopback); ++i) {
+        const WCHAR *base = loopback[i].url;
         expect_request(L"GET", L"/api/agreements/status", NULL, FALSE, 200, 0);
-        expectedLocalPort = i ? 65535 : 80;
+        expectedLocalHost = loopback[i].host;
+        expectedLocalPort = loopback[i].port;
+        expectedProofOnly = TRUE;
+        check(cx_adapter_agreement_request(base, L"GET", L"api/agreements/status", NULL, proof, NULL, 2048, &r)
+            && opened == 1 && sent == 1 && !issues && r.status == 200,
+            "ordinary loopback status works with the device proof alone");
+        cx_adapter_reply_free(&r);
+        expect_request(L"GET", L"/api/agreements/status", NULL, FALSE, 200, 0);
+        expectedLocalHost = loopback[i].host;
+        expectedLocalPort = loopback[i].port;
         check(cx_adapter_agreement_request(base, L"GET", L"api/agreements/status", bearer, proof, NULL, 2048, &r)
             && opened == 1 && sent == 1 && !issues && r.status == 200,
             "ordinary local status uses the exact literal authority, selected port, token and proof");
@@ -193,19 +209,25 @@ static void ordinary_device_agreements(void) {
     check(cx_d04_transport_allowed(origin, L"POST", CX_D04_ADMISSION_PATH, "{}"),
         "the D04 origin in this transport fixture is pinned");
     for (i = 0; i < ARRAYSIZE(invalidBase); ++i) {
+        /* An unexpected open in one case must not poison every later case. */
+        expect_request(NULL, NULL, NULL, FALSE, 0, 0);
         check(!cx_adapter_agreement_request(invalidBase[i], L"GET", L"api/agreements/status", NULL, proof, NULL, 2048, &r)
             && !opened && !r.body && !r.status, "ambiguous service, port or path rejected before opening WinHTTP");
         if (!wcsncmp(invalidBase[i], L"http://", 7)) {
+            expect_request(NULL, NULL, NULL, FALSE, 0, 0);
             check(!cx_adapter_agreement_request(invalidBase[i], L"GET", L"api/agreements/status", bearer, proof, NULL, 2048, &r)
                 && !cx_adapter_ordinary_device_probe(invalidBase[i], bearer, device, TRUE, &r)
                 && !cx_adapter_ordinary_device_probe(invalidBase[i], bearer, device, FALSE, &r)
                 && !opened && !sent && !r.body && !r.status, "nonliteral, remote or malformed HTTP never receives a token");
         }
     }
-    for (i = 0; i < ARRAYSIZE(denied); ++i)
+    for (i = 0; i < ARRAYSIZE(denied); ++i) {
+        expect_request(NULL, NULL, NULL, FALSE, 0, 0);
         check(!cx_adapter_agreement_request(origin, denied[i].method, denied[i].path, denied[i].auth,
             denied[i].credential, denied[i].body, 2048, &r) && !opened && !r.body && !r.status,
             "unsupported method, route, credential or payload rejected before opening WinHTTP");
+    }
+    expect_request(NULL, NULL, NULL, FALSE, 0, 0);
     check(!cx_adapter_diagnostic_agreement_request(origin, L"GET", L"api/agreements/status", NULL, proof,
         NULL, 2048, &r, NULL) && !opened, "the synchronous diagnostic channel still requires an access token");
 }
