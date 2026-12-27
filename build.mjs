@@ -12,7 +12,7 @@ const { build } = _require('vite');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const watchMode = process.argv.includes('--watch');
-const version = '6.3.1';
+const version = '7.0.1';
 const d04ProviderOrigin = extensionStatusOrigin(process.env.D04_PROVIDER_ORIGIN);
 const outDir = 'dist';
 const output = path => resolve(__dirname, outDir, path);
