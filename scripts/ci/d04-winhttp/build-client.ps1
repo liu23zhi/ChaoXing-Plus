@@ -18,7 +18,7 @@ Push-Location -LiteralPath $out
 try {
     $env:D04_PROVIDER_ORIGIN = 'https://127.0.0.1:37441'
     & (Join-Path $src 'write-native-d04-pin.ps1') -OutputPath $pin
-    $units = @('memory.c','json.c','options.c','config-store.c','device-quota.c','adapter-account.c','script-lease.c','browser-session.c','browser-extension.c','account-window.c') |
+    $units = @('memory.c','json.c','options.c','config-store.c','device-quota.c','adapter-account.c','script-lease.c','audit.c','browser-session.c','browser-extension.c','account-window.c') |
         ForEach-Object { Join-Path $src $_ }
     & cl.exe /nologo /TC /utf-8 /DUNICODE /D_UNICODE /O1 /Gy /GS- /Gs9999999 /Zl ("/FI" + $pin) /Fe:client.exe `
         (Join-Path $PSScriptRoot 'native-client.c') @units /link /MACHINE:X86 /INCREMENTAL:NO /OPT:REF /NODEFAULTLIB `

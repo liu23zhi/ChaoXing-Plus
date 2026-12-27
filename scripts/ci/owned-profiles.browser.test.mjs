@@ -15,11 +15,18 @@ const signalKey = 'common.settings.owned-profile-signal';
 test('three live native-owned profiles keep their distinct identities without an authorized diagnostic path', { timeout: 150_000 }, async t => {
   const dist = resolveTestPath('dist'), manifest = JSON.parse(await readFile(join(dist,'manifest.json'),'utf8'));
   assert.equal(manifest.manifest_version,3);
-  assert.deepEqual(manifest.permissions,['storage','alarms']);
+  // Both builds declare nativeMessaging. Only a host-marked manifest may
+  // select the native channel; writable profile values are not a grant.
+  assert.deepEqual(manifest.permissions,['storage','alarms','nativeMessaging']);
+  assert.deepEqual(manifest.host_permissions,['*://*.chaoxing.com/*']);
+  assert.equal(manifest.version_name,undefined);
   assert.equal(manifest.background?.service_worker,'extension-worker.js');
   const root = createTestDirectory('owned-managed-profiles'), ext = join(root,'owned-scratch-ext');
   await cp(dist, ext, {recursive: true});
-  await writeFile(join(ext,'extension-agreement-config.js'), "export const defaultBase = '';\n");
+  const configPath = join(ext, 'extension-agreement-config.js');
+  const config = await readFile(configPath, 'utf8');
+  assert.match(config, /^export const defaultBase = .*;$/m);
+  await writeFile(configPath, config.replace(/^export const defaultBase = .*;$/m, "export const defaultBase = '';"));
   const device = 'owned-managed-host', ids = Array.from({length:3}, () => randomUUID());
   const browsers = [], pages = [];
   let calls = 0;
@@ -51,7 +58,10 @@ test('three live native-owned profiles keep their distinct identities without an
       await page.waitForFunction(() => document.getElementById('diagnostics-state').textContent.includes('未提供可信诊断授权'));
       assert.equal(calls,0);
     }
-    for (const browser of browsers) await openDiagnosticPage(browser);
+    for (const browser of browsers) {
+      const site = await openDiagnosticPage(browser);
+      await site.waitForFunction(() => Boolean(document.documentElement.dataset.cxPlusInjected), {timeout: 10000});
+    }
     const evidence = await Promise.all(pages.map(p => p.evaluate(async keys => {
       const state = await chrome.runtime.sendMessage({kind:'chaoxing-plus:extension-diagnostics',op:'inspect'});
       return {state, stored:await chrome.storage.local.get(keys)};

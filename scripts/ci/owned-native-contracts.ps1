@@ -58,10 +58,14 @@ try {
         return
     }
 
-    Build-OwnedFixture 'owned-cold-host-lifecycle' @(
-        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-        'tests/owned-cold-host-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedColdHostLifecycleMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
+    # home-tests.c includes home.c, whose in-memory run log uses the real audit module.
+    # The cold-start test substitutes quota, and the lease-end test includes script-lease.c itself.
+    $homeCommon = @('memory.c', 'json.c', 'options.c', 'config-store.c', 'adapter-account.c', 'audit.c')
+    $homeDependencies = $homeCommon + @('device-quota.c', 'script-lease.c')
+    $homeTests = @('tests/home-tests.c') + $homeDependencies
+    $coldSources = @('tests/home-tests.c', 'tests/owned-cold-host-quota.c', 'script-lease.c') + $homeCommon
+    Build-OwnedFixture 'owned-cold-host-lifecycle' $coldSources @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedColdHostLifecycleMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
         'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl', '/DCX_OWNED_COLD_HOST_LIFECYCLE')
     $coldHost = Join-Path $scratch.FullName 'owned-cold-host-lifecycle.exe'
     $coldProfile = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'owned-cold-host')
@@ -93,18 +97,14 @@ try {
     Build-OwnedFixture 'ordinary-result-only' @('tests/ordinary-channel-tests.c') @('shell32.lib', 'advapi32.lib')
     Invoke-Checked 'ordinary result-only Win32 runtime' (Join-Path $scratch.FullName 'ordinary-result-only.exe') @()
 
-    Build-OwnedFixture 'ordinary-agreement-backoff' @(
-        'tests/owned-native-host-agreement-tests.c', 'memory.c', 'json.c', 'options.c',
-        'config-store.c', 'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedAgreementBackoffMain', 'kernel32.lib', 'shell32.lib',
+    Build-OwnedFixture 'ordinary-agreement-backoff' (@('tests/owned-native-host-agreement-tests.c') + $homeDependencies) @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedAgreementBackoffMain', 'kernel32.lib', 'shell32.lib',
         'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
         'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary agreement read and disk backoff' (Join-Path $scratch.FullName 'ordinary-agreement-backoff.exe') @()
 
-    Build-OwnedFixture 'owned-lease-end' @(
-        'tests/owned-native-lease-end.c', 'memory.c', 'json.c', 'options.c',
-        'config-store.c', 'device-quota.c', 'adapter-account.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedLeaseEndMain', 'kernel32.lib', 'shell32.lib',
+    Build-OwnedFixture 'owned-lease-end' (@('tests/owned-native-lease-end.c', 'device-quota.c') + $homeCommon) @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedLeaseEndMain', 'kernel32.lib', 'shell32.lib',
         'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'owned lease end, visible normal exit and timeout fallback' (Join-Path $scratch.FullName 'owned-lease-end.exe') @()
 
@@ -113,21 +113,17 @@ try {
     ) @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary native diagnostic cold replay' (Join-Path $scratch.FullName 'ordinary-receipts.exe') @()
 
-    Build-OwnedFixture 'ordinary-exit-diagnostic' @(
-        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-        'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeExitDiagnosticTestMain', 'kernel32.lib',
+    Build-OwnedFixture 'ordinary-exit-diagnostic' $homeTests @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeExitDiagnosticTestMain', 'kernel32.lib',
         'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
         'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary HWND exit cancels held diagnostic without losing pending bytes' (Join-Path $scratch.FullName 'ordinary-exit-diagnostic.exe') @()
 
-    $diagnosticHomeSources = @('tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-        'device-quota.c', 'adapter-account.c', 'script-lease.c')
     foreach ($fixture in @(
         @{ Name = 'ordinary-ready-retry'; Entry = 'HomeReadyUnknownTestMain' }
         @{ Name = 'exam-diagnostic-script'; Entry = 'HomeExamDiagnosticTestMain' }
     )) {
-        Build-OwnedFixture $fixture.Name $diagnosticHomeSources @(
+        Build-OwnedFixture $fixture.Name $homeTests @(
             '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', ('/ENTRY:' + $fixture.Entry), 'kernel32.lib', 'shell32.lib',
             'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
             'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib'
@@ -157,10 +153,8 @@ try {
             Invoke-Checked 'ordinary D04 origin and exact WinHTTP routes' (Join-Path $scratch.FullName 'ordinary-d04-transport.exe') @()
         }
     } finally { $env:D04_PROVIDER_ORIGIN = $oldPin }
-    Build-OwnedFixture 'ordinary-d04-inspection' @(
-        'tests/owned-native-d04-inspection.c', 'memory.c', 'json.c', 'options.c',
-        'config-store.c', 'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedD04InspectionMain', 'kernel32.lib', 'shell32.lib',
+    Build-OwnedFixture 'ordinary-d04-inspection' (@('tests/owned-native-d04-inspection.c') + $homeDependencies) @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedD04InspectionMain', 'kernel32.lib', 'shell32.lib',
         'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary D04 bounded observation and actor fence' (Join-Path $scratch.FullName 'ordinary-d04-inspection.exe') @()
 
@@ -178,10 +172,8 @@ try {
     Build-OwnedFixture 'practice-page' @('tests/practice-page-tests.c') @('ws2_32.lib', $practiceRes)
     Invoke-Checked 'offline and linked practice page' (Join-Path $scratch.FullName 'practice-page.exe') @()
 
-    Build-OwnedFixture 'ordinary-home-layout' @(
-        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-        'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
+    Build-OwnedFixture 'ordinary-home-layout' $homeTests @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
         'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
         'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     $previousHomeDpi = $env:CXPLUS_NATIVE_UI_DPI
