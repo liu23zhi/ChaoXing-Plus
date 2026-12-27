@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { copyFile, mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
-import ts from '@typescript/typescript6';
+import { build } from 'vite';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
-import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs';
+import { diagnosticBrowserArgs, diagnosticPageURL, openDiagnosticPage } from './test-helpers/local-diagnostic-page.mjs';
 
 const deviceKey = 'common.settings.device-id';
 const pending = 'agreement.pending-device-admission.v1';
@@ -20,18 +20,16 @@ const body = 'Owned T07 synthetic agreement';
 const hash = createHash('sha256').update(body).digest('hex');
 const manifest = {
   manifest_version: 3, name: 'Owned admission storage fixture', version: '1.0',
-  permissions: ['storage'], background: { service_worker: 'worker.js', type: 'module' }
+  permissions: ['storage'], background: { service_worker: 'worker.js', type: 'module' },
+  content_scripts: [{ matches: [diagnosticPageURL], world: 'ISOLATED',
+    js: ['boot.js', 'ordinary-provider.js', 'extension-entry.js', 'probe.js'] }]
 };
-const inputs = [
-  'src/core/utils/request.ts', 'src/core/utils/tiku-adapter-error.ts',
-  'src/runtime/device-identity.ts', 'src/runtime/agreement-gate.ts', 'src/runtime/store.ts'
-];
 
 async function openFixture(t, {collision = false, rejectReplacement = false} = {}) {
   const root = createTestDirectory('owned-device-admission-chrome'), extension = join(root, 'extension');
   await mkdir(extension);
   await writeFile(join(extension, 'manifest.json'), JSON.stringify(manifest));
-  for (const file of ['extension-entry.js', 'extension-agreement-worker.js', 'extension-agreement-core.js', 'ordinary-native-authority.js']) {
+  for (const file of ['extension-entry.js', 'extension-agreement-worker.js', 'extension-agreement-core.js', 'ordinary-native-authority.js', 'ordinary-provider.js']) {
     await copyFile('src/' + file, join(extension, file));
   }
   await writeFile(join(extension, 'worker.js'), [
@@ -87,23 +85,16 @@ async function openFixture(t, {collision = false, rejectReplacement = false} = {
   await writeFile(join(extension, 'boot.js'),
     'globalThis.mountCxAgreement = () => {}; globalThis.__CXPLUS_BROWSER_AGREEMENT_GATE__ = true;');
   await writeFile(join(extension, 'extension-agreement.html'), '<!doctype html><title>Owned admission fixture</title>' +
-    '<script src="boot.js"></script><script src="extension-entry.js"></script><script type="module" src="probe.js"></script>');
-  for (const file of inputs) {
-    const path = join(extension, file.replace(/\.ts$/, '.js'));
-    await mkdir(dirname(path), { recursive: true });
-    const source = await readFile(file, 'utf8');
-    await writeFile(path, ts.transpileModule(source, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }
-    }).outputText);
-  }
-  await writeFile(join(extension, 'probe.js'), [
-    "import { request } from './src/core/utils/request.js';",
-    "import { getDeviceIdentity, tikuAdapterAdmittedDeviceHeaders } from './src/runtime/device-identity.js';",
+    '<script src="boot.js"></script><script src="ordinary-provider.js"></script><script src="extension-entry.js"></script><script defer src="probe.js"></script>');
+  // Use the same isolated caller as the packaged extension. The internal
+  // reader can sign and inspect its own receipt but cannot authorize search.
+  const input = join(root, 'probe-entry.js');
+  await writeFile(input, [
+    "import { request } from '../src/core/utils/request.ts';",
+    "import { getDeviceIdentity, tikuAdapterAdmittedDeviceHeaders } from '../src/runtime/device-identity.ts';",
     'const key = ' + JSON.stringify(deviceKey) + ', confirmed = ' + JSON.stringify(confirmed) + ', pending = ' + JSON.stringify(pending) + ';',
     'const baseurl = ' + JSON.stringify(fixtureBase) + ', token = ' + JSON.stringify(fixtureKey) + ';',
-    'globalThis.findDevice = () => getDeviceIdentity().deviceId;',
-    'globalThis.lookupDevice = () => tikuAdapterAdmittedDeviceHeaders({ baseurl, key: token }, { readOnly: true });',
-    'globalThis.exerciseAdmission = async () => {',
+    'async function exerciseAdmission() {',
     '  const calls = [], businessInstances = [], old = globalThis.fetch;',
     '  globalThis.fetch = async (url, init) => {',
     "    if (url !== baseurl + '/api/search') throw Error('unexpected business request');",
@@ -115,12 +106,37 @@ async function openFixture(t, {collision = false, rejectReplacement = false} = {
     "  try { await request(baseurl + '/api/search', { headers: { Authorization: 'Bearer ' + token } }); }",
     "  catch (e) { outcome = e.message; } finally { globalThis.fetch = old; }",
     '  const d = await chrome.storage.local.get([key, pending, confirmed]);',
-    "  const { packets = [] } = await chrome.storage.session.get('packets');",
-    '  return { outcome, calls, businessInstances, packets, stored: d[key] ?? null, pending: d[pending] ?? null, confirmed: d[confirmed] ?? null,',
+    '  return { outcome, calls, businessInstances, stored: d[key] ?? null, pending: d[pending] ?? null, confirmed: d[confirmed] ?? null,',
     '    pageLocalId: localStorage.getItem(key),',
     "    pageAttribute: document.documentElement.getAttribute('data-chaoxing-plus-shared-common-settings-device-id') };",
-    '};'
+    '}',
+    "if (location.protocol === 'chrome-extension:') {",
+    '  globalThis.findDevice = () => getDeviceIdentity().deviceId;',
+    '  globalThis.lookupDevice = () => tikuAdapterAdmittedDeviceHeaders({ baseurl, key: token }, { readOnly: true });',
+    '  chrome.runtime.onMessage.addListener((message, sender) => {',
+    "    if (message !== 'owned-probe-ready' || sender.url !== " + JSON.stringify(diagnosticPageURL) + " || sender.frameId !== 0) return;",
+    '    globalThis.exerciseAdmission = async () => {',
+    "      const result = await chrome.tabs.sendMessage(sender.tab.id, 'exercise-admission');",
+    "      const { packets = [] } = await chrome.storage.session.get('packets');",
+    '      return { ...result, packets };',
+    '    };',
+    '  });',
+    '} else {',
+    '  chrome.runtime.onMessage.addListener((message, sender, reply) => {',
+    "    if (message !== 'exercise-admission' || sender.url !== chrome.runtime.getURL('extension-agreement.html')) return false;",
+    '    void exerciseAdmission().then(reply);',
+    '    return true;',
+    '  });',
+    "  void globalThis.__CXPLUS_EXTENSION_BOOT__.then(() => chrome.runtime.sendMessage('owned-probe-ready'));",
+    '}'
   ].join('\n'));
+  const bundle = await build({
+    configFile: false, logLevel: 'error',
+    resolve: { extensions: ['.ts', '.mts', '.js', '.mjs', '.json'] },
+    build: { write: false, target: 'es2022', minify: false,
+      lib: { entry: input, name: 'AdmissionFixture', formats: ['iife'] } }
+  });
+  await writeFile(join(extension, 'probe.js'), bundle[0].output[0].code);
 
   let browser, url;
   async function close() {
@@ -142,7 +158,9 @@ async function openFixture(t, {collision = false, rejectReplacement = false} = {
     }
     const page = await browser.newPage();
     await page.goto(url, {timeout: 12000});
-    await page.waitForFunction(() => typeof globalThis.exerciseAdmission === 'function');
+    await page.waitForFunction(() => typeof globalThis.lookupDevice === 'function', {timeout: 6000});
+    await openDiagnosticPage(browser);
+    await page.waitForFunction(() => typeof globalThis.exerciseAdmission === 'function', {timeout: 6000, polling: 100});
     return {browser, url, pid: browser.process().pid, page};
   }
   return {launch, close};
@@ -162,7 +180,16 @@ test('real Chrome stores an identity only after a matching receipt and an atomic
   }));
   assert.equal(observed.phase, 'accepted');
   assert.equal(await page.evaluate(() => globalThis.findDevice()), '');
-  assert.deepEqual(await page.evaluate(() => globalThis.lookupDevice()), {});
+  const statusOnly = await page.evaluate(async keys => ({
+    headers: await globalThis.lookupDevice(),
+    stored: await chrome.storage.local.get(keys),
+    attempts: (await chrome.storage.session.get('packets')).packets ?? [],
+  }), [deviceKey, pending, confirmed, 'agreement.local-device.v1']);
+  assert.match(statusOnly.headers['X-Device-Id'], uuid);
+  assert.match(statusOnly.headers['X-Device-Instance'], uuid);
+  assert.deepEqual(Object.keys(statusOnly.stored), ['agreement.local-device.v1']);
+  assert.equal(statusOnly.headers['X-Device-Id'], statusOnly.stored['agreement.local-device.v1'].id);
+  assert.deepEqual(statusOnly.attempts, [], 'a status-only identity cannot register a business device');
   const blocked = await page.evaluate(() => globalThis.exerciseAdmission());
   assert.match(blocked.outcome, /设备登记未确认/);
   assert.equal(blocked.packets.length, 1, 'fixture reached the real storage quota after an authoritative reply');
