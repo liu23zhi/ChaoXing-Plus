@@ -43,6 +43,7 @@
       "scripts/answer-wrapper-async.test.mjs",
       "scripts/build-output-request-logic.test.mjs",
       "scripts/check-coverage.test.mjs",
+      "scripts/ci/extension-release.test.mjs",
       "scripts/ci/shared-syntax-contract.test.mjs",
       "scripts/ci/test-runner.test.mjs",
       "scripts/coverage-ts-scope.test.mjs",
@@ -232,7 +233,8 @@
   },
   "drivers": {
     "workflow": [
-      "scripts/ci/check-joint-workflow.test.py"
+      "scripts/ci/check-joint-workflow.test.py",
+      "scripts/ci/release-archive.test.py"
     ],
     "contracts": [
       "scripts/ci/ordinary-win-agreement/native-host_test.go",

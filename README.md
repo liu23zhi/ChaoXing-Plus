@@ -96,6 +96,14 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 
 **真实第三方客户端只做人工验收。** Actions 不下载或运行第三方客户端、访问真实账号或读取用户数据。人工结果单独记录对应提交、授权环境、验收人、日期及结论；未验收就标记「未执行」。CI 通过不等于这部分已通过。
 
+### 发行归档检查
+
+联合 CI 对本次构建的浏览器扩展 ZIP 逐文件比对内容和 CRC，检查版本、清单引用、页面和模块依赖。Windows 归档检查器的正反例也在每次联合 CI 中运行。
+
+[Windows 发行归档只读核验](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/release-integrity.yml)在 GitHub Release 发布时检查对应标签的附件。发布时需有唯一一份文件名包含 `windows` 的 ZIP，包根目录直接包含 `release-info.json`、`SHA256SUMS.txt`、单文件与多文件两个版本。缺包或版本不符会报告失败。该检查发生在发布之后，不能代替发布审批。
+
+可在同一工作流选择 **Run workflow**，输入本仓库 `main` 上名为 `Windows 发布包与校验和` 或 `windows-release` 的 Actions 产物 ID。报告按产物来源提交和版本归属，旧包明确标记为历史复核。检查器只读验证 GitHub 摘要、内外清单、入口及校验脚本，不执行包内程序，不发布文件。
+
 ## 构建
 
 安装当前系统的 Node.js（22.12 或更新）与 npm，在仓库根目录运行：

@@ -115,6 +115,24 @@ class JointWorkflowTest(unittest.TestCase):
         provider["ref"] = guard.PROVIDERS["windows-device-legacy"][".d04-owned-provider"]
         self.assertTrue(guard.validate_windows(self.windows))
 
+    def test_real_archive_check_is_read_only(self):
+        workflow = self.load("release-integrity.yml")
+        self.assertEqual([], guard.validate_release(workflow))
+        for key in ("permissions", "steps", "if", "command", "checkout"):
+            w = copy.deepcopy(workflow)
+            job = w["jobs"]["verify-archive"]
+            if key == "permissions":
+                w["permissions"]["contents"] = "write"
+            elif key == "steps":
+                job["steps"].append({"run": "echo extra"})
+            elif key == "if":
+                job["if"] = "false"
+            elif key == "checkout":
+                job["steps"][0]["with"]["ref"] = "untrusted"
+            else:
+                job["steps"][1]["run"] = "echo omitted"
+            self.assertTrue(guard.validate_release(w), key)
+
     def test_actual_gate_fails_closed_and_never_claims_windows_passed(self):
         aggregate = self.workflow["jobs"]["joint-gate"]["steps"][0]["run"]
         script = aggregate.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
@@ -135,7 +153,11 @@ class JointWorkflowTest(unittest.TestCase):
                     capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(expected, run.returncode, run.stderr)
-                self.assertIn(MANUAL_STATUS, summary.read_text(encoding="utf-8"))
+                report = summary.read_text(encoding="utf-8")
+                self.assertIn(MANUAL_STATUS, report)
+                self.assertIn("真实第三方客户端注入 | 未执行", report)
+                self.assertIn("破坏性清理及系统关机 | 未执行", report)
+                self.assertIn("release-integrity.yml", report)
 
 
 if __name__ == "__main__":

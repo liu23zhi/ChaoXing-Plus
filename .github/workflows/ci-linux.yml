@@ -39,6 +39,8 @@ jobs:
           fi
           /usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci-linux.yml .github/workflows/ci.yml
           /usr/bin/python3 -B scripts/ci/check-joint-workflow.test.py
+      - name: 验证发行归档检查器及异常样本
+        run: python3 -B scripts/ci/release-archive.test.py
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
@@ -177,6 +179,10 @@ jobs:
               for job, result in verdict.items():
                   out.write(f"- {job}: {result}\n")
               out.write("\nWindows 真机测试：待验收（未在 Actions 执行）\n")
-              out.write("\n真实第三方客户端：仅人工验收，未在此工作流执行。完整发行包和系统关机操作未执行。\n")
+              out.write("\n| 验收范围 | 当前运行 |\n|---|---|\n")
+              out.write("| 浏览器扩展发行 ZIP | " + ("通过" if verdict["source-checks"] == "success" else "未通过") + " |\n")
+              out.write("| Windows 完整发行归档 | [独立只读核验](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/release-integrity.yml)，本轮不计入 |\n")
+              out.write("| 真实第三方客户端注入 | 未执行 |\n")
+              out.write("| 破坏性清理及系统关机 | 未执行，仅验证隔离测试资源回收 |\n")
           sys.exit(0 if set(needs) == wanted and all(v == "success" for v in verdict.values()) else 1)
           PY

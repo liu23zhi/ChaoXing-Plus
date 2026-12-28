@@ -17,7 +17,7 @@ RUN_SUITE = "node scripts/ci/run-suite.mjs "
 BUILD = ("npm ci", "npm run build")
 WEB_ASSETS = (*BUILD, "npm run build:windows")
 REQUIRED_RUN = {
-    "source-checks": (*BUILD, "node scripts/ci/owned-unit.mjs",
+    "source-checks": (*BUILD, "python3 -B scripts/ci/release-archive.test.py", "node scripts/ci/owned-unit.mjs",
                       'node scripts/ci/check-coverage.mjs "$RUNNER_TEMP/cx-ci/source.tap"',
                       "/usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci-linux.yml .github/workflows/ci.yml",
                       "/usr/bin/python3 -B scripts/ci/check-joint-workflow.test.py"),
@@ -77,6 +77,9 @@ def inventory_errors(plan, available):
     scheduled = [key for keys in jobs.values() for key in keys]
     if sorted(scheduled) != sorted(suites) or not all(jobs.values()):
         errors.append("every suite must be assigned to exactly one job")
+    if "scripts/ci/extension-release.test.mjs" not in suites.get("source", []) or (
+            "scripts/ci/release-archive.test.py" not in drivers.get("workflow", [])):
+        errors.append("release verification must remain in required checks")
     all_files = []
     for name, paths in suites.items():
         if not paths or not all(p.endswith((".test.mjs", ".browser.mjs")) for p in paths):
@@ -204,6 +207,35 @@ def validate_windows(workflow):
     return errors
 
 
+def validate_release(workflow):
+    """Verification of published archives runs separately from the PR and push gate."""
+    events = workflow.get("on", {})
+    if (set(events) != {"workflow_dispatch", "release"}
+            or events["release"] != {"types": ["published"]}
+            or set(events["workflow_dispatch"].get("inputs", {})) != {"artifact_id"}
+            or events["workflow_dispatch"]["inputs"]["artifact_id"].get("required") != "true"):
+        return ["release: expected a published release or explicit artifact id"]
+    if workflow.get("permissions") != {"contents": "read", "actions": "read"}:
+        return ["release: read-only permissions required"]
+    jobs = workflow.get("jobs", {})
+    job = jobs.get("verify-archive", {})
+    steps = job.get("steps", [])
+    if (set(jobs) != {"verify-archive"} or job.get("runs-on") != "ubuntu-24.04" or len(steps) != 2
+            or any(set(item) & {"continue-on-error", "if", "permissions", "secrets", "container", "services"}
+                   for item in [job, *steps])):
+        return ["release: expected one mandatory read-only job"]
+    checkout, verify = steps
+    if (not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.get("uses", "")) or
+            checkout.get("with") != {"ref": "main", "persist-credentials": "false",
+                                    "sparse-checkout": "scripts/ci/release_archive.py",
+                                    "sparse-checkout-cone-mode": "false"}):
+        return ["release: only the trusted main verifier may be checked out"]
+    if (verify.get("run") != "python3 -I -B scripts/ci/release_archive.py"
+            or verify.get("env") != {"GH_TOKEN": "${{ github.token }}", "ARTIFACT_ID": "${{ inputs.artifact_id }}"}):
+        return ["release: expected the static verifier with an opaque artifact ID"]
+    return []
+
+
 def main():
     if len(sys.argv) > 3:
         sys.exit("Usage: check-joint-workflow.py [joint.yml [windows.yml]]")
@@ -212,6 +244,8 @@ def main():
     # BaseLoader keeps YAML 1.1's 'on' as a string, as GitHub Actions does.
     errors = validate(yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
     errors += validate_windows(yaml.load(windows.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
+    release = path.with_name("release-integrity.yml")
+    errors += validate_release(yaml.load(release.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
     plan = json.loads(MANIFEST.read_text(encoding="utf-8"))
     errors += inventory_errors(plan, candidates())
     for paths in [*plan["suites"].values(), *plan["drivers"].values()]:

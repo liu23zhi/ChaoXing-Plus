@@ -1,0 +1,35 @@
+name: Windows 发行归档只读核验
+run-name: Windows 归档核验 · ${{ github.event_name == 'release' && '发布附件' || 'Actions 产物复核' }}
+
+'on':
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: '本仓库主线 Windows 发行归档的 Actions 产物 ID'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-archive:
+    name: 核对来源、版本、文件清单与 SHA-256
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 只检出主线校验器
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: scripts/ci/release_archive.py
+          sparse-checkout-cone-mode: false
+      - name: 读取并检查完整 Windows 发行归档
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+        run: python3 -I -B scripts/ci/release_archive.py
