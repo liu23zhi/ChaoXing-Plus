@@ -57,7 +57,9 @@ async function loadAnswererFactory(factoryName, dependencies) {
     `return (workerOptions = {}) => (${answerer.getText(parsed)});`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
   ).outputText;
-  return Function(...Object.keys(dependencies), code)(...Object.values(dependencies));
+  const imageSession = { prepare: async (_root, _titles, _options, _title, _text, evidence) =>
+    ({ evidence, identity: evidence, check() {}, observe() {}, fallback: async () => evidence }) };
+  return Function('imageSession', 'imageOptionTexts', ...Object.keys(dependencies), code)(imageSession, rows => rows, ...Object.values(dependencies));
 }
 
 test('normal search sends deepThinking only when enabled on async and legacy routes', async () => {

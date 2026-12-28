@@ -284,6 +284,11 @@
         </summary>
         <p class="note" id="thinking-help">在超星页面的悬浮窗中，打开「答题设置」，在「AI 搜题」里选择深度思考。开启后等待时间更长，费用也可能更高。</p>
       </details>
+      <details id="capture-guide" hidden>
+        <summary>题目截图补救<span id="capture-state" class="switch-state" role="status"></span></summary>
+        <p class="note">仅在 AI 兜底或首次未答出后的补答中，本地渲染失败时可临时截取当前超星标签页。只上传裁剪后的题目区域。换页后可能需再次点击扩展图标。</p>
+        <button class="button" type="button" id="capture-permission">允许前台截图补救</button>
+      </details>
     </main>
     <script type="module" src="./popup.js"></script>
   </body>

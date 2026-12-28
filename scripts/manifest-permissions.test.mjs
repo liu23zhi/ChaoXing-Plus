@@ -18,11 +18,12 @@ test('manifest declares storage permission for shared tiku config sync', async (
 
 test('one manifest serves both browser and Windows sessions with unchanged host scope', async () => {
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.deepEqual(manifest.optional_permissions, ['activeTab']);
   assert.equal(manifest.version_name, undefined, 'normal installation cannot start in host mode');
   assert.ok(manifest.content_scripts[0].js.includes('ordinary-provider.js'));
   assert.deepEqual(manifest.background, { service_worker: 'extension-worker.js', type: 'module' });
   assert.equal(await readFile(resolve('dist/extension-worker.js'),'utf8'), await readFile(resolve('src/extension-worker.js'),'utf8'));
-  for (const name of ['extension-diagnostic-receipt.js', 'extension-switch-state.js', 'runtime/diagnostic-outbox.js']) {
+  for (const name of ['extension-question-images.js', 'extension-diagnostic-receipt.js', 'extension-switch-state.js', 'runtime/diagnostic-outbox.js']) {
     assert.equal(await readFile(resolve('dist', name), 'utf8'), await readFile(resolve('src', name), 'utf8'));
   }
   await assert.rejects(readFile(resolve('dist/extension-diagnostics.js')), { code: 'ENOENT' });

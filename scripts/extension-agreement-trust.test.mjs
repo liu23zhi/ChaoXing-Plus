@@ -31,11 +31,13 @@ test('authorization uses Chromium extension messaging, not page events', async (
   // A pure content-runtime check must not access the page's event transport at all.
   Object.defineProperty(globalThis, 'document', { configurable: true, get() { throw new Error('not a trusted transport'); } });
   globalThis.__CXPLUS_BROWSER_AGREEMENT_GATE__ = true;
-  const { hasTikuAgreement } = await loadCompiledTypeScriptModule('src/runtime/agreement-gate.ts');
+  const { hasTikuAgreement, hasImageAgreement } = await loadCompiledTypeScriptModule('src/runtime/agreement-gate.ts');
   assert.equal(await hasTikuAgreement(defaultBase, key), false);
   assert.deepEqual(calls, [{ kind: 'chaoxing-plus:agreement', operation: 'authorize', base: defaultBase, keyHash: hash(key) }]);
   reply = { allowed: true };
   assert.equal(await hasTikuAgreement(defaultBase, key), true);
+  assert.equal(await hasImageAgreement(defaultBase, key), true);
+  assert.deepEqual(calls.at(-1), { kind: 'chaoxing-plus:agreement', operation: 'authorize-images', base: defaultBase, keyHash: hash(key) });
   delete globalThis.chrome;
   assert.equal(await hasTikuAgreement(defaultBase, key), false, 'unavailable privileged recipient stays closed');
 });
@@ -316,4 +318,23 @@ test('IPv6 zone identifiers fail visibly before using the stored access token', 
     assert.match(result.sourceError, /区号/);
   }
   assert.deepEqual(f.requests, []);
+});
+
+test('only leased exam credentials can probe for signed image support outside the MV3 build', async () => {
+  const { hasImageAgreement } = await loadCompiledTypeScriptModule('src/runtime/agreement-gate.ts');
+  const lease = 'sr_' + '1'.repeat(43);
+  const identity = 'a'.repeat(64);
+  assert.equal(await hasImageAgreement(defaultBase, key, identity), false);
+  assert.equal(await hasImageAgreement(defaultBase, lease), false);
+  assert.equal(await hasImageAgreement(defaultBase, lease, 'not-a-script'), false);
+  assert.equal(await hasImageAgreement(defaultBase, lease, identity), true);
+  assert.equal(await hasImageAgreement(defaultBase, lease, identity, () => false), false);
+});
+
+test('an existing device acceptance cannot authorize image collection under an unrelated notice', async () => {
+  const f = fixture({ accepted: true });
+  const scope = { base: defaultBase, keyHash: hash(key) };
+  assert.equal((await f.run('authorize', scope)).allowed, true);
+  assert.equal((await f.run('authorize-images', scope)).allowed, false);
+  assert.equal((await f.run('authorize', scope)).allowed, true);
 });

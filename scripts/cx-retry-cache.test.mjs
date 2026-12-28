@@ -75,7 +75,9 @@ async function loadAnswererFactory(factoryName, dependencies) {
     `${deduplicator?.getText(parsed) ?? ''}\nreturn (workerOptions = {}) => (${answerer.getText(parsed)});`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
   ).outputText;
-  return Function(...Object.keys(dependencies), code)(...Object.values(dependencies));
+  const imageSession = { prepare: async (_root, _titles, _options, _title, _text, evidence) =>
+    ({ evidence, identity: evidence, check() {}, observe() {}, fallback: async () => evidence }) };
+  return Function('imageSession', 'imageOptionTexts', ...Object.keys(dependencies), code)(imageSession, rows => rows, ...Object.values(dependencies));
 }
 
 test('automatic retry keeps server deduplication available when the search timed out', async () => {
