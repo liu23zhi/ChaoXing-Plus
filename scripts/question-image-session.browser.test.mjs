@@ -15,7 +15,7 @@ for (const mode of ['extension', 'native_browser', 'script']) {
       resolve: { extensions: ['.ts', '.mts', '.js', '.mjs', '.json'] },
       plugins: [{
         name: 'image-session-fixture',
-        resolveId(id) { if (id === resolve('fixture')) return '\0fixture'; },
+        resolveId(id) { if (id === 'fixture' || resolve(id) === resolve('fixture')) return '\0fixture'; },
         load(id) {
           if (id === '\0fixture') return ['projects/question-image-session.ts', 'projects/tiku-adapter-config.ts',
             'core/answer-wrapper/answer.wrapper.handler.ts'].map(path => 'export * from ' + JSON.stringify(resolve('src', path))).join(';');
