@@ -105,6 +105,6 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 | Windows · PowerShell | `.\build-browser.ps1` |
 | Linux / WSL | `./build-browser.sh` |
 
-三个入口都会安装依赖、检查 TypeScript 并构建到 `dist/`，同时在项目根目录生成 `chaoxing-plus-6.3.1.zip`。普通浏览器和 Windows 多浏览器使用同一份构建。Windows 不需要 WSL，Linux/WSL 不调用 Windows 工具；不要跨系统共用 `node_modules`。在 Chrome 或 Edge 中选择“加载已解压的扩展程序”后，打开 `dist/` 即可。这里不构建原生 EXE；原生宿主入口见 [Windows 构建说明](windows/native-source/README.md)。
+三个入口都会安装依赖、检查 TypeScript 并构建到 `dist/`，同时在项目根目录生成 `chaoxing-plus-7.0.1.zip`。普通浏览器和 Windows 多浏览器使用同一份构建。Windows 不需要 WSL，Linux/WSL 不调用 Windows 工具；不要跨系统共用 `node_modules`。在 Chrome 或 Edge 中选择“加载已解压的扩展程序”后，打开 `dist/` 即可。这里不构建原生 EXE；原生宿主入口见 [Windows 构建说明](windows/native-source/README.md)。
 
 Windows 发布只提供原生 EXE。Node.js 用于构建和测试。
