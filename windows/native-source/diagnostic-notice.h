@@ -3,8 +3,8 @@
 
 /* Both Windows modes pin each notice separately. Only exact device consent
    supersedes an old local opt-out. Exam consent is checked per script. */
-#define CX_BROWSER_IMAGE_HASH "822b87f49fb5f2b169ca7e3478557d284783750ccd060429268e6186b281aec6"
-#define CX_EXAM_IMAGE_HASH "95a25914969037aa0bc6e74e538a84aa88034e05e4c731a13ff440d38c27b876"
+#define CX_BROWSER_IMAGE_HASH "3a13741efc8aeef0c0192394b463a64576d7893552e8ae65289a0b0ab890f79c"
+#define CX_EXAM_IMAGE_HASH "97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746"
 #define CX_BROWSER_NOTICE_HASH "b09a5964931fc6b8086e8c3f67d5af778bdea668130782f4b74501e642b0bac0"
 #define CX_EXAM_NOTICE_HASH "6a855f29b3c3fcbf05f517d721493baeff46d5251a840de76a1014ab382aa4d3"
 #define CX_AUTO_DIAGNOSTIC_HASH "3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0"

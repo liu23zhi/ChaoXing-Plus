@@ -771,13 +771,18 @@ static BOOL home_public_notice(HOME_STATE *home) {
 static BOOL ha_same(const HA_STATUS *s, const HA_RECORD *r) {
     return !lstrcmpA(s->hash, r->hash) && !lstrcmpA(s->version, r->version);
 }
-/* A split deployment deliberately reuses v1.0. Only its exact new
-   multi-browser notice can replace a previous, immutable v1.0 body.
-   The caller still fetches, hashes and explicitly asks for fresh consent. */
+/* v1.0 history: shared, multi-browser, then multi-browser with images.
+   The exact new body requires a pending decision and a fresh review. */
 static BOOL ha_same_version_conflict(const HA_STATUS *status, const HA_RECORD *record) {
     if (lstrcmpA(status->version,record->version) || !lstrcmpA(status->hash,record->hash)) return FALSE;
-    return lstrcmpA(status->version,"v1.0") || lstrcmpA(status->hash,CX_BROWSER_NOTICE_HASH)
-        || !status->pending;
+    if (lstrcmpA(status->version, "v1.0") || !status->pending) return TRUE;
+    if (!lstrcmpA(record->hash, CX_BROWSER_NOTICE_HASH))
+        return lstrcmpA(status->hash, CX_BROWSER_IMAGE_HASH) != 0;
+    if (lstrcmpA(record->hash, CX_AUTO_DIAGNOSTIC_HASH) &&
+        lstrcmpA(record->hash, CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH) &&
+        lstrcmpA(record->hash, "93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2") &&
+        lstrcmpA(record->hash, "bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed")) return TRUE;
+    return lstrcmpA(status->hash, CX_BROWSER_NOTICE_HASH) && lstrcmpA(status->hash, CX_BROWSER_IMAGE_HASH);
 }
 typedef struct HA_WORK {
     WCHAR base[CX_HOME_ADAPTER_URL_CAP], input[CX_HOME_ADAPTER_URL_CAP + CX_DEVICE_ID_CAP + 2];

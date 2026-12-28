@@ -174,8 +174,8 @@ test('worker declines unrelated sender, arbitrary host, inactive tab and missing
   const target = 'https://mooc1.chaoxing.com/owned';
   const sender = { id: 'id', tab: { id: 2, active: true, url: target }, url: target, origin: new URL(target).origin,
     documentId: 'doc', frameId: 0, documentLifecycle: 'active' };
-  const accepted = { [AGREEMENT_VIEW_KEY]: { phase: 'accepted', acceptedVersion: 'v1.2',
-    document: { version: 'v1.2', hash: EXTENSION_IMAGE_HASH } } };
+  const accepted = { [AGREEMENT_VIEW_KEY]: { phase: 'accepted', acceptedVersion: 'v1.0',
+    document: { version: 'v1.0', hash: EXTENSION_IMAGE_HASH } } };
   registerQuestionImages({ runtime: { id: 'id', onMessage: { addListener(fn) { listener = fn; } } },
     permissions: { async contains() { return false; } },
     tabs: { captureVisibleTab() { calls++; } }, storage: { local: { async get() { return granted ? accepted : {}; } } } });
@@ -246,15 +246,15 @@ test('an incomplete local render can use a visible crop, but must reject a respo
   assert.deepEqual(result, { ops: ['crop', 'crop', 'abort'], first: true, second: false });
 });
 
-test('extension and native crop requests stay isolated by their own v1.2 authorization', async () => {
+test('extension and native crop requests stay isolated by their own v1.0 authorization', async () => {
   const instance = '71901f30-4c43-47af-8eae-ef732b7599a9';
   const state = { instance, hostName: 'org.cxplus.ordinary_' + instance.replaceAll('-', '') };
   const target = 'https://mooc1.chaoxing.com/owned';
   const sender = { id: 'id', tab: { id: 2, active: true, url: target }, url: target, origin: new URL(target).origin,
     documentId: 'doc', frameId: 0, documentLifecycle: 'active' };
-  const probe = async (native, version, authorized) => {
+  const probe = async (native, version, authorized, hash = EXTENSION_IMAGE_HASH) => {
     const prefs = { [AGREEMENT_VIEW_KEY]: { phase: 'accepted', acceptedVersion: version,
-      document: { version, hash: EXTENSION_IMAGE_HASH } } };
+      document: { version, hash } } };
     let listener, permissionChecks = 0;
     const session = authorized ? { ...state, imageAgreement: true } : state;
     const api = { runtime: { id: 'id', onMessage: { addListener(fn) { listener = fn; } } },
@@ -264,8 +264,9 @@ test('extension and native crop requests stay isolated by their own v1.2 authori
     await new Promise(resolve => listener({ kind: 'chaoxing-plus:question-image', op: 'crop', id: 'f'.repeat(32) }, sender, resolve));
     return permissionChecks;
   };
-  assert.equal(await probe(false, 'v1.0', true), 0);
-  assert.equal(await probe(false, 'v1.2', false), 1);
-  assert.equal(await probe(true, 'v1.2', false), 0);
+  assert.equal(await probe(false, 'v1.0', true, '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016'), 0);
+  assert.equal(await probe(false, 'custom', true), 0);
+  assert.equal(await probe(false, 'v1.0', false), 1);
+  assert.equal(await probe(true, 'v1.0', false), 0);
   assert.equal(await probe(true, 'v1.0', true), 1);
 });

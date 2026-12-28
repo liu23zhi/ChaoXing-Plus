@@ -96,7 +96,7 @@ static void script_ready_tests(const CX_OWNED_RUN_GRANT *grant) {
     };
     static const struct { int scenario, gets, posts; BOOL accepted; const char *name; } cases[] = {
         {SR_CURRENT_EXAM, 1, 1, TRUE, "preserve the scoped v1.0 script receipt"},
-        {SR_IMAGE_EXAM, 1, 1, TRUE, "the image notice authorizes the exact v1.2 script receipt"},
+        {SR_IMAGE_EXAM, 1, 1, TRUE, "the image notice authorizes the exact v1.0 script receipt"},
         {SR_OK, 1, 1, TRUE, "fixed metadata and empty 204 receipt, no device proof"},
         {SR_CLOSED, 0, 0, FALSE, "inactive grant cannot query script policy"},
         {SR_CHANGED, 1, 0, FALSE, "a different identity cannot reuse script policy"},

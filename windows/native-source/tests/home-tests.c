@@ -1722,6 +1722,16 @@ static void notice_scope_tests(void) {
     check(ha_same_version_conflict(&status, record), "a different client preset cannot replace this v1.0");
     status.hash[0] = 'a';
     check(ha_same_version_conflict(&status, record), "an unknown replacement of the same version is rejected");
+    lstrcpyA(record->hash, CX_BROWSER_NOTICE_HASH);
+    lstrcpyA(status.hash, CX_BROWSER_IMAGE_HASH);
+    check(!ha_same_version_conflict(&status, record) && !ha_same(&status, record),
+        "image notice must be read and explicitly signed after an earlier v1.0");
+    status.pending = FALSE;
+    check(ha_same_version_conflict(&status, record), "no automatic v1.0 image acceptance");
+    status.pending = TRUE;
+    lstrcpyA(record->hash, CX_BROWSER_IMAGE_HASH);
+    lstrcpyA(status.hash, CX_BROWSER_NOTICE_HASH);
+    check(ha_same_version_conflict(&status, record), "no same-version downgrade to the URL-only notice");
     home->ordinaryLayout = TRUE; home->options = options;
     scope->home = home; scope->cacheAllowed = 1;
     lstrcpyW(scope->owner.base, L"https://fixture.invalid");
