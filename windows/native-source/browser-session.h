@@ -9,6 +9,7 @@ typedef struct CX_BROWSER_ORDINARY {
     const WCHAR *hostName, *instance; /* public locator only; not an authorization */
     BOOL (*attach)(void *context, HANDLE job);
     void *context;
+    BOOL imageAgreement; /* scoped host marker, always paired with live authorization */
 } CX_BROWSER_ORDINARY;
 typedef struct CX_BROWSER_OPTIONS {
     const WCHAR *browserPath;

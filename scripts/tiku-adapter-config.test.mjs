@@ -971,3 +971,23 @@ test('T26 envelope: invalid HTTP JSON is not a successful or usable result', asy
     }
   });
 });
+
+test('large image requests shed recoverable bytes first and preserve immutable URLs and screenshots', async () => {
+  const mod = await loadHelperModule();
+  const large = 'A'.repeat(8 * 1024 * 1024);
+  const url = 'https://p.ananas.chaoxing.com/math.png?sig=keep';
+  const questionEvidence = {
+    version: 2,
+    stemImages: [{ url, base64: large }],
+    optionImages: [{ optionIndex: 0, base64: large }],
+    questionScreenshot: { base64: large }
+  };
+  const raw = mod.serializeQuestionRequest({ question: '大图', questionEvidence });
+  const sent = JSON.parse(raw).questionEvidence;
+  assert.ok(Buffer.byteLength(raw) < 23 * 1024 * 1024);
+  assert.equal(sent.stemImages[0].url, url);
+  assert.equal(sent.stemImages[0].base64, undefined);
+  assert.equal(sent.optionImages[0].base64.length, large.length);
+  assert.equal(sent.questionScreenshot.base64.length, large.length);
+  assert.equal(questionEvidence.stemImages[0].base64.length, large.length);
+});

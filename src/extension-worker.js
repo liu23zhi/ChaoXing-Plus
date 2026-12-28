@@ -1,3 +1,4 @@
+import { registerQuestionImages } from './extension-question-images.js';
 import './extension-tab-pause.js';
 import { registerOrdinaryQuestionCache } from './ordinary-question-cache.js';
 import { registerExtensionSwitchState } from './extension-switch-state.js';
@@ -21,3 +22,4 @@ if (ordinaryNative) {
   registerOnboardingActions(chrome);
 }
 registerDeepThinking(chrome);
+registerQuestionImages(chrome, ordinaryNative);

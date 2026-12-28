@@ -14,10 +14,13 @@ export const AGREEMENT_PENDING_CONSENT_KEY = 'agreement.pending-consent.v1';
 // Keep the old preference for earlier notices. Only a confirmed decision
 // for the new notice supersedes it, without rewriting the previous setting.
 export const DIAGNOSTICS_OPT_OUT = 'extension.diagnostics.enabled.v2';
+export const EXTENSION_IMAGE_HASH = '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b';
 const EXTENSION_V1_HASH = '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016';
 // These documents are signed in their own clients. They cannot replace
 // the browser notice even if a provider returns the same version string.
 const OTHER_CLIENT_NOTICES = new Set([
+  '3a13741efc8aeef0c0192394b463a64576d7893552e8ae65289a0b0ab890f79c',
+  '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746',
   'd92f689502726f75984f057de15bb130fcee4e1296543585dad853afca5bc799',
   'b09a5964931fc6b8086e8c3f67d5af778bdea668130782f4b74501e642b0bac0',
   '6a855f29b3c3fcbf05f517d721493baeff46d5251a840de76a1014ab382aa4d3'
@@ -25,27 +28,36 @@ const OTHER_CLIENT_NOTICES = new Set([
 const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
   ['v1.3-extension', new Set(['2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'])],
   ['v1.0', new Set([
-    EXTENSION_V1_HASH,
+    EXTENSION_IMAGE_HASH, EXTENSION_V1_HASH,
     '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
     '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
     '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
   ])]
 ]);
-// The original v1.0 still uses the local preference. Later v1.0 notices
+// The original v1.0 still uses the local preference. Later notices
 // each require proof bound to their exact body, even across restarts.
 const ORIGINAL_V1_HASH = 'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed';
-const isAutomaticV1 = (version, hash) => version === 'v1.0' && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version).has(hash);
-// The split from a shared site to the extension release is one way.
-// All other published version identifiers remain immutable.
-const splitNotice = (previous, version, hash) => previous?.version === 'v1.0' && version === 'v1.0'
-  && previous.hash !== hash && hash === EXTENSION_V1_HASH
-  && (isAutomaticV1('v1.0', previous.hash) || previous.hash === ORIGINAL_V1_HASH);
+const isDigestBoundNotice = (version, hash) => version === 'v1.0'
+  && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version).has(hash);
+// v1.0 body history: shared → scoped extension → scoped extension with images.
+// Permit the next reviewed body only while a new explicit decision is pending.
+// An earlier receipt, another client's digest or a downgrade can never cross it.
+function knownNoticeUpdate(previous, version, hash) {
+  if (previous?.version !== 'v1.0' || version !== 'v1.0' ||
+      previous.hash === hash || previous.hash === EXTENSION_IMAGE_HASH) return false;
+  return (hash === EXTENSION_V1_HASH || hash === EXTENSION_IMAGE_HASH)
+    && (isDigestBoundNotice('v1.0', previous.hash) || previous.hash === ORIGINAL_V1_HASH);
+}
+export function canReviewUpdatedNotice(previous, status) {
+  return status?.needsAcceptance === true && knownNoticeUpdate(previous, status.version, status.content_hash);
+}
 export const AGREEMENT_WITHDRAWAL_HOLD_KEY = 'agreement.withdrawal-hold.v1';
 // Explicit re-signing can resume receipt synchronization before the provider
 // confirms it. Keep protected operations closed across that interval and restarts.
 export const AGREEMENT_SETTINGS_LOCK_KEY = 'agreement.settings-locked.v1';
 export const SETTINGS_LOCK_KEYS = [AGREEMENT_WITHDRAWAL_HOLD_KEY, AGREEMENT_SETTINGS_LOCK_KEY];
 export const settingsLocked = values => !values || SETTINGS_LOCK_KEYS.some(key => values[key] !== undefined);
+const isAuthorization = op => op === 'authorize' || op === 'authorize-images';
 const SOURCE_EDITS = new Set(['configure-source', 'confirm-source', 'clear-source-key']);
 export const DIAGNOSTICS_WITHDRAWAL_FENCE = 'agreement.diagnostics-withdrawal-fence.v1';
 const BASE = 'common.settings.tiku-adapter.baseurl';
@@ -726,7 +738,7 @@ export function createAgreementController({
   }
   function offlineProof(cfg, secret, fence, version, hash) {
     const parts = [cfg.keyHash, secret, fence ?? null];
-    if (isAutomaticV1(version, hash)) parts.push(hash);
+    if (isDigestBoundNotice(version, hash)) parts.push(hash);
     return digest(JSON.stringify(parts));
   }
   async function retainsLocalPanel(cfg, data) {
@@ -739,7 +751,7 @@ export function createAgreementController({
     if (data.offlineProof === undefined) {
       // Old caches did not record the key proof. Only an already confirmed
       // ordinary admission can tie one to the current settings without the network.
-      return !isAutomaticV1(data.document.version, data.document.hash)
+      return !isDigestBoundNotice(data.document.version, data.document.hash)
         && fence === undefined && Boolean(recordedDevice(cfg, cfg.keyHash));
     }
     return data.offlineProof === await offlineProof(cfg, saved.deviceCredential, fence, data.document.version, data.document.hash);
@@ -777,7 +789,7 @@ export function createAgreementController({
     const doc = { version: value?.version, hash: value?.content_hash, summary: value?.summary,
       body: value?.body, publishedAt: value?.publishedAt };
     if (value?.type !== 'user_agreement' || !validDocument(doc) || await digest(doc.body) !== doc.hash
-      || (previous?.version === doc.version && previous.hash !== doc.hash && !splitNotice(previous, doc.version, doc.hash))) return null;
+      || (previous?.version === doc.version && previous.hash !== doc.hash && !knownNoticeUpdate(previous, doc.version, doc.hash))) return null;
     return doc;
   }
   async function readPendingConsent(cfg) {
@@ -886,7 +898,7 @@ export function createAgreementController({
       await ensureCurrent(cfg);
       const status = await readStatus(cfg, credential);
       let doc = local.document;
-      if (doc?.version !== status.version || splitNotice(doc, status.version, status.content_hash)) {
+      if (doc?.version !== status.version || canReviewUpdatedNotice(doc, status)) {
         doc = await currentDocument(cfg, credential, status);
       }
       if (doc.hash !== status.content_hash || await digest(doc.body) !== doc.hash) throw new Error('contract');
@@ -931,9 +943,8 @@ export function createAgreementController({
       let committed;
       if (pending) ({ status, pending, committed } = await syncPendingConsent(cfg, credential, status, pending, online));
       if (previous.document?.version === status.version && previous.document.hash !== status.content_hash) {
-        // The first extension-specific release follows the former shared
-        // notice. No cached consent, reader or queued batch crosses that split.
-        if (!splitNotice(previous.document, status.version, status.content_hash)) throw new Error('contract');
+        // No cached consent, reader or queued batch crosses a body change.
+        if (!canReviewUpdatedNotice(previous.document, status)) throw new Error('contract');
         readers.clear();
         previous = await invalidateOffline(cfg, previous);
       }
@@ -1023,7 +1034,7 @@ export function createAgreementController({
     try {
       state = await api(cfg, 'decisions', { headers: credential.headers });
     } catch (error) {
-      if (allowLegacy && error?.status === 404 && !isAutomaticV1(doc.version, doc.hash)) {
+      if (allowLegacy && error?.status === 404 && !isDigestBoundNotice(doc.version, doc.hash)) {
         return { deviceId: credential.deviceId, legacy: true };
       }
       throw error;
@@ -1120,9 +1131,9 @@ export function createAgreementController({
     if (SOURCE_EDITS.has(operation) && (received?.locked !== locked || received.hold !== hold)) {
       return operation === 'clear-source-key' ? {cleared:false} : {sourceError:'协议状态已变更，请核对设置后重试。'};
     }
-    if (operation === 'admit-device' || operation === 'authorize') {
+    if (operation === 'admit-device' || isAuthorization(operation)) {
       if (locked || (await read([LEARNING_ENABLED_KEY]))[LEARNING_ENABLED_KEY] === false) {
-        return operation === 'authorize' ? { allowed: false } : null;
+        return isAuthorization(operation) ? { allowed: false } : null;
       }
       if (operation === 'admit-device') return admitDevice(data);
     }
@@ -1229,11 +1240,13 @@ export function createAgreementController({
       readers.clear();
       return refresh(cfg, true);
     }
-    if (operation === 'authorize') {
+    if (isAuthorization(operation)) {
       if (!cfg.scope || !cfg.key || normalizeAgreementBase(data.base) !== cfg.base || data.keyHash !== cfg.keyHash) return { allowed: false };
       const view = await refresh(cfg);
       const current = await ensureCurrent(cfg);
-      return { allowed: current.learningEnabled && view.phase === 'accepted' && !offline() };
+      const matched = operation !== 'authorize-images' || (view.acceptedVersion === 'v1.0'
+        && view.document?.version === 'v1.0' && view.document.hash === EXTENSION_IMAGE_HASH);
+      return { allowed: matched && current.learningEnabled && view.phase === 'accepted' && !offline() };
     }
     if (operation === 'refresh') return refresh(cfg, data.online === true);
     const view = lastView && lastViewContext?.keyHash === cfg.keyHash && lastViewContext?.revision === cfg.revision
@@ -1294,7 +1307,7 @@ export function createAgreementController({
       // newly opened settings form to make local changes in either state.
       const received = (SOURCE_EDITS.has(operation) || operation === 'diagnose') && withdrawalState().catch(() => null);
       const task = queue.then(async () => dispatch(operation, data, reader, await received)).catch(() =>
-        operation === 'authorize' ? { allowed: false } : operation === 'admit-device' ? null
+        isAuthorization(operation) ? { allowed: false } : operation === 'admit-device' ? null
           : { phase: 'configuration', canSign: false, document: null, pendingVersion: null });
       queue = task;
       return task;

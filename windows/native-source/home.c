@@ -1532,7 +1532,8 @@ static void home_device_release_stop(HOME_DEVICE_JOB *job) {
 static BOOL home_receipts_enabled(const HOME_STATE *state, const HA_NATIVE_OWNER *owner) {
     WCHAR generation[82];
     if (CompareStringOrdinal(owner->base, 8, L"https://", 8, TRUE) != CSTR_EQUAL && !cx_adapter_private_http(owner->base)) return FALSE;
-    if (lstrcmpA(owner->hash, CX_BROWSER_NOTICE_HASH) && lstrcmpA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH) && lstrcmpA(owner->hash, CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))
+    if (lstrcmpA(owner->hash, CX_BROWSER_IMAGE_HASH) && lstrcmpA(owner->hash, CX_BROWSER_NOTICE_HASH)
+        && lstrcmpA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH) && lstrcmpA(owner->hash, CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))
         return cx_ordinary_receipts_local_enabled(state->options->dataDir);
     if (lstrcmpA(owner->version, "v1.0")) return FALSE;
     wsprintfW(generation, L"%S:%S", owner->hash, owner->epoch);
@@ -2408,6 +2409,7 @@ static DWORD WINAPI home_work(LPVOID context) {
     native.instance = state->injectInstance;
     native.attach = home_ordinary_attach_channel;
     native.context = scope->channel;
+    native.imageAgreement = !lstrcmpA(scope->owner.version, "v1.0") && !lstrcmpA(scope->owner.hash, CX_BROWSER_IMAGE_HASH);
     options.ordinary = &native;
     state->operationOK = cx_browser_start(&options, &state->pendingSession, state->error, 512);
     if (state->operationOK) {

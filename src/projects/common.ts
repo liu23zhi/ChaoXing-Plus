@@ -1613,17 +1613,21 @@ function normalizeQuestionCacheIdentity(
   const normalizeImages = (images: unknown) => Array.isArray(images) ? images.map((image, index) => ({
     url: String(image?.url ?? '').trim(),
     alt: String(image?.alt ?? '').normalize('NFC').replace(/\s+/gu, ' ').trim(),
-    index: Number.isInteger(image?.index) && image.index >= 0 ? image.index : index
-  })).filter((image) => image.url || image.alt) : [];
+    index: Number.isInteger(image?.index) && image.index >= 0 ? image.index : index,
+    ...(Number.isInteger(image?.optionIndex) ? { optionIndex: image.optionIndex } : {}),
+    ...(image?.sha256 ? { sha256: String(image.sha256) } : {})
+  })).filter((image) => image.url || image.alt || image.sha256) : [];
+  const questionScreenshot = normalizeImages([identity.questionEvidence?.questionScreenshot])[0];
   const questionEvidence = {
     stemImages: normalizeImages(identity.questionEvidence?.stemImages),
-    optionImages: normalizeImages(identity.questionEvidence?.optionImages)
+    optionImages: normalizeImages(identity.questionEvidence?.optionImages),
+    ...(questionScreenshot ? { questionScreenshot } : {})
   };
   return {
     title: normalizeCacheText(title),
     type: normalizeCacheText(identity.type).toLocaleLowerCase(),
     options: rawOptions.map((option) => normalizeCacheText(option)),
-    ...(questionEvidence.stemImages.length > 0 || questionEvidence.optionImages.length > 0 ? { questionEvidence } : {})
+    ...(questionEvidence.stemImages.length > 0 || questionEvidence.optionImages.length > 0 || questionEvidence.questionScreenshot ? { questionEvidence } : {})
   };
 }
 
@@ -4971,6 +4975,7 @@ export const CommonProject = Project.create({
               return provider();
             }
             const cacheKey = answerCacheKey(title, mode, identity);
+            const initialEvidence = identity?.questionEvidence ? { ...identity.questionEvidence } : undefined;
 
             if (typeof nativeQuestions !== 'undefined' && nativeQuestions) await nativeQuestions.refresh();
             if (answerCache.has(cacheKey)) {
@@ -4990,7 +4995,15 @@ export const CommonProject = Project.create({
             return provider().then((result) => {
               if (Array.isArray(result)) {
                 if (shouldCacheSearchInfos(result)) {
-                  answerCache.set(cacheKey, result as SearchInformation[]);
+                  // A fallback can add a screenshot digest while awaiting the provider.
+                  // Do not publish its answer under the initial text-only key.
+                  if (identity?.questionEvidence?.questionScreenshot && initialEvidence) {
+                    if (answerCacheKey(title, mode, { ...identity, questionEvidence: initialEvidence }) === cacheKey) {
+                      answerCache.set(answerCacheKey(title, mode, identity), result as SearchInformation[]);
+                    }
+                  } else {
+                    answerCache.set(cacheKey, result as SearchInformation[]);
+                  }
                 }
               }
               return result;

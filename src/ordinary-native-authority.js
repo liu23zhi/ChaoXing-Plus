@@ -17,7 +17,7 @@ export function retireNativeSession(chrome) {
 export async function readNativeSession(chrome) {
   if (retired.has(chrome) || !chrome.storage.session) return;
   const state = (await chrome.storage.session.get(ORDINARY_NATIVE_SLOT))[ORDINARY_NATIVE_SLOT];
-  if (!retired.has(chrome) && state && Object.keys(state).length === 2 && typeof state.instance === 'string'
+  if (!retired.has(chrome) && state && (Object.keys(state).length === 2 || (Object.keys(state).length === 3 && state.imageAgreement === true)) && typeof state.instance === 'string'
       && UUID.test(state.instance) && state.hostName === HOST_PREFIX + state.instance.replaceAll('-', '')) return state;
 }
 
