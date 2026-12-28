@@ -38,6 +38,9 @@ else
 fi
 run_isolated() {
   "${isolate[@]}" /usr/bin/bash --noprofile --norc -euc '
+    # sudo can reset the outer umask to 022. Go creates the leaf of each
+    # t.TempDir with mode 0777 & ~umask, including the private CA directory.
+    umask 077
     export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     uid=$1 gid=$2
     shift 2
@@ -76,6 +79,33 @@ data=$(mktemp -d "$base/t08-browser.XXXXXXXX")
 trap 'rm -r --one-file-system -- "$data" "$scratch"' EXIT
 test_env=(PATH="$PATH" HOME="$data" TMPDIR="$data" LANG=C.UTF-8
   CX_BROWSER_EXECUTABLE="$CX_BROWSER_EXECUTABLE" CX_CI_REPORT_DIR="${CX_CI_REPORT_DIR-}")
+# Ubuntu can restrict unprivileged user namespaces for Chrome for Testing.
+# Only reuse Chrome's own installed sandbox, never a helper from the checkout.
+# Do not change system policy, file permissions or the browser's TLS checks.
+if [[ ${isolate[0]} == sudo ]]; then
+  helper=/opt/google/chrome/chrome-sandbox
+  if [[ -f $helper && -x $helper && ! -L $helper && $(stat -c %u:%a "$helper") == 0:4755 ]]; then
+    test_env+=(CHROME_DEVEL_SANDBOX="$helper")
+    echo 'Isolated Chrome sandbox: installed Google Chrome helper available'
+  else
+    echo 'Isolated Chrome sandbox: no installed helper, checking native support'
+  fi
+fi
+
+# Report a classified failure even when Chromium closes its pipe before
+# Puppeteer connects. This blank profile sees neither test data nor an extension.
+if ! run_isolated timeout 30 "$CX_BROWSER_EXECUTABLE" --headless --no-first-run \
+    --disable-background-networking --user-data-dir="$data/preflight" --dump-dom about:blank \
+    >"$scratch/startup.log" 2>&1; then
+  case "$(cat "$scratch/startup.log")" in
+    *'No usable sandbox'*|*'SUID sandbox'*|*'Failed to move to new namespace'*) reason=sandbox ;;
+    *'error while loading shared libraries'*) reason=shared-library ;;
+    *'Permission denied'*) reason=permission ;;
+    *) reason=startup ;;
+  esac
+  echo "Isolated Chrome preflight failed: $reason" >&2
+  exit 1
+fi
 if [[ ${cases[0]} != alarm ]]; then
   provider=${TIKUHELPER_ROOT:-"$cx/../TiKuHelper"}
   bundle=${CX_T07_ORDINARY_BUNDLE:-"$cx/dist"}

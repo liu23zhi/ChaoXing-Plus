@@ -82,7 +82,16 @@ async function installScratchRoot(root, caFile) {
   } catch (error) {
     // The importer can include system paths in errors. Keep the CI marker fixed.
     if (error instanceof FixtureFailure) throw error;
-    throw new FixtureFailure(error.killed ? 'private-ca-timeout' : 'private-ca-import');
+    const message = String(error.stderr || '');
+    if (error.killed) throw new FixtureFailure('private-ca-timeout');
+    if (error.code === 'ENOENT') throw new FixtureFailure('private-ca-python');
+    if (message.includes('mode 0700')) throw new FixtureFailure('private-ca-directory-mode');
+    if (message.includes('cannot open shared object')) throw new FixtureFailure('private-ca-library');
+    if (message.includes('failed (NSS')) throw new FixtureFailure('private-ca-nss');
+    throw new FixtureFailure('private-ca-import');
+  }
+  if (process.env.CHROME_DEVEL_SANDBOX === '/opt/google/chrome/chrome-sandbox') {
+    env.CHROME_DEVEL_SANDBOX = process.env.CHROME_DEVEL_SANDBOX;
   }
   return env;
 }

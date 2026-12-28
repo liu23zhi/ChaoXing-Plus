@@ -39,6 +39,30 @@ BOOL cx_open_local_client_file(HWND owner, const WCHAR *path, WCHAR *error, DWOR
     return FALSE;
 }
 
+/* home.c also contains the practice picker. None of its selection services
+ * belong to the ordinary device/receipt path, even on a failed admission. */
+static void unexpected_picker(void) {
+    require(FALSE, "unexpected local client picker call");
+}
+DWORD cx_selection_carrier_count(void) {
+    unexpected_picker();
+    return 0;
+}
+const WCHAR *cx_selection_carrier_name(DWORD index) {
+    (void)index;
+    unexpected_picker();
+    return NULL;
+}
+BOOL cx_selection_client_caps(const WCHAR *path, DWORD *modes, DWORD *choices, DWORD *reasons) {
+    (void)path; (void)modes; (void)choices; (void)reasons;
+    unexpected_picker();
+    return FALSE;
+}
+void cx_selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap) {
+    (void)reasons; (void)out; (void)cap;
+    unexpected_picker();
+}
+
 /* Negative-specific read-only observer; a dead listener or a generic network
  * error must never pass as distrust. Also exercise the actual product probe. */
 static void CALLBACK observe_tls(HINTERNET request, DWORD_PTR context, DWORD status, void *value, DWORD size) {

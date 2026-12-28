@@ -107,6 +107,9 @@ test('ordinary MV3 wakes a stopped worker on the real one-shot alarm and replays
   stage = 'actual Chromium startup';
   const env = Object.fromEntries(['PATH', 'LANG', 'LC_ALL', 'TZ', 'LD_LIBRARY_PATH']
     .filter(key => process.env[key]).map(key => [key, process.env[key]]));
+  if (process.env.CHROME_DEVEL_SANDBOX === '/opt/google/chrome/chrome-sandbox') {
+    env.CHROME_DEVEL_SANDBOX = process.env.CHROME_DEVEL_SANDBOX;
+  }
   for (const [key, name] of Object.entries({HOME:'home', XDG_CONFIG_HOME:'config', XDG_DATA_HOME:'data',
     XDG_CACHE_HOME:'cache', XDG_RUNTIME_DIR:'runtime', TMPDIR:'tmp'})) {
     env[key] = join(root, name);

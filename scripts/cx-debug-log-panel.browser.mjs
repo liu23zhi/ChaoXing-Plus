@@ -1,6 +1,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
@@ -21,13 +22,15 @@ let script;
 before(async () => {
   // Bundle the real store and its imports. Inlining a module inside a classic
   // script silently broke the fixture when the store gained an import.
-  const entry = resolve('src/runtime/test-log-panel.ts').replaceAll('\\', '/');
+  // Use a real file so Vite resolves the TS import consistently on both drives
+  // and POSIX paths. This directory is private and removed by the test helper.
+  const entry = join(createTestDirectory('log-panel-entry'), 'panel.ts');
   const projectSource = process.env.CX_TEST_BASELINE
     ? execFileSync('git', ['show', 'HEAD:src/projects/cx.ts'], { encoding: 'utf8' })
     : await readFile('src/projects/cx.ts', 'utf8');
   const panel = `let debugSequence = 0;
     const debugLogPanelSettingKey${projectSource.split('const debugLogPanelSettingKey')[1].split('type DebugMeta')[0]}`;
-  const source = `import { runtimeStore } from './store.ts';
+  const source = `import { runtimeStore } from '../src/runtime/store.ts';
     const topWindow = window.top;
     ${panel}
     window.__logTest = {
@@ -46,13 +49,9 @@ before(async () => {
       }
     };
   `;
+  await writeFile(entry, source, 'utf8');
   const [bundle] = await build({
     configFile: false, logLevel: 'silent',
-    plugins: [{
-      name: 'local-debug-panel-test',
-      resolveId(id) { if (id === entry) return entry; },
-      load(id) { if (id.replaceAll('\\', '/') === entry) return source; }
-    }],
     build: { write: false, minify: false, lib: { entry, name: 'DebugPanelTest', formats: ['iife'] } }
   });
   script = bundle.output.find(file => file.type === 'chunk' && file.isEntry).code;
@@ -81,7 +80,7 @@ before(async () => {
 
 after(async () => {
   await browser?.close();
-  await new Promise(resolve => server?.close(resolve));
+  if (server?.listening) await new Promise(resolve => server.close(resolve));
 });
 
 async function openPage(enabled = true) {

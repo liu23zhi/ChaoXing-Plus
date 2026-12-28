@@ -9,6 +9,21 @@ const reportDir = process.env.CX_CI_REPORT_DIR ||
   (process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_TEMP ? join(process.env.RUNNER_TEMP, 'cx-ci') : '');
 const plan = JSON.parse(readFileSync(new URL('./test-manifest.json', import.meta.url), 'utf8'));
 
+// Limit hosted failure context to source coordinates and known categories.
+// Do not include assertion values, arbitrary error bodies, URLs or request logs.
+export function failureContext(line) {
+  const text = line.trim();
+  const frame = text.match(/(?:^location: |\bfile:|\bat ).*?[/\\]scripts[/\\]([a-zA-Z0-9_./\\-]+\.mjs:\d+:\d+)/);
+  if (frame) return 'scripts/' + frame[1].replaceAll('\\', '/');
+  if (/^(failureType: '[A-Za-z]+'|code: 'ERR_[A-Z_]+')$/.test(text)) return text;
+  const code = text.match(/^(?:error: ['"]?)?(OWNED_SESSION_[A-Z_]+|Timed out after waiting \d+ms|Navigation timeout of \d+ ms|test timed out after \d+ms)/);
+  if (code) return code[1];
+  if (/^not ok \d+ - /.test(text)) return text.slice(0, 160);
+  if (/^(error: |\[).*?(?:Could not resolve|Could not load|Failed to resolve|UNRESOLVED_IMPORT)/i.test(text)) {
+    return 'Module or test fixture resolution failed';
+  }
+}
+
 export function verifyRun(files, records, tap) {
   const remaining = new Set(files);
   if (!remaining.size || remaining.size !== files.length) throw Error('Empty or duplicate test selection');
@@ -82,11 +97,8 @@ export function runSuite(id, extra = []) {
     if (result.status !== 0) {
       // Failure logs may contain request payloads. Keep only TAP locations and diagnostic codes.
       if (process.env.GITHUB_ACTIONS === 'true') {
-        for (const line of tap.split(/\r?\n/)) {
-          if (/^\s*(?:not ok [0-9]+ - |location: |failureType: |code: 'ERR_)/.test(line)) {
-            console.error(line.slice(0, 180));
-          }
-        }
+        const context = new Set(tap.split(/\r?\n/).map(failureContext).filter(Boolean));
+        for (const line of [...context].slice(0, 80)) console.error(line);
       }
       throw Error(id + ': Node failed (' + (result.signal || result.status) + ')');
     }

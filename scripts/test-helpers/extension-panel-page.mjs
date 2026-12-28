@@ -38,7 +38,7 @@ export async function openExtensionPanel(page, results, theme, responses = {}) {
       });
     } else if (Object.hasOwn(responses, request.url())) {
       const fixture = responses[request.url()];
-      const body = request.method() === 'OPTIONS' ? null : typeof fixture === 'function' ? await fixture() : fixture;
+      const body = request.method() === 'OPTIONS' ? null : typeof fixture === 'function' ? await fixture(request) : fixture;
       if (page.isClosed()) return;
       void request.respond({
         status: 200, contentType: 'application/json', body: JSON.stringify(body),

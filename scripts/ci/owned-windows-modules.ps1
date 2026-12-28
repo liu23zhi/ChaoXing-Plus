@@ -41,6 +41,10 @@ function Build-ModuleFixture([string]$Variable, [string]$Name, [string]$Entry, [
     $link = @('/NODEFAULTLIB', '/INCREMENTAL:NO', '/OPT:REF', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS', ('/ENTRY:' + $Entry),
         'kernel32.lib', 'user32.lib', 'gdi32.lib', 'comdlg32.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib',
         'uuid.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib')
+    if ($Name -eq 'browser-session-tests') {
+        # This test needs read-only access to the owned browser job after process handoff.
+        $flags += '/DCX_TEST_OWNED_BROWSER_JOB'
+    }
     if ($Window) {
         $link += @('/MANIFEST:EMBED', ('/MANIFESTINPUT:' + (Join-Path $src 'host.manifest')), 'account-icon.res')
     }
@@ -61,7 +65,7 @@ try {
 
     Build-ModuleFixture CX_NATIVE_ADAPTER_EXE adapter-account-tests WinMainCRTStartup @('json', 'adapter-account')
     Build-ModuleFixture CX_NATIVE_ACCOUNT_WINDOW_EXE account-window-tests WinMainCRTStartup @('json', 'adapter-account', 'account-window') -Window
-    Build-ModuleFixture CX_NATIVE_BROWSER_SESSION_EXE browser-session-tests BrowserSessionTestMain @('json', 'browser-extension', 'browser-session')
+    Build-ModuleFixture CX_NATIVE_BROWSER_SESSION_EXE browser-session-tests BrowserSessionTestMain @('json', 'browser-extension')
     Build-ModuleFixture CX_NATIVE_EXTENSION_CACHE_EXE extension-cache-tests ExtensionCacheTestMain @('json', 'adapter-account', 'browser-extension')
     Build-ModuleFixture CX_NATIVE_CONFIG_EXE config-store-tests ConfigStoreTestMain @('json', 'config-store')
     Build-ModuleFixture CX_NATIVE_AUDIT_EXE audit-tests AuditTestMain @('audit')

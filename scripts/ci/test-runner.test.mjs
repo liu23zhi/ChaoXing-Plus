@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { verifyJob, verifyRun } from './run-suite.mjs';
+import { failureContext, verifyJob, verifyRun } from './run-suite.mjs';
 
 const counts = { tests: 1, passed: 1, failed: 0, skipped: 0, todo: 0, cancelled: 0 };
 const records = ['one', 'two', null].map(file => ({file, counts: file ? counts : {...counts, tests:2, passed:2}, success:true}));
@@ -60,4 +60,12 @@ test('job verification rejects an omitted earlier run, short counts or incomplet
   verifyJob('service-contract', dir);
   writeFileSync(join(dir, 'current-service.tap'), 'TAP version 13\n');
   assert.throws(() => verifyJob('service-contract', dir), /Unverified invocation/);
+});
+
+test('hosted diagnostics show test source coordinates but omit raw provider errors', () => {
+  assert.equal(failureContext("  error: 'OWNED_SESSION_WINDOW_NOT_FOUND'"), 'OWNED_SESSION_WINDOW_NOT_FOUND');
+  assert.equal(failureContext('    at test (file:///temp/private/scripts/ci/example.test.mjs:7:9)'), 'scripts/ci/example.test.mjs:7:9');
+  assert.equal(failureContext("  location: 'D:\\a\\repo\\scripts\\unit.test.mjs:2:4'"), 'scripts/unit.test.mjs:2:4');
+  assert.equal(failureContext("  error: 'provider data'"), undefined);
+  assert.equal(failureContext('    Authorization: sample'), undefined);
 });

@@ -127,6 +127,22 @@ function Stop-Step([string]$Name,[string]$Result) {
     $failure.Data['D04Safe'] = $true
     throw $failure
 }
+function Get-BuildFailureLabel([string]$Diagnostic) {
+    # Extract only fixed stage names, compiler codes, known source basenames and
+    # numeric locations. A tool's message, command line or path may contain data.
+    $phase = 'startup'
+    $codes = [Collections.Generic.List[string]]::new()
+    foreach ($line in $Diagnostic -split '\r?\n') {
+        if ($line -cmatch '^D04_BUILD_STAGE=(tools|pin|compile)$') { $phase = $Matches[1]; continue }
+        if ($codes.Count -ge 6 -or $line -cnotmatch '\b(?:C|D|LNK|RC)[0-9]{4}\s*:') { continue }
+        $label = $Matches[0].TrimEnd(':').TrimEnd()
+        if ($line -cmatch '(?:^|[\\/])((?:native-client|home|adapter-account|account-window|audit|json|memory|options|config-store|device-quota|script-lease|browser-session|browser-extension)\.(?:c|h|obj)(?:\([0-9]{1,6}(?:,[0-9]{1,4})?\))?)\s*:') {
+            $label += '@' + $Matches[1]
+        }
+        if (!$codes.Contains($label)) { $codes.Add($label) }
+    }
+    return "D04_BUILD_FAILURE phase=$phase codes=$($codes -join ',')"
+}
 function Wait-Step($Step, [string]$Name, [int]$Seconds) {
     if (!$Step.Process.WaitForExit(1000 * $Seconds)) {
         try { $Step.Process.Kill($true) } catch {}
@@ -135,7 +151,9 @@ function Wait-Step($Step, [string]$Name, [int]$Seconds) {
     if (!$Step.Out.Wait(5000) -or !$Step.Err.Wait(5000)) { Stop-Step $Name 'output pipes did not close' }
     if ($Step.Process.ExitCode -ne 0) {
         $diagnostic = ($Step.Err.Result + "`n" + $Step.Out.Result).Replace("`0",'')
-        if ($Name -like '*WinHTTP*') {
+        if ($Name -eq 'build native WinHTTP client') {
+            Write-Warning (Get-BuildFailureLabel $diagnostic)
+        } elseif ($Name -like '*WinHTTP*') {
             foreach ($line in $diagnostic -split '\r?\n') {
                 if ($line -cmatch '^FAIL (.+)$' -and $nativeLabels -ccontains $Matches[1]) { Write-Warning $line }
             }
