@@ -97,7 +97,83 @@ test('search-in-progress is separate from the completed search requested flag', 
 
   assert.equal(result.requested, false);
   assert.equal(mod.formatWorkResultStatus(result), '搜题中');
-  assert.equal(mod.resolveWorkResultStatusSource(result), 'idle');
+  assert.equal(mod.resolveWorkResultStatusSource(result), 'active');
+  assert.equal(mod.resolveWorkResultTone(result, false), 'active');
+});
+
+test('retrying and waiting-to-answer questions resolve to active tone rather than answered or idle', async () => {
+  const mod = await loadHelperModule();
+
+  const retrying = createResult({
+    requested: true,
+    resolved: true,
+    finish: true,
+    retrying: true,
+    searchInfos: [{ name: 'tikuAdapter', results: [['题目', '旧答案', {}]] }]
+  });
+  assert.equal(mod.resolveWorkResultStatusSource(retrying), 'active');
+  assert.equal(mod.resolveWorkResultTone(retrying, false), 'active');
+  assert.equal(mod.formatWorkResultStatus(retrying), '正在重答...');
+
+  const waitingToFill = createResult({
+    requested: true,
+    resolved: false,
+    finish: false,
+    searchInfos: [{ name: 'tikuAdapter', results: [['题目', '答案', {}]] }]
+  });
+  assert.equal(mod.resolveWorkResultStatusSource(waitingToFill), 'active');
+  assert.equal(mod.resolveWorkResultTone(waitingToFill, false), 'active');
+  assert.equal(mod.formatWorkResultStatus(waitingToFill), '等待答题中');
+
+  const searchingOverridesManual = createResult({
+    searching: true,
+    manual: true
+  });
+  assert.equal(mod.resolveWorkResultStatusSource(searchingOverridesManual), 'active');
+  assert.equal(mod.formatWorkResultStatus(searchingOverridesManual), '搜题中');
+});
+
+test('empty searchInfo results, nested searchInfo errors, and unresolved fill failures resolve to danger', async () => {
+  const mod = await loadHelperModule();
+
+  const emptyEntries = createResult({
+    requested: true,
+    resolved: true,
+    finish: false,
+    searchInfos: [{ name: 'tikuAdapter', results: [] }]
+  });
+  assert.equal(mod.resolveWorkResultStatusSource(emptyEntries), 'unresolved');
+  assert.equal(mod.resolveWorkResultTone(emptyEntries, false), 'danger');
+  assert.equal(mod.formatWorkResultStatus(emptyEntries), '未搜索到答案');
+
+  const nestedError = createResult({
+    requested: true,
+    resolved: false,
+    finish: false,
+    searchInfos: [{ name: 'tikuAdapter', error: '{"errCode":402,"message":"当前 Key 额度已用尽"}', results: [] }]
+  });
+  assert.equal(mod.resolveWorkResultStatusSource(nestedError), 'unresolved');
+  assert.equal(mod.resolveWorkResultTone(nestedError, false), 'danger');
+  assert.equal(mod.formatWorkResultStatus(nestedError), '失败：当前 Key 额度已用尽');
+
+  const unmatchedApply = createResult({
+    requested: true,
+    resolved: true,
+    finish: false,
+    searchInfos: [{ name: 'tikuAdapter', results: [['题目', '未知选项', {}]] }]
+  });
+  assert.equal(mod.resolveWorkResultStatusSource(unmatchedApply), 'unresolved');
+  assert.equal(mod.resolveWorkResultTone(unmatchedApply, false), 'danger');
+  assert.equal(mod.formatWorkResultStatus(unmatchedApply), '已搜索但未完成');
+
+  assert.equal(mod.resolvePanelActivityState({ results: [emptyEntries] }).state, 'error');
+  assert.equal(mod.resolvePanelActivityState({ results: [unmatchedApply] }).state, 'error');
+  assert.equal(
+    mod.resolvePanelActivityState({
+      results: [createResult({ requested: true, resolved: true, finish: true, manual: true })]
+    }).state,
+    'completed'
+  );
 });
 
 test('summarizes structured tiku errors while preserving a plain-text fallback', async () => {
