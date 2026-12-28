@@ -1419,7 +1419,9 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
             &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
         policyHash = NULL;
         if (received) {
-            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH))
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH))
+                policyHash = CX_EXAM_IMAGE_HASH;
+            else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH))
                 policyHash = CX_EXAM_NOTICE_HASH;
             else if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH))
                 policyHash = CX_AUTO_DIAGNOSTIC_HASH;
@@ -1523,7 +1525,8 @@ BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
             if (reply.status >= 500 && reply.status < 600) { cx_adapter_reply_free(&reply); continue; }
             break;
         }
-        if (!(cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
+        if (!(cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)
+            || cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
             || cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)
             || cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))) break;
         cx_adapter_reply_free(&reply);

@@ -426,6 +426,7 @@ BOOL cx_browser_start(const CX_BROWSER_OPTIONS *options, CX_BROWSER_SESSION **se
             || !bs_wquote(params, BS_COMMAND_CAP * 2, &at, options->ordinary->hostName)
             || !bs_text_add(params, BS_COMMAND_CAP * 2, &at, ",\"instance\":")
             || !bs_wquote(params, BS_COMMAND_CAP * 2, &at, options->ordinary->instance)
+            || (options->ordinary->imageAgreement && !bs_text_add(params, BS_COMMAND_CAP * 2, &at, ",\"imageAgreement\":true"))
             || !bs_text_add(params, BS_COMMAND_CAP * 2, &at, "}}}")) goto done;
         if (!bs_command(s, "Extensions.setStorageItems", params, sessionId, &reply, error, errorCapacity)) goto done;
         HeapFree(GetProcessHeap(), 0, reply); reply = NULL;

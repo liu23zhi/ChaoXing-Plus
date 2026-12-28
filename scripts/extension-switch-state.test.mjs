@@ -110,11 +110,12 @@ test('exact v1.3 sites retain switch reports, but their policy check and acknowl
   assert.deepEqual(f.posts(),[0,1].map(()=>({device_id:device,enabled:true,changed:false})));
 });
 
-for (const hash of [
-  '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016',
-  '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
-  '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
-]) test(`same-version v1.0 text ${hash.slice(0, 8)} requires its own consent proof, policy and switch acknowledgement`,async()=>{
+for (const [version, hash] of [
+  ['v1.2', 'fdfba7feed0168ea2d51ceb2fe2414687902ee2c4760cd90667611a46c2e51c5'],
+  ['v1.0', '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016'],
+  ['v1.0', '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305'],
+  ['v1.0', '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0']
+]) test(`notice ${version} text ${hash.slice(0, 8)} requires its own consent proof, policy and switch acknowledgement`,async()=>{
   const f=await fixture();
   f.admit();
   await waitFor(()=>Object.values(f.session.data).some(x=>x?.enabled===true));
@@ -122,7 +123,8 @@ for (const hash of [
   const signal=new AbortController().signal;
   assert.equal((await before.send(null,signal)).status,200);
   const saved=f.local.data[f.cache];
-  saved.document={version:'v1.0',hash};
+  saved.document={version,hash};
+  saved.acceptedVersion=version;
   assert.equal(await f.controller.diagnosticAuthority({forSwitch:true}),null);
   saved.offlineProof=await digest(JSON.stringify([await digest(key),deviceCredential,null,saved.document.hash]));
   const after=await f.controller.diagnosticAuthority({forSwitch:true});

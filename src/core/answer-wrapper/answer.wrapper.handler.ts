@@ -129,7 +129,9 @@ export async function defaultAnswerWrapperHandler(
           homepage,
           results,
           response: responseData,
-          data: requestData
+          // Results can be persisted by the panel. Keep image bytes on the wire only.
+          data: requestData?.questionEvidence?.version === 2
+            ? { ...requestData, questionEvidence: undefined } : requestData
         });
       } catch (error) {
         console.error(error);

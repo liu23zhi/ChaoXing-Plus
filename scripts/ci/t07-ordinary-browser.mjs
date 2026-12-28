@@ -437,6 +437,7 @@ async function main() {
       stage = 'replacement-admission';
     }
     const oldPreference = withdrawal && (
+      (pending.document?.version === 'v1.2' && pending.document.hash === 'fdfba7feed0168ea2d51ceb2fe2414687902ee2c4760cd90667611a46c2e51c5') ||
       (pending.document?.version === 'v1.3-extension' &&
         pending.document.hash === '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94') ||
       (pending.document?.version === 'v1.0' && [

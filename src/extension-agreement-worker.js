@@ -2,7 +2,7 @@ import {
   AGREEMENT_CONFIG_KEYS, AGREEMENT_KIND, AGREEMENT_PENDING_CONSENT_KEY, AGREEMENT_VIEW_KEY, AGREEMENT_WITHDRAWAL_HOLD_KEY,
   LEARNING_ENABLED_KEY, createAgreementController, needsAgreementRecheck
 } from './extension-agreement-core.js';
-import { isNativeContent, readNativeAuthorization, retireNativeSession } from './ordinary-native-authority.js';
+import { isNativeContent, readNativeAuthorization, readNativeSession, retireNativeSession } from './ordinary-native-authority.js';
 
 const RECOVERY_ALARM = 'agreement.offline-recheck';
 
@@ -65,7 +65,14 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
     let result;
     if (ordinaryNative) {
       // On a native build never fall back to an extension-side consent, identity or log sender.
-      if (op === 'authorize' && !internal) {
+      if (op === 'authorize-images' && !internal) {
+        // The host only marks sessions launched under the exact image notice.
+        // The marker by itself never grants access: verify the live host as well.
+        result = isNativeContent(sender) && Object.keys(message).length === 2
+          ? readNativeSession(chrome).then(session => session?.imageAgreement === true
+              ? readNativeAuthorization(chrome, timeoutMs) : { allowed: false })
+          : Promise.resolve({ allowed: false });
+      } else if (op === 'authorize' && !internal) {
         result = isNativeContent(sender) && Object.keys(message).length === 2
           ? readNativeAuthorization(chrome, timeoutMs) : Promise.resolve({ allowed: false });
       } else if (op === 'refresh' && (internal || (topContent && isNativeContent(sender)))) {
@@ -99,10 +106,11 @@ export function registerAgreement(chrome, defaultBase, { ordinaryNative = false,
         result = controller.run(op, message).finally(() => authorizations.delete(check));
         authorizations.set(check, result);
       }
-    } else if (op === 'authorize' && !internal && Number.isInteger(sender.tab?.id)
+    } else if ((op === 'authorize' || (op === 'authorize-images' && isOrdinaryDeviceContent(sender)))
+      && !internal && Number.isInteger(sender.tab?.id)
       && typeof message.base === 'string' && message.base.length <= 2048
       && typeof message.keyHash === 'string' && /^[a-f0-9]{64}$/.test(message.keyHash)) {
-      const check = message.base + '\n' + message.keyHash;
+      const check = op + '\n' + message.base + '\n' + message.keyHash;
       result = authorizations.get(check);
       if (!result) {
         result = controller.run(op, message).finally(() => authorizations.delete(check));

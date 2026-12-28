@@ -62,6 +62,7 @@ import {
 import { resolveStudyAutomationFlags } from './study-panel-state.js';
 import { resolveManualAnswerState } from './cx-manual-state.js';
 import { resetCxQuestionAnswers } from './cx-answer-reset.js';
+import { createQuestionImageSession, imageOptionTexts } from './question-image-session.js';
 import { createCxAnswerRunScope } from './cx-answer-run-scope.js';
 import { observeChapterSubmission } from './cx-chapter-submission.js';
 import { dismissChapterSubmissionDialog, submitChapterSubmissionConfirmation } from './cx-chapter-dialog.js';
@@ -2954,17 +2955,21 @@ async function appendAIFallbackSearchInfos(
     type: string;
     optionsText: string;
     questionEvidence?: QuestionEvidence;
+    fallbackEvidence?: () => Promise<QuestionEvidence>;
   }
 ) {
   if (await notifyTikuAdapterInsufficientBalance(searchInfos) || !workOptions.enableAIFallbackAnswer || hasAnyResolvedSearchResults(searchInfos)) {
     return searchInfos;
   }
 
+  const fallbackEvidence = await payload.fallbackEvidence?.() ?? payload.questionEvidence;
   const fallbackInfos = await requestTikuAdapterAIFallback(getStoredTikuAdapterConfig(), {
     title: payload.title,
     type: payload.type,
-    options: payload.optionsText,
-    questionEvidence: payload.questionEvidence,
+    options: fallbackEvidence?.questionScreenshot
+      ? imageOptionTexts(payload.optionsText.split('\n'), fallbackEvidence).join('\n')
+      : payload.optionsText,
+    questionEvidence: fallbackEvidence,
     deepThinking: workOptions.deepThinking === true
   });
   const fallbackError = fallbackInfos[0]?.response?.error;
@@ -6320,6 +6325,7 @@ const JobRunner = {
       return result;
     };
 
+    const imageSession = createQuestionImageSession(getStoredTikuAdapterConfig, answerRun.capture);
     const deduplicateSearchRequest = createSearchRequestDeduplicator<SearchInformation[]>();
     const createChapterWorker = (
       questionRoots: HTMLElement[],
@@ -6343,21 +6349,26 @@ const JobRunner = {
         answerSeparators: answerSeparators.split(',').map((s) => s.trim()),
         answerMatchMode: answerMatchMode === 'includes' ? 'similar' : answerMatchMode,
         answerer: async (elements, ctx) => {
-          const title = chapterTestTaskQuestionTitleTransform(elements.title);
+          const title = chapterTestTaskQuestionTitleTransform(elements.title) || (elements.title?.some(node =>
+            node?.querySelector?.('img,svg,canvas,math,mjx-container,.katex,.MathJax')) ? '[题干附图]' : '');
           if (!title) {
             throw new Error('题目为空，请查看题目是否为空，或者忽略此题');
           }
 
           const questionType = resolveChapterQuestionType(ctx.root, elements);
-          const questionEvidence = extractQuestionImageEvidence(elements.title ?? [], ctx.elements.options);
+          const legacyEvidence = extractQuestionImageEvidence(elements.title ?? [], ctx.elements.options);
           const optionTexts = questionType === 'completion' ? [] : extractQuestionOptionTexts(ctx.elements.options);
-          const optionsText = optionTexts.join('\n');
-          const cacheIdentity = { type: questionType ?? 'unknown', options: optionTexts, questionEvidence };
+          const images = await imageSession.prepare(ctx.root, elements.title ?? [], ctx.elements.options,
+            title, optionTexts.join('\n'), legacyEvidence, Boolean(workerOptions.forceAIFallbackOnly));
+          const questionEvidence = images.evidence;
+          const optionsText = imageOptionTexts(optionTexts, questionEvidence).join('\n');
+          const cacheIdentity = { type: questionType ?? 'unknown', options: optionTexts, questionEvidence: images.identity };
           ctx.searchIdentity = cacheIdentity;
 
           const provider = async () => {
             const request = async () => {
               await sleep((searchDelaySeconds ?? 3) * 1000);
+              images.check();
               const baseInfos = workerOptions.forceAIFallbackOnly
                 ? []
                 : await defaultAnswerWrapperHandler(answererWrappers, {
@@ -6368,6 +6379,7 @@ const JobRunner = {
                     deepThinking,
                     skipCache: Boolean(workerOptions.skipCache)
                   });
+              images.observe(baseInfos);
               return withTikuAdapterAdminWarnings(
                 appendAIFallbackSearchInfos(
                   baseInfos,
@@ -6376,13 +6388,14 @@ const JobRunner = {
                     title,
                     type: questionType ?? 'unknown',
                     optionsText,
-                    questionEvidence
+                    questionEvidence,
+                    fallbackEvidence: images.fallback
                   }
                 )
               );
             };
             const requestKey = JSON.stringify([
-              title, questionType ?? 'unknown', optionsText, questionEvidence,
+              title, questionType ?? 'unknown', optionsText, images.identity,
               Boolean(workerOptions.forceAIFallbackOnly), enableAIFallbackAnswer, deepThinking, aiFallbackFailureAction
             ]);
             return workerOptions.skipCache === true ? request() : deduplicateSearchRequest(requestKey, request);
@@ -6555,7 +6568,7 @@ const JobRunner = {
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: frameDocument,
-      prepareReset: () => { answerRun.cancel(); taskBusy = false; uploadInProgress = false; },
+      prepareReset: () => { imageSession.expire(); answerRun.cancel(); taskBusy = false; uploadInProgress = false; },
       getQuestions: () => roots.map((root) => ({ question: chapterTestTaskQuestionTitleTransform(Array.from(root.querySelectorAll<HTMLElement>('.Zy_TItle .clearfix'))),
         type: normalizeResultQuestionType(resolveAnswerSearchType(root)), requested: false, resolved: false, searchInfos: [] })),
       authorizeReset: requireTikuWorkAgreement,
@@ -7617,6 +7630,7 @@ function workOrExam(
     }, undefined, { correlationId: workExamCorrelationId });
   }
 
+  const imageSession = createQuestionImageSession(getStoredTikuAdapterConfig, answerRun.capture);
   const deduplicateSearchRequest = createSearchRequestDeduplicator<SearchInformation[]>();
   const createWorkOrExamWorker = (
     questionRoots: string | HTMLElement[],
@@ -7629,7 +7643,7 @@ function workOrExam(
     answerRun.track(trackTikuAdapterWorker(authorizeManualAnswer(new OCSWorker({
       root: questionRoots,
       elements: {
-        title: (root) => Array.from(root.querySelectorAll<HTMLElement>(workOrExamTitleSelector)).filter((element) => Boolean(element.textContent?.trim())),
+        title: (root) => Array.from(root.querySelectorAll<HTMLElement>(workOrExamTitleSelector)).filter((element) => Boolean(element.textContent?.trim() || element.querySelector('img,svg,canvas,math,mjx-container,.katex,.MathJax'))),
         options: '.answerBg .answer_p, .textDIV, .eidtDiv',
         type: questionTypeInputSelector,
         lineAnswerInput: '.line_answer input[name^=answer]',
@@ -7644,22 +7658,27 @@ function workOrExam(
         if (!elements.title) {
           throw new Error('题目为空，请查看题目是否为空，或者忽略此题');
         }
-        const title = workOrExamQuestionTitleTransform(elements.title);
+        const title = workOrExamQuestionTitleTransform(elements.title) || (elements.title?.some(node =>
+            node?.querySelector?.('img,svg,canvas,math,mjx-container,.katex,.MathJax')) ? '[题干附图]' : '');
         if (!title) {
           throw new Error('题目为空，请查看题目是否为空，或者忽略此题');
         }
 
         const typeRoot = resolveWorkOrExamQuestionTypeRoot(elements) ?? elements.options[0]?.closest('.singleQuesId, .questionLi') ?? document;
         const questionType = resolveAnswerSearchType(typeRoot) ?? inferQuestionTypeFromOptionElements(ctx.elements.options);
-        const questionEvidence = extractQuestionImageEvidence(elements.title ?? [], ctx.elements.options);
+        const legacyEvidence = extractQuestionImageEvidence(elements.title ?? [], ctx.elements.options);
         const optionTexts = questionType === 'completion' ? [] : extractQuestionOptionTexts(ctx.elements.options);
-        const optionsText = optionTexts.join('\n');
-        const cacheIdentity = { type: questionType ?? 'unknown', options: optionTexts, questionEvidence };
+        const images = await imageSession.prepare(ctx.root, elements.title ?? [], ctx.elements.options,
+          title, optionTexts.join('\n'), legacyEvidence, false);
+        const questionEvidence = images.evidence;
+        const optionsText = imageOptionTexts(optionTexts, questionEvidence).join('\n');
+        const cacheIdentity = { type: questionType ?? 'unknown', options: optionTexts, questionEvidence: images.identity };
         ctx.searchIdentity = cacheIdentity;
 
         const provider = async () => {
           const request = async () => {
             await sleep((searchDelaySeconds ?? 3) * 1000);
+            images.check();
             const baseInfos = await defaultAnswerWrapperHandler(answererWrappers, {
               type: questionType,
               title,
@@ -7668,6 +7687,7 @@ function workOrExam(
               deepThinking,
               skipCache: Boolean(workerOptions.skipCache)
             });
+            images.observe(baseInfos);
             return withTikuAdapterAdminWarnings(
               appendAIFallbackSearchInfos(
                 baseInfos,
@@ -7676,13 +7696,14 @@ function workOrExam(
                   title,
                   type: questionType ?? 'unknown',
                   optionsText,
-                  questionEvidence
+                  questionEvidence,
+                  fallbackEvidence: images.fallback
                 }
               )
             );
           };
           const requestKey = JSON.stringify([
-            title, questionType ?? 'unknown', optionsText, questionEvidence,
+            title, questionType ?? 'unknown', optionsText, images.identity,
             false, enableAIFallbackAnswer, deepThinking, aiFallbackFailureAction
           ]);
           return workerOptions.skipCache === true ? request() : deduplicateSearchRequest(requestKey, request);
@@ -7995,7 +8016,7 @@ function workOrExam(
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: document,
-      prepareReset: () => { answerRun.cancel(); taskBusy = false; uploadInProgress = false; retryInFlight = false; },
+      prepareReset: () => { imageSession.expire(); answerRun.cancel(); taskBusy = false; uploadInProgress = false; retryInFlight = false; },
       getQuestions: () => liveRoots().map((root) => ({ question: workOrExamQuestionTitleTransform(Array.from(root.querySelectorAll<HTMLElement>(workOrExamTitleSelector))),
         type: normalizeResultQuestionType(resolveAnswerSearchType(root)), requested: false, resolved: false, searchInfos: [] })),
       authorizeReset: requireTikuWorkAgreement,
@@ -8289,7 +8310,7 @@ function workOrExam(
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: document,
-      prepareReset: () => { answerRun.cancel(); stepwiseTaskActive = false; stepwiseUploadInProgress = false; stepwiseRetryInFlight = false; },
+      prepareReset: () => { imageSession.expire(); answerRun.cancel(); stepwiseTaskActive = false; stepwiseUploadInProgress = false; stepwiseRetryInFlight = false; },
       getQuestions: () => bulkResetQuestions ?? getStepwiseResults().map(({ question, type, searchIdentity }) => ({
         question, type, searchIdentity, requested: false, resolved: false, searchInfos: []
       })),
