@@ -16,7 +16,8 @@ case "${1-}:$#" in
   *) echo "Usage: $0 [--all|--normal|--fresh-install|--cross-tab-admission|--retry|--double-conflict|--withdrawal|--deny-401|--deny-403|--alarm]" >&2; exit 2 ;;
 esac
 
-if [[ -z ${CX_BROWSER_EXECUTABLE-} ]]; then
+specified=${CX_BROWSER_EXECUTABLE-}
+if [[ -z $specified ]]; then
   CX_BROWSER_EXECUTABLE=$(node --input-type=module -e "import puppeteer from 'puppeteer'; console.log(await puppeteer.executablePath())")
 fi
 [[ $CX_BROWSER_EXECUTABLE = /* && -f $CX_BROWSER_EXECUTABLE && -x $CX_BROWSER_EXECUTABLE &&
@@ -77,8 +78,7 @@ if [[ -w /dev/shm && $(stat -fc %T /dev/shm) = tmpfs ]] &&
 fi
 data=$(mktemp -d "$base/t08-browser.XXXXXXXX")
 trap 'rm -r --one-file-system -- "$data" "$scratch"' EXIT
-test_env=(PATH="$PATH" HOME="$data" TMPDIR="$data" LANG=C.UTF-8
-  CX_BROWSER_EXECUTABLE="$CX_BROWSER_EXECUTABLE" CX_CI_REPORT_DIR="${CX_CI_REPORT_DIR-}")
+test_env=(PATH="$PATH" HOME="$data" TMPDIR="$data" LANG=C.UTF-8 CX_CI_REPORT_DIR="${CX_CI_REPORT_DIR-}")
 # Ubuntu can restrict unprivileged user namespaces for Chrome for Testing.
 # Only reuse Chrome's own installed sandbox, never a helper from the checkout.
 # Do not change system policy, file permissions or the browser's TLS checks.
@@ -92,19 +92,58 @@ if [[ ${isolate[0]} == sudo ]]; then
   fi
 fi
 
-# Report a classified failure even when Chromium closes its pipe before
-# Puppeteer connects. This blank profile sees neither test data nor an extension.
-if ! run_isolated timeout 30 "$CX_BROWSER_EXECUTABLE" --headless --no-first-run \
-    --disable-background-networking --user-data-dir="$data/preflight" --dump-dom about:blank \
-    >"$scratch/startup.log" 2>&1; then
+# Probe only sandboxed browsers, before any case starts. Chromium snapshots
+# support the startup flag. For branded Chrome use Puppeteer's extension API
+# and the distro's existing Chrome sandbox policy. Never retry failed cases.
+probe_browser() {
+  local label=$1 browser=$2 mode=$3 reason
+  [[ -f $browser && -x $browser && $(od -An -tx1 -N4 "$browser" | tr -d '[:space:]') == 7f454c46 ]] || return 1
+  if run_isolated timeout 35 node --input-type=module - "$browser" "$mode" \
+      >"$scratch/startup.log" 2>&1 <<'JS'
+import {mkdtemp,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import puppeteer from 'puppeteer';
+const [, , executablePath, mode] = process.argv;
+const root = await mkdtemp(join(process.env.TMPDIR, 'probe-'));
+await writeFile(join(root, 'manifest.json'), JSON.stringify({
+  manifest_version:3, name:'Local extension probe', version:'1', background:{service_worker:'probe.js'}
+}));
+await writeFile(join(root, 'probe.js'), 'chrome.runtime.onInstalled.addListener(() => {});');
+const browser = await puppeteer.launch({
+  executablePath, enableExtensions:true, pipe:true, headless:true, dumpio:true,
+  timeout:15000, protocolTimeout:10000, acceptInsecureCerts:false,
+  args:['--disable-background-networking', '--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND',
+    ...(mode === 'api' ? [] : ['--load-extension=' + root])]
+});
+try {
+  if (mode === 'api') await browser.installExtension(root);
+  await browser.waitForTarget(t => t.type() === 'service_worker' && t.url().endsWith('/probe.js'), {timeout:8000});
+} finally {
+  await browser.close();
+}
+JS
+  then
+    echo "Isolated Chrome preflight: $label ready ($mode)"
+    test_env+=(CX_BROWSER_EXECUTABLE="$browser" CX_T08_EXTENSION_MODE="$mode")
+    return 0
+  fi
   case "$(cat "$scratch/startup.log")" in
     *'No usable sandbox'*|*'SUID sandbox'*|*'Failed to move to new namespace'*) reason=sandbox ;;
     *'error while loading shared libraries'*) reason=shared-library ;;
+    *'Extensions.loadUnpacked'*|*'TimeoutError'*) reason=extension ;;
     *'Permission denied'*) reason=permission ;;
     *) reason=startup ;;
   esac
-  echo "Isolated Chrome preflight failed: $reason" >&2
-  exit 1
+  echo "Isolated Chrome preflight failed: $label $reason" >&2
+  return 1
+}
+
+if [[ ${isolate[0]} == sudo && -z $specified ]]; then
+  probe_browser chromium /usr/local/share/chromium/chrome-linux/chrome startup ||
+    probe_browser chrome /opt/google/chrome/chrome api ||
+    probe_browser testing "$CX_BROWSER_EXECUTABLE" startup || exit 1
+else
+  probe_browser testing "$CX_BROWSER_EXECUTABLE" startup || exit 1
 fi
 if [[ ${cases[0]} != alarm ]]; then
   provider=${TIKUHELPER_ROOT:-"$cx/../TiKuHelper"}

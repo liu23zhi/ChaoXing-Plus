@@ -115,12 +115,14 @@ test('ordinary MV3 wakes a stopped worker on the real one-shot alarm and replays
     env[key] = join(root, name);
     await mkdir(env[key], {mode:0o700});
   }
+  const useAPI = process.env.CX_T08_EXTENSION_MODE === 'api';
   browser = await puppeteer.launch({
     executablePath: executable, userDataDir: join(root, 'profile'), headless: true, pipe: true,
     enableExtensions: true, acceptInsecureCerts: false, env, timeout: 30_000, protocolTimeout: 30_000,
     dumpio: process.env.CX_BROWSER_DUMPIO === '1',
-    args: [...diagnosticBrowserArgs, '--load-extension=' + ext],
+    args: useAPI ? diagnosticBrowserArgs : [...diagnosticBrowserArgs, '--load-extension=' + ext],
   });
+  if (useAPI) await browser.installExtension(ext);
   const isWorker = target => target.type() === 'service_worker' &&
     /^chrome-extension:\/\/[a-p]{32}\/owned-worker\.js$/.test(target.url());
   const initial = await browser.waitForTarget(isWorker, {timeout: 12_000});

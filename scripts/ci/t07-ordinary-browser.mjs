@@ -323,9 +323,11 @@ async function main() {
     let workerURL;
     const internal = path => new URL(path, workerURL).href;
     const launch = async () => {
+      const useAPI = process.env.CX_T08_EXTENSION_MODE === 'api';
       browser = await puppeteer.launch({headless: true, pipe: true, acceptInsecureCerts: false, enableExtensions: true, signal: timeout,
         userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 30000, protocolTimeout: 30000,
-        args: [...diagnosticBrowserArgs, '--load-extension=' + extension]});
+        args: useAPI ? diagnosticBrowserArgs : [...diagnosticBrowserArgs, '--load-extension=' + extension]});
+      if (useAPI) await browser.installExtension(extension);
       if (!workerURL) {
         const worker = await browser.waitForTarget(t => t.type() === 'service_worker' &&
           /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(t.url()), {timeout: 15000});

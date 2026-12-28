@@ -6,6 +6,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Requires Windows filesystem semantics.' }
 
+. (Join-Path $PSScriptRoot 'job-volume.ps1')
 $source = [IO.File]::ReadAllText($Harness)
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
 $interop = $ast.Find({ param($n) $n -is [Management.Automation.Language.CommandAst] -and
@@ -36,6 +37,34 @@ $junction = Join-Path $tmp 'guest-link'
 $dangling = Join-Path $tmp 'missing-target-link'
 $rootfsLink = $null
 try {
+    Test-OwnedCase 'only the exact freshly attached blank virtual disk can be initialized' {
+        $image = @{Attached=$true; ImagePath='fixture.vhdx'; DevicePath='\\.\PhysicalDrive7'; Size=4GB}
+        $disk = @{Number=7; BusType='File Backed Virtual'; IsBoot=$false; IsSystem=$false; IsOffline=$false;
+            IsReadOnly=$false; Size=4GB; NumberOfPartitions=0; PartitionStyle='RAW'}
+        Assert-FreshJobDisk $image $disk 'fixture.vhdx'
+        $wrong = @{Number=8; BusType='SATA'; IsBoot=$true; IsSystem=$true; IsReadOnly=$true; IsOffline=$true;
+            PartitionStyle='GPT'; NumberOfPartitions=1; Size=8GB}
+        foreach ($key in $wrong.Keys) {
+            $bad = $disk.Clone()
+            $bad[$key] = $wrong[$key]
+            $refused = $false
+            try { Assert-FreshJobDisk $image $bad 'fixture.vhdx' } catch { $refused = $true }
+            if (!$refused) { throw "Accepted wrong $key." }
+        }
+        $refused = $false
+        try { Assert-FreshJobDisk $image $disk 'other.vhdx' } catch { $refused = $true }
+        if (!$refused) { throw 'Accepted unrelated image.' }
+    }
+    Test-OwnedCase 'a replaced image path cannot remove a sibling file' {
+        $uid = [guid]::NewGuid().ToString('N')
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $tmp "cx-d04-media-$uid")).FullName
+        $canary = Join-Path $folder 'keep'
+        [IO.File]::WriteAllText($canary, 'owned test fixture')
+        $state = @{Parent=$tmp; Directory=$folder; Id=$uid; File=$canary; Owned=$true; Created=$true; MountAttempted=$false}
+        $refused = $false
+        try { Remove-GuestVolume $state } catch { $refused = $true }
+        if (!$refused -or [IO.File]::ReadAllText($canary) -cne 'owned test fixture') { throw 'Replaced path was not rejected.' }
+    }
     Test-OwnedCase 'compile errors retain only a bounded allowlisted label' {
         $sample = @(
             'D04_BUILD_STAGE=tools',
@@ -150,4 +179,4 @@ try {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
 if ($failed.Count) { throw "$($failed.Count) owned WSL cleanup checks failed." }
-Write-Host '11 owned cleanup and diagnostic checks passed; WSL, trust, and system policy were not touched.'
+Write-Host '13 owned cleanup and diagnostic checks passed; WSL, trust, and system policy were not touched.'

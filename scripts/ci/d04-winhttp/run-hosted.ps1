@@ -52,38 +52,15 @@ $certutil = Join-Path $env:SystemRoot 'System32/certutil.exe'
 $linux = @('--distribution', $distro, '--user', 'root', '--cd', '/', '--exec')
 $dir = Join-Path $temp "d04-$($id.Substring(0,12))"
 $dirOwned = $false
-$guest = Join-Path $dir 'guest'
-$guestParent = $temp
-$guestOwned = $false
-$separateGuest = $false
+. (Join-Path $PSScriptRoot 'job-volume.ps1')
 
-# WSL1 stores Linux metadata in the installation filesystem. A hosted runner's D:
-# may now be ReFS. In that case place ONLY the installation on local fixed NTFS.
-function Get-LocalVolume([string]$Location) {
-    $rootPath = [IO.Path]::GetPathRoot($Location)
-    if ($rootPath -notmatch '^[a-zA-Z]:\\$') { throw 'D04 requires a local drive, not a share.' }
-    return [IO.DriveInfo]::new($rootPath)
-}
-$volume = Get-LocalVolume $temp
-if ($volume.DriveFormat -ine 'NTFS' -or $volume.DriveType -ne [IO.DriveType]::Fixed) {
-    $userLocal = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-    if (!$userLocal -or !$env:SystemRoot) { throw 'No disposable local system-volume profile for WSL1.' }
-    $fallback = Get-Item -LiteralPath (Join-Path $userLocal 'Temp')
-    if (!$fallback.PSIsContainer) { throw 'Local profile Temp is not a directory.' }
-    $guestParent = $fallback.FullName.TrimEnd('\')
-    $volume = Get-LocalVolume $guestParent
-    if ($volume.DriveFormat -ine 'NTFS' -or $volume.DriveType -ne [IO.DriveType]::Fixed -or
-        $volume.Name -ine [IO.Path]::GetPathRoot($env:SystemRoot) -or
-        $guestParent -ieq $workspace -or $guestParent.StartsWith("$workspace\", [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'WSL1 needs a disposable, off-workspace directory on the current-user fixed NTFS system volume.'
-    }
-    $guest = Join-Path $guestParent "cx-d04-guest-$id"
-    $separateGuest = $true
-    Write-Host 'D04: staging only the WSL1 installation in disposable current-user NTFS Temp.'
-}
+# The runner temp can be ReFS. WSL gets a freshly created NTFS guest
+# volume regardless of the backing filesystem. Keep it outside $dir.
+$guestParent = $temp
 for ($d = Get-Item -LiteralPath $guestParent; $null -ne $d; $d = $d.Parent) {
     if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a redirected WSL1 install directory.' }
 }
+$media = @{ Parent=$guestParent; Id=$id; Owned=$false; Created=$false; MountAttempted=$false }
 $publicCert = Join-Path $dir 'job-ca.cer'
 $caPath = $userCaPath = $null
 $trustAttempted = $false
@@ -336,8 +313,10 @@ try {
     $readyDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'ready')).FullName
     Invoke-Step 'WinHTTP native ready queue invariants' $client @('--ready-probe',$readyDir) 30
     Write-Host 'D04_READY_PROBE=PASS'
+    $stage = 'prepare isolated WSL1 volume'
+    New-GuestVolume $media
+    $guest = $media.Guest
     [void](New-Item -ItemType Directory -Path $guest)
-    $guestOwned = $true
     $importAttempted = $true
     Invoke-Step 'import disposable WSL1 rootfs' $wsl @('--import',$distro,$guest,$archive.FullName,'--version','1') 240
     Invoke-Guest 'prepare fresh private Linux runtime' @('/bin/sh','-ec',
@@ -422,7 +401,7 @@ try {
     # exception type/HRESULT reaches logs; no arbitrary stdout, stderr or exception text.
     $cause = $_.Exception
     $primary = if ($cause.Data['D04Safe']) { $cause.Message } else {
-        "$stage failed ($($cause.GetType().Name), HRESULT $($cause.HResult))."
+        "$stage failed ($($cause.GetType().Name), HRESULT $($cause.HResult), line $($_.InvocationInfo.ScriptLineNumber))."
     }
     [Console]::Error.WriteLine("D04_PRIMARY_FAILURE=$primary")
 } finally {
@@ -465,23 +444,17 @@ try {
             if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) { throw 'Job distro still registered.' }
         } catch { $cleanErrors.Add($_.Exception.Message) }
     }
-    $guestRemoved = !$guestOwned
-    if ($guestOwned) {
+    if ($media.Owned) {
         try {
             if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) { throw 'Job distro still registered.' }
-            Wait-GuestRemoval $guest 90
-            $guestRemoved = $true
+            Remove-GuestVolume $media
         } catch {
-            $cause = $_.Exception
-            $cleanErrors.Add($(if ($cause.Data['D04Safe']) { $cause.Message } else { 'Owned WSL1 install cleanup not verified.' }))
+            $cleanErrors.Add("Job image cleanup not verified ($($_.Exception.GetType().Name), line $($_.InvocationInfo.ScriptLineNumber)).")
         }
     }
     if ($dirOwned) {
         try {
-            if (!$separateGuest -and (!$guestRemoved -or (Get-GuestPathState $guest) -cne 'absent')) {
-                throw 'Guest removal incomplete.'
-            }
-            # Only our Windows scratch can be recursed into, after guest absence is established.
+            # Ordinary host scratch only. The guest volume is a separate sibling.
             if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
             if (Test-Path -LiteralPath $dir) { throw 'Owned Windows scratch still present.' }
         } catch { $cleanErrors.Add('Owned Windows scratch not fully removed.') }

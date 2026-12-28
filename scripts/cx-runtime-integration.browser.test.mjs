@@ -110,7 +110,15 @@ async function expectSearch(page, click) {
 
 async function togglePause(page) {
   await page.bringToFront();
-  await (await pauseButton(page)).click();
+  const button = await pauseButton(page);
+  // Chrome suspends the outgoing dialog animation in a background tab. After
+  // focus returns, a visible button can still be covered for several frames.
+  await page.waitForFunction(element => {
+    const rect = element.getBoundingClientRect();
+    return !element.disabled && element.contains(document.elementFromPoint(
+      rect.left + rect.width / 2, rect.top + rect.height / 2));
+  }, { timeout: 5000 }, button);
+  await button.click();
   await page.waitForFunction(() => document.documentElement.getAttribute('data-chaoxing-plus-tab-pause-pending') !== 'true');
 }
 
