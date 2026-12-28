@@ -28,9 +28,14 @@ test('common work results panel renders pause continue and retry controls', asyn
 test('common work results panel uses the shared tone helper for number and question views', async () => {
   const source = await readCommonSource();
 
-  assert.equal(source.includes("const tone = resolveWorkResultTone(result, index === state.workResults.currentResultIndex);"), true);
+  assert.equal(source.includes("const tone = resolveWorkResultTone(result, false);"), true);
+  assert.equal(source.includes("if (tone === 'active')"), true);
   assert.equal(source.includes("if (tone === 'manual')"), true);
   assert.equal(source.includes("if (tone === 'danger')"), true);
+  assert.equal(source.includes("legend.dataset.cxResultLegend = 'true';"), true);
+  assert.equal(source.includes("button.dataset.cxResultTile = 'true';"), true);
+  assert.equal(source.includes("button.dataset.cxResultStatus = tone;"), true);
+  assert.equal(source.includes("button.dataset.cxResultSelected = isSelected ? 'true' : 'false';"), true);
   assert.equal(source.includes("item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';"), true);
   assert.equal(source.includes('formatWorkResultStatus(result)'), true);
 });

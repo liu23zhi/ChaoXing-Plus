@@ -156,8 +156,10 @@ export class OCSWorker extends CommonEventEmitter {
             catch (err) {
                 error = String(err);
             }
-            if (this.isClose)
+            if (this.isClose) {
+                result.searching = false;
                 return;
+            }
             result.ctx = ctx;
             result.searching = false;
             result.requested = true;
