@@ -108,7 +108,7 @@ export function onBrowserSettingsLockChanged(listener: () => void) {
   }
 }
 
-export const EXAM_IMAGE_HASH = '95a25914969037aa0bc6e74e538a84aa88034e05e4c731a13ff440d38c27b876';
+export const EXAM_IMAGE_HASH = '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746';
 
 export async function hasImageAgreement(base: string, key: string, scriptIdentity = '', mayDispatch?: () => boolean): Promise<boolean> {
   if (!allowedProviderURL(base) || !key) return false;

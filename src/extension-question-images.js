@@ -73,7 +73,7 @@ export function registerQuestionImages(api, native = false) {
     if (prefs[LEARNING_ENABLED_KEY] === false || settingsLocked(prefs)) return false;
     if (native) return (await readNativeSession(api))?.imageAgreement === true;
     return view?.phase === 'accepted' && !view.publicReadOnly && !view.consentPending
-        && view.acceptedVersion === 'v1.2' && view.document?.version === 'v1.2' && view.document.hash === EXTENSION_IMAGE_HASH;
+        && view.acceptedVersion === 'v1.0' && view.document?.version === 'v1.0' && view.document.hash === EXTENSION_IMAGE_HASH;
   }
   async function capture(tab, area, signal) {
     if (!tab.active || signal.aborted || !await api.permissions.contains(capturePermission)) return;
