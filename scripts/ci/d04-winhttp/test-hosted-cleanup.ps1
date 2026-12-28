@@ -12,7 +12,7 @@ $interop = $ast.Find({ param($n) $n -is [Management.Automation.Language.CommandA
     $n.Extent.Text -like 'Add-Type -Namespace CxD04 -Name Wsl -MemberDefinition*' }, $false)
 & ([scriptblock]::Create($interop.Extent.Text))
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -in @('Stop-Step','Get-GuestPathState','Wait-GuestRemoval','Stop-ProviderClient') }, $false)) {
+    $n.Name -in @('Stop-Step','Get-GuestPathState','Wait-GuestRemoval','Stop-ProviderClient','Test-GuestListed') }, $false)) {
     . ([scriptblock]::Create($fn.Extent.Text))
 }
 
@@ -104,11 +104,21 @@ try {
             $child.Dispose()
         }
     }
-    Test-OwnedCase 'finally terminates, reaps, then unregisters' {
+    Test-OwnedCase 'running guest check matches only this job in narrow and wide listings' {
+        $name = 'cx-d04-fixture'
+        $list = "other`r`n$name`r`n"
+        $wide = [Text.Encoding]::UTF8.GetString([Text.Encoding]::Unicode.GetBytes("`u{FEFF}$name`r`n"))
+        if (!(Test-GuestListed $list $name) -or !(Test-GuestListed $wide $name) -or
+            (Test-GuestListed "$name-extra`r`n" $name) -or (Test-GuestListed '' $name)) {
+            throw 'Running guest check did not match the exact private name.'
+        }
+    }
+    Test-OwnedCase 'finally terminates, reaps, checks for shutdown, then unregisters' {
         $terminate = $source.IndexOf("@('--terminate',`$distro)")
         $reap = $source.IndexOf('Stop-ProviderClient $server.Process')
+        $wait = $source.IndexOf('try { Wait-JobGuestStopped }')
         $unregister = $source.IndexOf("@('--unregister',`$distro)")
-        if (!($terminate -ge 0 -and $terminate -lt $reap -and $reap -lt $unregister)) {
+        if (!($terminate -ge 0 -and $terminate -lt $reap -and $reap -lt $wait -and $wait -lt $unregister)) {
             throw 'Owned provider client must be reaped between termination and unregister.'
         }
     }
@@ -121,4 +131,4 @@ try {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
 if ($failed.Count) { throw "$($failed.Count) owned WSL cleanup checks failed." }
-Write-Host '9 owned cleanup checks passed; WSL, trust, and system policy were not touched.'
+Write-Host '10 owned cleanup checks passed; WSL, trust, and system policy were not touched.'

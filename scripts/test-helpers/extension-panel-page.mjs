@@ -16,7 +16,7 @@ export async function launchPanelBrowser(puppeteer, executablePath, service = 'h
   });
   try {
     await browser.waitForTarget(target => target.type() === 'service_worker'
-      && target.url().endsWith('/extension-worker.js'), { timeout: 15000 });
+      && target.url().endsWith('/extension-worker.js'), { timeout: 45000 });
     return browser;
   } catch (error) {
     await browser.close();

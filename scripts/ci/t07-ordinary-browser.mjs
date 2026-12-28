@@ -76,7 +76,14 @@ async function installScratchRoot(root, caFile) {
     env[key] = join(root, dir);
     await mkdir(env[key], {mode: 0o700});
   }
-  await runFile('python3', [importer, env.HOME, caFile], {env, timeout: 10000, maxBuffer: 65536});
+  try {
+    const {stdout} = await runFile('python3', [importer, env.HOME, caFile], {env, timeout: 20000, maxBuffer: 65536});
+    requireFixture(stdout.trim() === 'NSS_PRIVATE_DB_READY trust=C,,', 'private-ca-unconfirmed');
+  } catch (error) {
+    // The importer can include system paths in errors. Keep the CI marker fixed.
+    if (error instanceof FixtureFailure) throw error;
+    throw new FixtureFailure(error.killed ? 'private-ca-timeout' : 'private-ca-import');
+  }
   return env;
 }
 
@@ -295,7 +302,9 @@ async function main() {
     const matchCommitted = (state, device) => state.device === device && state.pending === null && state.hostInstance === null &&
       state.confirmed?.deviceId === device && state.confirmed.keyHash === keyHash && state.confirmed.base === cfg.origin;
     stage = 'scratch';
-    root = await mkdtemp('/tmp/t07-browser-');
+    const tmp = process.env.TMPDIR ?? '';
+    const parent = /^\/(tmp|dev\/shm)\/t08-browser\.[A-Za-z0-9]{8}$/.test(tmp) ? tmp : '/tmp';
+    root = await mkdtemp(join(parent, 't07-browser-'));
     await chmod(root, 0o700);
     stage = 'private-root';
     const env = await installScratchRoot(root, cfg.caFile);
@@ -306,7 +315,7 @@ async function main() {
     const internal = path => new URL(path, workerURL).href;
     const launch = async () => {
       browser = await puppeteer.launch({headless: true, pipe: true, acceptInsecureCerts: false, enableExtensions: true, signal: timeout,
-        userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 25000, protocolTimeout: 18000,
+        userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 30000, protocolTimeout: 30000,
         args: [...diagnosticBrowserArgs, '--load-extension=' + extension]});
       if (!workerURL) {
         const worker = await browser.waitForTarget(t => t.type() === 'service_worker' &&

@@ -54,7 +54,7 @@ async function openPanelPage(t, theme) {
       void request.abort();
     }
   });
-  await page.goto('http://a.chaoxing.com/exam-ans/exam/list');
+  await page.goto('https://a.chaoxing.com/exam-ans/exam/list');
   await page.evaluate(({ bootstrapSource, config }) => {
     window.__CX_WIN_INSTANCE__ = 'theme-host';
     window.__CX_WIN_CONFIG_JSON__ = config;

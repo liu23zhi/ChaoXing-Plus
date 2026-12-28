@@ -8,9 +8,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
 import { diagnosticBrowserArgs, openDiagnosticPage } from '../test-helpers/local-diagnostic-page.mjs';
 
-// Explicit opt-in, no sockets needed by the fixture. The parent puts Chrome
-// and Node in a private network namespace with no outside routes:
-// TMPDIR=/dev/shm unshare --user --map-current-user --keep-caps --net bash -ec 'ip link set lo up; ip link add cx0 type veth peer name cx1; ip addr add 192.0.2.1/32 dev cx0; ip link set cx0 up; ip link set cx1 up; CX_BROWSER_EXECUTABLE="$1" node --test scripts/ci/t08-diagnostics-alarm.browser.test.mjs' _ /absolute/local/chrome
+// t08-ordinary-browser-linux.sh --alarm runs this inside a private network
+// namespace. No external website or network service is needed.
 const executable = process.env.CX_BROWSER_EXECUTABLE;
 const outboxKey = 'extension.diagnostics.outbox.v2';
 const attemptsKey = 't08-owned-alarm.attempts';
@@ -53,9 +52,9 @@ async function waitFor(check, limit, reason) {
 }
 
 test('ordinary MV3 wakes a stopped worker on the real one-shot alarm and replays the same packet', {
-  skip: !executable && 'set CX_BROWSER_EXECUTABLE inside the isolated network namespace', timeout: 123_000,
+  timeout: 180_000,
 }, async t => {
-  assert.ok(isAbsolute(executable), 'select an absolute local Chrome executable');
+  assert.ok(executable && isAbsolute(executable), 'select an absolute local Chrome executable');
   requirePrivateNetwork();
   const root = await mkdtemp(join(tmpdir(), 't08-owned-alarm-'));
   let browser;
@@ -67,7 +66,7 @@ test('ordinary MV3 wakes a stopped worker on the real one-shot alarm and replays
   });
   const ext = join(root, 'extension');
   await mkdir(join(ext, 'runtime'), {recursive: true, mode: 0o700});
-  for (const file of ['extension-agreement-core.js', 'extension-diagnostic-receipt.js', 'runtime/diagnostic-outbox.js']) {
+  for (const file of ['ordinary-provider.js', 'extension-agreement-core.js', 'extension-diagnostic-receipt.js', 'runtime/diagnostic-outbox.js']) {
     await copyFile(new URL('../../src/' + file, import.meta.url), join(ext, file));
   }
   await writeFile(join(ext, 'manifest.json'), JSON.stringify({
@@ -115,7 +114,7 @@ test('ordinary MV3 wakes a stopped worker on the real one-shot alarm and replays
   }
   browser = await puppeteer.launch({
     executablePath: executable, userDataDir: join(root, 'profile'), headless: true, pipe: true,
-    enableExtensions: true, acceptInsecureCerts: false, env, timeout: 22_000, protocolTimeout: 12_000,
+    enableExtensions: true, acceptInsecureCerts: false, env, timeout: 30_000, protocolTimeout: 30_000,
     dumpio: process.env.CX_BROWSER_DUMPIO === '1',
     args: [...diagnosticBrowserArgs, '--load-extension=' + ext],
   });

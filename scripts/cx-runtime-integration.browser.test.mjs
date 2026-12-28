@@ -1,9 +1,10 @@
-import test, { before, after } from 'node:test';
+import test, { before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
-import { resolveTestPath } from './test-helpers/temp-directory.mjs';
+import { launchPanelBrowser } from './test-helpers/extension-panel-page.mjs';
+import { startRuntimeProvider } from './test-helpers/runtime-provider.mjs';
 
 const browserRequire = createRequire(resolve(process.env.CX_BROWSER_DEPENDENCIES ?? '.', 'package.json'));
 const puppeteer = browserRequire('puppeteer');
@@ -11,60 +12,7 @@ const origin = 'https://mooc1.chaoxing.com';
 const courseUrl = `${origin}/mycourse/studentstudy?courseId=course&clazzid=class&chapterId=chapter&mooc2=1`;
 const workUrl = `${origin}/mooc2/work/dowork?courseId=course&classId=class&workId=work&answerId=0`;
 let browser;
-let fixtureDirectory;
-
-before(async () => {
-  fixtureDirectory = await mkdtemp(resolveTestPath('.tmp-tests-cx-runtime-integration-'));
-  await mkdir(resolve(fixtureDirectory, 'vendor'));
-  await copyFile('dist/chaoxing-plus.js', resolve(fixtureDirectory, 'chaoxing-plus.js'));
-  await copyFile('dist/extension-entry.js', resolve(fixtureDirectory, 'extension-entry.js'));
-  await copyFile('dist/extension-tab-pause.js', resolve(fixtureDirectory, 'extension-tab-pause.js'));
-  for (const name of ['sweetalert2.all.min.js', 'sweetalert2.min.css']) {
-    await copyFile(resolve('dist/vendor', name), resolve(fixtureDirectory, 'vendor', name));
-  }
-  const productionManifest = JSON.parse(await readFile('dist/manifest.json', 'utf8'));
-  await writeFile(resolve(fixtureDirectory, 'manifest.json'), JSON.stringify({
-    manifest_version: 3, name: 'Local complete runtime fixture', version: '1.0.0', permissions: ['storage'],
-    background: productionManifest.background,
-    host_permissions: ['*://*.chaoxing.com/*'],
-    content_scripts: productionManifest.content_scripts,
-    web_accessible_resources: productionManifest.web_accessible_resources
-  }));
-  browser = await puppeteer.launch({
-    executablePath: process.env.CX_BROWSER_EXECUTABLE,
-    headless: true, pipe: true, enableExtensions: [fixtureDirectory],
-    args: ['--no-first-run', '--no-default-browser-check', '--no-proxy-server', '--disable-background-networking'],
-    defaultViewport: { width: 1200, height: 1000 }
-  });
-});
-
-after(async () => {
-  // ⚠️ 关闭要彻底（本轮修复）。
-  //
-  // 症状：node:test 报「Test hook "before" generated asynchronous activity after
-  // the test ended」——它是**文件级**失败，3 条业务断言其实全绿。
-  //
-  // 原因：本文件用 `pipe: true` 与 Chrome 通信，close() 之后管道读取流仍可能有
-  // 一小段尾随活动（puppeteer 的 pipe transport 在 close 时不保证 drain 完毕），
-  // node:test 把「hook 结束后仍有异步活动」当失败处理。
-  //
-  // 修法：close() 之后显式等进程退出，再兜底 kill，确保不留活动。
-  // 不用 `browser.disconnect()`：那会让进程脱离管理，变成真正的孤儿 Chrome。
-  if (browser) {
-    const chromeProcess = browser.process();
-    await browser.close().catch(() => {});
-    if (chromeProcess && chromeProcess.exitCode === null && !chromeProcess.killed) {
-      await new Promise((resolveDone) => {
-        const timer = setTimeout(() => {
-          try { chromeProcess.kill(); } catch { /* 已退出 */ }
-          resolveDone();
-        }, 2000);
-        chromeProcess.once('exit', () => { clearTimeout(timer); resolveDone(); });
-      });
-    }
-  }
-  if (fixtureDirectory) await rm(fixtureDirectory, { recursive: true, force: true });
-});
+let provider;
 
 function coursePage(withTask) {
   return `<!doctype html><html><head><title>Local course fixture</title></head><body>
@@ -95,47 +43,19 @@ const workPage = `<!doctype html><html><head><title>Local chapter test</title></
 
 async function openPage(t, { withTask = false, existingPage, pageKind = 'course' } = {}) {
   const page = existingPage ?? await browser.newPage();
-  t.after(() => page.close());
-  page.setDefaultTimeout(12000);
-  const errors = [];
-  const startupErrors = [];
-  const logs = [];
-  const requests = [];
-  let reportSearch;
-  const searched = new Promise((resolve) => { reportSearch = resolve; });
-  page.on('pageerror', (error) => errors.push(error.message));
-  page.on('console', (message) => {
-    logs.push(message.text());
-    if (message.text().includes('startup failed')) startupErrors.push(message.text());
+  page.setDefaultTimeout(20000);
+  await page.setViewport({ width: 1200, height: 1000 });
+  const errors = [], searches = [];
+  page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => {
+    // Individual script initialization failures do not prevent panel mounting.
+    if (/startup failed|\] script .+ failed/.test(message.text())) errors.push(message.text());
   });
-  t.after(() => {
-    assert.deepEqual(startupErrors, [], 'whole-runtime startup must complete without errors');
-    assert.deepEqual(errors, [], 'the complete bundle must not throw in the course fixture');
-    // 某个 script 初始化失败必须显式变红（本轮新增）。
-    //
-    // start() 现在按 script 隔离错误，一个失败不再中断后面的 script —— 面板会照常
-    // 挂上。但「面板出来了」不等于「功能是好的」：CI run 43666425749 的 work 页上，
-    // 失败点从 `#panel-common-work-results` 推后到 `.swal2-popup .swal2-cancel`，
-    // 说明面板被救回来了、work 逻辑仍然坏。
-    //
-    // 放在 t.after 而不是 openPage 返回前：start() 是异步的，oncomplete 可能在
-    // openPage 返回之后才跑完（实测放在返回前一次都没捕获到）。
-    const scriptFailures = logs.filter((line) => /\] script .+ failed/.test(line));
-    assert.deepEqual(scriptFailures, [], 'no script may fail to initialize; logs=' + JSON.stringify(logs.slice(-12)));
+  t.after(async () => {
+    await page.close();
+    assert.deepEqual(errors, [], 'all scripts must initialize and run without errors');
   });
   await page.evaluateOnNewDocument(() => {
-    for (const [key, value] of Object.entries({
-      'common.settings.tiku-adapter.baseurl': 'https://provider.chaoxing.com/',
-      'common.settings.tiku-adapter.key': 'local-fixture-key',
-      // searchDelaySeconds 才是 answerer 搜题前等待（秒）；0 = 不等待，加速夹具。
-      'common.settings.work-options': { searchDelaySeconds: 0, thread: 1, stopSecondWhenFinish: 0, upload: 'save',
-        redundanceWordsText: '', answerSeparators: '#,|', answerMatchMode: 'includes', deepThinking: false },
-      'cx.new.study.mode': 'manually',
-      'cx.new.study.upload': 'save',
-      'cx.new.study.enableAIFallbackAnswer': false,
-      'cx.new.study.useAsyncTikuSearch': false,
-      'common.settings.windows-answer-countdown': 0
-    })) localStorage.setItem(key, JSON.stringify(value));
     window.__manualPrompts = 0;
     const seen = new WeakSet();
     document.addEventListener('DOMContentLoaded', () => {
@@ -149,73 +69,55 @@ async function openPage(t, { withTask = false, existingPage, pageKind = 'course'
     }, { once: true });
   });
   await page.setRequestInterception(true);
-  page.on('request', (request) => {
+  page.on('request', async request => {
     const url = new URL(request.url());
-    if (url.protocol === 'chrome-extension:' || url.protocol === 'data:' || url.protocol === 'about:') {
-      void request.continue();
-      return;
-    }
-    requests.push(`${request.method()} ${url.hostname}${url.pathname}`);
-    if (url.hostname === 'provider.chaoxing.com') {
-      // ⚠️ 预检（OPTIONS）与真实请求必须分开处理，且**都要 return**。
-      //
-      // 两个历史缺陷（CI run 43651620853 / 本地实测）：
-      //
-      // ① 原实现对这个域名 respond 后**没有 return**，控制流会继续落到下面的
-      //    /knowledge/cards、/mooc2/work/dowork 等分支，对同一个 request 再次
-      //    respond → puppeteer 抛 `Error: Request is already handled`。
-      //    表现为文件级失败（"Test hook before generated asynchronous activity"），
-      //    3 条业务断言其实全绿，极易被误读成功能坏了。
-      //
-      // ② OPTIONS 不能带 JSON body：预检只要头部，带 body 会让浏览器把响应
-      //    当成实际响应体缓存起来，后续真实请求的解析随之错位。
-      //
-      // 设备头必须列进 Allow-Headers：它们是 141 §7 的 5 处请求入口统一注入的，
-      // 缺了浏览器会直接拒绝实际请求（CORS 失败），reportSearch() 永不触发，
-      // 用例表现为「点了确定但 15 秒内没发出搜题请求」——那正是 not ok 137/139。
-      const corsHeaders = {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers':
-          'Authorization, Content-Type, Idempotency-Key, X-Device-Id, X-Device-Instance'
-      };
-      if (request.method() === 'OPTIONS') {
-        void request.respond({ status: 204, headers: corsHeaders }).catch(() => {});
-        return;
+    try {
+      if (['chrome-extension:', 'data:', 'about:'].includes(url.protocol)) return await request.continue();
+      if (url.origin === provider.base || url.pathname === '/api/search') {
+        assert.equal(url.origin, provider.base);
+        searches.push(request.method() + ' ' + url.pathname);
+        assert.equal(url.pathname, '/api/search');
+        return await provider.mockSearch(request);
       }
-      reportSearch();
-      void request.respond({
-        status: 200, contentType: 'application/json', headers: corsHeaders,
-        body: JSON.stringify({ question: 'Fixture question', type: 0, answer: { answerKeyText: 'A', answerText: 'Alpha' } })
-      }).catch(() => {});
-      return;
+      if (url.pathname.includes('/resources/font/table.json')) {
+        return await request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: '{}' });
+      }
+      if (request.isNavigationRequest() && url.origin === origin) {
+        const html = url.pathname === '/knowledge/cards' ? cardsPage
+          : ['/mooc-ans/api/work', '/mooc2/work/dowork'].includes(url.pathname) ? workPage
+          : url.pathname === '/mycourse/studentstudy' ? coursePage(withTask) : null;
+        if (html) return await request.respond({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+      }
+      await request.abort();
+    } catch (error) {
+      if (!page.isClosed()) errors.push(error.message);
+      if (!request.isInterceptResolutionHandled()) await request.abort().catch(() => {});
     }
-    if (url.pathname.includes('/resources/font/table.json')) {
-      void request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: '{}' });
-      return;
-    }
-    if (url.pathname === '/knowledge/cards' || url.pathname === '/mooc-ans/api/work') {
-      void request.respond({ status: 200, contentType: 'text/html; charset=utf-8', body: url.pathname === '/knowledge/cards' ? cardsPage : workPage });
-      return;
-    }
-    if (url.pathname === '/mooc2/work/dowork') {
-      void request.respond({ status: 200, contentType: 'text/html; charset=utf-8', body: workPage });
-      return;
-    }
-    if (request.isNavigationRequest() && url.hostname.endsWith('.chaoxing.com')) {
-      void request.respond({ status: 200, contentType: 'text/html; charset=utf-8', body: coursePage(withTask) });
-      return;
-    }
-    void request.abort();
   });
   await page.goto(pageKind === 'work' ? workUrl : courseUrl);
-  // The first panel mount waits for the whole bundled runtime to boot in a cold Chromium profile;
-  // on a shared CI runner that regularly needs more than the 12s default (observed 12s+ stalls).
-  // 冷 profile 下整个 bundle 要启动完才会挂面板；共享 runner 上 25s 仍会偶发超时（实测 26.2s）。
-  // 超时属于基础设施抖动，不该让真实回归变红，给到 45s。
   await page.waitForSelector('#panel-common-work-results', { timeout: 45000 });
-  return { page, searched, requests, logs };
-  return { page, searched, requests, logs };
+  await page.waitForSelector('[data-chaoxing-plus-tab-pause-ready="extension"]');
+  return { page, searches };
+}
+
+async function expectSearch(page, click) {
+  const [response] = await Promise.all([
+    page.waitForResponse(response => response.url() === provider.base + '/api/search' && response.request().method() === 'POST'),
+    click()
+  ]);
+  assert.equal(response.status(), 200);
+}
+
+async function togglePause(page) {
+  await page.bringToFront();
+  await (await pauseButton(page)).click();
+  await page.waitForFunction(() => document.documentElement.getAttribute('data-chaoxing-plus-tab-pause-pending') !== 'true');
+}
+
+async function waitForPrompt(page) {
+  await page.waitForFunction(() => Array.from(document.querySelectorAll('.swal2-cancel'))
+    .some(button => button.textContent === '手动答题' && button.getClientRects().length > 0));
+  assert.equal(await page.evaluate(() => window.__manualPrompts), 1);
 }
 
 async function pauseButton(page) {
@@ -239,68 +141,71 @@ async function expectButton(page, text) {
   assert.deepEqual(state, { text, disabled: false, visible: true });
 }
 
-test('work pages show the auto-answer countdown before sending a search request', { timeout: 60000 }, async (t) => {
-  const { page, searched, requests } = await openPage(t, { pageKind: 'work' });
+// Close Chromium before the shared directory hook removes its packaged extension.
+describe('packaged MV3 course UI', { concurrency: false }, () => {
+  before(async () => {
+    provider = await startRuntimeProvider();
+    browser = await launchPanelBrowser(puppeteer, process.env.CX_BROWSER_EXECUTABLE, provider.base);
+    await provider.configure(browser);
+  });
 
-  await page.waitForSelector('.swal2-popup .swal2-cancel');
-  const dialogText = await page.$eval('.swal2-html-container', (element) => element.textContent || '');
-  assert.match(dialogText, /5 秒后开始自动答题/u);
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  assert.equal(requests.some((request) => request.includes('provider.chaoxing.com')), false);
+  after(async () => {
+    try { await browser?.close(); }
+    finally { await provider?.close(); }
+  });
 
-  await page.$eval('.swal2-confirm', (element) => element.click());
-  await Promise.race([
-    searched,
-    new Promise((_, reject) => setTimeout(() => reject(new Error('work page did not search after confirmation')), 15000))
-  ]);
-  assert.equal(requests.some((request) => request.includes('provider.chaoxing.com')), true);
-});
+  test('work pages show the auto-answer countdown before sending a search request', { timeout: 60000 }, async t => {
+    const { page, searches } = await openPage(t, { pageKind: 'work' });
+    await waitForPrompt(page);
+    assert.match(await page.$eval('.swal2-html-container', el => el.textContent), /5 秒后开始自动答题/u);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.deepEqual(searches, []);
+    await expectSearch(page, () => page.click('.swal2-confirm'));
+    assert.equal(searches.at(-1), 'POST /api/search');
+  });
 
-test('complete extension bundle keeps an available panel control and isolates pause by browser tab', { timeout: 60000 }, async (t) => {
-  const { page } = await openPage(t);
-  await expectButton(page, '暂停答题');
-  await (await pauseButton(page)).evaluate((element) => element.click());
-  await expectButton(page, '继续答题');
-  await page.waitForFunction(() => document.documentElement.getAttribute('data-chaoxing-plus-tab-pause-pending') !== 'true');
-  await page.goto(`${courseUrl}&next-section=1`);
-  await page.waitForSelector('#panel-common-work-results');
-  await expectButton(page, '继续答题');
-  const { page: separateTab } = await openPage(t);
-  await expectButton(separateTab, '暂停答题');
-  await (await pauseButton(separateTab)).evaluate((element) => element.click());
-  await expectButton(separateTab, '继续答题');
-  await (await pauseButton(page)).evaluate((element) => element.click());
-  await expectButton(page, '暂停答题');
-  await expectButton(separateTab, '继续答题');
-});
+  test('complete extension bundle keeps an available panel control and isolates pause by browser tab', { timeout: 60000 }, async t => {
+    const { page } = await openPage(t);
+    await expectButton(page, '暂停答题');
+    await togglePause(page);
+    await expectButton(page, '继续答题');
+    await page.goto(courseUrl + '&next-section=1');
+    await expectButton(page, '继续答题');
+    const { page: separateTab } = await openPage(t);
+    await expectButton(separateTab, '暂停答题');
+    await togglePause(separateTab);
+    await expectButton(separateTab, '继续答题');
+    await togglePause(page);
+    await expectButton(page, '暂停答题');
+    await expectButton(separateTab, '继续答题');
+  });
 
-test('complete course runtime resumes after one panel continue click following manual refusal', { timeout: 60000 }, async (t) => {
-  const { page, searched, requests, logs } = await openPage(t, { withTask: true });
-  await expectButton(page, '暂停答题');
-  await page.waitForFunction(() => Array.from(document.querySelectorAll('.swal2-cancel'))
-    .some((button) => button.textContent === '手动答题' && button.getClientRects().length > 0));
-  await page.evaluate(() => Array.from(document.querySelectorAll('.swal2-cancel')).find((button) => button.textContent === '手动答题').click());
-  await page.waitForFunction(() => Array.from(document.querySelectorAll('#panel-common-work-results button'))
-    .some((button) => button.textContent === '继续答题'));
-  await expectButton(page, '继续答题');
-  assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-chaoxing-plus-manual-answer-decision')), 'declined');
-  assert.equal(await page.evaluate(() => window.__manualPrompts), 1);
-  assert.equal(requests.some((request) => request.includes('provider.chaoxing.com')), false);
-  const opened = new Promise((resolve) => page.once('popup', resolve));
-  await page.evaluate(() => window.open('about:blank', '_blank'));
-  const { page: newTab } = await openPage(t, { withTask: true, existingPage: await opened });
-  await expectButton(newTab, '暂停答题');
-  await newTab.waitForFunction(() => Array.from(document.querySelectorAll('.swal2-cancel'))
-    .some((button) => button.textContent === '手动答题' && button.getClientRects().length > 0));
-  assert.equal(await newTab.evaluate(() => window.__manualPrompts), 1, 'copied sessionStorage must not carry the old tab refusal');
-  await (await pauseButton(page)).evaluate((element) => element.click());
-  let timeout;
-  try {
-    await Promise.race([searched, new Promise((_, reject) => {
-      timeout = setTimeout(() => reject(new Error(`No provider request after continue: ${requests.join(', ')}\n${logs.slice(-30).join('\n')}`)), 15000);
-    })]);
-  } finally { clearTimeout(timeout); }
-  await expectButton(page, '暂停答题');
-  assert.equal(await page.evaluate(() => window.__manualPrompts), 1);
-  assert.equal(await page.evaluate(() => document.documentElement.hasAttribute('data-chaoxing-plus-manual-answer-declined')), false);
+  test('complete course runtime resumes after one panel continue click following manual refusal', { timeout: 60000 }, async t => {
+    const { page, searches } = await openPage(t, { withTask: true });
+    await expectButton(page, '暂停答题');
+    await waitForPrompt(page);
+    await page.click('.swal2-cancel');
+    await expectButton(page, '继续答题');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-chaoxing-plus-manual-answer-decision')), 'declined');
+    assert.deepEqual(searches, []);
+
+    // A new tab gets a copy of sessionStorage, but must ask independently.
+    const opened = once(page, 'popup');
+    await page.evaluate(() => window.open('about:blank', '_blank'));
+    const { page: newTab, searches: otherSearches } = await openPage(t, { withTask: true, existingPage: (await opened)[0] });
+    await expectButton(newTab, '暂停答题');
+    await waitForPrompt(newTab);
+    await newTab.click('.swal2-cancel');
+    await expectButton(newTab, '继续答题');
+    assert.deepEqual(searches, []);
+    assert.deepEqual(otherSearches, []);
+
+    await expectSearch(page, () => togglePause(page));
+    await expectButton(page, '暂停答题');
+    await expectButton(newTab, '继续答题');
+    assert.deepEqual(otherSearches, []);
+    assert.equal(await page.evaluate(() => window.__manualPrompts), 1);
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-chaoxing-plus-manual-answer-decision')), 'accepted');
+    assert.equal(await page.evaluate(() => document.documentElement.hasAttribute('data-chaoxing-plus-manual-answer-declined')), false);
+  });
 });

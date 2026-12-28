@@ -253,7 +253,7 @@ test('iframe bootstrap diagnostics remain frame-local and cannot create a second
   assert.doesNotMatch(await page.$eval('[data-windows-host-log]', (element) => element.textContent), /页面运行出现异常/);
 });
 
-test('the built Windows business bundle obeys its injection-log flag without rebuilding answer controls', async (t) => {
+test('the built Windows business bundle obeys its injection-log flag without replacing the results section', async (t) => {
   const [builtBootstrap, bundle, manifestText] = await Promise.all([
     readFile('dist-windows/windows-bootstrap.js', 'utf8'), readFile('dist-windows/chaoxing-plus.windows.js', 'utf8'),
     readFile('dist-windows/package-manifest.json', 'utf8')
@@ -271,7 +271,7 @@ test('the built Windows business bundle obeys its injection-log flag without reb
     });
     else void request.abort();
   });
-  await page.goto('http://a.chaoxing.com/exam-ans/exam/list');
+  await page.goto('https://a.chaoxing.com/exam-ans/exam/list');
   await page.evaluate((bootstrap) => {
     window.storageTouches = 0;
     window.diagnosticListeners = new Set();
@@ -308,10 +308,10 @@ test('the built Windows business bundle obeys its injection-log flag without reb
     ] });
   }, builtBootstrap);
   await page.addScriptTag({ content: bundle });
-  await page.waitForSelector('#panel-common-work-results input');
+  await page.waitForSelector('#panel-common-work-results [data-cx-exam-section="results"]');
   if (!showInjectionLogs) {
     await page.evaluate(() => {
-      window.originalBuiltControl = document.querySelector('#panel-common-work-results input');
+      window.originalBuiltControl = document.querySelector('#panel-common-work-results [data-cx-exam-section="results"]');
       const entries = window.__CX_WIN_HOST__.getDiagnostics();
       entries.push({ sequence: 6, elapsedMs: 1100, level: 'info', code: 'bundle-ready' });
       window.__CX_WIN_HOST__.setDiagnostics({ source: 'chaoxing-plus-windows-host', instance: 'built-host', entries });
@@ -319,7 +319,7 @@ test('the built Windows business bundle obeys its injection-log flag without reb
     assert.deepEqual(await page.evaluate(() => ({
       sections: document.querySelectorAll('[data-windows-host-log]').length,
       listeners: window.diagnosticListeners.size,
-      sameControl: document.querySelector('#panel-common-work-results input') === window.originalBuiltControl
+      sameControl: document.querySelector('#panel-common-work-results [data-cx-exam-section="results"]') === window.originalBuiltControl
     })), { sections: 0, listeners: 0, sameControl: true });
     await page.screenshot({ path: resolve(screenshots, 'release-panel.png'), fullPage: true });
     return;
@@ -327,21 +327,21 @@ test('the built Windows business bundle obeys its injection-log flag without reb
   await page.waitForSelector('[data-windows-host-log]');
   await page.evaluate(() => {
     window.builtLogSection = document.querySelector('[data-windows-host-log]');
-    window.builtAnswerControl = document.querySelector('#panel-common-work-results input');
+    window.builtAnswerControl = document.querySelector('#panel-common-work-results [data-cx-exam-section="results"]');
   });
   const initial = await page.evaluate(() => ({
     title: document.querySelector('[data-windows-host-log]').firstElementChild.textContent,
     text: document.querySelector('[data-windows-host-log]').textContent,
     fontSize: getComputedStyle(document.querySelector('[data-windows-host-log]')).fontSize,
     rows: document.querySelectorAll('[data-windows-host-log] [data-sequence]').length,
-    input: Boolean(window.builtAnswerControl), storage: window.storageTouches
+    results: Boolean(window.builtAnswerControl), storage: window.storageTouches
   }));
   assert.equal(initial.title, '连接与注入日志 · 最近 100 条');
   assert.match(initial.text, /宿主已启动/);
   assert.match(initial.text, /等待调试连接；部分客户端可能需登录后才开放/);
   assert.equal(initial.fontSize, '12px');
   assert.equal(initial.rows, 5);
-  assert.equal(initial.input, true);
+  assert.equal(initial.results, true);
   // Other business modules may probe unavailable storage during startup. The
   // diagnostics update must add no access to that existing startup baseline.
   await page.evaluate(() => {
@@ -351,7 +351,7 @@ test('the built Windows business bundle obeys its injection-log flag without reb
   });
   assert.deepEqual(await page.evaluate(() => ({
     sameSection: document.querySelector('[data-windows-host-log]') === window.builtLogSection,
-    sameControl: document.querySelector('#panel-common-work-results input') === window.builtAnswerControl,
+    sameControl: document.querySelector('#panel-common-work-results [data-cx-exam-section="results"]') === window.builtAnswerControl,
     rows: document.querySelectorAll('[data-windows-host-log] [data-sequence]').length,
     storage: window.storageTouches
   })), { sameSection: true, sameControl: true, rows: 6, storage: initial.storage });

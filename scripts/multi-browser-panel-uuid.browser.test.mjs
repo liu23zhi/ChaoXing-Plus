@@ -35,7 +35,7 @@ async function openMultiBrowserPanel(executablePath, { ordinaryNative = true } =
     }
     void request.abort();
   });
-  await page.goto('http://a.chaoxing.com/exam-ans/exam/list');
+  await page.goto('https://a.chaoxing.com/exam-ans/exam/list');
   await page.evaluate(() => { localStorage.clear(); });
   const bootstrap = await readFile(BOOTSTRAP, 'utf8');
   const bundle = await readFile(WINDOWS_BUNDLE, 'utf8');

@@ -206,7 +206,7 @@ try {
         'shell32.lib', 'comdlg32.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib'
     ) @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'read-only script URL and local shortcuts (private roots and recorded open requests)' (Join-Path $scratch.FullName 'owned-read-only-script-url.exe') @()
-    Invoke-Checked 'six no-argument Windows shortcuts (owned argv probe)' $node @('--test', (Join-Path $repo 'scripts/windows-client-shortcuts.test.mjs'))
+    Invoke-Checked 'six no-argument Windows shortcuts (owned argv probe)' $node @((Join-Path $repo 'scripts/ci/run-suite.mjs'), 'shortcuts')
     Build-OwnedFixture 'local-client-picker' @(
         'tests/selection-tests.c', 'memory.c', 'process.c', 'discovery.c', 'selection.c', 'assets.c'
     ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:SelectionTestMain', 'kernel32.lib', 'shell32.lib',
@@ -242,11 +242,11 @@ try {
             Invoke-Checked 'real ordinary Chrome and Edge result-only native channel' $node @(
                 'scripts/ci/ordinary-native-browser.mjs', (Join-Path $scratch.FullName 'ordinary-browser.exe')
             )
-            Invoke-Checked 'real Chrome first device admission and storage' $node @('--test', 'scripts/device-identity-persistence.browser.test.mjs')
+            Invoke-Checked 'real Chrome first device admission and storage' $node @('scripts/ci/run-suite.mjs', 'identity')
             $oldParameterParser = $env:CX_NATIVE_PARAMETER_PARSER_EXE
             try {
                 $env:CX_NATIVE_PARAMETER_PARSER_EXE = Join-Path $scratch.FullName 'native-parameter-export.exe'
-                Invoke-Checked 'native-only offline export through the actual Win32 parser' $node @('--test', 'scripts/windows-parameter-generator.test.mjs')
+                Invoke-Checked 'native-only offline export through the actual Win32 parser' $node @('scripts/ci/run-suite.mjs', 'preferences')
             } finally { $env:CX_NATIVE_PARAMETER_PARSER_EXE = $oldParameterParser }
         } finally {
             [Environment]::CurrentDirectory = $oldCwd
@@ -278,7 +278,7 @@ try {
     try {
         $env:CX_NATIVE_SILENT_ENTRY_EXE = Join-Path $scratch.FullName 'silent-entry-tests.exe'
         Push-Location -LiteralPath $repo
-        try { Invoke-Checked 'real silent CMD and actual HWND lifecycle' $node @('--test', 'scripts/windows-native-silent-entry.test.mjs') }
+        try { Invoke-Checked 'real silent CMD and actual HWND lifecycle' $node @('scripts/ci/run-suite.mjs', 'entry') }
         finally { Pop-Location }
     } finally { $env:CX_NATIVE_SILENT_ENTRY_EXE = $previousSilentEntry }
     $passed = $true

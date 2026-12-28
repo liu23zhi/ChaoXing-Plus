@@ -184,8 +184,14 @@ static BOOL queue_ready(void) {
 }
 
 static void work(BOOL ready, BOOL inspect) {
-    if (ready) require(queue_ready() != home_agreement_withdrawal_held(&ci_home), "owned ready obeys the current withdrawal fence");
+    BOOL withdrawn = home_agreement_withdrawal_held(&ci_home);
+    if (ready) require(queue_ready() == !withdrawn, "owned ready obeys the current withdrawal fence");
     home_device_kick(&ci_home, HOME_DEVICE_RECEIPTS | (inspect ? HOME_DEVICE_INSPECT : 0), 0);
+    if (withdrawn) {
+        require(!ci_home.deviceWorker && !ci_home.devicePending && !ci_home.deviceOperation
+            && !ci_home.diagnosticReadyCount, "withdrawal rejected new work before the worker or queue");
+        return;
+    }
     require(ci_home.deviceWorker && WaitForSingleObject(ci_home.deviceWorker, 120000) == WAIT_OBJECT_0,
         "real host diagnostic worker completed");
     home_device_wait(&ci_home);

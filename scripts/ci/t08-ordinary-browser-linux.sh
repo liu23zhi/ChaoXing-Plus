@@ -2,52 +2,141 @@
 set -euo pipefail
 umask 077
 
-# Opt-in first-party Chrome/Gin test. No system trust, production provider,
-# host interface, outside route, or installed browser profile is used.
-cx=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
-provider=$(CDPATH='' cd -- "$cx/../TiKuHelper" && pwd)
-unset T08_ORDINARY_BROWSER_RETRY T07_ORDINARY_BROWSER_WITHDRAWAL T08_ORDINARY_BROWSER_DENIAL
+# Each case gets a new Linux network namespace. Only the disposable Chrome
+# profile trusts its own loopback provider. Do not run tests as root.
+cx=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)
+cd "$cx"
+if (( EUID == 0 )); then echo 'Use an unprivileged account for browser tests.' >&2; exit 2; fi
+cases=(normal fresh-install cross-tab-admission retry double-conflict withdrawal deny-401 deny-403 alarm)
 case "${1-}:$#" in
-  :0) test_name=TestOrdinaryBrowserGinLoopbackFixture ;;
-  --retry:1) test_name=TestOrdinaryBrowserGinLoopbackFixture; export T08_ORDINARY_BROWSER_RETRY=1 ;;
-  --withdrawal:1) test_name=TestOrdinaryBrowserGinWithdrawalFixture; export T07_ORDINARY_BROWSER_WITHDRAWAL=1 ;;
-  --deny-401:1|--deny-403:1) test_name=TestOrdinaryBrowserGinLoopbackFixture; export T08_ORDINARY_BROWSER_DENIAL=${1#--deny-} ;;
-  *) echo "Usage: $0 [--retry|--withdrawal|--deny-401|--deny-403]" >&2; exit 2 ;;
+  :0) cases=(normal) ;;
+  --all:1) ;;
+  --normal:1|--fresh-install:1|--cross-tab-admission:1|--retry:1|--double-conflict:1|--withdrawal:1|--deny-401:1|--deny-403:1|--alarm:1)
+    cases=("${1#--}") ;;
+  *) echo "Usage: $0 [--all|--normal|--fresh-install|--cross-tab-admission|--retry|--double-conflict|--withdrawal|--deny-401|--deny-403|--alarm]" >&2; exit 2 ;;
 esac
-case ${CX_BROWSER_EXECUTABLE-} in
-  /*) ;;
-  *) echo 'CX_BROWSER_EXECUTABLE must be an absolute local Linux Chrome for Testing path' >&2; exit 2 ;;
-esac
-test -f "$CX_BROWSER_EXECUTABLE" && test -x "$CX_BROWSER_EXECUTABLE"
-[[ $(od -An -tx1 -N4 "$CX_BROWSER_EXECUTABLE" | tr -d '[:space:]') == 7f454c46 ]] || {
-  echo 'The browser executable must be Linux ELF, not a Windows binary or wrapper' >&2
+
+if [[ -z ${CX_BROWSER_EXECUTABLE-} ]]; then
+  CX_BROWSER_EXECUTABLE=$(node --input-type=module -e "import puppeteer from 'puppeteer'; console.log(await puppeteer.executablePath())")
+fi
+[[ $CX_BROWSER_EXECUTABLE = /* && -f $CX_BROWSER_EXECUTABLE && -x $CX_BROWSER_EXECUTABLE &&
+   $(od -An -tx1 -N4 "$CX_BROWSER_EXECUTABLE" | tr -d '[:space:]') == 7f454c46 ]] || {
+  echo 'CX_BROWSER_EXECUTABLE must point to a local Linux Chrome for Testing ELF executable' >&2
   exit 2
 }
-export CX_BROWSER_EXECUTABLE
-export CX_T07_ORDINARY_BUNDLE=${CX_T07_ORDINARY_BUNDLE:-"$cx/dist"}
-[[ $CX_T07_ORDINARY_BUNDLE = /* ]] && test -f "$CX_T07_ORDINARY_BUNDLE/manifest.json"
-export T07_ORDINARY_BROWSER_DRIVER="$cx/scripts/ci/t07-ordinary-browser.mjs"
-export CX_T07_NSS_IMPORTER="$cx/scripts/ci/t07-private-browser-ca.py"
-unset T07_ORDINARY_BROWSER_WORKSPACE SQL_DSN
-unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
-export GOTOOLCHAIN=local GOPROXY=off
-go_bin=${T08_GO:-go}
+
+# A hosted Ubuntu runner may prohibit unprivileged user namespaces. In that
+# case only create/configure the network namespace with elevated privileges,
+# then drop UID, GID, groups and inherited capabilities before starting tests.
+if unshare --user --map-current-user --keep-caps --net /usr/bin/true 2>/dev/null; then
+  isolate=(unshare --user --map-current-user --keep-caps --net)
+elif [[ ${GITHUB_ACTIONS-} = true && ${RUNNER_OS-} = Linux && ${RUNNER_ENVIRONMENT-} = github-hosted ]]; then
+  isolate=(sudo -n /usr/bin/unshare --net)
+else
+  echo 'A private user and network namespace is required.' >&2
+  exit 1
+fi
+run_isolated() {
+  "${isolate[@]}" /usr/bin/bash --noprofile --norc -euc '
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    uid=$1 gid=$2
+    shift 2
+    test "$uid" -gt 0
+    ip link set lo up
+    # With loopback alone Chrome reports offline. The /32 and both veth
+    # ends are private to this namespace; neither end can reach the host.
+    ip link add cx0 type veth peer name cx1
+    ip addr add 192.0.2.253/32 dev cx0
+    ip link set cx0 up
+    ip link set cx1 up
+    test "$(ip -o link show | wc -l)" -eq 3
+    test -z "$(ip -4 route show)"
+    test -z "$(ip -6 route show default)"
+    if (( EUID == 0 )); then
+      exec /usr/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups -- "$@"
+    fi
+    test "$EUID" = "$uid"
+    exec /usr/bin/setpriv --ambient-caps=-all --inh-caps=-all -- "$@"
+  ' _ "$UID" "$(id -g)" /usr/bin/env -i "${test_env[@]}" "$@"
+}
 
 scratch=$(mktemp -d "${T08_TMP_BASE:-${TMPDIR:-/tmp}}/t08-browser.XXXXXXXX")
-trap 'rmdir -- "$scratch" 2>/dev/null || :' EXIT
-export TMPDIR="$scratch" GOTMPDIR="$scratch"
-cd "$provider"
-unshare --user --map-current-user --keep-caps --net bash -euc '
-  ip link set lo up
-  # Chrome marks a namespace with only loopback offline. Both veth ends stay
-  # here; the /32 yields no route to another address, much less the Internet.
-  ip link add t08-app type veth peer name t08-peer
-  ip addr add 192.0.2.253/32 dev t08-app
-  ip link set t08-app up
-  ip link set t08-peer up
-  test "$(ip -o link show | wc -l)" -eq 3
-  test -z "$(ip -4 route show)"
-  test -z "$(ip -6 route show default)"
-  printf "%s\n" "T08 private namespace: loopback provider, internal link pair, no outside routes"
-  exec "$@"
-' _ "$go_bin" test -p=1 -count=1 -v ./internal/api -run "^$test_name$"
+trap 'rm -r --one-file-system -- "$scratch"' EXIT
+scratch=$(realpath "$scratch")
+# Keep executable builds on disk. Use a separate private area for the SQLite
+# database, CA and browser profiles; a killed driver cannot leave a profile
+# behind. Fast local storage avoids spending the HTTP deadline syncing the
+# disposable database on a busy host. Small container /dev/shm is unsuitable.
+base=/tmp
+if [[ -w /dev/shm && $(stat -fc %T /dev/shm) = tmpfs ]] &&
+   (( $(stat -fc '%a * %S' /dev/shm) >= 256 * 1024 * 1024 )); then
+  base=/dev/shm
+fi
+data=$(mktemp -d "$base/t08-browser.XXXXXXXX")
+trap 'rm -r --one-file-system -- "$data" "$scratch"' EXIT
+test_env=(PATH="$PATH" HOME="$data" TMPDIR="$data" LANG=C.UTF-8
+  CX_BROWSER_EXECUTABLE="$CX_BROWSER_EXECUTABLE" CX_CI_REPORT_DIR="${CX_CI_REPORT_DIR-}")
+if [[ ${cases[0]} != alarm ]]; then
+  provider=${TIKUHELPER_ROOT:-"$cx/../TiKuHelper"}
+  bundle=${CX_T07_ORDINARY_BUNDLE:-"$cx/dist"}
+  [[ $bundle = /* && -f $bundle/manifest.json ]] || { echo 'Build the extension first' >&2; exit 2; }
+  test_env+=(CX_T07_ORDINARY_BUNDLE="$bundle" T07_ORDINARY_BROWSER_DRIVER="$cx/scripts/ci/t07-ordinary-browser.mjs"
+    CX_T07_NSS_IMPORTER="$cx/scripts/ci/t07-private-browser-ca.py")
+  # Dependencies are downloaded by the workflow before the offline build.
+  ( cd "$provider"
+    GOTOOLCHAIN=local GOPROXY=off GOWORK=off GOTMPDIR="$scratch" "${T08_GO:-go}" test \
+      -mod=readonly -p=2 -c -o "$scratch/api.test" ./internal/api
+  )
+fi
+
+run_case() {
+  local mode=$1 name=Loopback proof
+  local -a settings=()
+  case "$mode" in
+    normal) proof='actual Gin 409 then 200;' ;;
+    fresh-install)
+      name=FreshInstall proof='unseeded Chromium:'
+      settings=(T07_ORDINARY_BROWSER_FRESH_INSTALL=1) ;;
+    cross-tab-admission)
+      name=CrossTabAdmission proof='actual Gin 409 and matching 200;'
+      settings=(T07_ORDINARY_BROWSER_CROSS_TAB_ADMISSION=1) ;;
+    retry)
+      proof='private 429 then 503;'
+      settings=(T08_ORDINARY_BROWSER_RETRY=1) ;;
+    double-conflict)
+      name=DoubleConflict proof='actual Gin 409 then 409;'
+      settings=(T07_ORDINARY_BROWSER_DOUBLE_CONFLICT=1) ;;
+    withdrawal)
+      name=Withdrawal proof='explicit Gin withdrawal persisted;'
+      settings=(T07_ORDINARY_BROWSER_WITHDRAWAL=1) ;;
+    deny-401|deny-403)
+      proof="actual enabled policy then one Gin POST ${mode#deny-};"
+      settings=("T08_ORDINARY_BROWSER_DENIAL=${mode#deny-}") ;;
+    alarm) run_isolated node "$cx/scripts/ci/run-suite.mjs" linux-alarm; return ;;
+    *) return 2 ;;
+  esac
+  local test_name="TestOrdinaryBrowserGin${name}Fixture" out="$scratch/$mode.log"
+  # A missing -test.run match and a Go t.Skip both exit zero. Require the
+  # exact case and its server-side marker, including the intended fault.
+  if run_isolated "${settings[@]}" "$scratch/api.test" -test.v -test.count=1 -test.timeout=2m \
+      -test.run="^$test_name$" >"$out" 2>&1 &&
+      grep -q "^--- PASS: $test_name (" "$out" &&
+      grep -Fq "T07_ORDINARY_CHROME_STAGE $proof" "$out" &&
+      ! grep -q -- '--- SKIP:' "$out"; then
+    sed -n 's/.*T07_ORDINARY_CHROME_STAGE /  /p' "$out"
+    return 0
+  fi
+  # Never forward database dumps, browser exceptions or request bodies.
+  echo "Chrome/Gin $mode failed or did not produce its expected proof" >&2
+  grep -Eo 'T07_CHROME_FAILED [a-z0-9-]+ [a-z0-9-]+|--- (FAIL|SKIP): TestOrdinaryBrowserGin[A-Za-z]+Fixture' "$out" >&2 || :
+  return 1
+}
+
+cd "$scratch"
+failed=()
+for mode in "${cases[@]}"; do
+  echo "Isolated Chrome: $mode"
+  run_case "$mode" || failed+=("$mode")
+done
+if (( ${#failed[@]} )); then printf 'Failed Chrome cases: %s\n' "${failed[*]}" >&2; exit 1; fi
+printf 'Verified %d isolated Chrome cases, no skips.\n' "${#cases[@]}"

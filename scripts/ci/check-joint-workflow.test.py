@@ -79,10 +79,46 @@ class JointWorkflowTest(unittest.TestCase):
         coverage["if"] = "false"
         self.assertTrue(guard.validate(workflow))
 
+    def test_unassigned_disappeared_duplicate_or_unexplained_test_fails(self):
+        plan = json.loads(guard.MANIFEST.read_text(encoding="utf8"))
+        files = guard.candidates()
+        self.assertEqual([], guard.inventory_errors(plan, files))
+        sample = plan["suites"]["extension"][0]
+        self.assertTrue(guard.inventory_errors(plan, files | {"scripts/ci/nested/new.test.mjs"}))
+        self.assertTrue(guard.inventory_errors(plan, files - {sample}))
+        for change in ("duplicate", "omitted", "unexplained", "empty-group", "duplicate-suite"):
+            copy_plan = copy.deepcopy(plan)
+            if change == "duplicate":
+                copy_plan["suites"]["source"].append(sample)
+            elif change == "omitted":
+                copy_plan["suites"]["extension"].remove(sample)
+            elif change == "unexplained":
+                copy_plan["excluded"][0]["reason"] = "  "
+            elif change == "empty-group":
+                copy_plan["suites"]["extension"] = []
+            else:
+                copy_plan["jobs"]["windows-package"].append("extension")
+            self.assertTrue(guard.inventory_errors(copy_plan, files), change)
+
+    def test_required_command_cannot_be_commented_out_or_softened(self):
+        for replacement in ("# ", "echo ", "exit 0 # "):
+            changed = copy.deepcopy(self.windows)
+            step = next(s for s in changed["jobs"]["windows-panels"]["steps"] if
+                        s.get("run", "").endswith("mjs panels"))
+            step["run"] = replacement + step["run"]
+            self.assertTrue(guard.validate_windows(changed))
+        self.windows["jobs"]["windows-device-current"]["steps"][-1]["continue-on-error"] = "true"
+        self.assertTrue(guard.validate_windows(self.windows))
+
+    def test_current_and_legacy_providers_cannot_be_substituted(self):
+        provider = self.windows["jobs"]["windows-device-current"]["steps"][1]["with"]
+        provider["ref"] = guard.PROVIDERS["windows-device-legacy"][".d04-owned-provider"]
+        self.assertTrue(guard.validate_windows(self.windows))
+
     def test_actual_gate_fails_closed_and_never_claims_windows_passed(self):
         aggregate = self.workflow["jobs"]["joint-gate"]["steps"][0]["run"]
         script = aggregate.split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-        required = ("source-checks", "service-contract", "windows-contract")
+        required = ("source-checks", "service-contract", "linux-browser", "windows-contract")
         success = {name: {"result": "success"} for name in required}
         cases = [(success, 0)]
         for name in required:

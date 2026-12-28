@@ -22,7 +22,7 @@ const EXTENSION_BUNDLE = resolve(root, 'dist/chaoxing-plus.js');
 const WINDOWS_BUNDLE = resolve(root, 'dist-windows/chaoxing-plus.windows.js');
 const BOOTSTRAP = resolve(root, 'windows/share-file/windows-bootstrap.js');
 const PANEL = '#panel-common-work-results';
-const EXAM_URL = 'http://a.chaoxing.com/exam-ans/exam/list';
+const EXAM_URL = 'https://a.chaoxing.com/exam-ans/exam/list';
 
 // The extension reads its own settings. Keep the entire test local and use
 // the real settings form with an already accepted synthetic agreement.
@@ -232,10 +232,12 @@ test('七个页签都能点，切走再切回滚动位置不变', async (t) => {
         `切回来后列表必须仍是同一个可滚动的长列表，实际 maxScroll=${restored.maxScroll} items=${restored.items}`);
 
       // 先等本轮拉取完成。刚切页签时显示的是上一次的缓存。
-      const refreshed = page.waitForResponse(response =>
-        response.url() === base + '/api/service-status/series' && response.request().method() === 'GET');
-      await page.click('[data-cx-panel-tab="status"]');
-      await refreshed;
+      await Promise.all([
+        page.waitForResponse(response =>
+          response.url() === base + '/api/service-status/series' && response.request().method() === 'GET',
+        { timeout: 10000 }),
+        page.click('[data-cx-panel-tab="status"]')
+      ]);
       await page.waitForNetworkIdle({ idleTime: 150, timeout: 10000 });
 
       // 普通用户只看搜题接口。单行 288 格色带展开后可查看每分钟的样本。
@@ -286,18 +288,20 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
   const base = await startPanelService(t);
   const puppeteer = (await import('puppeteer-core')).default;
   const browser = await launchPanelBrowser(puppeteer, process.env.CX_BROWSER_EXECUTABLE, base);
-  t.after(() => browser.close());
+  let pending;
+  t.after(() => {
+    pending?.gate.resolve();
+    return browser.close();
+  });
   const band = PANEL + ' [data-cx-status-band="search"]';
   const detail = PANEL + ' [data-cx-status-bucket-detail]';
   const refresh = PANEL + ' [data-cx-status-search] button';
   const statusTab = PANEL + ' [data-cx-panel-tab="status"]';
   const resultsTab = PANEL + ' [data-cx-panel-tab="overview"]';
   const url = base + '/api/service-status/series';
-  let pending;
   const page = await openStatusPanel(browser, base, async value => {
     if (!pending) return value;
-    const { started, gate, delay, minutes, requests } = pending;
-    started.resolve();
+    const { gate, delay, minutes, requests } = pending;
     // Wait for user interaction as well as the simulated response time.
     await Promise.all([gate.promise, new Promise(resolve => setTimeout(resolve, delay))]);
     const at = new Date(Date.parse(value.asOf) + minutes * 60000).toISOString();
@@ -305,15 +309,24 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
       value.searchPoints.map(p => ({ ...p, minute: p.minute + minutes, totalRequests: requests, successRequests: requests })) };
   });
   const begin = async (trigger, minutes, requests, delay = 0) => {
+    // The keyboard-opened magnifier can cover the refresh button. Dismiss it
+    // before clicking, then return to the band while the response is held.
+    if (trigger === refresh && await page.$(band + '[aria-expanded="true"]')) {
+      await page.keyboard.press('Escape');
+      await page.waitForSelector(band + '[aria-expanded="false"]', { timeout: 5000 });
+    }
     const gate = Promise.withResolvers();
-    const started = Promise.withResolvers();
-    pending = { gate, started, minutes, requests, delay };
-    const response = page.waitForResponse(r => r.url() === url && r.request().method() === 'GET');
-    await page.click(trigger);
-    await started.promise;
+    pending = { gate, minutes, requests, delay };
+    const [request] = await Promise.all([
+      page.waitForRequest(r => r.url() === url && r.method() === 'GET', { timeout: 8000 }),
+      page.click(trigger)
+    ]);
     return async () => {
+      // The fixture cannot respond before this point. Listen only for the
+      // request we actually started and await the result immediately.
+      const response = page.waitForResponse(r => r.request() === request, { timeout: 8000 });
       gate.resolve();
-      await response;
+      assert.equal((await response).status(), 200);
       pending = undefined;
       await page.waitForNetworkIdle({ idleTime: 150, timeout: 5000 });
     };
@@ -329,7 +342,7 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
     await page.waitForSelector(band + '[aria-expanded="true"]', { timeout: 5000 });
   };
   await page.click(statusTab);
-  await page.waitForSelector(band + ' [data-cx-status-coverage="traffic"]');
+  await page.waitForSelector(band + ' [data-cx-status-coverage="traffic"]', { timeout: 10000 });
   await page.click(resultsTab);
   const finish = await begin(statusTab, 5, 7, 600);
   await focusBand();
@@ -339,7 +352,7 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
   assert.equal(before.focused, true);
   const previous = await page.$(band);
   await finish();
-  await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes('7 次请求'), {}, detail);
+  await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes('7 次请求'), { timeout: 8000 }, detail);
   assert.deepEqual(await inspect(), before, '窗口推进五分钟后，选中的是同一个时段而非同一格序号');
   assert.equal(await previous.evaluate(node => node.isConnected), true);
   await previous.dispose();
@@ -358,7 +371,7 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
   await expired();
   const current = await inspect();
   assert.ok(current.focused && current.expanded === 'true');
-  const latest = await page.$eval(band, node => node.lastElementChild.title.split(' · ')[0]);
+  const latest = await page.$$eval(band + ' [data-cx-status-bucket]', cells => cells.at(-1).title.split(' · ')[0]);
   assert.equal(current.interval, latest, '完整移出 24 小时窗口的时段回退到最新一格');
   assert.match(await page.$eval(detail, node => node.textContent), /9 次请求/);
 

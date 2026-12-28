@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { resolve, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import ts from '@typescript/typescript6';
+import { build } from 'vite';
 
 // CX_BROWSER_DEPENDENCIES points to a package directory with Puppeteer installed;
 // CX_BROWSER_EXECUTABLE can select Chrome. CX_TEST_BASELINE tests HEAD instead.
@@ -19,14 +19,15 @@ let url;
 let script;
 
 before(async () => {
-  const store = (await readFile('src/runtime/store.ts', 'utf8')).replace(/^export /gm, '');
+  // Bundle the real store and its imports. Inlining a module inside a classic
+  // script silently broke the fixture when the store gained an import.
+  const entry = resolve('src/runtime/test-log-panel.ts').replaceAll('\\', '/');
   const projectSource = process.env.CX_TEST_BASELINE
     ? execFileSync('git', ['show', 'HEAD:src/projects/cx.ts'], { encoding: 'utf8' })
     : await readFile('src/projects/cx.ts', 'utf8');
   const panel = `let debugSequence = 0;
     const debugLogPanelSettingKey${projectSource.split('const debugLogPanelSettingKey')[1].split('type DebugMeta')[0]}`;
-  script = ts.transpileModule(`(() => {
-    ${store}
+  const source = `import { runtimeStore } from './store.ts';
     const topWindow = window.top;
     ${panel}
     window.__logTest = {
@@ -44,7 +45,17 @@ before(async () => {
         window.parent.postMessage(message, '*');
       }
     };
-  })();`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
+  `;
+  const [bundle] = await build({
+    configFile: false, logLevel: 'silent',
+    plugins: [{
+      name: 'local-debug-panel-test',
+      resolveId(id) { if (id === entry) return entry; },
+      load(id) { if (id.replaceAll('\\', '/') === entry) return source; }
+    }],
+    build: { write: false, minify: false, lib: { entry, name: 'DebugPanelTest', formats: ['iife'] } }
+  });
+  script = bundle.output.find(file => file.type === 'chunk' && file.isEntry).code;
   server = createServer((request, response) => {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (request.url === '/early') {

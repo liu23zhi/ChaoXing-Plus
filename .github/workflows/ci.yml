@@ -9,9 +9,9 @@ permissions:
 
 jobs:
   windows-browser:
-    name: 打包扩展、标签页暂停与浏览器会话
+    name: 打包扩展、签署、撤回与标签页暂停
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
@@ -24,31 +24,74 @@ jobs:
           package-manager-cache: false
       - run: npm ci
       - run: npm run build
-      - name: 回环站点与临时浏览器资料
-        shell: pwsh
-        run: |
-          node --test --test-reporter=tap --test-concurrency=1 --test-timeout=300000 `
-            scripts/tab-answer-pause.test.mjs `
-            scripts/deep-thinking-guide-layout.browser.test.mjs `
-            scripts/extension-diagnostics.browser.test.mjs `
-            scripts/extension-debug-log-panel.browser.test.mjs `
-            scripts/extension-exam-diagnostics.browser.test.mjs `
-            scripts/ci/owned-profiles.browser.test.mjs `
-            scripts/windows-practice-page.test.mjs `
-            scripts/windows-panel-shortcut.browser.test.mjs `
-            scripts/extension-popup-ui.browser.test.mjs `
-            scripts/extension-onboarding.browser.test.mjs `
-            scripts/ordinary-native-settings.browser.test.mjs `
-            scripts/extension-agreement-withdrawal.browser.test.mjs 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-browser.tap')
-          exit $LASTEXITCODE
-      - name: 上传浏览器回归 TAP
+      - run: node scripts/ci/run-suite.mjs extension
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-browser
+      - name: 上传脱敏检查记录
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: windows-browser-tap
-          path: ${{ runner.temp }}/windows-browser.tap
-          if-no-files-found: warn
+          name: windows-browser-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-panels:
+    name: 悬浮窗、页签、滚动、焦点与主题
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run build
+      - run: npm run build:windows
+      - run: node scripts/ci/run-suite.mjs panels
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-panels
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-panels-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-content:
+    name: 课程与交互回归（仅本地模拟页面）
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run build
+      - run: npm run build:windows
+      - run: node scripts/ci/run-suite.mjs content
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-content
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-content-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
           retention-days: 7
 
   windows-native:
@@ -93,6 +136,16 @@ jobs:
       - name: TiKuHelper 生成配置与原生解析器兼容
         shell: pwsh
         run: ./scripts/ci/tiku-launcher-native-contract.ps1 -TiKuHelperRoot ./.joint-service
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-native
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-native-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 7
 
   windows-offline:
     name: 普通 Windows 设备配置跨版本离线兼容
@@ -115,10 +168,12 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/t06-offline/run.ps1
 
-  windows-package:
-    name: 测试发布包布局与 SHA-256（仅合成夹具）
+  windows-modules:
+    name: 自有 x86 窗口与组件、已编译窗口的打包完整性
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -127,22 +182,111 @@ jobs:
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - name: 合成包布局、资源缺失和校验失败回归
+      - run: npm ci
+      - run: npm run build:windows
+      - name: 编译并严格执行窗口、组件和复制后校验
         shell: pwsh
+        env:
+          CX_CI_REPORT_DIR: ${{ runner.temp }}/cx-ci
         run: |
-          node --test --test-reporter=tap --test-concurrency=1 --test-timeout=120000 `
-            scripts/windows-native-build-payload.test.mjs `
-            scripts/windows-release-package.test.mjs 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-package.tap')
+          ./scripts/ci/owned-windows-modules.ps1
+          node scripts/ci/run-suite.mjs modules
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/ci/run-suite.mjs artifact
           exit $LASTEXITCODE
-      - name: 上传包校验 TAP（不上传发布包）
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-modules
+      - name: 上传脱敏检查记录
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: windows-package-tap
-          path: ${{ runner.temp }}/windows-package.tap
-          if-no-files-found: warn
+          name: windows-modules-report
+          path: |
+            ${{ runner.temp }}/cx-ci/*.tap
+            ${{ runner.temp }}/cx-ci/build.json
+          if-no-files-found: error
           retention-days: 7
-      - name: 构建入口的退出码、非交互与产物门禁（仅夹具）
+
+  windows-package:
+    name: 构建入口、合成包布局与损坏检测
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - run: node scripts/ci/run-suite.mjs package
+      - name: 非交互构建入口与错误传播
         shell: pwsh
         run: ./scripts/ci/windows-build-entry.test.ps1
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-package
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-package-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-device-legacy:
+    name: 历史设备登记、WinHTTP 与隔离 MariaDB
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: liu23zhi/TiKuHelper
+          ref: 82a8017e48d9051a13f878691bd188b70ab254d8
+          path: .d04-owned-provider
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: .d04-owned-provider/go.mod
+          cache-dependency-path: .d04-owned-provider/go.sum
+      - name: 资源清理边界
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted-cleanup.ps1
+      - name: 受信与拒绝、诊断回执、撤回和资源回收
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted.ps1 -ProviderProfile legacy
+
+  windows-device-current:
+    name: 现行设备登记、WinHTTP 与隔离 MariaDB
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: liu23zhi/TiKuHelper
+          ref: a04db1d49b72ecc1c8c53ffe8162c28a99fd395c
+          path: .d04-owned-provider
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: .d04-owned-provider/go.mod
+          cache-dependency-path: .d04-owned-provider/go.sum
+      - name: 资源清理边界
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted-cleanup.ps1
+      - name: 受信与拒绝、诊断回执、撤回和资源回收
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted.ps1 -ProviderProfile current

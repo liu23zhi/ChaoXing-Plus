@@ -88,8 +88,9 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 
 每个发往 `main` 的 PR 以及合并后的 `main` 都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)。不按浏览器/客户端路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过。
 
-- **Ubuntu：** 第一方源码、类型检查、扩展构建和分组覆盖率，以及连接固定版本 TiKuHelper 的三模式发送器契约。契约测试使用临时 SQLite 和回环服务，覆盖普通扩展、同设备多浏览器与考试租约。
-- **托管 Windows：** 打包扩展和标签页暂停、Chrome／Edge 临时会话、自有 x86 窗口／授权／回环 WinHTTP 夹具、离线设备配置跨版本兼容，以及合成发布包布局与 SHA-256。上传覆盖率和回归 TAP，不上传可执行安装包。
+- **Ubuntu** 运行类型检查、扩展构建、单元与分组覆盖率。历史服务契约和现行分端协议分别固定 TiKuHelper 提交。独立的 Chrome 与 Gin 作业在隔离网络中验证首次登记、跨页、冲突、重试、撤回、拒绝和闹钟唤醒。
+- **托管 Windows** 分组运行扩展、面板和本地交互测试，编译自有窗口与组件，验证 Chrome／Edge 会话、脱机配置升级和新旧服务端的设备登记。打包检查既用合成文件验证异常输入，也用本次编译的自有账户窗口验证复制、图标、SHA-256 和损坏检测。仅上传文件级 TAP 与构建校验摘要。
+- [测试清单](scripts/ci/test-manifest.json)给每个测试文件指定执行组或未调度原因。新增文件先分类，避免由通配符直接运行外部程序。在仓库根目录运行 `python3 -B scripts/ci/check-joint-workflow.py` 核对清单和工作流，运行 `python3 -B scripts/ci/check-joint-workflow.test.py` 验证门禁。缺失、重复、空测试、跳过和未完成的必要用例均会阻断通过。
 
 **仍需要 Windows 真机测试。** 托管夹具不能代替原生正式发行构建、真实网络与签名配对等现场验收。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
 
