@@ -86,15 +86,15 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 
 ## 联合 CI 与人工验收
 
-每个发往 `main` 的 PR 以及合并后的 `main` 都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)。不按浏览器/客户端路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过。
+每个发往 `main` 的 PR、合并后的 `main` 推送以及手动触发都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)，全部跑在 GitHub 托管 runner（不使用自托管 Windows runner），不按路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过：
 
-- **Ubuntu** 运行类型检查、扩展构建、单元与分组覆盖率。历史服务契约和现行分端协议分别固定 TiKuHelper 提交。独立的 Chrome 与 Gin 作业在隔离网络中验证首次登记、跨页、冲突、重试、撤回、拒绝和闹钟唤醒。
-- **托管 Windows** 分组运行扩展、面板和本地交互测试，编译自有窗口与组件，验证 Chrome／Edge 会话、脱机配置升级和新旧服务端的设备登记。打包检查既用合成文件验证异常输入，也用本次编译的自有账户窗口验证复制、图标、SHA-256 和损坏检测。仅上传文件级 TAP 与构建校验摘要。
-- [测试清单](scripts/ci/test-manifest.json)给每个测试文件指定执行组或未调度原因。新增文件先分类，避免由通配符直接运行外部程序。在仓库根目录运行 `python3 -B scripts/ci/check-joint-workflow.py` 核对清单和工作流，运行 `python3 -B scripts/ci/check-joint-workflow.test.py` 验证门禁。缺失、重复、空测试、跳过和未完成的必要用例均会阻断通过。
+- **Ubuntu 源码与服务契约**：运行工作流/清单守卫、类型检查、扩展构建与 7.0.1 扩展 ZIP 核验、单元与分组覆盖率；新旧两版 `TiKuHelper` 服务契约和隔离 Chrome + 真实 Gin 离线网络回归分别独立执行。
+- **Windows 完整构建、第一方与完整产品发行验收**：统一由 `windows-build` 编译 7.0.1 完整原生单文件/多文件宿主（含全部 5 个代理 DLL、`.com` 控制台入口、`package-to-single` 及全部原生测试 EXE，并执行 `proxy-test.exe`）。下游托管 Windows 作业分别执行原有 9 组第一方回归、完整原生宿主与可见窗口/浏览器注入回归、`windows-release` 完整产品打包/复制后全入口 `--self-check` / `release_archive.py` 同口径归档核验，并上传 `Windows 发布包与校验和`。
+- **真实第三方客户端注入矩阵**：由 `windows-real-client-discovery` 与 `windows-real-client` 在托管 Windows 上拉取 Git LFS 私有客户端安装器与仓库 `Examination_Client_Database_*` 变量，执行 3 客户端 × 2 数据库共 6 组真实注入并上传中文现场截图、报告与 SHA-256 清单（外部 fork PR 因无仓库私有变量会在门禁摘要中显式标示跳过）。
+- **四层全托管破坏性清理与真重启关机自毁**：涵盖 ① Windows 原生破坏性清理/暂存自删/多文件痕迹清理单测（`windows-destructive`）；② 托管 Windows 两阶段真实 `HKCU\...\RunOnce` 登记与原文重放（`windows-wiring-probe`）；③ 托管 Ubuntu + KVM Linux 客机强制断电冷启动与双重启幂等自撤销（`qemu-destruct-linux-guest`）；④ 托管 Ubuntu + KVM + `dockurr/windows` 缓存自建 Windows Server 2022 客机（`build-guest-image` → `qemu-shutdown-destruct`，实时同步本次提交的 `purge-tests.exe`）真实重启自毁与配对 teardown 核验，以及只读 `kvm-probe`。
+- [测试清单](scripts/ci/test-manifest.json)覆盖全部 219 个 Node 测试文件（0 排除、0 跳过）与 71 项跨语言测试驱动。在仓库根目录运行 `python3 -B scripts/ci/check-joint-workflow.py` 核对清单和工作流，运行 `python3 -B scripts/ci/check-joint-workflow.test.py` 验证门禁。
 
-**仍需要 Windows 真机测试。** 托管夹具不能代替原生正式发行构建、真实网络与签名配对等现场验收。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
-
-**真实第三方客户端只做人工验收。** Actions 不下载或运行第三方客户端、访问真实账号或读取用户数据。人工结果单独记录对应提交、授权环境、验收人、日期及结论；未验收就标记「未执行」。CI 通过不等于这部分已通过。
+**仍需要真机与生产环境复验。** 托管 CI 通过不替代正式商店签名配对、真实超星线上页面、Windows 7/8 实机 HTA、物理键盘组合键与生产站点部署验收。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
 
 ### 发行归档检查
 

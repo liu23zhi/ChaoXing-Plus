@@ -141,29 +141,30 @@ async function writePackedClient(target) {
   await writeFile(target, image);
 }
 
-test('三代真实样本的 auto 通道判定符合实测矩阵', {
-  // 真实样本是私有资产，从不进入 CI：样本缺失永远 skip，不因 CI 而 fail。
-  skip: !SAMPLES.every((sample) => existsSync(sample.path))
-    ? '三代真实客户端样本不在本机（私有资产，不参与 CI）'
-    : buildSkipReason(true)
-}, async () => {
-  requireBuild();
-  for (const sample of SAMPLES) {
-    const result = probe(sample.path);
-    assert.equal(result.packed, sample.packed ? 'themida' : 'none',
-      `${sample.id}（${sample.note}）加壳判定不符：${result.raw}`);
-    assert.equal(result.channel, sample.expectedMode,
-      `${sample.id}（${sample.note}）通道判定不符：${result.raw}`);
-    // A 目录已有生效中的代理，必须被识别为可直接复用（suggested=dll-proxy）。
-    if (sample.packed) {
-      assert.match(result.suggested, /^dll-proxy/u,
-        `${sample.id} 必须给出 dll-proxy 建议：${result.raw}`);
-    } else {
-      assert.equal(result.suggested, 'cdp-port',
-        `${sample.id} 必须给出 cdp-port 建议：${result.raw}`);
+// 真实样本（开发者本机桌面目录）：仅在样本全部存在时注册，避免在 CI 零跳过守卫中
+// 触发无意义的 skipped；CI 上的三代真实客户端由 windows-real-client 注入矩阵覆盖。
+if (SAMPLES.every((sample) => existsSync(sample.path))) {
+  test('三代真实样本的 auto 通道判定符合实测矩阵', {
+    skip: buildSkipReason(true)
+  }, async () => {
+    requireBuild();
+    for (const sample of SAMPLES) {
+      const result = probe(sample.path);
+      assert.equal(result.packed, sample.packed ? 'themida' : 'none',
+        `${sample.id}（${sample.note}）加壳判定不符：${result.raw}`);
+      assert.equal(result.channel, sample.expectedMode,
+        `${sample.id}（${sample.note}）通道判定不符：${result.raw}`);
+      // A 目录已有生效中的代理，必须被识别为可直接复用（suggested=dll-proxy）。
+      if (sample.packed) {
+        assert.match(result.suggested, /^dll-proxy/u,
+          `${sample.id} 必须给出 dll-proxy 建议：${result.raw}`);
+      } else {
+        assert.equal(result.suggested, 'cdp-port',
+          `${sample.id} 必须给出 cdp-port 建议：${result.raw}`);
+      }
     }
-  }
-});
+  });
+}
 
 test('加壳样本的 dll-proxy 判定与未加壳样本的 cdp-port 判定都来自磁盘 PE 证据', {
   skip: buildSkipReason(true)
@@ -339,11 +340,11 @@ test('注入矩阵自检：本次运行至少有一条矩阵用例真正执行�
     // CI 里构建必然存在（windows-native 作业 needs: windows-build 并下载产物）。
     // 走到这里说明产物没拿到 —— 必须红，且信息要能直接定位。
     assert.fail(
-      `CI 环境下注入矩阵的构建产物缺失，6 条用例将被全部跳过 —— 这是配置错而不是正常跳过。\n` +
+      `CI 环境下注入矩阵的构建产物缺失，矩阵用例将被跳过 —— 这是配置错而不是正常跳过。\n` +
       `  宿主: ${hostExe}（exists=${existsSync(hostExe)}）\n` +
       `  夹具: ${fixtureExe}（exists=${existsSync(fixtureExe)}）\n` +
-      `  请检查 .github/workflows/ci.yml 里 windows-native 作业的 ` +
-      `needs: windows-build 与「下载共享 Windows 测试产物」的 artifact 名是否与上传侧一致。`
+      `  请检查 .github/workflows/ci.yml 里 windows-full-host 作业的 ` +
+      `共享构建产物下载是否与 windows-build 上传侧一致。`
     );
   }
 

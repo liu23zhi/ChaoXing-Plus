@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the shape of the joint Linux and first-party Windows CI. Does not execute any workflow step."""
+"""Check the shape of the full joint Linux/Windows CI, release, real-client and destruct gates."""
 from collections import Counter
 import json
 import subprocess
@@ -16,70 +16,197 @@ WIN = "./scripts/ci/"
 RUN_SUITE = "node scripts/ci/run-suite.mjs "
 BUILD = ("npm ci", "npm run build")
 WEB_ASSETS = (*BUILD, "npm run build:windows")
+PREP_WIN = WIN + "prepare-windows-test-environment.ps1 -RequireBrowsers"
+
+ALLOWED_ACTION_RE = re.compile(
+    r"actions/(?:checkout|setup-node|setup-go|upload-artifact|download-artifact|cache/restore|cache/save)@[0-9a-f]{40}"
+)
+
 REQUIRED_RUN = {
-    "source-checks": (*BUILD, "python3 -B scripts/ci/release-archive.test.py", "node scripts/ci/owned-unit.mjs",
-                      'node scripts/ci/check-coverage.mjs "$RUNNER_TEMP/cx-ci/source.tap"',
-                      "/usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci-linux.yml .github/workflows/ci.yml",
-                      "/usr/bin/python3 -B scripts/ci/check-joint-workflow.test.py"),
+    "source-checks": (
+        *BUILD,
+        "python3 -B scripts/ci/release-archive.test.py",
+        "bash scripts/ci/qemu-win-guest-scripts.test.sh",
+        "node scripts/ci/owned-unit.mjs",
+        'node scripts/ci/check-coverage.mjs "$RUNNER_TEMP/cx-ci/source.tap"',
+        "/usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci-linux.yml .github/workflows/ci.yml",
+        "/usr/bin/python3 -B scripts/ci/check-joint-workflow.test.py",
+    ),
     "service-contract": ("npm ci", RUN_SUITE + "legacy-service", RUN_SUITE + "current-service"),
     "linux-browser": (*BUILD, "go mod download", "bash scripts/ci/t08-ordinary-browser-linux.sh --all"),
+    "windows-build": (*BUILD, "npm run build:windows -- --release", "npm run build:native"),
+    "kvm-probe": (),
+    "qemu-destruct-linux-guest": (
+        "bash scripts/ci/qemu-guest-destruct-linux.test.sh",
+        "bash scripts/ci/qemu-guest-destruct-linux.sh --phase prepare",
+        "bash scripts/ci/qemu-guest-destruct-linux.sh --phase boot",
+        "bash scripts/ci/qemu-guest-destruct-linux.sh --phase register",
+        "bash scripts/ci/qemu-guest-destruct-linux.sh --phase powercut",
+        "bash scripts/ci/qemu-guest-destruct-linux.sh --phase replay",
+        "bash scripts/ci/qemu-guest-destruct-linux.sh --phase reboot2",
+        "bash scripts/ci/qemu-guest-destruct-linux.sh --phase replay2",
+        "bash scripts/ci/qemu-guest-destruct-linux.sh --phase teardown",
+    ),
+    "build-guest-image": (
+        "bash scripts/ci/qemu-win-guest-image.sh --phase check-cache",
+        "bash scripts/ci/qemu-win-guest-image.sh --phase gen-keys",
+        "bash scripts/ci/qemu-win-guest-image.sh --phase place-and-verify",
+        "bash scripts/ci/qemu-win-guest-image.sh --phase stage-cache",
+    ),
+    "qemu-shutdown-destruct": (
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase check-cache",
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase kvm-qemu",
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase check-wiring",
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase boot",
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase deploy",
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase register",
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase reboot",
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase replay",
+        "bash scripts/ci/qemu-win-guest-destruct.sh --phase teardown",
+    ),
 }
+
 WINDOWS_JOB = "windows-contract"
-WINDOWS_CALL = {"name": "Windows 第一方回归", "uses": "./.github/workflows/ci.yml"}
 WINDOWS_RUN = {
     "windows-browser": (*BUILD, RUN_SUITE + "extension"),
     "windows-panels": (*WEB_ASSETS, RUN_SUITE + "panels"),
     "windows-content": (*WEB_ASSETS, RUN_SUITE + "content"),
-    "windows-native": (*BUILD, WIN + "owned-native-contracts.ps1",
-                       WIN + "ordinary-win-agreement.ps1 -TiKuHelperRoot ./.t04-owned-provider",
-                       WIN + "tiku-launcher-native-contract.ps1 -TiKuHelperRoot ./.joint-service"),
-    "windows-modules": ("npm ci", "npm run build:windows", WIN + "owned-windows-modules.ps1",
-                        RUN_SUITE + "modules", RUN_SUITE + "artifact"),
+    "windows-native": (
+        *BUILD,
+        WIN + "owned-native-contracts.ps1",
+        WIN + "owned-native-contracts.ps1 -IsolatedLauncherDiagnosticOnly",
+        WIN + "ordinary-win-agreement.ps1 -TiKuHelperRoot ./.t04-owned-provider",
+        WIN + "tiku-launcher-native-contract.ps1 -TiKuHelperRoot ./.joint-service",
+    ),
+    "windows-modules": (
+        "npm ci",
+        "npm run build:windows",
+        WIN + "owned-windows-modules.ps1",
+        RUN_SUITE + "modules",
+        RUN_SUITE + "artifact",
+    ),
     "windows-offline": (WIN + "t06-offline/run.ps1",),
     "windows-package": ("npm ci", RUN_SUITE + "package", WIN + "windows-build-entry.test.ps1"),
+    "windows-full-host": (
+        "npm ci",
+        PREP_WIN,
+        RUN_SUITE + "full-host",
+        RUN_SUITE + "real-client-unit",
+        RUN_SUITE + "desktop-env",
+    ),
+    "windows-full-browser": ("npm ci", PREP_WIN, RUN_SUITE + "full-host-browser"),
+    "windows-full-window": ("npm ci", PREP_WIN, RUN_SUITE + "full-window"),
+    "windows-destructive": ("npm ci", PREP_WIN, RUN_SUITE + "destructive"),
+    "windows-wiring-probe": (
+        "./scripts/vm/run-shutdown-destruct.ps1 -Stage shutdown -NoShutdown",
+        "./scripts/vm/run-shutdown-destruct.ps1 -Stage resume -ReplayRunOnce",
+    ),
+    "windows-release": (
+        "npm ci",
+        PREP_WIN,
+        RUN_SUITE + "full-product",
+        "npm run release:windows",
+        WIN + "verify-windows-release.ps1",
+    ),
+    "windows-real-client-discovery": (),
+    "windows-real-client": (),
 }
 for profile in ("legacy", "current"):
     WINDOWS_RUN["windows-device-" + profile] = (
         WIN + "d04-winhttp/test-hosted-cleanup.ps1",
         WIN + "d04-winhttp/test-hosted.ps1 -ProviderProfile " + profile,
     )
+
 NEEDS = set(REQUIRED_RUN) | {WINDOWS_JOB}
 STACK = NEEDS | {"joint-gate"}
-TAP_JOBS = (set(REQUIRED_RUN) | set(WINDOWS_RUN)) - {
-    "windows-offline", "windows-device-legacy", "windows-device-current",
+LINUX_TAP_JOBS = {"source-checks", "service-contract", "linux-browser"}
+WINDOWS_TAP_JOBS = {
+    "windows-browser",
+    "windows-panels",
+    "windows-content",
+    "windows-native",
+    "windows-modules",
+    "windows-package",
+    "windows-full-host",
+    "windows-full-browser",
+    "windows-full-window",
+    "windows-destructive",
+    "windows-release",
 }
+TAP_JOBS = LINUX_TAP_JOBS | WINDOWS_TAP_JOBS
+DRIVER_GROUPS = {"workflow", "contracts", "device", "modules", "package", "full-host", "full-product", "destructive"}
+
 CURRENT = "a04db1d49b72ecc1c8c53ffe8162c28a99fd395c"
 PROVIDERS = {
     "service-contract": {".joint-service": "56acb76dc6a92b875abf26781bfab44e787a3880", ".current-service": CURRENT},
     "linux-browser": {".current-service": CURRENT},
-    "windows-native": {".joint-service": "724b497a03ad6b8d27377cd437e440007de70341",
-                       ".t04-owned-provider": "323227b75fa8ae2151a5f0cb361d1006a6c1aa2a"},
+    "windows-native": {
+        ".joint-service": "724b497a03ad6b8d27377cd437e440007de70341",
+        ".t04-owned-provider": "323227b75fa8ae2151a5f0cb361d1006a6c1aa2a",
+    },
     "windows-device-legacy": {".d04-owned-provider": "82a8017e48d9051a13f878691bd188b70ab254d8"},
     "windows-device-current": {".d04-owned-provider": CURRENT},
 }
-MANUAL_STATUS = "Windows 真机测试：待验收（未在 Actions 执行）"
+SUMMARY_MARKERS = (
+    "浏览器扩展发行 ZIP",
+    "Windows 完整产品构建、自检与归档核验",
+    "真实第三方客户端注入",
+    "破坏性清理与真重启关机自毁",
+    "Windows 物理真机与生产上线验收",
+)
+
 
 def candidates():
     # Discovery is deliberately read-only. Never run files just because they match a glob.
-    paths = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                                    cwd=ROOT).decode().split("\0")
-    return {p for p in paths if (
-        re.fullmatch(r"scripts/(?:.*/)?(?:[^/]+\.(?:test|spec|browser)\.(?:[cm]?[jt]sx?|py|ps1|sh)|[^/]+_test\.go|test-[^/]+\.ps1)", p)
-        or re.fullmatch(r"windows/.*/tests/[^/]+\.c", p)
-    )}
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT
+    ).decode().split("\0")
+    return {
+        p
+        for p in paths
+        if (
+            re.fullmatch(
+                r"scripts/(?:.*/)?(?:[^/]+\.(?:test|spec|browser)\.(?:[cm]?[jt]sx?|py|ps1|sh)|[^/]+_test\.go|test-[^/]+\.ps1)",
+                p,
+            )
+            or re.fullmatch(r"windows/.*/tests/[^/]+\.c", p)
+        )
+    }
 
 
 def inventory_errors(plan, available):
     errors = []
     suites, drivers, jobs = (plan[name] for name in ("suites", "drivers", "jobs"))
-    if set(jobs) != TAP_JOBS or set(drivers) != {"workflow", "contracts", "device", "modules", "package"}:
+    if set(jobs) != TAP_JOBS or set(drivers) != DRIVER_GROUPS:
         errors.append("inventory job or driver group is missing or unknown")
     scheduled = [key for keys in jobs.values() for key in keys]
     if sorted(scheduled) != sorted(suites) or not all(jobs.values()):
         errors.append("every suite must be assigned to exactly one job")
-    if "scripts/ci/extension-release.test.mjs" not in suites.get("source", []) or (
-            "scripts/ci/release-archive.test.py" not in drivers.get("workflow", [])):
-        errors.append("release verification must remain in required checks")
+
+    mandatory_suite_files = (
+        ("source", "scripts/ci/extension-release.test.mjs"),
+        ("full-product", "scripts/windows-native-self-check.test.mjs"),
+        ("full-product", "scripts/windows-native-package-launcher.test.mjs"),
+        ("destructive", "scripts/windows-native-purge.test.mjs"),
+        ("destructive", "scripts/windows-native-wipe.test.mjs"),
+        ("destructive", "scripts/windows-native-multi-restrictions.test.mjs"),
+        ("real-client-unit", "scripts/inject-report-verdict.test.mjs"),
+        ("real-client-unit", "scripts/windows-real-client-cleanup.test.mjs"),
+    )
+    for suite_name, path in mandatory_suite_files:
+        if path not in suites.get(suite_name, []):
+            errors.append(f"mandatory test missing from {suite_name}: {path}")
+    mandatory_drivers = (
+        ("workflow", "scripts/ci/release-archive.test.py"),
+        ("workflow", "scripts/ci/qemu-win-guest-scripts.test.sh"),
+        ("destructive", "scripts/ci/qemu-guest-destruct-linux.test.sh"),
+        ("destructive", "windows/native-source/tests/purge-tests.c"),
+        ("full-host", "windows/hook-source/tests/proxy-test.c"),
+    )
+    for group_name, path in mandatory_drivers:
+        if path not in drivers.get(group_name, []):
+            errors.append(f"mandatory driver missing from {group_name}: {path}")
+
     all_files = []
     for name, paths in suites.items():
         if not paths or not all(p.endswith((".test.mjs", ".browser.mjs")) for p in paths):
@@ -92,47 +219,16 @@ def inventory_errors(plan, available):
     for entry in plan["excluded"]:
         if not entry["reason"].strip() or not entry["files"]:
             errors.append("every non-hosted group needs files and a reason")
+        if any(p.endswith(".mjs") for p in entry["files"]):
+            errors.append("Node test files must not remain excluded: " + ", ".join(p for p in entry["files"] if p.endswith(".mjs")))
         all_files.extend(entry["files"])
-    for label, paths in (("unassigned", available - set(all_files)), ("missing", set(all_files) - available),
-                         ("duplicate", {p for p,n in Counter(all_files).items() if n > 1})):
+    for label, paths in (
+        ("unassigned", available - set(all_files)),
+        ("missing", set(all_files) - available),
+        ("duplicate", {p for p, n in Counter(all_files).items() if n > 1}),
+    ):
         if paths:
             errors.append(f"{label} tests: " + ", ".join(sorted(paths)))
-    return errors
-
-
-def validate(workflow):
-    errors = []
-
-    def require(condition, message):
-        if not condition:
-            errors.append(message)
-
-    events = workflow.get("on", {})
-    require(isinstance(events, dict) and set(events) == {"push", "pull_request", "workflow_dispatch"},
-            "expected only main push, main PR and input-free manual dispatch")
-    if isinstance(events, dict):
-        for event in ("push", "pull_request"):
-            require(events.get(event) == {"branches": ["main"]}, f"{event}: modes must not be path-filtered")
-        require(events.get("workflow_dispatch") in ({}, "", None), "no dispatch input for third-party clients")
-    require(workflow.get("permissions") == {"contents": "read"}, "workflow must be read-only")
-    jobs = workflow.get("jobs", {})
-    if not isinstance(jobs, dict):
-        return errors + ["missing jobs"]
-    require(set(jobs) == STACK, "unexpected joint workflow jobs")
-    require(jobs.get(WINDOWS_JOB) == WINDOWS_CALL, "Windows must use only the local workflow without inputs or secrets")
-    for job_id, job in jobs.items():
-        if job_id != WINDOWS_JOB:
-            check_jobs(require, job_id, job, "ubuntu-24.04")
-    require("secrets." not in json.dumps(workflow).lower(), "joint CI does not require repository secrets")
-    final = jobs.get("joint-gate", {})
-    require(set(final.get("needs", [])) == NEEDS, "gate must wait for all Ubuntu checks and Windows")
-    require(final.get("if") in ("always()", "$" + "{{ always() }}"), "gate must run even on failed/skipped needs")
-    require(any(MANUAL_STATUS in step.get("run", "") for step in final.get("steps", [])),
-            "gate summary must mark Windows physical-device testing as pending")
-    for name, commands in REQUIRED_RUN.items():
-        job = jobs.get(name, {})
-        require("if" not in job, f"{name}: conditional gate")
-        check_commands(require, name, job, commands)
     return errors
 
 
@@ -146,42 +242,139 @@ def check_commands(require, name, job, commands):
         require(lines[-1] == RUN_SUITE + "--verify " + name, f"{name}: verify results after every test")
 
 
-def check_jobs(require, job_id, job, runner):
-    require(job.get("runs-on") == runner, f"{job_id}: must use the fixed {runner} runner")
-    require(not ({"uses", "permissions", "secrets", "continue-on-error", "strategy"} & set(job)),
-            f"{job_id}: no delegation, privileges, matrix or soft failure")
-    uploads = 0
+def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft_fail=False):
     providers = {}
+    tap_uploads = 0
+    release_uploads = 0
     for step in job.get("steps", []):
         action = step.get("uses", "")
-        require("continue-on-error" not in step, f"{job_id}: no soft failure")
-        require(not action or bool(re.fullmatch(r"actions/(checkout|setup-node|setup-go|upload-artifact)@[0-9a-f]{40}", action)),
-                f"{job_id}: only pinned official actions")
-        opts = step.get("with", {})
+        step_run = str(step.get("run", ""))
+        is_prep_soft = allow_prep_soft_fail and "prepare-windows-real-client-environment.ps1" in step_run
+        if not is_prep_soft:
+            require("continue-on-error" not in step, f"{job_id}: no soft failure")
+        require(not action or bool(ALLOWED_ACTION_RE.fullmatch(action)), f"{job_id}: only pinned official actions ({action})")
+        opts = step.get("with", {}) or {}
         if action.startswith("actions/upload-artifact@"):
-            uploads += 1
-            paths = ["${{ runner.temp }}/cx-ci/*.tap"]
-            if job_id == "windows-modules":
-                paths.append("${{ runner.temp }}/cx-ci/build.json")
-            require(job_id in TAP_JOBS and opts.get("path", "").splitlines() == paths
-                    and opts.get("if-no-files-found") == "error"
-                    and opts.get("name") == job_id + "-report",
-                    f"{job_id}: upload only file-level TAP reports and approved build metadata")
-            require(step.get("if") == "${{ !cancelled() }}", f"{job_id}: keep TAP even after a failed test")
-        else:
-            require("if" not in step, f"{job_id}: required steps must not be skipped")
+            name = opts.get("name", "")
+            if name == job_id + "-report":
+                tap_uploads += 1
+                paths = ["${{ runner.temp }}/cx-ci/*.tap"]
+                if job_id == "windows-modules":
+                    paths.append("${{ runner.temp }}/cx-ci/build.json")
+                require(
+                    job_id in TAP_JOBS
+                    and opts.get("path", "").splitlines() == paths
+                    and opts.get("if-no-files-found") == "error",
+                    f"{job_id}: upload only file-level TAP reports and approved build metadata",
+                )
+                require(step.get("if") == "${{ !cancelled() }}", f"{job_id}: keep TAP even after a failed test")
+            elif job_id == "windows-release" and name == "Windows 发布包与校验和":
+                release_uploads += 1
+                require(
+                    opts.get("path", "").strip() == "windows/native-build/release/"
+                    and opts.get("if-no-files-found") == "error",
+                    "windows-release: release artifact must upload windows/native-build/release/",
+                )
         if action.startswith("actions/checkout@"):
-            require(opts.get("persist-credentials") == "false"
-                    and not ({"lfs", "submodules", "token", "ssh-key"} & set(opts)),
-                    f"{job_id}: checkout source only, without credentials or external assets")
+            forbidden_opts = {"submodules", "token", "ssh-key"}
+            if not allow_lfs:
+                forbidden_opts.add("lfs")
+            require(
+                opts.get("persist-credentials") == "false" and not (forbidden_opts & set(opts)),
+                f"{job_id}: checkout must not persist credentials or unexpected options",
+            )
+            if allow_lfs:
+                require(opts.get("lfs") == "true", f"{job_id}: real-client job must enable Git LFS checkout")
             if "repository" in opts:
                 providers[opts.get("path")] = opts.get("ref")
-                require(job_id in PROVIDERS
-                        and opts["repository"] == "liu23zhi/TiKuHelper"
-                        and bool(re.fullmatch(r"[0-9a-f]{40}", opts.get("ref", ""))),
-                        f"{job_id}: external checkout must use a pinned first-party service")
+                require(
+                    job_id in PROVIDERS
+                    and opts["repository"] == "liu23zhi/TiKuHelper"
+                    and bool(re.fullmatch(r"[0-9a-f]{40}", opts.get("ref", ""))),
+                    f"{job_id}: external checkout must use a pinned first-party service",
+                )
     require(providers == PROVIDERS.get(job_id, {}), f"{job_id}: missing or incorrect pinned providers")
-    require(uploads == int(job_id in TAP_JOBS), f"{job_id}: wrong number of TAP uploads")
+    require(tap_uploads == int(job_id in TAP_JOBS), f"{job_id}: wrong number of TAP uploads")
+    if job_id == "windows-release":
+        require(release_uploads == 1, "windows-release: must upload Windows 发布包与校验和 artifact")
+
+
+def validate(workflow):
+    errors = []
+
+    def require(condition, message):
+        if not condition:
+            errors.append(message)
+
+    raw_json = json.dumps(workflow, ensure_ascii=False)
+    require("secrets." not in raw_json.lower(), "joint CI must not require repository secrets")
+    require("self-hosted" not in raw_json.lower(), "joint CI must not require self-hosted runners")
+    require("add-windowscapability" not in raw_json.lower(), "joint CI must not invoke Add-WindowsCapability")
+
+    events = workflow.get("on", {})
+    require(
+        isinstance(events, dict) and set(events) == {"push", "pull_request", "workflow_dispatch"},
+        "expected only main push, main PR and manual dispatch",
+    )
+    if isinstance(events, dict):
+        for event in ("push", "pull_request"):
+            require(events.get(event) == {"branches": ["main"]}, f"{event}: modes must not be path-filtered")
+        dispatch = events.get("workflow_dispatch")
+        if dispatch not in ({}, "", None):
+            inputs = dispatch.get("inputs", {}) if isinstance(dispatch, dict) else {}
+            require(set(inputs) <= {"guest_image_rebuild"}, "unexpected workflow_dispatch inputs")
+
+    require(workflow.get("permissions") == {"contents": "read"}, "workflow must be read-only")
+    jobs = workflow.get("jobs", {})
+    if not isinstance(jobs, dict):
+        return errors + ["missing jobs"]
+    require(set(jobs) == STACK, f"unexpected joint workflow jobs: {sorted(set(jobs) ^ STACK)}")
+
+    win_call = jobs.get(WINDOWS_JOB, {})
+    require(
+        isinstance(win_call, dict)
+        and win_call.get("uses") == "./.github/workflows/ci.yml"
+        and win_call.get("needs") == ["windows-build"]
+        and set((win_call.get("with") or {}).keys()) == {"build_artifact_name", "run_real_client"}
+        and not ({"if", "secrets", "continue-on-error"} & set(win_call)),
+        "windows-contract must call local ci.yml after windows-build without secrets or skips",
+    )
+
+    for job_id, job in jobs.items():
+        if job_id == WINDOWS_JOB:
+            continue
+        expected_runner = "windows-2025" if job_id == "windows-build" else "ubuntu-24.04"
+        require(job.get("runs-on") == expected_runner, f"{job_id}: must use fixed {expected_runner} runner")
+        require(
+            not ({"uses", "permissions", "secrets", "continue-on-error", "strategy"} & set(job)),
+            f"{job_id}: no delegation, privileges, matrix or soft failure",
+        )
+        if job_id != "joint-gate":
+            require("if" not in job, f"{job_id}: top-level required job must not be conditional")
+        check_step_actions(require, job_id, job)
+
+    for name, commands in REQUIRED_RUN.items():
+        job = jobs.get(name, {})
+        check_commands(require, name, job, commands)
+
+    win_build_text = json.dumps(jobs.get("windows-build", {}), ensure_ascii=False)
+    require("proxy-test.exe" in win_build_text, "windows-build must run proxy-test.exe")
+    require("Windows 原生测试可执行文件-" in win_build_text, "windows-build must upload shared build artifact")
+
+    qemu_win = jobs.get("qemu-shutdown-destruct", {})
+    require(
+        set(qemu_win.get("needs", [])) == {"windows-build", "build-guest-image"},
+        "qemu-shutdown-destruct must wait for both windows-build and build-guest-image",
+    )
+    require("fail-on-cache-miss" in json.dumps(qemu_win), "qemu-shutdown-destruct must require guest cache")
+
+    final = jobs.get("joint-gate", {})
+    require(set(final.get("needs", [])) == NEEDS, "gate must wait for all required Linux, Windows and KVM jobs")
+    require(final.get("if") in ("always()", "$" + "{{ always() }}"), "gate must run even on failed/skipped needs")
+    gate_run = "\n".join(str(step.get("run", "")) for step in final.get("steps", []))
+    for marker in SUMMARY_MARKERS:
+        require(marker in gate_run, f"joint-gate summary missing required disclosure: {marker}")
+    return errors
 
 
 def validate_windows(workflow):
@@ -191,47 +384,90 @@ def validate_windows(workflow):
         if not condition:
             errors.append(message)
 
-    require(workflow.get("on") == {"workflow_call": {}}, "Windows: only input-free reusable calls")
+    raw_json = json.dumps(workflow, ensure_ascii=False)
+    require("secrets." not in raw_json.lower(), "Windows: no repository secrets")
+    require("self-hosted" not in raw_json.lower(), "Windows: no self-hosted runners")
+    require("add-windowscapability" not in raw_json.lower(), "Windows: no Add-WindowsCapability")
+
+    events = workflow.get("on", {})
+    wc = events.get("workflow_call", {}) if isinstance(events, dict) else {}
+    require(
+        isinstance(events, dict)
+        and set(events) == {"workflow_call"}
+        and set((wc.get("inputs") or {}).keys()) == {"build_artifact_name", "run_real_client"}
+        and "release-artifact-url" in (wc.get("outputs") or {}),
+        "Windows: reusable workflow_call must declare build_artifact_name, run_real_client and release-artifact-url",
+    )
     require(workflow.get("permissions") == {"contents": "read"}, "Windows: read-only permissions")
-    require(not re.search(r"\b(?:secrets|vars)\.", json.dumps(workflow), flags=re.IGNORECASE),
-            "Windows: no repository secrets or external configuration")
+
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict):
         return errors + ["Windows: missing jobs"]
-    require(set(jobs) == set(WINDOWS_RUN), "Windows: unexpected first-party checks")
+    require(set(jobs) == set(WINDOWS_RUN), f"Windows: unexpected checks: {sorted(set(jobs) ^ set(WINDOWS_RUN))}")
+
     for job_id, commands in WINDOWS_RUN.items():
         job = jobs.get(job_id, {})
-        require(not ({"if", "needs"} & set(job)), f"{job_id}: no conditional lanes or sibling dependencies")
-        check_jobs(require, job_id, job, "windows-2025")
+        require(job.get("runs-on") == "windows-2025", f"{job_id}: must use fixed windows-2025 runner")
+        require(not ({"uses", "permissions", "secrets", "continue-on-error"} & set(job)), f"{job_id}: no soft fail or privileges")
+        if job_id not in ("windows-real-client-discovery", "windows-real-client"):
+            require(not ({"if", "needs", "strategy"} & set(job)), f"{job_id}: must run unconditionally in parallel")
+        elif job_id == "windows-real-client-discovery":
+            require("inputs.run_real_client" in str(job.get("if", "")), "discovery must gate only on inputs.run_real_client")
+        else:
+            require(job.get("needs") == ["windows-real-client-discovery"], "real-client must depend on discovery")
+            require(isinstance(job.get("strategy"), dict) and "matrix" in job["strategy"], "real-client must use matrix")
+            require("windows-real-client-injection.ps1" in json.dumps(job), "real-client must invoke injection script")
+            require("-PanelAllPages" in json.dumps(job), "real-client must pass -PanelAllPages")
+
+        check_step_actions(
+            require,
+            job_id,
+            job,
+            allow_lfs=(job_id == "windows-real-client"),
+            allow_prep_soft_fail=(job_id == "windows-real-client"),
+        )
         check_commands(require, job_id, job, commands)
+
     return errors
 
 
 def validate_release(workflow):
     """Verification of published archives runs separately from the PR and push gate."""
     events = workflow.get("on", {})
-    if (set(events) != {"workflow_dispatch", "release"}
-            or events["release"] != {"types": ["published"]}
-            or set(events["workflow_dispatch"].get("inputs", {})) != {"artifact_id"}
-            or events["workflow_dispatch"]["inputs"]["artifact_id"].get("required") != "true"):
+    if (
+        set(events) != {"workflow_dispatch", "release"}
+        or events["release"] != {"types": ["published"]}
+        or set(events["workflow_dispatch"].get("inputs", {})) != {"artifact_id"}
+        or events["workflow_dispatch"]["inputs"]["artifact_id"].get("required") != "true"
+    ):
         return ["release: expected a published release or explicit artifact id"]
     if workflow.get("permissions") != {"contents": "read", "actions": "read"}:
         return ["release: read-only permissions required"]
     jobs = workflow.get("jobs", {})
     job = jobs.get("verify-archive", {})
     steps = job.get("steps", [])
-    if (set(jobs) != {"verify-archive"} or job.get("runs-on") != "ubuntu-24.04" or len(steps) != 2
-            or any(set(item) & {"continue-on-error", "if", "permissions", "secrets", "container", "services"}
-                   for item in [job, *steps])):
+    if (
+        set(jobs) != {"verify-archive"}
+        or job.get("runs-on") != "ubuntu-24.04"
+        or len(steps) != 2
+        or any(
+            set(item) & {"continue-on-error", "if", "permissions", "secrets", "container", "services"}
+            for item in [job, *steps]
+        )
+    ):
         return ["release: expected one mandatory read-only job"]
     checkout, verify = steps
-    if (not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.get("uses", "")) or
-            checkout.get("with") != {"ref": "main", "persist-credentials": "false",
-                                    "sparse-checkout": "scripts/ci/release_archive.py",
-                                    "sparse-checkout-cone-mode": "false"}):
+    if not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.get("uses", "")) or checkout.get("with") != {
+        "ref": "main",
+        "persist-credentials": "false",
+        "sparse-checkout": "scripts/ci/release_archive.py",
+        "sparse-checkout-cone-mode": "false",
+    }:
         return ["release: only the trusted main verifier may be checked out"]
-    if (verify.get("run") != "python3 -I -B scripts/ci/release_archive.py"
-            or verify.get("env") != {"GH_TOKEN": "${{ github.token }}", "ARTIFACT_ID": "${{ inputs.artifact_id }}"}):
+    if verify.get("run") != "python3 -I -B scripts/ci/release_archive.py" or verify.get("env") != {
+        "GH_TOKEN": "${{ github.token }}",
+        "ARTIFACT_ID": "${{ inputs.artifact_id }}",
+    }:
         return ["release: expected the static verifier with an opaque artifact ID"]
     return []
 
@@ -253,13 +489,13 @@ def main():
             if not (ROOT / test_path).is_file() or (ROOT / test_path).is_symlink():
                 errors.append(f"Missing or redirected input: {test_path}")
     if errors:
-        print("Not a joint first-party workflow:\n- " + "\n- ".join(errors), file=sys.stderr)
+        print("Not a valid full joint CI workflow:\n- " + "\n- ".join(errors), file=sys.stderr)
         return 1
     count = sum(map(len, plan["suites"].values()))
     print(f"Selected {count} Node files, {sum(map(len, plan['drivers'].values()))} driver inputs.")
     for item in plan["excluded"]:
         print(f"Not scheduled ({len(item['files'])}): {item['reason']}")
-    print("OK: Linux and first-party Windows checks stay mandatory; physical-device acceptance remains separate")
+    print("OK: full Linux/Windows CI, release acceptance, real-client matrix and hosted destruct checks stay mandatory")
     return 0
 
 

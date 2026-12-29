@@ -82,7 +82,8 @@ export function runSuite(id, extra = []) {
   const evidence = join(work, 'events.jsonl');
   let records = [], tap = '', verified = false;
   try {
-    const argv = [...extra, '--test', '--test-timeout=' + (id.endsWith('-service') ? 1_000_000 : 300_000),
+    const timeoutMs = id.endsWith('-service') ? 1_000_000 : (id === 'full-host-browser' ? 600_000 : 300_000);
+    const argv = [...extra, '--test', '--test-timeout=' + timeoutMs,
       '--test-concurrency=' + (id === 'source' ? '2' : '1'),
       '--test-reporter=tap', '--test-reporter-destination=stdout',
       '--test-reporter=./scripts/ci/summary-reporter.mjs', '--test-reporter-destination=' + evidence, ...files];
@@ -138,13 +139,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (process.argv[2] === '--verify') verifyJob(process.argv[3]);
   else {
     const id = process.argv[2];
-    if (['extension', 'panels', 'content', 'preferences', 'identity'].includes(id)) {
+    if (['extension', 'panels', 'content', 'preferences', 'identity', 'full-host-browser'].includes(id)) {
       const chrome = process.env.CX_BROWSER_EXECUTABLE || await (await import('puppeteer')).default.executablePath();
       if (!chrome || !existsSync(chrome)) throw Error('Missing test Chrome executable');
       process.env.CX_BROWSER_EXECUTABLE = chrome;
       if (!existsSync(join(root, 'dist/manifest.json'))) throw Error('Build the browser extension first');
     }
-    if (['panels', 'content', 'artifact'].includes(id) &&
+    if (['panels', 'content', 'artifact', 'full-host-browser'].includes(id) &&
         !existsSync(join(root, 'dist-windows/chaoxing-plus.windows.js'))) throw Error('Build Windows web assets first');
     runSuite(id);
   }
