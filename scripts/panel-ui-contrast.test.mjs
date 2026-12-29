@@ -125,9 +125,15 @@ test('panel palette keeps WCAG AA 4.5:1 for text in all themes', async () => {
       ['选中态 primaryDeep / primarySoft 底', palette.primaryDeep, palette.primarySoft],
       ['链接 link / 卡片白底', palette.link, palette.surfaceStrong],
       ['链接 link / 次级卡底', palette.link, '#ffffff'],
+      ['状态·答题中', palette.activeFg, palette.activeBg],
+      ['状态·答题中白底', palette.activeFg, palette.surfaceStrong],
+      ['正文 / 答题中底', palette.text, palette.activeBg],
       ['状态·成功', palette.successFg, palette.successBg],
+      ['正文 / 成功底', palette.text, palette.successBg],
       ['状态·警告', palette.warningFg, palette.warningBg],
+      ['正文 / 警告底', palette.text, palette.warningBg],
       ['状态·失败', palette.dangerFg, palette.dangerBg],
+      ['正文 / 失败底', palette.text, palette.dangerBg],
       ['状态·信息', palette.infoFg, palette.infoBg]
     ];
     for (const [label, foreground, background] of checks) {

@@ -195,7 +195,9 @@
       "scripts/cx-question-recognition.browser.test.mjs",
       "scripts/cx-runtime-integration.browser.test.mjs",
       "scripts/cx-upload-flow.browser.test.mjs",
-      "scripts/cx-work-submit.browser.test.mjs"
+      "scripts/cx-work-submit.browser.test.mjs",
+      "scripts/question-image-session.browser.test.mjs",
+      "scripts/question-images.browser.test.mjs"
     ],
     "modules": [
       "scripts/ci/owned-windows-modules.test.mjs",

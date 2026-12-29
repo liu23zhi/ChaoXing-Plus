@@ -61,6 +61,11 @@ import {
 } from './common.js';
 import { resolveStudyAutomationFlags } from './study-panel-state.js';
 import { resolveManualAnswerState } from './cx-manual-state.js';
+import {
+  clearManualEditedRoot,
+  clearManualEditedRoots,
+  observeManualAnswerChanges
+} from './cx-manual-state.js';
 import { resetCxQuestionAnswers } from './cx-answer-reset.js';
 import { createQuestionImageSession, imageOptionTexts } from './question-image-session.js';
 import { createCxAnswerRunScope } from './cx-answer-run-scope.js';
@@ -6531,6 +6536,7 @@ const JobRunner = {
           if (workerOptions.suppressWorkResultsPanelUpdate) return;
           workResultsMethods().setResults?.(simplifyCxWorkResults(res, chapterTestTaskQuestionTitleTransform));
           workResultsMethods().updateWorkStateByResults?.(res);
+          bindChapterManualObserver(res);
         },
         async onElementSearched(elements) {
           const type = resolveQuestionType(elements.type[0] ?? elements.options[0]?.closest('.TiMu') ?? frameDocument);
@@ -6556,25 +6562,50 @@ const JobRunner = {
         }
       }))));
 
+    let stopChapterManualObserver: (() => void) | undefined;
+    const clearChapterManualObserver = () => {
+      stopChapterManualObserver?.();
+      stopChapterManualObserver = undefined;
+    };
+    const bindChapterManualObserver = (res: Array<{ ctx?: { root?: HTMLElement; elements?: { options?: HTMLElement[] } } }>) => {
+      clearChapterManualObserver();
+      if (typeof observeManualAnswerChanges !== 'function') return;
+      const targets = res.flatMap((item, index) => {
+        const root = item.ctx?.root;
+        if (!root) return [];
+        const type = resolveQuestionTypeForWork(root, item.ctx, false) ?? resolveAnswerSearchType(root, false);
+        return [{ root, index, type }];
+      });
+      stopChapterManualObserver = observeManualAnswerChanges({
+        targets,
+        getResult: (index) => workResultsMethods().getResults?.()?.[index],
+        onSync: (index, patch) => workResultsMethods().patchResult?.(index, patch)
+      });
+    };
+
     const cacheableResults: SimplifyWorkResult[] = [];
     const worker = createChapterWorker(roots, {
       onCacheableResult(result) {
         cacheableResults.push(result);
       }
     });
-    const clearRuntimeControls = () => { if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.(); };
+    const clearRuntimeControls = () => {
+      clearChapterManualObserver();
+      if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.();
+    };
     let taskBusy = true;
     let uploadInProgress = false;
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: frameDocument,
-      prepareReset: () => { imageSession.expire(); answerRun.cancel(); taskBusy = false; uploadInProgress = false; },
+      prepareReset: () => { clearChapterManualObserver(); imageSession.expire(); answerRun.cancel(); taskBusy = false; uploadInProgress = false; },
       getQuestions: () => roots.map((root) => ({ question: chapterTestTaskQuestionTitleTransform(Array.from(root.querySelectorAll<HTMLElement>('.Zy_TItle .clearfix'))),
         type: normalizeResultQuestionType(resolveAnswerSearchType(root)), requested: false, resolved: false, searchInfos: [] })),
       authorizeReset: requireTikuWorkAgreement,
       clearAnswers: async () => {
         if (usesBrowserAgreementGate()) await waitForTabAnswerContinue(frameDocument);
         await requireTikuWorkAgreement();
+        if (typeof clearManualEditedRoots === 'function') clearManualEditedRoots(roots);
         resetCxQuestionAnswers(roots);
       },
       isRunning: () => worker.isRunning || taskBusy || uploadInProgress || tikuAdapterBalanceRecoveryState.paused,
@@ -6604,8 +6635,9 @@ const JobRunner = {
         if (!answerRun.isCurrent(retryRun)) return undefined;
         if (resetAnswer) resetCxQuestionAnswers([root]);
 
+        if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
         resetTikuAdapterBalanceGuard(getStoredTikuAdapterConfig());
-        workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+        workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
 
         const chapterRetryCorrelationId = buildChapterCorrelationId(CXAnalyses.getCurrentChapterStayKey(), {
           targetJobId: frame.getAttribute('jobid') ?? frame.getAttribute('data') ?? '',
@@ -6660,7 +6692,8 @@ const JobRunner = {
           maxAttempts,
           error: latestResult.error ?? ''
         }, undefined, { correlationId: chapterActionCorrelationId });
-        workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+        if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
+        workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
 
         try {
           const retryWorker = createChapterWorker([root], {
@@ -6679,6 +6712,7 @@ const JobRunner = {
               cacheableResults.push(simplified);
               workResultsMethods().patchResult?.(index, {
                 ...simplified,
+                searching: false,
                 retrying: false,
                 manual: false
               });
@@ -6691,10 +6725,16 @@ const JobRunner = {
         }
       }
 
-      workResultsMethods().patchResult?.(index, {
-        retrying: false,
-        error: latestResult.result?.finish ? undefined : latestResult.error
-      });
+      if (!latestResult.result?.finish) {
+        const finalSimplified = simplifyWorkResult([latestResult], chapterTestTaskQuestionTitleTransform)[0];
+        workResultsMethods().patchResult?.(index, {
+          ...(finalSimplified ?? {}),
+          searching: false,
+          retrying: false,
+          manual: false,
+          error: latestResult.error
+        });
+      }
       return latestResult;
     }
 
@@ -7855,11 +7895,38 @@ function workOrExam(
         if (preview_mode) {
           workResultsMethods().setResults?.(simplified);
           workResultsMethods().updateWorkStateByResults?.(res);
+          bindWorkOrExamManualObserver(res, 0);
         } else {
           workResultsMethods().appendResults?.(simplified);
+          const totalAfterAppend = workResultsMethods().getResults?.()?.length ?? simplified.length;
+          bindWorkOrExamManualObserver(res, Math.max(0, totalAfterAppend - simplified.length));
         }
       }
     })), workerOptions.retainForBalanceRecovery === true));
+
+  let stopWorkOrExamManualObserver: (() => void) | undefined;
+  const clearWorkOrExamManualObserver = () => {
+    stopWorkOrExamManualObserver?.();
+    stopWorkOrExamManualObserver = undefined;
+  };
+  const bindWorkOrExamManualObserver = (
+    res: Array<{ ctx?: { root?: HTMLElement; elements?: { options?: HTMLElement[] } } }>,
+    baseIndex: number
+  ) => {
+    clearWorkOrExamManualObserver();
+    if (typeof observeManualAnswerChanges !== 'function') return;
+    const targets = res.flatMap((item, offset) => {
+      const root = item.ctx?.root;
+      if (!root) return [];
+      const questionType = resolveQuestionTypeForWork(root, item.ctx, false) ?? resolveAnswerSearchType(root, false);
+      return [{ root, index: baseIndex + offset, type: questionType }];
+    });
+    stopWorkOrExamManualObserver = observeManualAnswerChanges({
+      targets,
+      getResult: (index) => workResultsMethods().getResults?.()?.[index],
+      onSync: (index, patch) => workResultsMethods().patchResult?.(index, patch)
+    });
+  };
 
   const worker = createWorkOrExamWorker(workOrExamQuestionSelector, { retainForBalanceRecovery: !preview_mode });
 
@@ -7883,7 +7950,8 @@ function workOrExam(
         maxAttempts,
         error: latestResult.error ?? ''
       }, undefined, { correlationId: workExamCorrelationId });
-      workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+      if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
+      workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
 
       try {
         const retryWorker = createWorkOrExamWorker([root], {
@@ -7901,6 +7969,7 @@ function workOrExam(
           if (simplified) {
             workResultsMethods().patchResult?.(index, {
               ...simplified,
+              searching: false,
               retrying: false,
               manual: false
             });
@@ -7913,10 +7982,16 @@ function workOrExam(
       }
     }
 
-    workResultsMethods().patchResult?.(index, {
-      retrying: false,
-      error: latestResult.result?.finish ? undefined : latestResult.error
-    });
+    if (!latestResult.result?.finish) {
+      const finalSimplified = simplifyWorkResult([latestResult], workOrExamQuestionTitleTransform)[0];
+      workResultsMethods().patchResult?.(index, {
+        ...(finalSimplified ?? {}),
+        searching: false,
+        retrying: false,
+        manual: false,
+        error: latestResult.error
+      });
+    }
     return latestResult;
   }
 
@@ -8009,21 +8084,26 @@ function workOrExam(
 
   if (preview_mode) {
     const liveRoots = () => queryWorkOrExamQuestionRoots();
-    const clearRuntimeControls = () => { if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.(); };
+    const clearRuntimeControls = () => {
+      clearWorkOrExamManualObserver();
+      if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.();
+    };
     let taskBusy = true;
     let uploadInProgress = false;
     let retryInFlight = false;
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: document,
-      prepareReset: () => { imageSession.expire(); answerRun.cancel(); taskBusy = false; uploadInProgress = false; retryInFlight = false; },
+      prepareReset: () => { clearWorkOrExamManualObserver(); imageSession.expire(); answerRun.cancel(); taskBusy = false; uploadInProgress = false; retryInFlight = false; },
       getQuestions: () => liveRoots().map((root) => ({ question: workOrExamQuestionTitleTransform(Array.from(root.querySelectorAll<HTMLElement>(workOrExamTitleSelector))),
         type: normalizeResultQuestionType(resolveAnswerSearchType(root)), requested: false, resolved: false, searchInfos: [] })),
       authorizeReset: requireTikuWorkAgreement,
       clearAnswers: async () => {
         if (usesBrowserAgreementGate()) await waitForTabAnswerContinue();
         await requireTikuWorkAgreement();
-        resetCxQuestionAnswers(liveRoots());
+        const rootsToReset = liveRoots();
+        if (typeof clearManualEditedRoots === 'function') clearManualEditedRoots(rootsToReset);
+        resetCxQuestionAnswers(rootsToReset);
       },
       isRunning: () => worker.isRunning || taskBusy || uploadInProgress || tikuAdapterBalanceRecoveryState.paused,
       isStopped: () => worker.isStop || tikuAdapterBalanceRecoveryState.paused,
@@ -8057,8 +8137,9 @@ function workOrExam(
           if (!answerRun.isCurrent(retryRun) || liveRoots()[index] !== root) return undefined;
           if (resetAnswer) resetCxQuestionAnswers([root]);
 
+          if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
           resetTikuAdapterBalanceGuard(getStoredTikuAdapterConfig());
-          workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+          workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
 
           logDebug('info', '动作节点诊断：开始单题重答', {
             index,
@@ -8146,7 +8227,10 @@ function workOrExam(
         throw new Error('考试页面已切换或答题已暂停。');
       }
     };
-    const clearRuntimeControls = () => { if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.(); };
+    const clearRuntimeControls = () => {
+      clearWorkOrExamManualObserver();
+      if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.();
+    };
     let stepwiseCurrentIndex = 0;
     let stepwiseTaskActive = true;
     let stepwiseUploadInProgress = false;
@@ -8244,8 +8328,9 @@ function workOrExam(
         assertRetryRun();
         if (resetAnswer) resetCxQuestionAnswers([root]);
 
+        if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
         resetTikuAdapterBalanceGuard(getStoredTikuAdapterConfig());
-        workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+        workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
         const retryWorker = createWorkOrExamWorker([root], {
           suppressWorkResultsPanelUpdate: true,
           skipCache: shouldSkipCacheForManualRetry(initialResult)
@@ -8310,7 +8395,7 @@ function workOrExam(
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: document,
-      prepareReset: () => { imageSession.expire(); answerRun.cancel(); stepwiseTaskActive = false; stepwiseUploadInProgress = false; stepwiseRetryInFlight = false; },
+      prepareReset: () => { clearWorkOrExamManualObserver(); imageSession.expire(); answerRun.cancel(); stepwiseTaskActive = false; stepwiseUploadInProgress = false; stepwiseRetryInFlight = false; },
       getQuestions: () => bulkResetQuestions ?? getStepwiseResults().map(({ question, type, searchIdentity }) => ({
         question, type, searchIdentity, requested: false, resolved: false, searchInfos: []
       })),
@@ -8333,6 +8418,7 @@ function workOrExam(
           assertResetRun();
           const root = queryWorkOrExamQuestionRoots()[0] ?? null;
           if (!root) break;
+          if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
           resetCxQuestionAnswers([root]);
           visited.push({
             question: getStepwiseQuestionTitle(root), type: normalizeResultQuestionType(resolveAnswerSearchType(root)),
@@ -8504,11 +8590,17 @@ function simplifyCxWorkResults(
     const root: HTMLElement | undefined = ctx?.root;
     if (!root) return item;
     const type = resolveQuestionTypeForWork(root, ctx, false) ?? resolveAnswerSearchType(root, false);
-    return {
+    const simplified: SimplifyWorkResult = {
       ...item,
       type: normalizeResultQuestionType(type) ?? item.type,
       manual: resolveManualAnswerState({ root, type, result: item })
     };
+    if (simplified.manual && simplified.requested) {
+      simplified.finish = true;
+      simplified.resolved = true;
+      simplified.error = undefined;
+    }
+    return simplified;
   });
 }
 
