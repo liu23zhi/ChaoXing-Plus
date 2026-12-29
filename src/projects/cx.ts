@@ -6325,7 +6325,7 @@ const JobRunner = {
       return result;
     };
 
-    const imageSession = createQuestionImageSession(getStoredTikuAdapterConfig, answerRun.capture);
+    const imageSession = createQuestionImageSession(getStoredTikuAdapterConfig, answerRun.capture, { disableOptionalImages: isWindowsHostRuntime() });
     const deduplicateSearchRequest = createSearchRequestDeduplicator<SearchInformation[]>();
     const createChapterWorker = (
       questionRoots: HTMLElement[],
@@ -7630,7 +7630,7 @@ function workOrExam(
     }, undefined, { correlationId: workExamCorrelationId });
   }
 
-  const imageSession = createQuestionImageSession(getStoredTikuAdapterConfig, answerRun.capture);
+  const imageSession = createQuestionImageSession(getStoredTikuAdapterConfig, answerRun.capture, { disableOptionalImages: isWindowsHostRuntime() });
   const deduplicateSearchRequest = createSearchRequestDeduplicator<SearchInformation[]>();
   const createWorkOrExamWorker = (
     questionRoots: string | HTMLElement[],

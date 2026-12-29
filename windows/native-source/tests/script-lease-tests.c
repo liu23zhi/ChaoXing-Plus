@@ -176,9 +176,9 @@ void ScriptLeaseTestMain(void) {
     lease_stop_locked();
     destroyBody = FALSE;
 
-    /* 明文 HTTP 通道上的销毁指令：整条忽略 —— 不置 destroy（不删文件），也
+    /* 公网明文 HTTP 通道上的销毁指令：整条忽略 —— 不置 destroy（不删文件），也
        不判心跳失败（本产品「停止」本身就走清理链，判失败等于照样删光），只留
-       一个诊断标记，心跳继续。远程自毁要求 HTTPS。 */
+       一个诊断标记，心跳继续。公网明文不是合法的测试激活源。 */
     malformed = FALSE; destroyBody = TRUE; destroyLiteralTrue = TRUE; requests = 0;
     lease_forget();
     check(lease_configure(&lease, L"http://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
@@ -189,6 +189,30 @@ void ScriptLeaseTestMain(void) {
     check(cx_script_lease_destroy_ignored(), "a plaintext destroy directive is recorded as ignored");
     lease_forget();
     check(!cx_script_lease_destroy_ignored(), "forgetting the lease clears the ignored flag");
+
+    /* 私网明文只用于测试，但一旦就是这样激活的，就只认本次精确绑定的源。
+       同一套租约里的其他地址、其他端口都不能替代它。 */
+    malformed = FALSE; destroyBody = TRUE; destroyLiteralTrue = TRUE; requests = 0;
+    lease_forget();
+    check(lease_configure(&lease, L"http://192.168.1.8:8680", L"/api/script-command/a/heartbeat",
+        L"sr_fixture", identity, L"2030-01-02T03:07:05.123+08:00", now, error, 256),
+        "private LAN plaintext test lease is configured with its exact origin");
+    check(lease_poll(&lease, now + 600000000ULL) && requests == 1,
+        "private LAN plaintext test heartbeat is answered");
+    check(cx_script_lease_destroyed(), "a destroy directive on the activated LAN plaintext source is accepted for testing");
+    check(!cx_script_lease_destroy_ignored(), "an accepted LAN plaintext test directive is not recorded as ignored");
+    lease_forget();
+    check(!cx_script_lease_destroyed(),
+        "a LAN plaintext directive cannot survive into the next activation");
+    requests = 0;
+    check(lease_configure(&lease, L"http://127.0.0.1:8680", L"/api/script-command/a/heartbeat",
+        L"sr_fixture", identity, L"2030-01-02T03:07:05.123+08:00", now, error, 256),
+        "loopback plaintext test lease keeps its own exact origin");
+    check(!lease_configure(&lease, L"http://127.0.0.1:8680", L"http://127.0.0.1:8681/api/script-command/a/heartbeat",
+        L"sr_fixture", identity, L"2030-01-02T03:07:05.123+08:00", now, error, 256),
+        "a test activation on one loopback origin rejects another loopback port");
+    lease_forget();
+    destroyBody = TRUE; destroyLiteralTrue = TRUE;
 
     /* 销毁指令的独立唤醒事件（TiKuHelper 2026-12-07）：消费端不得依赖 CDP 循环 ——
        宿主在 CDP 就绪之前、端点等待、窗口轮询里都要能被这个事件唤醒。 */

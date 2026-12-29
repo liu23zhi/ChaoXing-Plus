@@ -11,9 +11,9 @@ typedef struct CX_SCRIPT_LEASE {
     ULONGLONG deadline, heartbeatAt;
     ULONGLONG startedAt;
     DWORD startedTick;
-    /* 心跳是否走加密通道（origin 为 https://）。销毁指令只在此为真时执行：
-       明文通道可被中间人原样注入 destroy:true，而本产品的「停止」本身就走
-       完整清理链，所以明文销毁指令只能整条忽略，不能执行。 */
+    /* 心跳是否走加密通道（origin 为 https://）。销毁指令按激活源判定：
+       HTTPS 激活只认该 HTTPS 源；私网 IP 的明文激活仅作测试，也只在本次
+       精确绑定的源上生效。公网明文永远不产生销毁资格。 */
     BOOL secure;
 } CX_SCRIPT_LEASE;
 
@@ -46,6 +46,113 @@ static BOOL lease_secure_origin(const WCHAR *origin) {
         if (c != scheme[i]) return FALSE;
     }
     return TRUE;
+}
+
+static WCHAR lease_lower(WCHAR c) {
+    return (c >= L'A' && c <= L'Z') ? (WCHAR)(c - L'A' + L'a') : c;
+}
+
+static BOOL lease_prefix_text(const WCHAR *text, const WCHAR *prefix, DWORD count) {
+    DWORD i;
+    if (!text || !prefix) return FALSE;
+    for (i = 0; i < count; ++i) {
+        if (!text[i] || lease_lower(text[i]) != lease_lower(prefix[i])) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL lease_digits_value(const WCHAR *text, DWORD count, DWORD *value) {
+    DWORD i, n = 0;
+    if (!text || !value || count == 0 || count > 3) return FALSE;
+    for (i = 0; i < count; ++i) {
+        if (text[i] < L'0' || text[i] > L'9') return FALSE;
+        n = n * 10 + (DWORD)(text[i] - L'0');
+    }
+    *value = n;
+    return TRUE;
+}
+
+static BOOL lease_private_ipv4(const WCHAR *host, DWORD length) {
+    DWORD octet[4], used = 0, start = 0, i, value;
+    for (i = 0; i <= length; ++i) {
+        if (i == length || host[i] == L'.') {
+            if (used >= 4 || !lease_digits_value(host + start, i - start, &value) || value > 255) return FALSE;
+            octet[used++] = value;
+            start = i + 1;
+        } else if (host[i] < L'0' || host[i] > L'9') return FALSE;
+    }
+    if (used != 4) return FALSE;
+    return octet[0] == 10 || octet[0] == 127
+        || (octet[0] == 172 && octet[1] >= 16 && octet[1] <= 31)
+        || (octet[0] == 192 && octet[1] == 168)
+        || (octet[0] == 169 && octet[1] == 254);
+}
+
+static BOOL lease_private_host(const WCHAR *host, DWORD length) {
+    static const WCHAR localhost[] = L"localhost";
+    DWORD i, prefix;
+    if (!host || length == 0) return FALSE;
+    if (length == 9 && lease_prefix_text(host, localhost, 9)) return TRUE;
+    if (host[0] == L'[') {
+        if (length < 4 || host[length - 1] != L']') return FALSE;
+        if (length == 5 && host[1] == L':' && host[2] == L':' && host[3] == L'1') return TRUE;
+        /* fc00::/7（唯一本地）与 fe80::/10（链路本地）。 */
+        if (length >= 4 && lease_lower(host[1]) == L'f'
+            && (lease_lower(host[2]) == L'c' || lease_lower(host[2]) == L'd')) return TRUE;
+        if (length >= 5 && lease_lower(host[1]) == L'f' && lease_lower(host[2]) == L'e'
+            && (lease_lower(host[3]) == L'8' || lease_lower(host[3]) == L'9'
+                || lease_lower(host[3]) == L'a' || lease_lower(host[3]) == L'b')) return TRUE;
+        return FALSE;
+    }
+    if (lease_private_ipv4(host, length)) return TRUE;
+    /* 与应用层的私网判定一致：localhost 的子域仍属于本机测试命名。 */
+    if (length > 10) {
+        prefix = length - 10;
+        if (host[prefix] == L'.' && lease_prefix_text(host + prefix + 1, localhost, 9)) {
+            for (i = 0; i < prefix; ++i) {
+                WCHAR c = lease_lower(host[i]);
+                if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'.')) return FALSE;
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* 只有 https:// 或“私网字面量 + http://”的激活源才拥有销毁资格。
+   这里只判断源本身；它还必须与本次 lease->origin 完全一致并由同源路径
+   校验约束，绝不接受临时改投到 localhost 或另一个局域网地址的响应。 */
+static BOOL lease_destroy_origin_allowed(const WCHAR *origin) {
+    const WCHAR *cursor;
+    DWORD authority, hostLength, portStart = 0, i;
+    if (!origin) return FALSE;
+    if (lease_secure_origin(origin)) return TRUE;
+    if (!lease_prefix_text(origin, L"http://", 7)) return FALSE;
+    cursor = origin + 7;
+    authority = 0;
+    while (cursor[authority] && cursor[authority] != L'/' && cursor[authority] != L'?' && cursor[authority] != L'#') {
+        if (cursor[authority] == L'@' || cursor[authority] == L'\\') return FALSE;
+        ++authority;
+    }
+    if (!authority) return FALSE;
+    if (cursor[0] == L'[') {
+        const WCHAR *close = cursor;
+        while (close < cursor + authority && *close != L']') ++close;
+        if (close >= cursor + authority) return FALSE;
+        hostLength = (DWORD)(close - cursor + 1);
+        if (hostLength < authority) {
+            if (cursor[hostLength] != L':') return FALSE;
+            portStart = hostLength + 1;
+        }
+    } else {
+        hostLength = authority;
+        for (i = 0; i < authority; ++i) if (cursor[i] == L':') { hostLength = i; portStart = i + 1; break; }
+        if (hostLength == authority) portStart = 0;
+    }
+    if (portStart && portStart < authority) {
+        for (i = portStart; i < authority; ++i) if (cursor[i] < L'0' || cursor[i] > L'9') return FALSE;
+    } else if (portStart && portStart >= authority) return FALSE;
+    return lease_private_host(cursor, hostLength);
 }
 
 BOOL cx_script_identity(WCHAR *out, DWORD cap) {
@@ -185,11 +292,12 @@ static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
         }
     }
     cx_adapter_reply_free(&reply); SecureZeroMemory(authorization, sizeof(authorization));
-    /* 明文通道的销毁指令整条忽略：既不能执行（会被中间人伪造），也不能当作
+    /* 公网明文上的销毁指令整条忽略：既不能执行（会被中间人伪造），也不能当作
        失效（本产品「停止」本身就走完整清理链，等于照样删光）。只留一个诊断
-       标记，心跳照常继续，客户端不受任何影响。远程自毁因此要求 HTTPS。 */
+       标记，心跳照常继续，客户端不受任何影响。私网明文只有在激活租约时
+       绑定的那一个源上才具备测试资格。 */
     if (destroyDirective) {
-        if (lease->secure) {
+        if (lease_destroy_origin_allowed(lease->origin)) {
             InterlockedExchange(&lease_destroy, TRUE);
             if (lease_destroy_event) SetEvent(lease_destroy_event);
         } else InterlockedExchange(&lease_destroy_ignored, TRUE);
