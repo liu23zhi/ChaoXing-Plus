@@ -98,6 +98,31 @@ prepare-host)
   docker --version || echo '（无 docker）'
   echo "RUNNER_GROUPS=$(id -Gn | tr ' ' ',')"
 
+  # 托管 ubuntu-24.04 根分区默认仅余 ~13 GiB，不足以容纳 5 GiB ISO + 15 GiB qcow2 + 压缩产物。
+  # 清理本作业完全不使用的预装 SDK（dotnet / Android / GHC / CodeQL / Swift / Boost）以释放 ~30 GiB。
+  AVAIL_GB=$(df -BG --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -dc '0-9')
+  say "清理前可用空间=${AVAIL_GB:-0}GiB"
+  if [ "${AVAIL_GB:-0}" -lt 28 ]; then
+    say '可用空间不足 28 GiB，清理托管 runner 未用大型预装目录...'
+    sudo rm -rf \
+      /usr/share/dotnet \
+      /usr/local/lib/android \
+      /opt/ghc \
+      /usr/local/.ghcup \
+      /opt/hostedtoolcache/CodeQL \
+      /usr/share/swift \
+      /usr/local/share/boost \
+      /usr/local/share/chromium \
+      /usr/local/julia* || true
+    df -h /
+    AVAIL_GB=$(df -BG --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -dc '0-9')
+    say "清理后可用空间=${AVAIL_GB:-0}GiB"
+    if [ "${AVAIL_GB:-0}" -lt 22 ]; then
+      echo "::error title=宿主可用磁盘空间不足::清理后仍只有 ${AVAIL_GB:-0} GiB，无法完成 Windows 客机安装与压缩"
+      exit 1
+    fi
+  fi
+
   if [ ! -e /dev/kvm ]; then
     echo '::error title=无 /dev/kvm::托管 runner 未提供 KVM，Windows 客机安装无法进行'
     exit 1
@@ -414,6 +439,11 @@ wait)
     if ! docker ps -q --filter name=cxwin | grep -q .; then
       RESULT=container-exited; break
     fi
+    FREE_MB=$(df -BM --output=avail "$WORK/storage" 2>/dev/null | tail -n 1 | tr -dc '0-9')
+    if [ -n "${FREE_MB:-}" ] && [ "$FREE_MB" -lt 512 ]; then
+      echo "::error title=宿主磁盘空间耗尽::/storage 仅余 ${FREE_MB} MiB，中止等待避免无意义超时"
+      RESULT=disk-full; break
+    fi
     CUR=$(fingerprint)
     if [ "$CUR" != "$last_fp" ]; then
       last_fp="$CUR"
@@ -474,6 +504,9 @@ extract-compress)
   [ -n "$SRC" ] || { echo '::error title=找不到 qcow2::storage 缺少 data.qcow2'; ls -la "$WORK/storage" || true; exit 1; }
   docker stop cxwin --time 30 2>/dev/null || true
   docker rm -f cxwin 2>/dev/null || true
+  # 删除已不再需要的安装 ISO（~5 GiB），为 qemu-img 压缩与缓存暂存腾出空间。
+  rm -f "$WORK/storage"/*.iso "$WORK/storage/setup.img" || true
+  df -h "$WORK"
 
   START=$(date +%s)
   qemu-img convert -p -O qcow2 -c "$SRC" "$WORK/guest.qcow2"
@@ -483,6 +516,9 @@ extract-compress)
   out FINAL_BYTES "$SIZE"
   out FINAL_GIB "$GIB"
   sha256sum "$WORK/guest.qcow2" | tee "$WORK/guest.qcow2.sha256"
+  # 压缩完成后删除原始未压缩磁盘（~12-15 GiB），避免后续 SSH 验证与缓存暂存磁盘紧张。
+  rm -f "$SRC" || true
+  df -h "$WORK"
   ;;
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -575,6 +611,7 @@ place-and-verify)
   out SSH_READY "$READY"
   docker stop cxverify >/dev/null 2>&1 || true
   docker rm -f cxverify >/dev/null 2>&1 || true
+  rm -rf "$WORK/run-storage" || true
   [ "$READY" = yes ] || exit 1
   ;;
 
@@ -582,7 +619,8 @@ place-and-verify)
 stage-cache)
   mkdir -p "$CACHE_DIR"
   rm -rf "${CACHE_DIR:?}"/*
-  cp "$WORK/guest.qcow2" "$CACHE_DIR/"
+  # place-and-verify 已验证完毕，直接移动 guest.qcow2 避免同时保留两份 ~4-5 GiB 大文件。
+  mv "$WORK/guest.qcow2" "$CACHE_DIR/"
   cp "$WORK/guest.qcow2.sha256" "$CACHE_DIR/"
   for f in "$WORK/storage"/windows.*; do
     [ -e "$f" ] || continue

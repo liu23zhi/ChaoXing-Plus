@@ -178,7 +178,12 @@ boot)
   DIAG="$SNAP/boot-diag.txt"
   : > "$DIAG"
   rm -rf "${RUN_STORAGE:?}"/*
-  cp "$CACHE_DIR/guest.qcow2" "$RUN_STORAGE/data.qcow2"
+  # 释放未用大型预装目录并直接移动缓存镜像，避免托管 runner 13 GiB 默认余量在客机启动写盘时耗尽。
+  AVAIL_GB=$(df -BG --output=avail "$RUNNER_TEMP" | tail -n 1 | tr -dc '0-9')
+  if [ "${AVAIL_GB:-0}" -lt 15 ]; then
+    sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+  fi
+  mv "$CACHE_DIR/guest.qcow2" "$RUN_STORAGE/data.qcow2"
   for f in "$CACHE_DIR"/windows.*; do
     [ -e "$f" ] || continue
     cp -a "$f" "$RUN_STORAGE/"

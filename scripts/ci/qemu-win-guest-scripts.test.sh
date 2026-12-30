@@ -50,6 +50,8 @@ assert_grep "$IMG_SCRIPT" 'OpenSSH-Win64\.zip' 'image 脚本使用离线 Win32-O
 assert_grep "$IMG_SCRIPT" 'administrators_authorized_keys' 'image 脚本写入并收紧管理员公钥 ACL'
 assert_grep "$IMG_SCRIPT" 'windows\.\*' 'image 脚本完整缓存 dockurr windows.* 状态文件'
 assert_grep "$IMG_SCRIPT" 'find /var/lib/apt/lists -maxdepth 1' 'image 脚本扫描 apt lists 不进入 root-only partial 子目录'
+assert_grep "$IMG_SCRIPT" '/usr/share/dotnet' 'image 脚本在空间不足时释放托管 runner 预装目录'
+assert_grep "$IMG_SCRIPT" 'disk-full' 'image 脚本在磁盘耗尽时快速失败而非死等超时'
 
 echo '=== 4) 防假绿与最新二进制同步契约 ==='
 assert_grep "$DESTRUCT_SCRIPT" 'set -euo pipefail' 'destruct 脚本启用 pipefail'
