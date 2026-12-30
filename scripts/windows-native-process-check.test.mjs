@@ -48,7 +48,8 @@ test('native host refuses a running test client without stopping it or applying 
     child = spawn(client, [], { cwd: directory, windowsHide: true, stdio: 'ignore' });
     await once(child, 'spawn');
     const result = spawnSync(executable, [
-      '--client', client, '--dpi-aware', '--no-elevate', '--no-log', '--quiet', '--report', 'report.json'
+      '--elevated', '--elevated-client', client, '--options-json', '{}',
+      '--dpi-aware', '--no-elevate', '--no-log', '--quiet', '--report', 'report.json'
     ], { cwd: directory, encoding: 'utf8', timeout: 10_000, windowsHide: true });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.equal(result.stdout + result.stderr, '');

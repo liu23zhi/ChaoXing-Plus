@@ -49,6 +49,7 @@ assert_no_grep "$DESTRUCT_SCRIPT" 'Add-WindowsCapability' 'destruct 脚本不得
 assert_grep "$IMG_SCRIPT" 'OpenSSH-Win64\.zip' 'image 脚本使用离线 Win32-OpenSSH ZIP'
 assert_grep "$IMG_SCRIPT" 'administrators_authorized_keys' 'image 脚本写入并收紧管理员公钥 ACL'
 assert_grep "$IMG_SCRIPT" 'windows\.\*' 'image 脚本完整缓存 dockurr windows.* 状态文件'
+assert_grep "$IMG_SCRIPT" 'find /var/lib/apt/lists -maxdepth 1' 'image 脚本扫描 apt lists 不进入 root-only partial 子目录'
 
 echo '=== 4) 防假绿与最新二进制同步契约 ==='
 assert_grep "$DESTRUCT_SCRIPT" 'set -euo pipefail' 'destruct 脚本启用 pipefail'

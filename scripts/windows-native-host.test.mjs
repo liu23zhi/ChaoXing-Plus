@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startScriptBootstrapFixture } from './ci/script-bootstrap-fixture.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const native = path.join(root, 'windows', 'native-source');
@@ -142,12 +143,17 @@ test('compiled native common discovery does not crash while reading default envi
 
 test('compiled native explicit index never opens auto GUI with redirected input', {
   skip: !process.env.CX_NATIVE_HOST_EXE
-}, () => {
-  const result = spawnSync(process.env.CX_NATIVE_HOST_EXE, [
-    '--scan-mode', 'common', '--client-index', '2147483647', '--ui', 'auto', '--no-disk-write'
-  ], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-  assert.equal(result.status, 1, `index must fail before showing GUI: ${result.error ?? ''} ${result.stdout}`);
-  assert.match(result.stdout, /client-index is outside|no valid CXExam/);
+}, async () => {
+  const bootstrap = await startScriptBootstrapFixture();
+  try {
+    const result = spawnSync(process.env.CX_NATIVE_HOST_EXE, [
+      '--scan-mode', 'common', '--client-index', '2147483647', '--ui', 'auto', '--no-disk-write'
+    ], { encoding: 'utf8', timeout: 10_000, windowsHide: true, env: bootstrap.env() });
+    assert.equal(result.status, 1, `index must fail before showing GUI: ${result.error ?? ''} ${result.stdout}`);
+    assert.match(result.stdout, /client-index is outside|no valid CXExam/);
+  } finally {
+    await bootstrap.close();
+  }
 });
 
 test('native host CLI writes help and machine-readable output to redirected stdout', {
@@ -326,7 +332,8 @@ test('compiled native startup failure retains its exit code and a redacted repor
   try {
     const privatePath = path.join(directory, 'private-client-canary', 'CXExam.exe');
     const result = spawnSync(process.env.CX_NATIVE_HOST_EXE, [
-      '--client', privatePath, '--no-log', '--quiet', '--report', 'failure-report.json'
+      '--elevated', '--elevated-client', privatePath, '--options-json', '{}',
+      '--no-log', '--quiet', '--report', 'failure-report.json'
     ], { cwd: directory, encoding: 'utf8', timeout: 10_000, windowsHide: true });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.equal(result.stdout + result.stderr, '');

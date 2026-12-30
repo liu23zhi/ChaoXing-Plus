@@ -51,7 +51,7 @@ function report(result, expected = 0) {
   return JSON.parse(result.stdout);
 }
 
-function resourceTypes(bytes) {
+function resourceDirectoryInfo(bytes) {
   assert.equal(bytes.toString('ascii', 0, 2), 'MZ');
   const pe = bytes.readUInt32LE(0x3c);
   assert.equal(bytes.toString('ascii', pe, pe + 4), 'PE\0\0');
@@ -73,7 +73,22 @@ function resourceTypes(bytes) {
   }
   assert.notEqual(resourceOffset, undefined);
   const count = bytes.readUInt16LE(resourceOffset + 12) + bytes.readUInt16LE(resourceOffset + 14);
-  return Array.from({ length: count }, (_, i) => bytes.readUInt32LE(resourceOffset + 16 + i * 8));
+  const types = [];
+  const rcdataIds = [];
+  for (let i = 0; i < count; ++i) {
+    const entry = resourceOffset + 16 + i * 8;
+    const typeId = bytes.readUInt32LE(entry);
+    const offsetToData = bytes.readUInt32LE(entry + 4);
+    types.push(typeId);
+    if (typeId === 10 && (offsetToData & 0x80000000) !== 0) {
+      const subDir = resourceOffset + (offsetToData & 0x7fffffff);
+      const subCount = bytes.readUInt16LE(subDir + 12) + bytes.readUInt16LE(subDir + 14);
+      for (let j = 0; j < subCount; ++j) {
+        rcdataIds.push(bytes.readUInt32LE(subDir + 16 + j * 8));
+      }
+    }
+  }
+  return { types, rcdataIds };
 }
 
 nativeTest('multi-file GUI host uses only sidecars beside its relocated EXE without creating files', async () => {
@@ -110,10 +125,22 @@ nativeTest('multi-file GUI host reports external resources and has no JS or prox
     const bytes = await readFile(host);
     const pe = bytes.readUInt32LE(0x3c);
     assert.equal(bytes.readUInt16LE(pe + 24 + 68), 2, 'the primary multi-file entry must use the GUI subsystem');
-    const types = resourceTypes(bytes);
+    const { types, rcdataIds } = resourceDirectoryInfo(bytes);
     assert.ok(types.includes(3), 'individual icon resources are retained');
     assert.ok(types.includes(14), 'icon group resources are retained');
-    assert.equal(types.includes(10), false, 'no RCDATA means no embedded JS/CSS or proxy DLL fallback');
+    // Multi-file builds may embed only practice-page (106) and WebView2Loader (107);
+    // none of the 9 JS/CSS/proxy sidecar resources (101-105, 108-111) may be embedded.
+    const forbiddenAssetAndProxyIds = [101, 102, 103, 104, 105, 108, 109, 110, 111];
+    assert.deepEqual(
+      rcdataIds.filter((id) => forbiddenAssetAndProxyIds.includes(id)),
+      [],
+      `multi-file EXE must not embed JS/CSS or proxy DLL RCDATA (found ids=${rcdataIds.join(',')})`
+    );
+    assert.deepEqual(
+      rcdataIds.filter((id) => id !== 106 && id !== 107),
+      [],
+      `multi-file EXE contains unexpected RCDATA ids: ${rcdataIds.join(',')}`
+    );
   });
 });
 

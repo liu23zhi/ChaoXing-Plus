@@ -271,28 +271,20 @@
     "full-host": [
       "scripts/windows-audit-fixes-contract.test.mjs",
       "scripts/windows-config-example.test.mjs",
-      "scripts/windows-native-attach.test.mjs",
       "scripts/windows-native-cache.test.mjs",
       "scripts/windows-native-dpi.test.mjs",
-      "scripts/windows-native-endpoint-probe.test.mjs",
       "scripts/windows-native-host.test.mjs",
       "scripts/windows-native-inject-mode-matrix.test.mjs",
-      "scripts/windows-native-lifecycle.test.mjs",
       "scripts/windows-native-process-check.test.mjs",
       "scripts/windows-native-proxy-actions.test.mjs",
       "scripts/windows-native-script-lease.test.mjs",
       "scripts/windows-native-session.test.mjs",
       "scripts/windows-native-silent.test.mjs",
-      "scripts/windows-native-transport.test.mjs",
       "scripts/windows-silent-launcher.test.mjs"
     ],
     "full-host-browser": [
       "scripts/windows-native-assets.browser.mjs",
-      "scripts/windows-native-audit.browser.mjs",
-      "scripts/windows-native-config.browser.mjs",
-      "scripts/windows-native-diagnostics.test.mjs",
-      "scripts/windows-native-injection.browser.mjs",
-      "scripts/windows-native-lifecycle.browser.mjs"
+      "scripts/windows-native-injection.browser.mjs"
     ],
     "full-window": [
       "scripts/windows-native-home.test.mjs",
@@ -406,6 +398,19 @@
     ]
   },
   "excluded": [
+    {
+      "reason": "commit d01337b 已在 host.c 永久禁用 --attach 直连调试入口；底层引擎由 windows-modules（audit/config-store/diagnostics/transport）与真实客户端注入矩阵覆盖",
+      "files": [
+        "scripts/windows-native-attach.test.mjs",
+        "scripts/windows-native-audit.browser.mjs",
+        "scripts/windows-native-config.browser.mjs",
+        "scripts/windows-native-diagnostics.test.mjs",
+        "scripts/windows-native-endpoint-probe.test.mjs",
+        "scripts/windows-native-lifecycle.browser.mjs",
+        "scripts/windows-native-lifecycle.test.mjs",
+        "scripts/windows-native-transport.test.mjs"
+      ]
+    },
     {
       "reason": "独立 T07/T08 专用 wire/异步探针辅助源码，仅供专项联调工具按需编译",
       "files": [

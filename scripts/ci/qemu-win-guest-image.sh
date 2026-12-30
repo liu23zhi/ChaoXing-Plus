@@ -138,13 +138,13 @@ MIRROREOF
     APT_OK=no
     for attempt in 1 2 3; do
       say "apt 安装 qemu-utils / qemu-system-x86（第 $attempt 轮）"
-      LISTS_BEFORE=$(find /var/lib/apt/lists -name '*_Packages*' 2>/dev/null | wc -l)
+      LISTS_BEFORE=$((find /var/lib/apt/lists -maxdepth 1 -name '*_Packages*' 2>/dev/null || true) | wc -l)
       set +e
       sudo apt-get update -qq $APT_OPTS > /tmp/aptup.log 2>&1
       UP_RC=$?
       set -e
       tail -6 /tmp/aptup.log || true
-      LISTS_AFTER=$(find /var/lib/apt/lists -name '*_Packages*' 2>/dev/null | wc -l)
+      LISTS_AFTER=$((find /var/lib/apt/lists -maxdepth 1 -name '*_Packages*' 2>/dev/null || true) | wc -l)
       if [ "$UP_RC" -eq 0 ] || { [ "$LISTS_AFTER" -gt 0 ] && [ "$LISTS_AFTER" -ge "$LISTS_BEFORE" ]; }; then
         set +e
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $APT_OPTS \

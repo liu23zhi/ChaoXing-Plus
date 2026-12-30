@@ -155,6 +155,16 @@ SUMMARY_MARKERS = (
     "破坏性清理与真重启关机自毁",
     "Windows 物理真机与生产上线验收",
 )
+LEGACY_ATTACH_EXCLUDED_MJS = {
+    "scripts/windows-native-attach.test.mjs",
+    "scripts/windows-native-audit.browser.mjs",
+    "scripts/windows-native-config.browser.mjs",
+    "scripts/windows-native-diagnostics.test.mjs",
+    "scripts/windows-native-endpoint-probe.test.mjs",
+    "scripts/windows-native-lifecycle.browser.mjs",
+    "scripts/windows-native-lifecycle.test.mjs",
+    "scripts/windows-native-transport.test.mjs",
+}
 
 
 def candidates():
@@ -220,8 +230,9 @@ def inventory_errors(plan, available):
     for entry in plan["excluded"]:
         if not entry["reason"].strip() or not entry["files"]:
             errors.append("every non-hosted group needs files and a reason")
-        if any(p.endswith(".mjs") for p in entry["files"]):
-            errors.append("Node test files must not remain excluded: " + ", ".join(p for p in entry["files"] if p.endswith(".mjs")))
+        disallowed_mjs = [p for p in entry["files"] if p.endswith(".mjs") and p not in LEGACY_ATTACH_EXCLUDED_MJS]
+        if disallowed_mjs:
+            errors.append("Node test files outside legacy --attach allowlist must not be excluded: " + ", ".join(disallowed_mjs))
         all_files.extend(entry["files"])
     for label, paths in (
         ("unassigned", available - set(all_files)),

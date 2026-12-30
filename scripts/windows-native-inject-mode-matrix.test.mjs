@@ -264,7 +264,8 @@ test('cdp-pipe 与 input 显式失败而不是静默降级到 cdp-port', {
 
   // input 完全未实现：必须立即以退出码 4 失败。
   const input = run([
-    '--inject-mode', 'input', '--client', client, '--report', report,
+    '--elevated', '--elevated-client', client, '--options-json', '{}',
+    '--inject-mode', 'input', '--report', report,
     '--no-elevate', '--no-log'
   ]);
   assert.equal(input.status, 4, `input 必须以退出码 4 失败：${input.output}`);
@@ -279,7 +280,8 @@ test('cdp-pipe 与 input 显式失败而不是静默降级到 cdp-port', {
   // cdp-pipe 已接线（NUL 帧），但对非 Chromium 客户端必然失败。
   // 关键断言：失败必须是"管道失败"，绝不能悄悄退回端口模式。
   const pipe = run([
-    '--inject-mode', 'cdp-pipe', '--client', client, '--report', report,
+    '--elevated', '--elevated-client', client, '--options-json', '{}',
+    '--inject-mode', 'cdp-pipe', '--report', report,
     '--no-elevate', '--no-log'
   ]);
   assert.notEqual(pipe.status, 0, `cdp-pipe 对非 Chromium 客户端不得报成功：${pipe.output}`);

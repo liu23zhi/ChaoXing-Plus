@@ -92,7 +92,7 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 - **Windows 完整构建、第一方与完整产品发行验收**：统一由 `windows-build` 编译 7.0.1 完整原生单文件/多文件宿主（含全部 5 个代理 DLL、`.com` 控制台入口、`package-to-single` 及全部原生测试 EXE，并执行 `proxy-test.exe`）。下游托管 Windows 作业分别执行原有 9 组第一方回归、完整原生宿主与可见窗口/浏览器注入回归、`windows-release` 完整产品打包/复制后全入口 `--self-check` / `release_archive.py` 同口径归档核验，并上传 `Windows 发布包与校验和`。
 - **真实第三方客户端注入矩阵**：由 `windows-real-client-discovery` 与 `windows-real-client` 在托管 Windows 上拉取 Git LFS 私有客户端安装器与仓库 `Examination_Client_Database_*` 变量，执行 3 客户端 × 2 数据库共 6 组真实注入并上传中文现场截图、报告与 SHA-256 清单（外部 fork PR 因无仓库私有变量会在门禁摘要中显式标示跳过）。
 - **四层全托管破坏性清理与真重启关机自毁**：涵盖 ① Windows 原生破坏性清理/暂存自删/多文件痕迹清理单测（`windows-destructive`）；② 托管 Windows 两阶段真实 `HKCU\...\RunOnce` 登记与原文重放（`windows-wiring-probe`）；③ 托管 Ubuntu + KVM Linux 客机强制断电冷启动与双重启幂等自撤销（`qemu-destruct-linux-guest`）；④ 托管 Ubuntu + KVM + `dockurr/windows` 缓存自建 Windows Server 2022 客机（`build-guest-image` → `qemu-shutdown-destruct`，实时同步本次提交的 `purge-tests.exe`）真实重启自毁与配对 teardown 核验，以及只读 `kvm-probe`。
-- [测试清单](scripts/ci/test-manifest.json)覆盖全部 219 个 Node 测试文件（0 排除、0 跳过）与 71 项跨语言测试驱动。在仓库根目录运行 `python3 -B scripts/ci/check-joint-workflow.py` 核对清单和工作流，运行 `python3 -B scripts/ci/check-joint-workflow.test.py` 验证门禁。
+- [测试清单](scripts/ci/test-manifest.json)覆盖 211 个必跑 Node 测试文件（0 跳过）与 71 项跨语言测试驱动（仅显式排除 8 个依赖 `d01337b` 已禁用 `--attach` 调试直连的旧用例与 3 个独立专项探针 C 源码）。在仓库根目录运行 `python3 -B scripts/ci/check-joint-workflow.py` 核对清单和工作流，运行 `python3 -B scripts/ci/check-joint-workflow.test.py` 验证门禁。
 
 **仍需要真机与生产环境复验。** 托管 CI 通过不替代正式商店签名配对、真实超星线上页面、Windows 7/8 实机 HTA、物理键盘组合键与生产站点部署验收。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
 

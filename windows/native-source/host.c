@@ -683,7 +683,7 @@ static BOOL h_silent_stage(void) {
     LPWSTR *argv;
     int argc = 0;
     int i;
-    BOOL ok = FALSE;
+    BOOL ok = FALSE, created = FALSE;
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     DWORD got;
@@ -755,7 +755,14 @@ static BOOL h_silent_stage(void) {
                 si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
                 si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
             ZeroMemory(&pi, sizeof(pi));
-            if (CreateProcessW(staged, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+            if (h_script_bootstrap_present && h_script_bootstrap_reexport[0])
+                SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", h_script_bootstrap_reexport);
+            created = CreateProcessW(staged, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+            if (h_script_bootstrap_present) {
+                SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
+                if (created) SecureZeroMemory(h_script_bootstrap_reexport, sizeof(h_script_bootstrap_reexport));
+            }
+            if (created) {
                 CloseHandle(pi.hThread);
                 /* 模拟/调试模式：父进程等待副本，否则副本还没附加控制台父进程就已退出，日志全丢。 */
                 /* 副本通过 STARTF_USESTDHANDLES 继承控制台，父进程无需等待，避免以编译目录路径常驻。 */
