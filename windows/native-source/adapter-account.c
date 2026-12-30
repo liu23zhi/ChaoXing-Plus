@@ -1496,7 +1496,7 @@ BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
     CX_ADAPTER_REPLY reply = {0};
     WCHAR origin[1024], auth[264];
     char *packet = NULL;
-    DWORD cap, used, n, i, attempt, timeout;
+    DWORD cap = 0, used, n, attempt, timeout;
     BOOL confirmed = FALSE, received;
     if (!grant || !current || !text || !length || length > CX_AUDIT_TEXT_LIMIT) return FALSE;
     snapshot = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*snapshot));
