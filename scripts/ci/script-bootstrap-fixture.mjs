@@ -1,4 +1,41 @@
+import { spawn } from 'node:child_process';
 import http from 'node:http';
+
+/**
+ * Async replacement for spawnSync when the child process calls back into an
+ * in-process loopback HTTP fixture (spawnSync would block Node's event loop).
+ */
+export function spawnAsync(command, args, options = {}) {
+  const { timeout = 30_000, ...rest } = options;
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { ...rest, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let error;
+    let settled = false;
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk) => { stdout += chunk; });
+    child.stderr?.on('data', (chunk) => { stderr += chunk; });
+    const timer = timeout > 0 ? setTimeout(() => {
+      if (settled) return;
+      error = Object.assign(new Error(`ETIMEDOUT after ${timeout}ms`), { code: 'ETIMEDOUT' });
+      try { child.kill(); } catch { }
+    }, timeout) : null;
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ status: null, signal: null, stdout, stderr, error: err, pid: child.pid });
+    });
+    child.once('close', (status, signal) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ status, signal, stdout, stderr, error, pid: child.pid });
+    });
+  });
+}
 
 /**
  * Starts a local loopback HTTP fixture server implementing the post-d01337b

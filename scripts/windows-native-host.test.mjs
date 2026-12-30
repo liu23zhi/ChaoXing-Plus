@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { startScriptBootstrapFixture } from './ci/script-bootstrap-fixture.mjs';
+import { spawnAsync, startScriptBootstrapFixture } from './ci/script-bootstrap-fixture.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const native = path.join(root, 'windows', 'native-source');
@@ -146,9 +146,9 @@ test('compiled native explicit index never opens auto GUI with redirected input'
 }, async () => {
   const bootstrap = await startScriptBootstrapFixture();
   try {
-    const result = spawnSync(process.env.CX_NATIVE_HOST_EXE, [
+    const result = await spawnAsync(process.env.CX_NATIVE_HOST_EXE, [
       '--scan-mode', 'common', '--client-index', '2147483647', '--ui', 'auto', '--no-disk-write'
-    ], { encoding: 'utf8', timeout: 10_000, windowsHide: true, env: bootstrap.env() });
+    ], { timeout: 10_000, windowsHide: true, env: bootstrap.env() });
     assert.equal(result.status, 1, `index must fail before showing GUI: ${result.error ?? ''} ${result.stdout}`);
     assert.match(result.stdout, /client-index is outside|no valid CXExam/);
   } finally {
