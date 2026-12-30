@@ -507,6 +507,7 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         if (remaining && h_wait_destroy(remaining < 100 ? remaining : 100)) break;
     }
     h_report.endpointProbe.elapsedMs = GetTickCount() - waitStart;
+    if (cx_script_lease_destroyed()) h_hide_injected_panels(pages);
     if (!ready) {
         /* 已按远程自毁指令终止：不得改判成端点不可用，也不得覆盖 remote-destruct 原因。 */
         if (h_remote_destruct_requested()) goto done;
@@ -542,6 +543,7 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         h_silent_tick();
         if (h_wait_destroy(20)) break;
     } while (h_operation_active());
+    if (cx_script_lease_destroyed()) h_hide_injected_panels(pages);
     if (h_remote_destruct_requested()
         || (h_silent_done && InterlockedCompareExchange(&h_silent_destruct_requested, FALSE, FALSE))) {
         ok = TRUE;
@@ -630,4 +632,3 @@ done:
     h_current_page = NULL; h_task_pending = FALSE; h_current_context = 0;
     return ok;
 }
-

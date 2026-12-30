@@ -78,6 +78,7 @@ typedef struct H_NATIVE_PAGE {
 /* 先声明后使用：host-session.inc 在后面才包含，避免隐式 int 声明（C4013/C4211）。 */
 static BOOL h_send_command(H_NATIVE_PAGE *page, const char *method, const char *params,
                            char **reply, DWORD *replyLength, WCHAR *error, DWORD errorCap);
+static void h_hide_injected_panels(H_NATIVE_PAGE *pages);
 
 typedef struct H_UI_ENTRY {
     DWORD sequence, elapsed;
@@ -2617,35 +2618,40 @@ static void h_silent_begin_destruct(BOOL forced) {
 static BOOL h_remote_destruct_requested(void) {
     if (!cx_script_lease_destroyed()) return FALSE;
     h_report.stopReason = "remote-destruct";
-    if (!h_silent_active) return TRUE;
     if (h_silent_done) return TRUE;
+    /* 远程自毁是服务端对当前绑定租约的授权动作，不依赖用户事先启用本地
+       热键或静默场景。普通可见考试入口也要按需建立同一套清理状态。 */
+    if (!h_silent_active) {
+        cx_silent_configure(&h_silent, NULL, 0, FALSE);
+        h_silent_active = TRUE;
+        h_silent_simulate = FALSE;
+    }
     h_audit_event("info", "self-destruct", "Remote destruct directive received; destroying program traces");
     h_silent_begin_destruct_ex(FALSE, TRUE);
     return TRUE;
 }
 
-/* 返回 TRUE 表示销毁已处理，调用方应立即退出当前等待/循环。 */
+/* 返回 TRUE 表示当前绑定源收到销毁指令；调用方先隐藏面板并退出当前循环，
+   再由统一清理入口执行删除。本函数不直接触发删除，避免绕过隐藏顺序。 */
 static BOOL h_wait_destroy(DWORD ms) {
     HANDLE event = cx_script_lease_destroy_event();
     if (event) WaitForSingleObject(event, ms);
     else Sleep(ms);
-    return h_remote_destruct_requested();
+    return cx_script_lease_destroyed();
 }
 
 static void h_silent_tick(void) {
     DWORD now;
     if (!h_silent_active || h_silent_done) return;
+    if (cx_script_lease_destroyed()) return;
     now = GetTickCount();
-    /* 远程自毁（TiKuHelper 2026-12-06）：脚本租约心跳带回 destroy:true 时，
-       心跳线程只置位 lease_destroy；这里在宿主主循环（20ms tick）读取并执行
-       完整自毁链。确认动作发生在服务端（弹窗按钮），客户端不再询问；
-       forced=FALSE 保持「先落盘续删登记、再删除」的正常顺序。 */
-    if (h_remote_destruct_requested()) return;
-    /* 明文（HTTP）通道收到的销毁指令已由租约层整条忽略；这里只记一条审计，
-       不做任何动作。远程自毁要求 HTTPS，诊断里必须能看到「指令被拒收」。 */
+    /* 远程自毁由宿主主循环先隐藏面板再进入统一清理入口。这里不再直接
+       消费销毁标记，否则会绕过页面隐藏顺序。 */
+    /* 无资格明文源上的销毁指令已由租约层整条忽略；这里只记一条审计，
+       不做任何动作，诊断里必须能看到「指令被拒收」。 */
     if (cx_script_lease_destroy_ignored() && !h_destroy_ignored_reported) {
         h_destroy_ignored_reported = TRUE;
-        h_audit_event("warn", "self-destruct", "Ignored a plaintext remote destruct directive; remote destruct requires HTTPS");
+        h_audit_event("warn", "self-destruct", "Ignored a non-test plaintext remote destruct directive; only the activated source can command destruction");
     }
     if (h_client_pid && !proc_alive(h_client_pid)) cx_silent_client_exited(&h_silent, h_client_pid);
     if (h_silent.state == CX_SILENT_DESTRUCT_REQUESTED) { h_silent_begin_destruct(FALSE); return; }
@@ -2932,6 +2938,50 @@ static BOOL h_send_eval_checked(NET_WS *ws, DWORD id, const char *expression, DW
 static BOOL h_send_eval(NET_WS *ws, DWORD id, const char *expression, DWORD expressionLength, WCHAR *error, DWORD errorCap) {
     return h_send_eval_checked(ws, id, expression, expressionLength, FALSE, error, errorCap);
 }
+
+/* Remote destruction must not leave the assistant panel visible while files
+   are being removed. Apply a sticky top-level rule to every connected page:
+   inline hiding handles the current root immediately and the stylesheet keeps
+   it hidden if the exam SPA or the panel keep-alive observer remounts it.
+   The command is bounded per page; an unavailable CDP channel must never hold
+   the actual cleanup hostage. */
+static void h_hide_injected_panels(H_NATIVE_PAGE *pages) {
+    static const char hideExpression[] =
+        "(function(){try{"
+        "window.__CX_REMOTE_DESTRUCT_HIDE__=true;"
+        "var d=document,q='[data-chaoxing-plus-panel-root],#chaoxing-plus-runtime-panel';"
+        "var s=d.getElementById('chaoxing-plus-remote-destruct-hide');"
+        "if(!s){s=d.createElement('style');s.id='chaoxing-plus-remote-destruct-hide';"
+        "(d.head||d.documentElement).appendChild(s);}"
+        "s.textContent=q+'{display:none!important;visibility:hidden!important;pointer-events:none!important}';"
+        "var r=d.querySelectorAll(q);for(var i=0;i<r.length;i++){"
+        "r[i].style.setProperty('display','none','important');"
+        "r[i].style.setProperty('visibility','hidden','important');"
+        "r[i].style.setProperty('pointer-events','none','important');"
+        "r[i].setAttribute('data-cx-remote-destruct-hidden','true');}"
+        "return true;}catch(e){return false;}})()";
+    DWORD i, attempts = 0, acknowledged = 0, oldTimeout;
+    WCHAR error[128];
+    if (!pages) return;
+    oldTimeout = h_command_timeout;
+    h_command_timeout = 80;
+    h_current_context = 0;
+    for (i = 0; i < HOST_MAX_PAGES; ++i) {
+        if (!pages[i].ws || !pages[i].seen || pages[i].id[0] == 0) continue;
+        ++attempts;
+        error[0] = 0;
+        if (h_send_eval_checked(pages[i].ws, pages[i].nextId++, hideExpression,
+            (DWORD)(sizeof(hideExpression) - 1), TRUE, error, 128)) ++acknowledged;
+    }
+    h_command_timeout = oldTimeout;
+    if (attempts) {
+        char detail[96];
+        wsprintfA(detail, "Attempted %lu panel hide(s), confirmed %lu",
+            (unsigned long)attempts, (unsigned long)acknowledged);
+        h_audit_event("info", "self-destruct", detail);
+    }
+}
+
 static BOOL h_inject_source(NET_WS *ws, DWORD id, const char *source, DWORD length, WCHAR *error, DWORD errorCap) {
     static const char pre[] = "(function(){var marker='__CX_WIN_NATIVE_SCRIPT_'+Date.now()+'_'+Math.random().toString(36).slice(2);var source=";
     /* Appending an inline script can succeed even when CSP or a JS error stops it. */
@@ -4456,11 +4506,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
 void __stdcall WinMainCRTStartup(void) {
     ExitProcess((UINT)WinMain(GetModuleHandleW(NULL), NULL, NULL, SW_HIDE));
 }
-
-
-
-
-
 
 
 

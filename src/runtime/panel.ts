@@ -46,6 +46,9 @@ function ensureTopPanelKeepAlive(root: HTMLElement) {
         if (root.isConnected) {
           return;
         }
+        if ((window as unknown as { __CX_REMOTE_DESTRUCT_HIDE__?: unknown }).__CX_REMOTE_DESTRUCT_HIDE__ === true) {
+          return;
+        }
         const parent = document.body || document.documentElement;
         if (parent) {
           parent.appendChild(root);
@@ -74,6 +77,7 @@ export function createPanelRoot(id = 'chaoxing-plus-runtime-panel'): ScriptPanel
     root.style.maxHeight = '80vh';
     root.style.overflow = 'auto';
     root.dataset.chaoxingPlusTheme = 'neutral';
+    root.dataset.chaoxingPlusPanelRoot = 'true';
     // 不透明底色 + 紧凑阴影：半透明 + 大半径阴影在 CEF75/软件渲染下会在面板周围形成模糊光晕。
     root.style.background = 'linear-gradient(180deg, #fafafa, #f6f6f6)';
     root.style.border = '1px solid #c6c6c6';
@@ -83,6 +87,10 @@ export function createPanelRoot(id = 'chaoxing-plus-runtime-panel'): ScriptPanel
     if (!claimTopWindowPanelOwnership()) {
       root.style.display = 'none';
       root.dataset.chaoxingPlusLockedOut = 'true';
+    }
+    if ((window as unknown as { __CX_REMOTE_DESTRUCT_HIDE__?: unknown }).__CX_REMOTE_DESTRUCT_HIDE__ === true) {
+      root.style.setProperty('display', 'none', 'important');
+      root.setAttribute('data-cx-remote-destruct-hidden', 'true');
     }
     (document.body || document.documentElement).appendChild(root);
     ensureTopPanelKeepAlive(root);
