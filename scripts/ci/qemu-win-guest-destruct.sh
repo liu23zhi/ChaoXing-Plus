@@ -47,8 +47,8 @@ ssh_opts() {
   printf '%s\n' \
     -i "$KEY" -p "$SSH_PORT" \
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-    -o ConnectTimeout=15 -o ConnectionAttempts=1 -o BatchMode=yes \
-    -o ServerAliveInterval=5 -o ServerAliveCountMax=2
+    -o ConnectTimeout=25 -o ConnectionAttempts=2 -o BatchMode=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=6
 }
 run_ssh() {
   local opts=()
@@ -57,46 +57,37 @@ run_ssh() {
 }
 
 upload_base64_file() {
-  local local_file="$1" remote_path="$2" add_bom="$3" log_file="$4" chunk_size="$5"
-  local b64 local_size tmp_b64 idx total blocks part
-  b64=$(base64 -w0 "$local_file")
+  local local_file="$1" remote_path="$2" add_bom="$3" log_file="$4"
+  local local_size local_sha ps_script ps_enc out_line remote_size remote_sha bom_status expect_size
   local_size=$(stat -c %s "$local_file")
-  tmp_b64="${remote_path}.b64"
-  echo "  传输 $(basename "$local_file") -> $remote_path (本地=${local_size}B base64=${#b64}B bom=${add_bom})" | tee -a "$log_file"
-
-  run_ssh "powershell -NoProfile -Command Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue" >> "$log_file" 2>&1 || true
-
-  idx=0
-  total=${#b64}
-  blocks=0
-  while [ "$idx" -lt "$total" ]; do
-    part="${b64:$idx:$chunk_size}"
-    [ -n "$part" ] || break
-    if ! run_ssh "powershell -NoProfile -Command [IO.File]::AppendAllText('${tmp_b64}','${part}')" >> "$log_file" 2>&1; then
-      echo "::error title=分块传输失败::$remote_path offset=$idx" | tee -a "$log_file"
-      return 1
-    fi
-    idx=$(( idx + chunk_size ))
-    blocks=$(( blocks + 1 ))
-  done
+  local_sha=$(sha256sum "$local_file" | awk '{print toupper($1)}')
+  echo "  传输 $(basename "$local_file") -> $remote_path (本地=${local_size}B bom=${add_bom})" | tee -a "$log_file"
 
   if [ "$add_bom" = "yes" ]; then
-    run_ssh "powershell -NoProfile -Command \$b=[IO.File]::ReadAllText('${tmp_b64}');\$bytes=[Convert]::FromBase64String(\$b);\$bom=[byte[]](0xEF,0xBB,0xBF);[IO.File]::WriteAllBytes('${remote_path}',\$bom+\$bytes);Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue" >> "$log_file" 2>&1
-    local bomchk remote_size expect_size
-    bomchk=$(run_ssh "powershell -NoProfile -Command \$h=[IO.File]::ReadAllBytes('${remote_path}')[0..2];if(\$h[0] -eq 239 -and \$h[1] -eq 187 -and \$h[2] -eq 191){'BOM-OK'}else{'BOM-BAD'}" 2>/dev/null | tr -d '\r\n ')
-    [ "$bomchk" = "BOM-OK" ] || { echo "::error title=UTF-8 BOM 校验失败::$remote_path ($bomchk)" | tee -a "$log_file"; return 1; }
-    remote_size=$(run_ssh "powershell -NoProfile -Command (Get-Item -LiteralPath '${remote_path}').Length" 2>/dev/null | tr -d '\r\n ')
+    ps_script="\$b=([Console]::In.ReadToEnd()) -replace '\\s',''; \$raw=[Convert]::FromBase64String(\$b); \$bom=[byte[]](0xEF,0xBB,0xBF); [IO.File]::WriteAllBytes('${remote_path}',\$bom+\$raw); \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$bomOk=(\$disk.Length -ge 3 -and \$disk[0] -eq 239 -and \$disk[1] -eq 187 -and \$disk[2] -eq 191); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk,3,\$disk.Length-3)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=' + \$bomOk + ' sha256=' + \$sha)"
+  else
+    ps_script="\$b=([Console]::In.ReadToEnd()) -replace '\\s',''; \$raw=[Convert]::FromBase64String(\$b); [IO.File]::WriteAllBytes('${remote_path}',\$raw); \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=na sha256=' + \$sha)"
+  fi
+  ps_enc=$(printf '%s' "$ps_script" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
+
+  out_line=$(base64 -w 76 "$local_file" | run_ssh "powershell -NoProfile -EncodedCommand $ps_enc" 2>>"$log_file" | tr -d '\r' | grep '^UPLOAD_OK ' | tail -n 1)
+  echo "  $out_line" | tee -a "$log_file"
+  [ -n "$out_line" ] || { echo "::error title=文件传输失败::$remote_path 未返回 UPLOAD_OK" | tee -a "$log_file"; return 1; }
+
+  remote_size=$(printf '%s\n' "$out_line" | sed -n 's/.*size=\([0-9]*\).*/\1/p')
+  remote_sha=$(printf '%s\n' "$out_line" | sed -n 's/.*sha256=\([0-9A-Fa-f]*\).*/\1/p' | tr '[:lower:]' '[:upper:]')
+  bom_status=$(printf '%s\n' "$out_line" | sed -n 's/.*bom=\([^ ]*\).*/\1/p')
+
+  if [ "$add_bom" = "yes" ]; then
+    [ "$bom_status" = "True" ] || { echo "::error title=UTF-8 BOM 校验失败::$remote_path (bom=$bom_status)" | tee -a "$log_file"; return 1; }
     expect_size=$(( local_size + 3 ))
     [ "${remote_size:-0}" = "$expect_size" ] || { echo "::error title=脚本大小不符::$remote_path 实际=${remote_size:-?} 期望=$expect_size" | tee -a "$log_file"; return 1; }
   else
-    run_ssh "powershell -NoProfile -Command \$b=[IO.File]::ReadAllText('${tmp_b64}');\$bytes=[Convert]::FromBase64String(\$b);[IO.File]::WriteAllBytes('${remote_path}',\$bytes);Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue" >> "$log_file" 2>&1
-    local local_sha remote_sha
-    local_sha=$(sha256sum "$local_file" | awk '{print toupper($1)}')
-    remote_sha=$(run_ssh "powershell -NoProfile -Command (Get-FileHash -LiteralPath '${remote_path}' -Algorithm SHA256).Hash.ToUpperInvariant()" 2>/dev/null | tr -d '\r\n ')
-    echo "  SHA-256 本地=$local_sha 客机=${remote_sha:-?}" | tee -a "$log_file"
-    [ "${remote_sha:-}" = "$local_sha" ] || { echo "::error title=二进制 SHA-256 校验失败::$remote_path" | tee -a "$log_file"; return 1; }
+    [ "${remote_size:-0}" = "$local_size" ] || { echo "::error title=二进制大小不符::$remote_path 实际=${remote_size:-?} 期望=$local_size" | tee -a "$log_file"; return 1; }
   fi
-  echo "  完成 $(basename "$local_file")（$blocks 块）" | tee -a "$log_file"
+  echo "  SHA-256 本地=$local_sha 客机=${remote_sha:-?}" | tee -a "$log_file"
+  [ "${remote_sha:-}" = "$local_sha" ] || { echo "::error title=SHA-256 校验失败::$remote_path" | tee -a "$log_file"; return 1; }
+  echo "  完成 $(basename "$local_file")" | tee -a "$log_file"
 }
 
 case "$PHASE" in
@@ -236,11 +227,11 @@ deploy)
   run_ssh 'powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path C:\cx\scripts\vm, C:\cx\evidence, C:\cx\work, C:\cx\native | Out-Null; Test-Path C:\cx\scripts\vm"' >> "$DEPLOY_LOG" 2>&1
 
   for f in scripts/vm/qemu-guest-destruct.ps1 scripts/vm/run-shutdown-destruct.ps1 scripts/vm/assert-clean.ps1; do
-    upload_base64_file "$f" "C:/cx/scripts/vm/$(basename "$f")" "yes" "$DEPLOY_LOG" 512
+    upload_base64_file "$f" "C:/cx/scripts/vm/$(basename "$f")" "yes" "$DEPLOY_LOG"
   done
 
   # 每次运行都把本次提交新编译的 purge-tests.exe 覆盖进客机并校验 SHA-256，防止测到缓存旧版。
-  upload_base64_file "$LOCAL_PURGE_EXE" "$GUEST_PURGE_EXE" "no" "$DEPLOY_LOG" 2048
+  upload_base64_file "$LOCAL_PURGE_EXE" "$GUEST_PURGE_EXE" "no" "$DEPLOY_LOG"
 
   COUNT=$(run_ssh 'powershell -NoProfile -Command "(Get-ChildItem C:\cx\scripts\vm -Filter *.ps1).Count"' 2>/dev/null | tr -d '\r\n ')
   [ "${COUNT:-0}" = "3" ] || { echo "::error title=客机脚本数量不对::期望 3 实际 ${COUNT:-?}"; exit 1; }
@@ -306,7 +297,7 @@ reboot)
   BOOT_AFTER=''
   set +e
   while [ $(( $(date +%s) - START )) -lt "$BOOT_TIMEOUT" ]; do
-    CAND=$(timeout 25 bash -c 'exec ssh "$@"' _ $(ssh_opts) "$USER_HOST" \
+    CAND=$(timeout 45 bash -c 'exec ssh "$@"' _ $(ssh_opts) "$USER_HOST" \
       'powershell -NoProfile -Command "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString(\"o\")"' 2>/dev/null | tr -d '\r\n ')
     if [ -n "$CAND" ] && [ "$CAND" != "$BOOT_BEFORE" ]; then
       BOOT_AFTER="$CAND"
