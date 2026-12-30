@@ -352,7 +352,6 @@ jobs:
     env:
       GUEST_USER: runner
       GUEST_IMAGE_REBUILD: ${{ github.event.inputs.guest_image_rebuild || 'false' }}
-      PURGE_TESTS_EXE: ${{ runner.temp }}/win-build/windows/native-build/bin/purge-tests.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -381,6 +380,8 @@ jobs:
         run: bash scripts/ci/qemu-win-guest-image.sh --phase gen-keys
       - name: 准备离线 OpenSSH 与 OEM 安装脚本
         if: ${{ steps.havecache.outputs.CACHE_HIT != 'yes' }}
+        env:
+          PURGE_TESTS_EXE: ${{ runner.temp }}/win-build/windows/native-build/bin/purge-tests.exe
         run: bash scripts/ci/qemu-win-guest-image.sh --phase prepare-oem
       - name: 启动 dockurr/windows 在线安装
         if: ${{ steps.havecache.outputs.CACHE_HIT != 'yes' }}
@@ -444,7 +445,6 @@ jobs:
     env:
       CX_QEMU_GUEST_SSH_USER: runner
       CX_QEMU_GUEST_PURGE_EXE: C:/cx/native/purge-tests.exe
-      CX_LOCAL_PURGE_EXE: ${{ runner.temp }}/win-build/windows/native-build/bin/purge-tests.exe
       CX_QEMU_HOSTFWD_SSH: '2222'
       CX_QEMU_BOOT_TIMEOUT_SEC: '900'
     steps:
@@ -463,6 +463,8 @@ jobs:
           name: Windows 原生测试可执行文件-${{ github.sha }}
           path: ${{ runner.temp }}/win-build
       - name: 核验缓存镜像、配对密钥与最新测试二进制
+        env:
+          CX_LOCAL_PURGE_EXE: ${{ runner.temp }}/win-build/windows/native-build/bin/purge-tests.exe
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase check-cache
       - name: 核验 KVM 与 QEMU 加速
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase kvm-qemu
@@ -471,6 +473,8 @@ jobs:
       - name: 启动 Windows 客机并等待 SSH 握手
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase boot
       - name: 部署客机侧自毁脚本并同步最新 purge-tests.exe
+        env:
+          CX_LOCAL_PURGE_EXE: ${{ runner.temp }}/win-build/windows/native-build/bin/purge-tests.exe
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase deploy
       - name: 阶段一：客机内登记真实 HKCU RunOnce 续删
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase register

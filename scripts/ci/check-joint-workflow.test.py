@@ -32,6 +32,14 @@ class JointWorkflowTest(unittest.TestCase):
         self.assertEqual([], guard.validate(self.workflow))
         self.assertEqual([], guard.validate_windows(self.windows))
 
+    def test_job_or_workflow_env_cannot_reference_runner_context(self):
+        changed = copy.deepcopy(self.workflow)
+        changed["jobs"]["build-guest-image"]["env"]["BAD_PATH"] = "${{ runner.temp }}/foo"
+        self.assertTrue(guard.validate(changed))
+        win = copy.deepcopy(self.windows)
+        win["jobs"]["windows-release"]["env"]["BAD_PATH"] = "${{ runner.temp }}/bar"
+        self.assertTrue(guard.validate_windows(win))
+
     def test_no_workflow_uses_self_hosted_runners(self):
         for path in sorted((*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml"))):
             loaded = self.load(path.name)

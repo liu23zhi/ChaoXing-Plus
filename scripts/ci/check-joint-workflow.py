@@ -21,6 +21,7 @@ PREP_WIN = WIN + "prepare-windows-test-environment.ps1 -RequireBrowsers"
 ALLOWED_ACTION_RE = re.compile(
     r"actions/(?:checkout|setup-node|setup-go|upload-artifact|download-artifact|cache/restore|cache/save)@[0-9a-f]{40}"
 )
+DISALLOWED_JOB_ENV_CONTEXT_RE = re.compile(r"\$\{\{[^}]*\b(?:runner|steps|job)\.", re.IGNORECASE)
 
 REQUIRED_RUN = {
     "source-checks": (
@@ -299,6 +300,26 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
         require(release_uploads == 1, "windows-release: must upload Windows 发布包与校验和 artifact")
 
 
+def check_env_contexts(require, workflow, label):
+    wf_env = workflow.get("env") or {}
+    if isinstance(wf_env, dict):
+        for key, value in wf_env.items():
+            require(
+                not DISALLOWED_JOB_ENV_CONTEXT_RE.search(str(value)),
+                f"{label}: workflow env.{key} must not reference runner/steps/job context",
+            )
+    for job_id, job in (workflow.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        job_env = job.get("env") or {}
+        if isinstance(job_env, dict):
+            for key, value in job_env.items():
+                require(
+                    not DISALLOWED_JOB_ENV_CONTEXT_RE.search(str(value)),
+                    f"{label}: {job_id}.env.{key} must not reference runner/steps/job context",
+                )
+
+
 def validate(workflow):
     errors = []
 
@@ -310,6 +331,7 @@ def validate(workflow):
     require("secrets." not in raw_json.lower(), "joint CI must not require repository secrets")
     require("self-hosted" not in raw_json.lower(), "joint CI must not require self-hosted runners")
     require("add-windowscapability" not in raw_json.lower(), "joint CI must not invoke Add-WindowsCapability")
+    check_env_contexts(require, workflow, "joint")
 
     events = workflow.get("on", {})
     require(
@@ -388,6 +410,7 @@ def validate_windows(workflow):
     require("secrets." not in raw_json.lower(), "Windows: no repository secrets")
     require("self-hosted" not in raw_json.lower(), "Windows: no self-hosted runners")
     require("add-windowscapability" not in raw_json.lower(), "Windows: no Add-WindowsCapability")
+    check_env_contexts(require, workflow, "Windows")
 
     events = workflow.get("on", {})
     wc = events.get("workflow_call", {}) if isinstance(events, dict) else {}
