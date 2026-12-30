@@ -53,26 +53,48 @@ ssh_opts() {
 run_ssh() {
   local opts=()
   mapfile -t opts < <(ssh_opts)
-  ssh "${opts[@]}" "$USER_HOST" "$@"
+  ssh -n "${opts[@]}" "$USER_HOST" "$@"
 }
 
 upload_base64_file() {
   local local_file="$1" remote_path="$2" add_bom="$3" log_file="$4"
-  local local_size local_sha ps_script ps_enc out_line remote_size remote_sha bom_status expect_size
+  local b64 local_size local_sha tmp_b64 idx total blocks part chunk_size=3072
+  local ps_script ps_enc out_line remote_size remote_sha bom_status expect_size
+  b64=$(base64 -w0 "$local_file")
   local_size=$(stat -c %s "$local_file")
   local_sha=$(sha256sum "$local_file" | awk '{print toupper($1)}')
-  echo "  传输 $(basename "$local_file") -> $remote_path (本地=${local_size}B bom=${add_bom})" | tee -a "$log_file"
+  tmp_b64="${remote_path}.b64"
+  echo "  传输 $(basename "$local_file") -> $remote_path (本地=${local_size}B base64=${#b64}B bom=${add_bom})" | tee -a "$log_file"
+
+  run_ssh "powershell -NoProfile -Command Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue" >> "$log_file" 2>&1 || true
+
+  idx=0
+  total=${#b64}
+  blocks=0
+  while [ "$idx" -lt "$total" ]; do
+    part="${b64:$idx:$chunk_size}"
+    [ -n "$part" ] || break
+    if ! run_ssh "powershell -NoProfile -Command [IO.File]::AppendAllText('${tmp_b64}','${part}')" >> "$log_file" 2>&1; then
+      sleep 2
+      if ! run_ssh "powershell -NoProfile -Command [IO.File]::AppendAllText('${tmp_b64}','${part}')" >> "$log_file" 2>&1; then
+        echo "::error title=分块传输失败::$remote_path offset=$idx" | tee -a "$log_file"
+        return 1
+      fi
+    fi
+    idx=$(( idx + chunk_size ))
+    blocks=$(( blocks + 1 ))
+  done
 
   if [ "$add_bom" = "yes" ]; then
-    ps_script="\$b=([Console]::In.ReadToEnd()) -replace '\\s',''; \$raw=[Convert]::FromBase64String(\$b); \$bom=[byte[]](0xEF,0xBB,0xBF); [IO.File]::WriteAllBytes('${remote_path}',\$bom+\$raw); \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$bomOk=(\$disk.Length -ge 3 -and \$disk[0] -eq 239 -and \$disk[1] -eq 187 -and \$disk[2] -eq 191); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk,3,\$disk.Length-3)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=' + \$bomOk + ' sha256=' + \$sha)"
+    ps_script="\$b=[IO.File]::ReadAllText('${tmp_b64}'); \$raw=[Convert]::FromBase64String(\$b); \$bom=[byte[]](0xEF,0xBB,0xBF); [IO.File]::WriteAllBytes('${remote_path}',\$bom+\$raw); Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue; \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$bomOk=(\$disk.Length -ge 3 -and \$disk[0] -eq 239 -and \$disk[1] -eq 187 -and \$disk[2] -eq 191); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk,3,\$disk.Length-3)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=' + \$bomOk + ' sha256=' + \$sha)"
   else
-    ps_script="\$b=([Console]::In.ReadToEnd()) -replace '\\s',''; \$raw=[Convert]::FromBase64String(\$b); [IO.File]::WriteAllBytes('${remote_path}',\$raw); \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=na sha256=' + \$sha)"
+    ps_script="\$b=[IO.File]::ReadAllText('${tmp_b64}'); \$raw=[Convert]::FromBase64String(\$b); [IO.File]::WriteAllBytes('${remote_path}',\$raw); Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue; \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=na sha256=' + \$sha)"
   fi
   ps_enc=$(printf '%s' "$ps_script" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
 
-  out_line=$(base64 -w 76 "$local_file" | run_ssh "powershell -NoProfile -EncodedCommand $ps_enc" 2>>"$log_file" | tr -d '\r' | grep '^UPLOAD_OK ' | tail -n 1)
+  out_line=$(run_ssh "powershell -NoProfile -EncodedCommand $ps_enc" 2>>"$log_file" | tr -d '\r' | grep '^UPLOAD_OK ' | tail -n 1)
   echo "  $out_line" | tee -a "$log_file"
-  [ -n "$out_line" ] || { echo "::error title=文件传输失败::$remote_path 未返回 UPLOAD_OK" | tee -a "$log_file"; return 1; }
+  [ -n "$out_line" ] || { echo "::error title=落盘校验失败::$remote_path 未返回 UPLOAD_OK" | tee -a "$log_file"; return 1; }
 
   remote_size=$(printf '%s\n' "$out_line" | sed -n 's/.*size=\([0-9]*\).*/\1/p')
   remote_sha=$(printf '%s\n' "$out_line" | sed -n 's/.*sha256=\([0-9A-Fa-f]*\).*/\1/p' | tr '[:lower:]' '[:upper:]')
@@ -87,7 +109,7 @@ upload_base64_file() {
   fi
   echo "  SHA-256 本地=$local_sha 客机=${remote_sha:-?}" | tee -a "$log_file"
   [ "${remote_sha:-}" = "$local_sha" ] || { echo "::error title=SHA-256 校验失败::$remote_path" | tee -a "$log_file"; return 1; }
-  echo "  完成 $(basename "$local_file")" | tee -a "$log_file"
+  echo "  完成 $(basename "$local_file")（$blocks 块）" | tee -a "$log_file"
 }
 
 case "$PHASE" in
