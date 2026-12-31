@@ -107,6 +107,12 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
 BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
     BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
     const char *text, DWORD length, BOOL truncated);
+/* Streaming variant: sends the cumulative snapshot with an explicit
+   in_progress flag. The server may replace its own unfinished row only by an
+   appended prefix; final=false seals that same launch row. */
+BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated, BOOL inProgress);
 /* A native-owned multi-browser session uploads its complete redacted host
    audit log after the browser exits. The token + installation proof stay the
    same receipt-v1 authority; identifiers come from the verified session. */

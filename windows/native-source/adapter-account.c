@@ -1490,6 +1490,12 @@ static BOOL cx_script_run_log_escape(char *out, DWORD cap, DWORD *used, const ch
 BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
     BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
     const char *text, DWORD length, BOOL truncated) {
+    return cx_adapter_report_script_run_log_snapshot(grant, current, context, text, length, truncated, FALSE);
+}
+
+BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated, BOOL inProgress) {
     static const WCHAR path[] = L"/api/extension-logs/script-run-log";
     static const WCHAR policyPath[] = L"/api/extension-logs/script-ready";
     CX_OWNED_RUN_GRANT *snapshot = NULL;
@@ -1510,7 +1516,8 @@ BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
     cap = length * 6 + 256;
     packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
     if (!packet) goto done;
-    wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"text\":\"", cx_exam_version, truncated ? "true" : "false");
+    wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"in_progress\":%s,\"text\":\"", cx_exam_version,
+              truncated ? "true" : "false", inProgress ? "true" : "false");
     used = (DWORD)lstrlenA(packet);
     if (!cx_script_run_log_escape(packet, cap, &used, text, length)
         || used + 2 > cap) goto done;

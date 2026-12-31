@@ -97,3 +97,25 @@ export function removeRedundant(str: string) {
   // 只有标签没有正文（`(A)`）时，那不是标签而是选项内容本身，别剥成空串。
   return rest || trimmed;
 }
+
+/**
+ * Mirror the backend's option normalization for authoritative AI answerParts.
+ * The A/B model answer is projected onto backend-formatted option text:
+ * full-width ASCII becomes half-width, curly quotes become straight quotes,
+ * and trailing ASCII punctuation is removed. The page still displays its raw
+ * option text, so canonical values must use this same projection before an
+ * exact comparison. This is intentionally narrower than fuzzy matching: the
+ * answer text itself is never guessed or rewritten, only compared in the
+ * representation the server used when it produced answerParts.
+ */
+export function normalizeCanonicalOptionText(str: string) {
+  let text = removeRedundant(String(str ?? ''));
+  text = text
+    .replace(/&nbsp;/g, ' ')
+    .replace(/[\uFF01-\uFF5E]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xFEE0))
+    .replace(/\u3000/g, ' ')
+    .replace(/。/g, '.')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'");
+  return text.replace(/[,.?:!;]+$/u, '').trim();
+}

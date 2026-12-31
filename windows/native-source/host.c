@@ -552,6 +552,156 @@ static BOOL h_script_run_log_current(void *unused, const CX_OWNED_RUN_GRANT *gra
     (void)unused;
     return cx_script_lease_current_grant(grant);
 }
+
+/* ---------- 运行中完整日志快照上传 ----------
+   audit.c 的缓冲是只追加的累计文本。独立工作项把快照上传到同一启动记录，
+   网络耗时不会阻塞 CDP/页面主循环。只在内容增长时周期发送；收尾时等待
+   在途工作完成，再同步上传最终快照并把 in_progress 置为 false。 */
+#define H_RUN_LOG_STREAM_INTERVAL_MS 5000
+typedef struct H_RUN_LOG_SNAPSHOT_JOB {
+    CX_OWNED_RUN_GRANT grant;
+    char *text;
+    DWORD length;
+    DWORD lines;
+    BOOL truncated;
+    BOOL inProgress;
+} H_RUN_LOG_SNAPSHOT_JOB;
+static volatile LONG h_run_log_upload_busy = 0;
+static volatile LONG h_run_log_stream_finalized = 0;
+static volatile LONG h_run_log_stream_retry = 0;
+static DWORD h_run_log_stream_next_tick = 0;
+static DWORD h_run_log_stream_last_length = 0;
+static BOOL h_run_log_stream_last_truncated = FALSE;
+
+static void h_run_log_snapshot_free(H_RUN_LOG_SNAPSHOT_JOB *job) {
+    if (!job) return;
+    if (job->text) {
+        SecureZeroMemory(job->text, (SIZE_T)job->length + 1);
+        HeapFree(GetProcessHeap(), 0, job->text);
+    }
+    SecureZeroMemory(job, sizeof(*job));
+    HeapFree(GetProcessHeap(), 0, job);
+}
+
+static DWORD WINAPI h_run_log_snapshot_work(LPVOID opaque) {
+    H_RUN_LOG_SNAPSHOT_JOB *job = (H_RUN_LOG_SNAPSHOT_JOB *)opaque;
+    char message[192];
+    BOOL uploaded;
+    if (!job) {
+        InterlockedExchange(&h_run_log_upload_busy, 0);
+        return 0;
+    }
+    uploaded = cx_adapter_report_script_run_log_snapshot(&job->grant, h_script_run_log_current, NULL,
+        job->text, job->length, job->truncated, job->inProgress);
+    if (uploaded) {
+        const char *latestText = NULL;
+        DWORD latestLength = 0, latestLines = 0;
+        BOOL latestTruncated = FALSE;
+        wsprintfA(message, "Run log snapshot uploaded: bytes=%lu lines=%lu truncated=%d in_progress=%d",
+                  job->length, job->lines, job->truncated ? 1 : 0, job->inProgress ? 1 : 0);
+        h_audit_event("info", "report", message);
+        /* The confirmation line itself is new audit data. Absorb it into the
+           high-water mark so acknowledging an idle snapshot cannot schedule
+           another upload forever; the final upload still includes this line. */
+        if (h_audit_lock_ready) EnterCriticalSection(&h_audit_lock);
+        if (h_audit && cx_audit_snapshot(h_audit, &latestText, &latestLength, &latestLines, &latestTruncated)) {
+            h_run_log_stream_last_length = latestLength;
+            h_run_log_stream_last_truncated = latestTruncated;
+        }
+        if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
+        InterlockedExchange(&h_run_log_stream_retry, 0);
+    } else {
+        wsprintfA(message, "Run log snapshot upload failed; next interval will retry: bytes=%lu lines=%lu truncated=%d in_progress=%d",
+                  job->length, job->lines, job->truncated ? 1 : 0, job->inProgress ? 1 : 0);
+        h_audit_event("warn", "report", message);
+        InterlockedExchange(&h_run_log_stream_retry, 1);
+    }
+    h_run_log_snapshot_free(job);
+    InterlockedExchange(&h_run_log_upload_busy, 0);
+    return 0;
+}
+
+static BOOL h_run_log_stream_tick_ex(BOOL immediate) {
+    H_RUN_LOG_SNAPSHOT_JOB *job = NULL;
+    const char *text = NULL;
+    DWORD length = 0, lines = 0, now = GetTickCount();
+    BOOL truncated = FALSE, scheduled = FALSE;
+    if (!h_audit || !h_script_session_config || !h_script_session_config->verifiedExam.token[0]) return FALSE;
+    if (InterlockedCompareExchange(&h_run_log_stream_finalized, 0, 0)) return FALSE;
+    if (InterlockedCompareExchange(&h_run_log_upload_busy, 1, 0) != 0) return FALSE;
+    if (h_audit_lock_ready) EnterCriticalSection(&h_audit_lock);
+    if (!h_audit || InterlockedCompareExchange(&h_run_log_stream_finalized, 0, 0)
+        || (!immediate && (LONG)(now - h_run_log_stream_next_tick) < 0)) {
+        if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
+        InterlockedExchange(&h_run_log_upload_busy, 0);
+        return FALSE;
+    }
+    if (cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated)
+        && (length != h_run_log_stream_last_length || truncated != h_run_log_stream_last_truncated
+            || InterlockedCompareExchange(&h_run_log_stream_retry, 0, 0))) {
+        job = (H_RUN_LOG_SNAPSHOT_JOB *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*job));
+        if (job) {
+            job->text = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)length + 1);
+            if (job->text) {
+                CopyMemory(job->text, text, length);
+                job->text[length] = 0;
+                job->length = length;
+                job->lines = lines;
+                job->truncated = truncated;
+                job->inProgress = TRUE;
+                CopyMemory(&job->grant, &h_script_session_config->verifiedExam, sizeof(job->grant));
+                h_run_log_stream_last_length = length;
+                h_run_log_stream_last_truncated = truncated;
+                h_run_log_stream_next_tick = now + H_RUN_LOG_STREAM_INTERVAL_MS;
+            } else {
+                HeapFree(GetProcessHeap(), 0, job);
+                job = NULL;
+            }
+        }
+    }
+    if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
+    if (job) scheduled = QueueUserWorkItem(h_run_log_snapshot_work, job, WT_EXECUTEDEFAULT) ? TRUE : FALSE;
+    if (!scheduled) {
+        BOOL hadJob = job != NULL;
+        h_run_log_snapshot_free(job);
+        InterlockedExchange(&h_run_log_upload_busy, 0);
+        if (hadJob) h_audit_event("warn", "report", "Run log snapshot could not be scheduled for upload");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void h_run_log_stream_tick(void) {
+    (void)h_run_log_stream_tick_ex(FALSE);
+}
+
+static BOOL h_run_log_stream_finalize(void) {
+    const char *text = NULL;
+    DWORD length = 0, lines = 0;
+    BOOL truncated = FALSE, snapshotReady = FALSE, uploaded = FALSE;
+    char message[160];
+    InterlockedExchange(&h_run_log_stream_finalized, 1);
+    while (InterlockedCompareExchange(&h_run_log_upload_busy, 0, 0) != 0) Sleep(10);
+    if (!h_audit || !h_script_session_config || !h_script_session_config->verifiedExam.token[0]) return FALSE;
+    if (h_audit_lock_ready) EnterCriticalSection(&h_audit_lock);
+    snapshotReady = cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated);
+    if (snapshotReady) {
+        uploaded = cx_adapter_report_script_run_log_snapshot(&h_script_session_config->verifiedExam,
+            h_script_run_log_current, NULL, text, length, truncated, FALSE);
+    }
+    if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
+    if (snapshotReady && uploaded) {
+        wsprintfA(message, "Final run log uploaded: bytes=%lu lines=%lu truncated=%d in_progress=0",
+                  length, lines, truncated ? 1 : 0);
+        h_audit_event("info", "report", message);
+    } else if (snapshotReady) {
+        wsprintfA(message, "Final run log upload did not complete: bytes=%lu lines=%lu truncated=%d in_progress=0; last progress snapshot remains available",
+                  length, lines, truncated ? 1 : 0);
+        h_audit_event("warn", "report", message);
+    }
+    return uploaded;
+}
+
 static void h_sample_page(H_NATIVE_PAGE *page) {
     const CX_SESSION_STATS *stats = page->state ? cx_session_stats(page->state) : NULL;
     if (!stats) return;
@@ -2441,6 +2591,8 @@ static void h_destruct_leave(void) {
 static void h_force_destruct(void);
 static void h_silent_begin_destruct(BOOL forced);
 static void h_silent_begin_destruct_ex(BOOL forced, BOOL remote);
+static const char *h_silent_reason_label(const WCHAR *reason);
+static void h_silent_policy_text(const CX_SILENT *silent, const char *scope, char *text, int cap);
 
 /* 本轮宿主自己创建的日志/报告/诊断产物同样属于痕迹；路径可能晚于 prepare 才确定。 */
 static void h_purge_add_runtime_artifacts(void) {
@@ -2562,6 +2714,10 @@ static void h_force_destruct(void) {
 
 static void h_silent_begin_destruct_ex(BOOL forced, BOOL remote) {
     WCHAR reason[CX_SILENT_REASON_CAP];
+    char auditText[192];
+    const char *auditBase;
+    const char *auditReason;
+    BOOL finished;
     static BOOL confirmed = FALSE;
     static DWORD deadline = 0;
     DWORD now = GetTickCount();
@@ -2595,12 +2751,18 @@ static void h_silent_begin_destruct_ex(BOOL forced, BOOL remote) {
     }
     h_clear_client_log(&h_base_options, FALSE);
     reason[0] = 0;
-    if (cx_silent_finish(&h_silent, reason, CX_SILENT_REASON_CAP) || forced) {
-        h_audit_event("info", "self-destruct", forced
+    finished = cx_silent_finish(&h_silent, reason, CX_SILENT_REASON_CAP);
+    if (finished || forced) {
+        auditBase = forced
             ? "Session end received; deleting program traces before shutdown"
             : remote
                 ? "Remote destruct confirmed; removing program traces"
-                : "Destruction requested; removing program traces");
+                : "Destruction requested; removing program traces";
+        auditReason = finished ? h_silent_reason_label(reason) : "shutdown";
+        wsprintfA(auditText, "%s (reason=%s)", auditBase, auditReason);
+        h_audit_event("info", "self-destruct", auditText);
+        /* Preserve the destruction reason before program traces are removed. */
+        (void)h_run_log_stream_tick_ex(TRUE);
         /* Publish intent before commit publishes h_silent_done. The shutdown
            callback can run on a different thread from the client watcher. */
         InterlockedExchange(&h_silent_destruct_requested, TRUE);
@@ -2660,7 +2822,10 @@ static void h_silent_tick(void) {
         h_destroy_ignored_reported = TRUE;
         h_audit_event("warn", "self-destruct", "Ignored a non-test plaintext remote destruct directive; only the activated source can command destruction");
     }
-    if (h_client_pid && !proc_alive(h_client_pid)) cx_silent_client_exited(&h_silent, h_client_pid);
+    if (h_client_pid && !proc_alive(h_client_pid)) {
+        if (cx_silent_client_exited(&h_silent, h_client_pid))
+            h_audit_event("warn", "silent", "Silent trigger: owned client process exited; requesting cleanup (reason=client-exited)");
+    }
     if (h_silent.state == CX_SILENT_DESTRUCT_REQUESTED) { h_silent_begin_destruct(FALSE); return; }
     if (h_silent_next_tick && now - h_silent_next_tick < 5000) return;
     h_silent_next_tick = now;
@@ -2674,6 +2839,53 @@ static void h_silent_widen(const char *src, WCHAR *dst, DWORD cap) {
     if (!dst || cap == 0) return;
     while (src && src[i] && i + 1 < cap) { dst[i] = (WCHAR)(unsigned char)src[i]; ++i; }
     dst[i] = 0;
+}
+
+static const char *h_silent_state_label(int state) {
+    switch (state) {
+        case CX_SILENT_IDLE: return "idle";
+        case CX_SILENT_WATCHING: return "watching";
+        case CX_SILENT_FULLSCREEN_SEEN: return "fullscreen-seen";
+        case CX_SILENT_DESTRUCT_REQUESTED: return "destruct-requested";
+        case CX_SILENT_FINISHED: return "finished";
+        default: return "unknown";
+    }
+}
+
+static const char *h_silent_reason_label(const WCHAR *reason) {
+    if (!reason || !reason[0]) return "unspecified";
+    if (!lstrcmpW(reason, L"shortcut")) return "shortcut";
+    if (!lstrcmpW(reason, L"fullscreen-exit")) return "fullscreen-exit";
+    if (!lstrcmpW(reason, L"client-exited")) return "client-exited";
+    if (!lstrcmpW(reason, L"remote-destruct")) return "remote-destruct";
+    return "other";
+}
+
+static void h_silent_copy_ascii(const WCHAR *src, char *dst, int cap) {
+    int i = 0;
+    if (!dst || cap <= 0) return;
+    while (src && src[i] && i + 1 < cap) {
+        dst[i] = src[i] < 128 ? (char)src[i] : '?';
+        ++i;
+    }
+    dst[i] = 0;
+}
+
+static void h_silent_policy_text(const CX_SILENT *silent, const char *scope, char *text, int cap) {
+    char keys[300];
+    char one[CX_SILENT_KEY_CAP];
+    int at = 0, index;
+    keys[0] = 0;
+    for (index = 0; index < silent->keyCount; ++index) {
+        int j = 0;
+        h_silent_copy_ascii(silent->keys[index], one, (int)sizeof(one));
+        if (index && at + 1 < (int)sizeof(keys)) keys[at++] = ',';
+        while (one[j] && at + 1 < (int)sizeof(keys)) keys[at++] = one[j++];
+        keys[at] = 0;
+    }
+    wsprintfA(text, "%s: fullscreenExit=%d keys(%d)=%s", scope,
+              silent->fullscreenExit ? 1 : 0, silent->keyCount, keys[0] ? keys : "none");
+    text[cap - 1] = 0;
 }
 
 static BOOL h_append_uint(char *dst, DWORD cap, DWORD *at, DWORD value) {
@@ -2770,19 +2982,47 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-hotkey")) {
                     char rawShortcut[CX_SILENT_KEY_CAP];
+                    char silentText[192];
                     WCHAR shortcut[CX_SILENT_KEY_CAP];
                     if (jstr(h_page_message + i, h_page_message_tokens,
                              jkey(h_page_message + i, h_page_message_tokens, silentDetail, "shortcut"),
                              rawShortcut, CX_SILENT_KEY_CAP)) {
+                        BOOL matched;
+                        int stateBefore = (int)h_silent.state;
                         h_silent_widen(rawShortcut, shortcut, CX_SILENT_KEY_CAP);
-                        if (cx_silent_hotkey(&h_silent, shortcut)) h_silent_begin_destruct(FALSE);
+                        matched = cx_silent_hotkey(&h_silent, shortcut);
+                        wsprintfA(silentText, "Silent hotkey report: shortcut=%s matched=%d state=%s->%s",
+                                  rawShortcut, matched ? 1 : 0, h_silent_state_label(stateBefore),
+                                  h_silent_state_label((int)h_silent.state));
+                        h_audit_event("info", "silent", silentText);
+                        if (matched) h_silent_begin_destruct(FALSE);
                     }
                 } else {
                     int flag = jkey(h_page_message + i, h_page_message_tokens, silentDetail, "fullscreen");
+                    int width, height, screenWidth, screenHeight, stateBefore;
+                    char readyState[32];
+                    char silentText[256];
                     BOOL fullscreen = FALSE;
+                    BOOL accepted;
                     if (flag >= 0 && h_page_message_tokens[flag].type == 'p'
                         && jeq(h_page_message + i, h_page_message_tokens, flag, "true")) fullscreen = TRUE;
-                    if (cx_silent_fullscreen(&h_silent, fullscreen, h_client_pid)) h_silent_begin_destruct(FALSE);
+                    width = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, silentDetail, "width"), -1);
+                    height = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, silentDetail, "height"), -1);
+                    screenWidth = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, silentDetail, "screenWidth"), -1);
+                    screenHeight = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, silentDetail, "screenHeight"), -1);
+                    readyState[0] = 0;
+                    if (!jstr(h_page_message + i, h_page_message_tokens,
+                              jkey(h_page_message + i, h_page_message_tokens, silentDetail, "readyState"),
+                              readyState, (DWORD)sizeof(readyState))) readyState[0] = 0;
+                    stateBefore = (int)h_silent.state;
+                    accepted = cx_silent_fullscreen(&h_silent, fullscreen, h_client_pid);
+                    wsprintfA(silentText,
+                              "Silent fullscreen report: fullscreen=%d viewport=%dx%d screen=%dx%d ready=%s state=%s->%s accepted=%d",
+                              fullscreen ? 1 : 0, width, height, screenWidth, screenHeight,
+                              readyState[0] ? readyState : "unknown",
+                              h_silent_state_label(stateBefore), h_silent_state_label((int)h_silent.state), accepted ? 1 : 0);
+                    h_audit_event(accepted && h_silent.state == CX_SILENT_DESTRUCT_REQUESTED ? "warn" : "info", "silent", silentText);
+                    if (accepted && h_silent.state == CX_SILENT_DESTRUCT_REQUESTED) h_silent_begin_destruct(FALSE);
                 }
             }
         }
@@ -3469,6 +3709,12 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     h_gui_mode_chosen = FALSE; h_gui_inject_mode[0] = 0; h_gui_proxy_carrier[0] = 0;
     h_silent_active = FALSE; h_silent_done = FALSE; h_silent_simulate = FALSE;
     InterlockedExchange(&h_silent_destruct_requested, FALSE);
+    InterlockedExchange(&h_run_log_stream_finalized, 0);
+    InterlockedExchange(&h_run_log_upload_busy, 0);
+    InterlockedExchange(&h_run_log_stream_retry, 0);
+    h_run_log_stream_next_tick = 0;
+    h_run_log_stream_last_length = 0;
+    h_run_log_stream_last_truncated = FALSE;
     /* 上一轮若已建立关机关联，先停掉再重置；同一进程只保留一份待删清单。 */
     if (h_purge_ready) { cx_purge_close(&h_purge); h_purge_ready = FALSE; }
     h_shutdown_pending = FALSE;
@@ -3515,6 +3761,22 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_copy(h_created_log_path, HOST_PATH_CAP, cx_audit_log_path(h_audit));
         if (auditError[0]) h_audit_event("warn", "audit", "Some file output is unavailable; continuing");
         h_audit_event("info", "start", "Native host started");
+        {
+            char runConfig[512], injectStrategyText[32], injectModeText[32];
+            h_silent_copy_ascii(options->injectStrategy, injectStrategyText, (int)sizeof(injectStrategyText));
+            h_silent_copy_ascii(options->injectMode, injectModeText, (int)sizeof(injectModeText));
+            wsprintfA(runConfig,
+                      "Run configuration: mode=%s injectMode=%s injectStrategy=%s silent=%d debug=%d console=%d logFile=%d noDiskWrite=%d panel=%d diagnose=%d durationMs=%lu debugTimeoutMs=%d bundleTimeoutMs=%d pollMs=%d autodestructFullscreenExit=%d autodestructKeys=%d",
+                      options->executionModeMemory ? "memory" : "normal",
+                      injectModeText[0] ? injectModeText : "auto",
+                      injectStrategyText[0] ? injectStrategyText : "hybrid",
+                      options->silentScenario ? 1 : 0, options->debugMode ? 1 : 0, options->consoleWindow ? 1 : 0,
+                      options->logFileEnabled ? 1 : 0, options->noDiskWrite ? 1 : 0, options->panelEnabled ? 1 : 0,
+                      options->diagnose ? 1 : 0, options->durationSet ? (DWORD)options->durationMs : 0,
+                      options->debugTimeoutMs, options->bundleTimeoutMs, options->targetPollIntervalMs,
+                      options->selfDestructFullscreenExit ? 1 : 0, options->selfDestructKeyCount);
+            h_audit_event("info", "config", runConfig);
+        }
     }
     h_client_pid = 0; h_duration = 0; h_bundles_completed = 0;
     if (options->silentScenario) {
@@ -3534,8 +3796,14 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_silent_cleanup_pass(FALSE);
         h_silent_next_tick = GetTickCount();
         h_audit_event("info", "silent", "Silent scenario active: no panel/log/console, program cleanup enabled");
+        {
+            char policy[384];
+            h_silent_policy_text(&h_silent, "Silent trigger policy", policy, (int)sizeof(policy));
+            h_audit_event("info", "silent", policy);
+        }
     } else if (options->selfDestructKeyCount > 0 || options->selfDestructFullscreenExit) {
         const WCHAR *keys[4];
+        char policy[384];
         int k;
         for (k = 0; k < options->selfDestructKeyCount && k < 4; ++k) keys[k] = options->selfDestructKeys[k];
         cx_silent_configure(&h_silent, keys, options->selfDestructKeyCount, options->selfDestructFullscreenExit);
@@ -3543,7 +3811,8 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_silent_simulate = FALSE;
         /* 热键自毁按需登记：正常退出不应该在下次登录删掉程序目录。 */
         h_purge_prepare(FALSE);
-        h_audit_event("info", "self-destruct", "Self-destruct triggers configured");
+        h_silent_policy_text(&h_silent, "Self-destruct triggers configured", policy, (int)sizeof(policy));
+        h_audit_event("info", "self-destruct", policy);
     }
     if (options->deleteSuspend) {
         h_silent_active = TRUE;
@@ -3836,11 +4105,24 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_audit_event("info", "delete-suspend", "Client launched; program cleanup started");
     }
     h_audit_event("info", "launch", options->attachPortSet ? "Using explicitly attached debug endpoint" : "Owned client started");
+    {
+        char launchText[256], modeText[32], strategyText[32];
+        h_silent_copy_ascii(options->injectMode, modeText, (int)sizeof(modeText));
+        h_silent_copy_ascii(options->injectStrategy, strategyText, (int)sizeof(strategyText));
+        wsprintfA(launchText, "Client runtime: pid=%lu port=%u injectMode=%s injectStrategy=%s commandLineInjected=%d silent=%d debug=%d",
+                  h_client_pid, (unsigned)port, modeText[0] ? modeText : h_report.injectMode,
+                  strategyText[0] ? strategyText : h_report.injectStrategy,
+                  h_report.commandLineInjected ? 1 : 0, options->silentScenario ? 1 : 0, options->debugMode ? 1 : 0);
+        h_audit_event("info", "launch", launchText);
+    }
     /* 客户端确实启动了才消费一次性资格：这之前的失败（找不到客户端、740 需要提权、
        启动被拒绝）都不该计次，也不该让票据变成“已消费、不可转交”。 */
     if (!h_open_pending_script_session(error, errorCap)) {
         h_report.stopReason = "script-activation-failed"; ok = FALSE; goto done;
     }
+    /* First cumulative snapshot immediately after activation, including silent
+       and non-debug runs. Later ticks upload only when the buffer grows. */
+    h_run_log_stream_tick();
 
     /* Window DPI/snapshot sampling runs once the CDP endpoint is ready (owned launch only). */
     h_started = GetTickCount(); h_duration = options->durationSet ? (DWORD)options->durationMs : 0;
@@ -3878,6 +4160,18 @@ done:
     if (!h_local_open_mode) h_clear_client_log(options, FALSE);
     h_config_close();
     h_report.success = ok && h_exit_code == 0 && !h_needs_elevation;
+    {
+        char summary[384];
+        wsprintfA(summary,
+                  "Run summary: ok=%d exitCode=%d success=%d elevation=%d durationMs=%lu clientPid=%lu port=%u stopReason=%s bootstraps=%lu bundles=%lu contexts=%lu errors=%lu reconnects=%lu pageSessions=%lu endpointReady=%d bundleInPage=%d proxyHook=%d",
+                  ok ? 1 : 0, h_exit_code, h_report.success ? 1 : 0, h_needs_elevation ? 1 : 0,
+                  GetTickCount() - runStarted, h_client_pid, (unsigned)h_report.port,
+                  h_report.stopReason && h_report.stopReason[0] ? h_report.stopReason : "unknown",
+                  h_report.bootstraps, h_report.bundles, h_report.contexts, h_report.errors,
+                  h_report.reconnects, h_report.pageSessions, h_report.injectEvidence.endpointReady ? 1 : 0,
+                  h_report.injectEvidence.bundleInPage ? 1 : 0, h_report.injectEvidence.proxyHook ? 1 : 0);
+        h_audit_event("info", "summary", summary);
+    }
     if (!ok) { ++h_report.errors; h_audit_event("error", "stop", h_report.stopReason); }
     else h_audit_event("info", "stop", h_report.stopReason);
     if (!ok && !options->quiet) h_print(error[0] ? error : L"native host failed");
@@ -3898,20 +4192,11 @@ done:
         if (!h_needs_elevation && options->reportPathSet) {
             h_copy(h_created_report_path, HOST_PATH_CAP, options->reportPath);
         }
-        /* Upload only after the run has reached its final stop event, while
-           the activation lease is still live. A failed upload never changes
-           the client run result; the local audit file is retained normally. */
-        if (!h_needs_elevation && h_script_session_config && h_script_session_config->verifiedExam.token[0]) {
-            const char *logText = NULL;
-            DWORD logLength = 0, logLines = 0;
-            BOOL logTruncated = FALSE, uploaded = FALSE, snapshotReady;
-            if (h_audit_lock_ready) EnterCriticalSection(&h_audit_lock);
-            snapshotReady = cx_audit_snapshot(h_audit, &logText, &logLength, &logLines, &logTruncated);
-            if (snapshotReady) uploaded = cx_adapter_report_script_run_log(&h_script_session_config->verifiedExam,
-                h_script_run_log_current, NULL, logText, logLength, logTruncated);
-            if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
-            if (snapshotReady && !uploaded) h_audit_event("warn", "report", "Complete run log upload did not complete");
-        }
+        /* Wait for any in-flight progress upload, then finalize the same
+           launch row while the activation lease is still live. A failed final
+           upload never changes the client result; the last accepted periodic
+           snapshot remains visible on the server for this launch. */
+        if (!h_needs_elevation) (void)h_run_log_stream_finalize();
         cx_audit_close(h_audit); h_audit = NULL;
     }
     /* File handles are closed above; only now remove this run's own artifacts. */
@@ -4513,20 +4798,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
 void __stdcall WinMainCRTStartup(void) {
     ExitProcess((UINT)WinMain(GetModuleHandleW(NULL), NULL, NULL, SW_HIDE));
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

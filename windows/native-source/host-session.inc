@@ -463,6 +463,7 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
     while (h_operation_active() && GetTickCount() - waitStart < (DWORD)options->debugTimeoutMs) {
         DWORD elapsed, remaining;
         CX_PORT_OWNER_REASON ownerReason;
+        h_run_log_stream_tick();
         if (h_endpoint_owned_reason(port, options, &ownerReason, error, errorCap)) {
             if (!options->attachPortSet) {
                 h_report.endpointProbe.listenerSeen = TRUE;
@@ -507,6 +508,16 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         if (remaining && h_wait_destroy(remaining < 100 ? remaining : 100)) break;
     }
     h_report.endpointProbe.elapsedMs = GetTickCount() - waitStart;
+    {
+        char probeText[256];
+        wsprintfA(probeText,
+                  "Endpoint probe finished: ready=%d attempts=%lu elapsedMs=%lu listenerSeen=%d ownershipVerified=%d versionResponse=%d lastReason=%s",
+                  ready ? 1 : 0, h_report.endpointProbe.attempts, h_report.endpointProbe.elapsedMs,
+                  h_report.endpointProbe.listenerSeen ? 1 : 0, h_report.endpointProbe.ownershipVerified ? 1 : 0,
+                  h_report.endpointProbe.versionResponseReceived ? 1 : 0,
+                  cx_endpoint_reason_name(h_report.endpointProbe.lastReason));
+        h_audit_event(ready ? "info" : "warn", "endpoint-probe", probeText);
+    }
     if (cx_script_lease_destroyed()) h_hide_injected_panels(pages);
     if (!ready) {
         /* 已按远程自毁指令终止：不得改判成端点不可用，也不得覆盖 remote-destruct 原因。 */
@@ -541,6 +552,7 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         }
         h_current_page = NULL; h_task_pending = FALSE;
         h_silent_tick();
+        h_run_log_stream_tick();
         if (h_wait_destroy(20)) break;
     } while (h_operation_active());
     if (cx_script_lease_destroyed()) h_hide_injected_panels(pages);

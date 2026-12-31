@@ -181,15 +181,21 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
     }
   };
 
+  const intervals = new Map();
+  let nextIntervalId = 1;
   const sandbox = {
     window: windowObject,
     document: documentObject,
     console: consoleObject,
     CustomEvent: windowObject.CustomEvent,
     Element: FakeElement,
-    // 静默全屏轮询只需要一个不产生真实定时器的桩。
-    setInterval: () => 0,
-    clearInterval: () => {}
+    // 静默全屏轮询使用可控的假定时器，测试显式调用 tickIntervals()。
+    setInterval: (callback, milliseconds) => {
+      const id = nextIntervalId++;
+      intervals.set(id, { callback, milliseconds });
+      return id;
+    },
+    clearInterval: (id) => { intervals.delete(id); }
   };
   const context = vm.createContext(sandbox);
 
@@ -217,6 +223,10 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
     return documentObject.dispatchEvent(event);
   }
 
+  function tickIntervals() {
+    for (const { callback } of [...intervals.values()]) callback();
+  }
+
   return {
     window: windowObject,
     document: documentObject,
@@ -228,7 +238,9 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
     run,
     fireDomContentLoaded,
     fireWindowEvent,
-    fireDocumentEvent
+    fireDocumentEvent,
+    tickIntervals,
+    intervals
   };
 }
 
@@ -795,14 +807,76 @@ test('静默全屏状态按顶层文档尺寸上报进入与退出', async () =>
   });
   await harness.run();
   let messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
-  assert.equal(messages.length, 1, '安装时先上报一次初始全屏状态');
+  assert.equal(messages.length, 0, '文档启动的一次瞬时尺寸不立即上报全屏');
+  harness.tickIntervals();
+  assert.equal(messages.length, 0, '首次轮询只建立候选，连续稳定前不上报');
+  harness.tickIntervals();
+  messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.equal(messages.length, 1, '连续两次轮询确认全屏后上报一次');
   assert.equal(messages[0].detail.fullscreen, true);
   assert.equal(messages[0].detail.pid, 777);
+  assert.equal(messages[0].detail.width, 1920);
+  assert.equal(messages[0].detail.height, 1080);
+  assert.equal(messages[0].detail.screenWidth, 1920);
+  assert.equal(messages[0].detail.screenHeight, 1080);
 
   harness.window.innerHeight = 900;
   harness.fireWindowEvent({ type: 'resize' });
   messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
-  assert.equal(messages.at(-1).detail.fullscreen, false, '窗口退出全屏要上报 false');
+  assert.equal(messages.length, 2);
+  assert.equal(messages.at(-1).detail.fullscreen, false, '已确认全屏后的窗口退出要上报 false');
+  assert.equal(messages.at(-1).detail.height, 900);
+});
+
+test('新文档需连续轮询确认全屏，确认后的真实退出仍即时上报', async () => {
+  const harness = createHarness({
+    config: {},
+    silent: { clientPid: 778, selfDestructKeys: [] },
+    screen: { width: 1920, height: 1080 },
+    viewport: { width: 1904, height: 1040 }
+  });
+  await harness.run();
+
+  // 新文档首次轮询若瞬时达到全屏阈值，只算一个候选采样。
+  harness.window.innerWidth = 1920;
+  harness.window.innerHeight = 1080;
+  harness.tickIntervals();
+  harness.tickIntervals();
+  let messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].detail.fullscreen, true);
+
+  // 真实退出仍即时上报。
+  harness.window.innerHeight = 1040;
+  harness.fireWindowEvent({ type: 'resize' });
+  messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.equal(messages.at(-1).detail.fullscreen, false);
+});
+
+test('首次布局的单个全屏或非全屏毛刺不产生进入或退出报告', async () => {
+  const harness = createHarness({
+    config: {},
+    silent: { clientPid: 779, selfDestructKeys: [] },
+    screen: { width: 1920, height: 1080 },
+    viewport: { width: 1920, height: 1080 }
+  });
+  await harness.run();
+  harness.tickIntervals(); // 一次全屏候选
+  harness.window.innerHeight = 1000;
+  harness.fireWindowEvent({ type: 'resize' }); // 布局恢复非全屏：候选作废，绝不上报退出
+  harness.tickIntervals();
+  harness.fireWindowEvent({ type: 'resize' });
+  let messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.deepEqual(messages, [], '从未确认全屏时，非全屏读数既不上报进入也不上报退出');
+
+  // 后续真正稳定进入再退出仍然正常上报。
+  harness.window.innerHeight = 1080;
+  harness.tickIntervals();
+  harness.tickIntervals();
+  harness.window.innerHeight = 1000;
+  harness.fireWindowEvent({ type: 'resize' });
+  messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.deepEqual(messages.map((message) => message.detail.fullscreen), [true, false]);
 });
 
 test('没有 __CX_WIN_SILENT__ 时扩展注入不安装静默控制', async () => {
@@ -1228,4 +1302,3 @@ test('焦点在子 frame 时按住显示作用于顶层文档里的面板', asyn
   harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
   assert.equal(topDocument.documentElement.getAttribute('data-cx-win-panel-visible'), null);
 });
-

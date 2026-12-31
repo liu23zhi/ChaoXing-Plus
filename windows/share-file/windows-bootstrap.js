@@ -502,7 +502,12 @@
     }
   }
 
+  // 只在当前顶层文档已确认全屏后，非全屏读数才表示“退出全屏”。
+  // 文档启动/导航时首次布局尚未稳定，不能用单次尺寸样本判断进入全屏，
+  // 否则会把上一文档的 FULLSCREEN_SEEN 误当成一次退出并触发静默自毁。
   var silentFullscreenState = null;
+  var silentFullscreenStreak = 0;
+  var SILENT_FULLSCREEN_STABLE_SAMPLES = 2;
   var silentControlInstalled = false;
   function silentShortcutFor(event) {
     var parts = [];
@@ -524,11 +529,35 @@
     if (!screenWidth || !screenHeight) return false;
     return win.innerWidth >= screenWidth - 4 && win.innerHeight >= screenHeight - 4;
   }
-  function reportSilentFullscreen(force) {
+  function reportSilentFullscreen(fromPoll) {
     var next = silentIsFullscreen();
-    if (!force && next === silentFullscreenState) return;
+    if (next === silentFullscreenState) {
+      silentFullscreenStreak = 0;
+      return;
+    }
+    if (next) {
+      // 进入全屏必须由独立轮询连续确认；resize/fullscreenchange 只负责
+      // 及时报告已确认全屏后的退出，不把布局毛刺升级为全屏。
+      if (!fromPoll) return;
+      silentFullscreenStreak += 1;
+      if (silentFullscreenStreak < SILENT_FULLSCREEN_STABLE_SAMPLES) return;
+    } else {
+      silentFullscreenStreak = 0;
+      // 本文档从未确认全屏：首次非全屏读数无需上报，也不能消耗宿主
+      // 在上一文档留下的全屏状态。
+      if (silentFullscreenState !== true) return;
+    }
     silentFullscreenState = next;
-    send('silent-fullscreen', { fullscreen: next, pid: Number(win.__CX_WIN_SILENT__ && win.__CX_WIN_SILENT__.clientPid) || 0 });
+    silentFullscreenStreak = 0;
+    send('silent-fullscreen', {
+      fullscreen: next,
+      pid: Number(win.__CX_WIN_SILENT__ && win.__CX_WIN_SILENT__.clientPid) || 0,
+      width: Math.max(0, Math.round(Number(win.innerWidth) || 0)),
+      height: Math.max(0, Math.round(Number(win.innerHeight) || 0)),
+      screenWidth: Math.max(0, Math.round(Number(win.screen && win.screen.width) || 0)),
+      screenHeight: Math.max(0, Math.round(Number(win.screen && win.screen.height) || 0)),
+      readyState: String(doc.readyState || '')
+    });
   }
   function installSilentControl() {
     if (silentControlInstalled) return;
@@ -564,9 +593,8 @@
       win.addEventListener('resize', function () { reportSilentFullscreen(false); });
       doc.addEventListener('fullscreenchange', function () { reportSilentFullscreen(false); });
       doc.addEventListener('webkitfullscreenchange', function () { reportSilentFullscreen(false); });
-      setInterval(function () { reportSilentFullscreen(false); }, 1000);
+      setInterval(function () { reportSilentFullscreen(true); }, 1000);
     } catch (error2) { /* ignore */ }
-    reportSilentFullscreen(true);
   }
 
   function notifyDiagnostics() {
@@ -1688,4 +1716,3 @@ function isExamRelatedUrl(url) {
     send('ready', { origin: locationInfo.origin, path: locationInfo.path, version: BOOTSTRAP_VERSION, top: isTopWindow() });
   });
 })();
-
