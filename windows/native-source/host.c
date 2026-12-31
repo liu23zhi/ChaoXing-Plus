@@ -28,6 +28,7 @@
 /* 前置声明：定义在文件后部，早期调用点需要原型，避免隐式声明（C4013）。 */
 static BOOL h_same(const WCHAR *a, const WCHAR *b);
 static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap);
+static BOOL h_append_bytes(char *out, DWORD cap, DWORD *at, const char *text, DWORD length);
 static BOOL h_json_quote(char *out, DWORD cap, DWORD *at, const char *text, DWORD length);
 static BOOL h_build_page_config(const CX_OPTIONS *options, const char *style, DWORD styleLength,
                                 char **expression, DWORD *expressionLength, WCHAR *error, DWORD errorCap);
@@ -138,6 +139,7 @@ static CX_DIAGNOSTICS *h_diagnostics;
 static BOOL h_diagnostics_sampled;
 static CX_AUDIT_REPORT h_report;
 static BOOL h_capture_console;
+static BOOL h_debug_mode;
 static BOOL h_quiet;
 static BOOL h_needs_elevation;
 static BOOL h_default_gui;
@@ -575,6 +577,90 @@ static void h_audit_event_ui(const char *level, const char *event, const char *u
 }
 static void h_audit_event(const char *level, const char *event, const char *message) {
     h_audit_event_ui(level, event, NULL, message);
+}
+static void h_format_wide_log(const WCHAR *src, char *dst, DWORD cap) {
+    if (h_debug_mode) cx_log_wide_to_utf8_raw(src, dst, cap);
+    else cx_log_sanitize_wide(src, dst, cap);
+}
+static void h_append_cstr_trunc(char *out, DWORD cap, DWORD *at, const char *text) {
+    DWORD srcLen, avail, take;
+    if (!out || !at || !text || !cap || *at + 1 >= cap) return;
+    srcLen = (DWORD)lstrlenA(text);
+    avail = cap - *at - 1;
+    take = srcLen < avail ? srcLen : avail;
+    if (take < srcLen) {
+        while (take > 0 && (((BYTE)text[take]) & 0xC0u) == 0x80u) --take;
+    }
+    if (take > 0) {
+        CopyMemory(out + *at, text, take);
+        *at += take;
+    }
+    out[*at] = 0;
+}
+/* 调试模式多行/长文本日志安全拆分：绕开 audit.c 单行 3500 字节上限，按换行与 UTF-8 边界完整落入缓冲。 */
+static void h_audit_debug_multiline(const char *level, const char *event, const char *header, const char *body) {
+    char *line;
+    const char *p;
+    DWORD hLen, bLen, emitted = 0;
+    BOOL hasNewline = FALSE;
+    line = (char *)HeapAlloc(GetProcessHeap(), 0, 3200);
+    if (!line) {
+        if (header && header[0]) h_audit_event(level, event, header);
+        return;
+    }
+    hLen = header ? (DWORD)lstrlenA(header) : 0;
+    bLen = body ? (DWORD)lstrlenA(body) : 0;
+    if (!bLen) {
+        cx_log_copy_utf8_trunc(line, 3100, header ? header : "");
+        h_audit_event(level, event, line);
+        HeapFree(GetProcessHeap(), 0, line);
+        return;
+    }
+    for (p = body; *p; ++p) {
+        if (*p == '\n' || *p == '\r') { hasNewline = TRUE; break; }
+    }
+    if (!hasNewline && hLen + bLen < 2800) {
+        DWORD at = 0;
+        line[0] = 0;
+        if (header && header[0]) h_append_cstr_trunc(line, 3100, &at, header);
+        h_append_cstr_trunc(line, 3100, &at, body);
+        h_audit_event(level, event, line);
+        HeapFree(GetProcessHeap(), 0, line);
+        return;
+    }
+    if (header && header[0]) {
+        cx_log_copy_utf8_trunc(line, 3100, header);
+        h_audit_event(level, event, line);
+    }
+    p = body;
+    while (*p && emitted < 96) {
+        const char *segStart = p;
+        const char *segEnd;
+        DWORD segLen, offset = 0;
+        while (*p && *p != '\n') ++p;
+        segEnd = p;
+        if (segEnd > segStart && segEnd[-1] == '\r') --segEnd;
+        if (*p == '\n') ++p;
+        segLen = (DWORD)(segEnd - segStart);
+        if (!segLen) continue;
+        while (offset < segLen && emitted < 96) {
+            DWORD remain = segLen - offset;
+            DWORD take = remain > 2400 ? 2400 : remain;
+            DWORD at = 0;
+            if (take < remain) {
+                while (take > 0 && (((BYTE)segStart[offset + take]) & 0xC0u) == 0x80u) --take;
+                if (!take) take = 1;
+            }
+            line[0] = 0;
+            h_append_bytes(line, 3100, &at, "  | ", 4);
+            h_append_bytes(line, 3100, &at, segStart + offset, take);
+            h_audit_event(level, event, line);
+            offset += take;
+            ++emitted;
+        }
+    }
+    if (*p) h_audit_event(level, event, "  | ...(单条调试日志超过96行上限，已截断剩余部分)");
+    HeapFree(GetProcessHeap(), 0, line);
 }
 static BOOL h_script_run_log_current(void *unused, const CX_OWNED_RUN_GRANT *grant) {
     (void)unused;
@@ -3325,20 +3411,27 @@ static BOOL h_append_uint(char *dst, DWORD cap, DWORD *at, DWORD value) {
     dst[*at] = 0;
     return TRUE;
 }
-static void h_audit_page_message(const char *json, const JT *tokens, int params) {
+static BOOL h_audit_page_message(const char *json, const JT *tokens, int params) {
     const char prefix[] = "__CX_WIN_MSG__";
     int args = jkey(json, tokens, params, "args"), arg, i, length;
-    if (args < 0 || tokens[args].type != '[') return;
+    if (args < 0 || tokens[args].type != '[') return FALSE;
     for (arg = args + 1; arg < tokens[args].next; arg = tokens[arg].next) {
-        if (!jeq(json, tokens, jkey(json, tokens, arg, "type"), "string")
-            || !jstr(json, tokens, jkey(json, tokens, arg, "value"), h_page_message, sizeof(h_page_message))) continue;
+        int kindTok;
+        if (!jeq(json, tokens, jkey(json, tokens, arg, "type"), "string")) continue;
+        h_page_message[0] = 0;
+        (void)jstr(json, tokens, jkey(json, tokens, arg, "value"), h_page_message, sizeof(h_page_message));
+        if (!h_page_message[0]) continue;
         for (i = 0; prefix[i] && h_page_message[i] == prefix[i]; ++i) { }
         if (prefix[i]) continue;
         length = h_len(h_page_message + i);
-        if (jparse(h_page_message + i, length, h_page_message_tokens, HOST_REPLY_TOKENS) <= 0) return;
-        if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "bootstrap-error")) {
+        if (jparse(h_page_message + i, length, h_page_message_tokens, HOST_REPLY_TOKENS) <= 0) {
+            if (h_debug_mode) h_audit_debug_multiline("warn", "debug", "页面消息JSON解析失败：", h_page_message + i);
+            return TRUE;
+        }
+        kindTok = jkey(h_page_message + i, h_page_message_tokens, 0, "kind");
+        if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "bootstrap-error")) {
             int errDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
-            char rawStage[48], safeStage[48], msg[192];
+            char rawStage[64], safeStage[48], msg[256];
             rawStage[0] = 0; safeStage[0] = 0;
             if (errDetail >= 0 && h_page_message_tokens[errDetail].type == '{') {
                 (void)jstr(h_page_message + i, h_page_message_tokens,
@@ -3347,11 +3440,30 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 (void)h_safe_enum_token(rawStage, safeStage, sizeof(safeStage));
             }
             ++h_report.errors;
-            wsprintfA(msg, "引导脚本报告异常（阶段=%s，私密明细已省略）",
-                      safeStage[0] ? safeStage : "未标注");
-            h_audit_event("warn", "bootstrap", msg);
+            if (h_debug_mode) {
+                char *rawMsg = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096);
+                char *rawStack = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096);
+                wsprintfA(msg, "引导脚本报告异常（调试模式；阶段=%s）：",
+                          rawStage[0] ? rawStage : "未标注");
+                if (errDetail >= 0 && h_page_message_tokens[errDetail].type == '{') {
+                    if (rawMsg) (void)jstr(h_page_message + i, h_page_message_tokens,
+                                           jkey(h_page_message + i, h_page_message_tokens, errDetail, "message"),
+                                           rawMsg, 4096);
+                    if (rawStack) (void)jstr(h_page_message + i, h_page_message_tokens,
+                                             jkey(h_page_message + i, h_page_message_tokens, errDetail, "stack"),
+                                             rawStack, 4096);
+                }
+                h_audit_debug_multiline("warn", "bootstrap", msg, (rawMsg && rawMsg[0]) ? rawMsg : "无消息");
+                if (rawStack && rawStack[0]) h_audit_debug_multiline("warn", "bootstrap", "引导脚本异常堆栈：", rawStack);
+                if (rawMsg) HeapFree(GetProcessHeap(), 0, rawMsg);
+                if (rawStack) HeapFree(GetProcessHeap(), 0, rawStack);
+            } else {
+                wsprintfA(msg, "引导脚本报告异常（阶段=%s，私密明细已省略）",
+                          safeStage[0] ? safeStage : "未标注");
+                h_audit_event("warn", "bootstrap", msg);
+            }
             h_run_log_urgent_tick();
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "config-sync")) {
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "config-sync")) {
             int detail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (detail >= 0 && h_page_message_tokens[detail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "source"), "chaoxing-plus-windows")
@@ -3359,45 +3471,65 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 && cx_session_can_sync_config(h_current_page->state, jint(json, tokens, jkey(json, tokens, params, "executionContextId"), -1)))
                 h_config_queue(h_page_message + i + h_page_message_tokens[detail].start,
                     (DWORD)(h_page_message_tokens[detail].end - h_page_message_tokens[detail].start));
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "hotkey")) {
-            /* 页面侧按键命中上报：用来区分「客户端钩子吞了键」与「页面没装监听」，
-               日志里只记动作类别，不落具体按键与页面内容。 */
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "hotkey")) {
+            /* 页面侧按键命中上报：正常模式只记动作类别；调试模式附带原始按键名与物理键码。 */
             int hotkeyDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (hotkeyDetail >= 0 && h_page_message_tokens[hotkeyDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 int action = jkey(h_page_message + i, h_page_message_tokens, hotkeyDetail, "action");
+                char keyExtra[128];
+                keyExtra[0] = 0;
+                if (h_debug_mode) {
+                    char rawKey[48], rawCode[48];
+                    rawKey[0] = rawCode[0] = 0;
+                    (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, hotkeyDetail, "key"), rawKey, sizeof(rawKey));
+                    (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, hotkeyDetail, "code"), rawCode, sizeof(rawCode));
+                    if (rawKey[0] || rawCode[0]) wsprintfA(keyExtra, "（key=%s，code=%s）", rawKey[0] ? rawKey : "-", rawCode[0] ? rawCode : "-");
+                }
                 if (jeq(h_page_message + i, h_page_message_tokens, action, "answer")) {
+                    char hMsg[224];
                     h_last_hotkey_at = GetTickCount();
                     h_last_hotkey_action = "answer";
                     h_hotkey_exit_logged = FALSE;
-                    h_audit_event("info", "hotkey", "页面收到手动答题快捷键触发");
+                    wsprintfA(hMsg, "页面收到手动答题快捷键触发%s", keyExtra);
+                    h_audit_event("info", "hotkey", hMsg);
                     h_run_log_urgent_tick();
                 } else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-show")) {
+                    char hMsg[224];
                     h_last_hotkey_at = GetTickCount();
                     h_last_hotkey_action = "panel-show";
                     h_hotkey_exit_logged = FALSE;
-                    h_audit_event("info", "hotkey", "页面收到「按住显示面板」按下，已切换为显示面板");
+                    wsprintfA(hMsg, "页面收到「按住显示面板」按下，已切换为显示面板%s", keyExtra);
+                    h_audit_event("info", "hotkey", hMsg);
                     h_run_log_urgent_tick();
                 } else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-hide")) {
+                    char hMsg[224];
                     h_last_hotkey_at = GetTickCount();
                     h_last_hotkey_action = "panel-hide";
                     h_hotkey_exit_logged = FALSE;
-                    h_audit_event("info", "hotkey", "页面收到「按住显示面板」松开，已恢复隐藏面板");
+                    wsprintfA(hMsg, "页面收到「按住显示面板」松开，已恢复隐藏面板%s", keyExtra);
+                    h_audit_event("info", "hotkey", hMsg);
                     h_run_log_urgent_tick();
                 } else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-blocked")) {
                     h_audit_event("warn", "hotkey", "面板快捷键命中危险组合规则，已阻止启用以防客户端闪退或误退出");
                 } else if (jeq(h_page_message + i, h_page_message_tokens, action, "answer-blocked")) {
                     h_audit_event("warn", "hotkey", "答题快捷键命中危险组合规则，已阻止启用以防客户端闪退或误退出");
+                } else if (h_debug_mode) {
+                    char rawAct[64], hMsg[256];
+                    rawAct[0] = 0;
+                    (void)jstr(h_page_message + i, h_page_message_tokens, action, rawAct, sizeof(rawAct));
+                    wsprintfA(hMsg, "页面快捷键调试事件：action=%s%s", rawAct[0] ? rawAct : "未知", keyExtra);
+                    h_audit_event("info", "hotkey", hMsg);
                 }
             }
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "page-config")) {
-            /* 页面报告它拿到的凭据有无（不含值）：区分“宿主没下发”与“页面读不到”。 */
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "page-config")) {
+            /* 页面报告它拿到的凭据有无（正常模式不含值；调试模式附带页面URL、题库地址与按键等完整信息）。 */
             int pageDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (pageDetail >= 0 && h_page_message_tokens[pageDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 int flag;
                 BOOL hasKey = FALSE, hasIdentity = FALSE, hasBaseurl = FALSE, noDisk = FALSE, answerBlocked = FALSE;
-                char panelMode[20], safeMode[20], text[288];
+                char panelMode[20], safeMode[20], text[320];
                 flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "hasKey");
                 hasKey = flag >= 0 && h_page_message_tokens[flag].type == 'p'
                     && jeq(h_page_message + i, h_page_message_tokens, flag, "true");
@@ -3427,8 +3559,33 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                           noDisk ? "是" : "否",
                           answerBlocked ? "，答题快捷键=因安全限制已阻止" : "");
                 h_audit_event((hasKey && !answerBlocked) ? "info" : "warn", "config", text);
+                if (h_debug_mode) {
+                    char *dbgBuf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 2048);
+                    if (dbgBuf) {
+                        DWORD at = 0;
+                        char tmp[512];
+                        h_append_cstr_trunc(dbgBuf, 2048, &at, "页面调试配置详情：");
+                        tmp[0] = 0;
+                        (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, pageDetail, "href"), tmp, sizeof(tmp));
+                        if (tmp[0]) { h_append_cstr_trunc(dbgBuf, 2048, &at, "href="); h_append_cstr_trunc(dbgBuf, 2048, &at, tmp); h_append_cstr_trunc(dbgBuf, 2048, &at, "，"); }
+                        tmp[0] = 0;
+                        (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, pageDetail, "baseurl"), tmp, sizeof(tmp));
+                        if (tmp[0]) { h_append_cstr_trunc(dbgBuf, 2048, &at, "baseurl="); h_append_cstr_trunc(dbgBuf, 2048, &at, tmp); h_append_cstr_trunc(dbgBuf, 2048, &at, "，"); }
+                        tmp[0] = 0;
+                        (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, pageDetail, "answerMode"), tmp, sizeof(tmp));
+                        if (tmp[0]) { h_append_cstr_trunc(dbgBuf, 2048, &at, "answerMode="); h_append_cstr_trunc(dbgBuf, 2048, &at, tmp); h_append_cstr_trunc(dbgBuf, 2048, &at, "，"); }
+                        tmp[0] = 0;
+                        (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, pageDetail, "answerKey"), tmp, sizeof(tmp));
+                        if (tmp[0]) { h_append_cstr_trunc(dbgBuf, 2048, &at, "answerKey="); h_append_cstr_trunc(dbgBuf, 2048, &at, tmp); h_append_cstr_trunc(dbgBuf, 2048, &at, "，"); }
+                        tmp[0] = 0;
+                        (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, pageDetail, "panelShortcut"), tmp, sizeof(tmp));
+                        if (tmp[0]) { h_append_cstr_trunc(dbgBuf, 2048, &at, "panelShortcut="); h_append_cstr_trunc(dbgBuf, 2048, &at, tmp); }
+                        h_audit_debug_multiline("info", "config", dbgBuf, NULL);
+                        HeapFree(GetProcessHeap(), 0, dbgBuf);
+                    }
+                }
             }
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-mode")) {
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "panel-mode")) {
             /* 页面报告它实际拿到的面板显示模式：hold 下发失败或按键缺失时，
                这里能直接看出是哪一环（值只记模式名与布尔，不落按键）。 */
             int panelDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
@@ -3453,18 +3610,27 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 else if (!lstrcmpA(mode, "never")) h_audit_event("info", "panel", "面板模式生效：始终隐藏悬浮面板");
                 else h_audit_event("warn", "panel", "未下发指定面板显示模式，沿用宿主默认策略");
             }
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-shell")) {
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "panel-shell")) {
             int shellDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (shellDetail >= 0 && h_page_message_tokens[shellDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 int collapsed = jkey(h_page_message + i, h_page_message_tokens, shellDetail, "collapsed");
                 BOOL isCollapsed = collapsed >= 0 && h_page_message_tokens[collapsed].type == 'p'
                     && jeq(h_page_message + i, h_page_message_tokens, collapsed, "true");
-                h_audit_event("info", "panel", isCollapsed
-                    ? "折叠面板占位壳已挂载（初始状态=折叠）"
-                    : "面板占位壳已挂载（初始状态=展开）");
+                if (h_debug_mode) {
+                    char urlBuf[512];
+                    urlBuf[0] = 0;
+                    (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, shellDetail, "url"), urlBuf, sizeof(urlBuf));
+                    h_audit_debug_multiline("info", "panel",
+                        isCollapsed ? "折叠面板占位壳已挂载（初始状态=折叠），URL=" : "面板占位壳已挂载（初始状态=展开），URL=",
+                        urlBuf[0] ? urlBuf : "(无)");
+                } else {
+                    h_audit_event("info", "panel", isCollapsed
+                        ? "折叠面板占位壳已挂载（初始状态=折叠）"
+                        : "面板占位壳已挂载（初始状态=展开）");
+                }
             }
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-state")) {
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "panel-state")) {
             int stateDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (stateDetail >= 0 && h_page_message_tokens[stateDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
@@ -3484,7 +3650,7 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 }
                 h_audit_event(removed > 0 ? "warn" : "info", "panel", msg);
             }
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-owner-change")) {
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "panel-owner-change")) {
             int ownerDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (ownerDetail >= 0 && h_page_message_tokens[ownerDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
@@ -3493,12 +3659,20 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 BOOL hasOwner = ownerTok >= 0 && h_page_message_tokens[ownerTok].type == 's'
                     && h_page_message_tokens[ownerTok].end > h_page_message_tokens[ownerTok].start;
                 char msg[160];
-                wsprintfA(msg, "面板文档归属标记变更：当前面板数=%d，归属标记=%s",
-                          cnt, hasOwner ? "已设置" : "已清空");
-                h_audit_event("info", "panel", msg);
+                if (h_debug_mode && hasOwner) {
+                    char ownerBuf[512];
+                    ownerBuf[0] = 0;
+                    (void)jstr(h_page_message + i, h_page_message_tokens, ownerTok, ownerBuf, sizeof(ownerBuf));
+                    wsprintfA(msg, "面板文档归属标记变更：当前面板数=%d，归属=", cnt);
+                    h_audit_debug_multiline("info", "panel", msg, ownerBuf);
+                } else {
+                    wsprintfA(msg, "面板文档归属标记变更：当前面板数=%d，归属标记=%s",
+                              cnt, hasOwner ? "已设置" : "已清空");
+                    h_audit_event("info", "panel", msg);
+                }
             }
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "search-status")) {
-            /* 业务搜题状态（严格枚举 + 耗时 + 计数，绝不落题目/答案/密钥/URL）。 */
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "search-status")) {
+            /* 业务搜题状态：正常模式仅记枚举/耗时/计数；调试模式附带完整未脱敏原始响应与错误详情。 */
             int sDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (sDetail >= 0 && h_page_message_tokens[sDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
@@ -3521,20 +3695,32 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                               : (!lstrcmpA(safeStatus, "empty") ? "未命中答案" : "失败"),
                           cnt, durationMs, h_search_reason_zh(safeReason));
                 h_audit_event(!lstrcmpA(safeStatus, "error") ? "warn" : "info", "search", msg);
+                if (h_debug_mode) {
+                    int rawDetailTok = jkey(h_page_message + i, h_page_message_tokens, sDetail, "rawDetail");
+                    if (rawDetailTok >= 0 && h_page_message_tokens[rawDetailTok].type == 's') {
+                        char *rawBuf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096);
+                        if (rawBuf) {
+                            (void)jstr(h_page_message + i, h_page_message_tokens, rawDetailTok, rawBuf, 4096);
+                            if (rawBuf[0]) {
+                                h_audit_debug_multiline(!lstrcmpA(safeStatus, "error") ? "warn" : "info", "search",
+                                    "搜题原始调试详情：", rawBuf);
+                            }
+                            HeapFree(GetProcessHeap(), 0, rawBuf);
+                        }
+                    }
+                }
                 if (!lstrcmpA(safeStatus, "error")) h_run_log_urgent_tick();
             }
-        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "page-runtime")) {
-            /* 页面业务运行时里程碑与脱敏错误类别/自身脚本调用帧上报（严格受当前协议签收门禁控制）。 */
+        } else if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "page-runtime")) {
+            /* 页面业务运行时里程碑与错误上报：正常模式严格受白名单与协议门禁控制；
+               调试模式忽略白名单与协议过滤，完整记录原始阶段、错误类型、错误消息、位置与完整堆栈。 */
             int rDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (rDetail >= 0 && h_page_message_tokens[rDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
-                char rawStage[40], safeStage[40], rawReason[40], safeReason[40];
-                char rawErrType[40], rawStack[320], safeStack[288], errExtra[384], msg[640];
-                const char *safeErrType = NULL;
+                char rawStage[64], safeStage[40], rawReason[128], safeReason[40];
                 int topTok, durationMs;
-                BOOL isTop, isErr, isPageJsErr, stackAllowed;
+                BOOL isTop, isErr, isPageJsErr;
                 rawStage[0] = safeStage[0] = rawReason[0] = safeReason[0] = 0;
-                rawErrType[0] = rawStack[0] = safeStack[0] = errExtra[0] = 0;
                 (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "stage"), rawStage, sizeof(rawStage));
                 (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "reason"), rawReason, sizeof(rawReason));
                 (void)h_safe_enum_token(rawStage, safeStage, sizeof(safeStage));
@@ -3544,42 +3730,91 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                     && jeq(h_page_message + i, h_page_message_tokens, topTok, "true");
                 durationMs = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "durationMs"), -1);
                 isPageJsErr = !lstrcmpA(safeStage, "window-error") || !lstrcmpA(safeStage, "unhandled-rejection");
-                if (isPageJsErr && !h_capture_console) return;
+                if (isPageJsErr && !h_capture_console && !h_debug_mode) return TRUE;
                 isErr = !lstrcmpA(safeStage, "bundle-failed") || isPageJsErr;
-                stackAllowed = isErr && cx_adapter_script_stack_diagnostics_allowed();
-                if (stackAllowed) {
+                if (h_debug_mode) {
+                    char rawErrType[96], rawFile[384], rawHref[384], header[768];
+                    char *rawMsg = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096);
+                    char *rawStack = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 6144);
+                    int lineNo = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "lineno"), -1);
+                    int colNo = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "colno"), -1);
+                    DWORD at = 0;
+                    rawErrType[0] = rawFile[0] = rawHref[0] = header[0] = 0;
                     (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "errorType"), rawErrType, sizeof(rawErrType));
-                    (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "stack"), rawStack, sizeof(rawStack));
-                    safeErrType = cx_log_error_type_safe(rawErrType);
-                    (void)cx_log_sanitize_stack_frames(rawStack, safeStack, sizeof(safeStack));
-                    if (safeErrType && safeStack[0]) {
-                        wsprintfA(errExtra, "，错误类型=%s，调用帧=%s", safeErrType, safeStack);
-                    } else if (safeErrType) {
-                        wsprintfA(errExtra, "，错误类型=%s", safeErrType);
-                    } else if (safeStack[0]) {
-                        wsprintfA(errExtra, "，调用帧=%s", safeStack);
+                    (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "filename"), rawFile, sizeof(rawFile));
+                    (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "href"), rawHref, sizeof(rawHref));
+                    if (rawMsg) (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "message"), rawMsg, 4096);
+                    if (rawStack) (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "stack"), rawStack, 6144);
+                    h_append_cstr_trunc(header, sizeof(header), &at, h_page_runtime_stage_zh(rawStage[0] ? rawStage : safeStage));
+                    h_append_cstr_trunc(header, sizeof(header), &at, isTop ? "（位置=顶层页面" : "（位置=子框架");
+                    if (durationMs >= 0 && durationMs <= 86400000) {
+                        char num[24];
+                        wsprintfA(num, "，耗时=%dms", durationMs);
+                        h_append_cstr_trunc(header, sizeof(header), &at, num);
                     }
-                }
-                if (durationMs >= 0 && durationMs <= 86400000) {
-                    wsprintfA(msg, "%s（位置=%s，耗时=%dms，明细=%s%s）",
-                              h_page_runtime_stage_zh(safeStage), isTop ? "顶层页面" : "子框架",
-                              durationMs, safeReason[0] ? safeReason : "无", errExtra);
+                    if (rawReason[0]) { h_append_cstr_trunc(header, sizeof(header), &at, "，明细="); h_append_cstr_trunc(header, sizeof(header), &at, rawReason); }
+                    if (rawErrType[0]) { h_append_cstr_trunc(header, sizeof(header), &at, "，错误类型="); h_append_cstr_trunc(header, sizeof(header), &at, rawErrType); }
+                    if (rawFile[0]) {
+                        char pos[32];
+                        h_append_cstr_trunc(header, sizeof(header), &at, "，文件=");
+                        h_append_cstr_trunc(header, sizeof(header), &at, rawFile);
+                        if (lineNo >= 0) {
+                            wsprintfA(pos, ":%d:%d", lineNo, colNo >= 0 ? colNo : 0);
+                            h_append_cstr_trunc(header, sizeof(header), &at, pos);
+                        }
+                    }
+                    if (rawHref[0]) { h_append_cstr_trunc(header, sizeof(header), &at, "，页面="); h_append_cstr_trunc(header, sizeof(header), &at, rawHref); }
+                    h_append_cstr_trunc(header, sizeof(header), &at, "）");
+                    if (rawMsg && rawMsg[0]) {
+                        h_append_cstr_trunc(header, sizeof(header), &at, " 消息=");
+                        h_audit_debug_multiline(isErr ? "warn" : "info", "runtime", header, rawMsg);
+                    } else {
+                        h_audit_debug_multiline(isErr ? "warn" : "info", "runtime", header, NULL);
+                    }
+                    if (rawStack && rawStack[0]) {
+                        h_audit_debug_multiline(isErr ? "warn" : "info", "runtime", "完整JS调用堆栈：", rawStack);
+                    }
+                    if (rawMsg) HeapFree(GetProcessHeap(), 0, rawMsg);
+                    if (rawStack) HeapFree(GetProcessHeap(), 0, rawStack);
                 } else {
-                    wsprintfA(msg, "%s（位置=%s，明细=%s%s）",
-                              h_page_runtime_stage_zh(safeStage), isTop ? "顶层页面" : "子框架",
-                              safeReason[0] ? safeReason : "无", errExtra);
+                    char rawErrType[40], rawStack[320], safeStack[288], errExtra[384], msg[640];
+                    const char *safeErrType = NULL;
+                    BOOL stackAllowed = isErr && cx_adapter_script_stack_diagnostics_allowed();
+                    rawErrType[0] = rawStack[0] = safeStack[0] = errExtra[0] = 0;
+                    if (stackAllowed) {
+                        (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "errorType"), rawErrType, sizeof(rawErrType));
+                        (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "stack"), rawStack, sizeof(rawStack));
+                        safeErrType = cx_log_error_type_safe(rawErrType);
+                        (void)cx_log_sanitize_stack_frames(rawStack, safeStack, sizeof(safeStack));
+                        if (safeErrType && safeStack[0]) {
+                            wsprintfA(errExtra, "，错误类型=%s，调用帧=%s", safeErrType, safeStack);
+                        } else if (safeErrType) {
+                            wsprintfA(errExtra, "，错误类型=%s", safeErrType);
+                        } else if (safeStack[0]) {
+                            wsprintfA(errExtra, "，调用帧=%s", safeStack);
+                        }
+                    }
+                    if (durationMs >= 0 && durationMs <= 86400000) {
+                        wsprintfA(msg, "%s（位置=%s，耗时=%dms，明细=%s%s）",
+                                  h_page_runtime_stage_zh(safeStage), isTop ? "顶层页面" : "子框架",
+                                  durationMs, safeReason[0] ? safeReason : "无", errExtra);
+                    } else {
+                        wsprintfA(msg, "%s（位置=%s，明细=%s%s）",
+                                  h_page_runtime_stage_zh(safeStage), isTop ? "顶层页面" : "子框架",
+                                  safeReason[0] ? safeReason : "无", errExtra);
+                    }
+                    h_audit_event(isErr ? "warn" : "info", "runtime", msg);
                 }
-                h_audit_event(isErr ? "warn" : "info", "runtime", msg);
                 if (isErr) h_run_log_urgent_tick();
             }
         } else if (h_silent_active
-            && (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-hotkey")
-                || jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-fullscreen"))) {
+            && (jeq(h_page_message + i, h_page_message_tokens, kindTok, "silent-hotkey")
+                || jeq(h_page_message + i, h_page_message_tokens, kindTok, "silent-fullscreen"))) {
             int silentDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (silentDetail >= 0 && h_page_message_tokens[silentDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "source"), "chaoxing-plus-windows")
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
-                if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-hotkey")) {
+                if (jeq(h_page_message + i, h_page_message_tokens, kindTok, "silent-hotkey")) {
                     char rawShortcut[CX_SILENT_KEY_CAP];
                     char silentText[256];
                     WCHAR shortcut[CX_SILENT_KEY_CAP];
@@ -3624,9 +3859,30 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                     if (accepted && h_silent.state == CX_SILENT_DESTRUCT_REQUESTED) h_silent_begin_destruct(FALSE);
                 }
             }
+        } else if (h_debug_mode) {
+            /* 调试模式：捕获白名单之外的全部页面桥接消息（如 log / ready / disabled / pong 等）。 */
+            char rawKind[64], header[160];
+            int detailTok = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            rawKind[0] = 0;
+            (void)jstr(h_page_message + i, h_page_message_tokens, kindTok, rawKind, sizeof(rawKind));
+            wsprintfA(header, "页面桥接消息（kind=%s）：", rawKind[0] ? rawKind : "未知");
+            if (detailTok >= 0 && h_page_message_tokens[detailTok].end > h_page_message_tokens[detailTok].start) {
+                DWORD dLen = (DWORD)(h_page_message_tokens[detailTok].end - h_page_message_tokens[detailTok].start);
+                DWORD copyLen = dLen < 4095 ? dLen : 4095;
+                char *detailBuf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, copyLen + 1);
+                if (detailBuf) {
+                    CopyMemory(detailBuf, h_page_message + i + h_page_message_tokens[detailTok].start, copyLen);
+                    detailBuf[copyLen] = 0;
+                    h_audit_debug_multiline("info", "debug", header, detailBuf);
+                    HeapFree(GetProcessHeap(), 0, detailBuf);
+                }
+            } else {
+                h_audit_event("info", "debug", header);
+            }
         }
-        return;
+        return TRUE;
     }
+    return FALSE;
 }
 static BOOL h_operation_active(void) {
     if (!cx_script_lease_valid()) return FALSE;
@@ -3697,6 +3953,138 @@ static BOOL h_extract_cdp_own_stack(const char *json, const JT *tokens, int deta
     return TRUE;
 }
 
+/* 调试模式专用：从 CDP stackTrace/exceptionDetails 提取全部调用帧（不限自身脚本、不过滤域名与函数名）。 */
+static BOOL h_extract_cdp_full_stack(const char *json, const JT *tokens, int container, char *out, DWORD cap) {
+    int stackTok, framesTok, frame, frames = 0;
+    DWORD at = 0;
+    if (!out || cap < 32) return FALSE;
+    out[0] = 0;
+    if (container < 0 || tokens[container].type != '{') return FALSE;
+    stackTok = jkey(json, tokens, container, "stackTrace");
+    framesTok = (stackTok >= 0 && tokens[stackTok].type == '{')
+        ? jkey(json, tokens, stackTok, "callFrames") : -1;
+    if (framesTok >= 0 && tokens[framesTok].type == '[') {
+        for (frame = framesTok + 1; frame < tokens[framesTok].next && frames < 32; frame = tokens[frame].next) {
+            char rawUrl[512], rawFn[128], posBuf[32];
+            int lineNo, colNo;
+            if (tokens[frame].type != '{') continue;
+            rawUrl[0] = rawFn[0] = posBuf[0] = 0;
+            (void)jstr(json, tokens, jkey(json, tokens, frame, "url"), rawUrl, sizeof(rawUrl));
+            (void)jstr(json, tokens, jkey(json, tokens, frame, "functionName"), rawFn, sizeof(rawFn));
+            lineNo = jint(json, tokens, jkey(json, tokens, frame, "lineNumber"), -1);
+            colNo = jint(json, tokens, jkey(json, tokens, frame, "columnNumber"), -1);
+            if (frames > 0) h_append_cstr_trunc(out, cap, &at, "\n");
+            h_append_cstr_trunc(out, cap, &at, "at ");
+            if (rawFn[0]) {
+                h_append_cstr_trunc(out, cap, &at, rawFn);
+                h_append_cstr_trunc(out, cap, &at, " (");
+            }
+            h_append_cstr_trunc(out, cap, &at, rawUrl[0] ? rawUrl : "<anonymous>");
+            if (lineNo >= 0) {
+                wsprintfA(posBuf, ":%d:%d", lineNo + 1, colNo >= 0 ? colNo + 1 : 0);
+                h_append_cstr_trunc(out, cap, &at, posBuf);
+            }
+            if (rawFn[0]) h_append_cstr_trunc(out, cap, &at, ")");
+            ++frames;
+        }
+    }
+    if (frames == 0) {
+        char rawUrl[512], posBuf[32];
+        int lineNo = jint(json, tokens, jkey(json, tokens, container, "lineNumber"), -1);
+        int colNo = jint(json, tokens, jkey(json, tokens, container, "columnNumber"), -1);
+        rawUrl[0] = 0;
+        (void)jstr(json, tokens, jkey(json, tokens, container, "url"), rawUrl, sizeof(rawUrl));
+        if (rawUrl[0]) {
+            h_append_cstr_trunc(out, cap, &at, rawUrl);
+            if (lineNo >= 0) {
+                wsprintfA(posBuf, ":%d:%d", lineNo + 1, colNo >= 0 ? colNo + 1 : 0);
+                h_append_cstr_trunc(out, cap, &at, posBuf);
+            }
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* 调试模式专用：将 Runtime.consoleAPICalled.args 全部格式化为原始文本（不省略任何参数）。 */
+static void h_format_cdp_console_args(const char *json, const JT *tokens, int argsTok, char *out, DWORD cap) {
+    char *tmp;
+    int arg, count = 0;
+    DWORD at = 0;
+    if (!out || cap < 8) return;
+    out[0] = 0;
+    if (argsTok < 0 || tokens[argsTok].type != '[') return;
+    tmp = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096);
+    if (!tmp) return;
+    for (arg = argsTok + 1; arg < tokens[argsTok].next && at + 16 < cap; arg = tokens[arg].next) {
+        int valTok, descTok, typeTok, classTok, unserialTok, previewTok, propsTok;
+        if (tokens[arg].type != '{') continue;
+        if (count > 0) h_append_cstr_trunc(out, cap, &at, " ");
+        ++count;
+        valTok = jkey(json, tokens, arg, "value");
+        descTok = jkey(json, tokens, arg, "description");
+        typeTok = jkey(json, tokens, arg, "type");
+        classTok = jkey(json, tokens, arg, "className");
+        unserialTok = jkey(json, tokens, arg, "unserializableValue");
+        previewTok = jkey(json, tokens, arg, "preview");
+        if (valTok >= 0) {
+            if (tokens[valTok].type == 's') {
+                tmp[0] = 0;
+                (void)jstr(json, tokens, valTok, tmp, 4096);
+                h_append_cstr_trunc(out, cap, &at, tmp);
+            } else {
+                int len = tokens[valTok].end - tokens[valTok].start;
+                if (len > 0) {
+                    DWORD take = (DWORD)(len < 4095 ? len : 4095);
+                    CopyMemory(tmp, json + tokens[valTok].start, take);
+                    tmp[take] = 0;
+                    h_append_cstr_trunc(out, cap, &at, tmp);
+                }
+            }
+        } else if (previewTok >= 0 && tokens[previewTok].type == '{'
+            && (propsTok = jkey(json, tokens, previewTok, "properties")) >= 0
+            && tokens[propsTok].type == '[') {
+            int prop, pCount = 0;
+            h_append_cstr_trunc(out, cap, &at, "{");
+            for (prop = propsTok + 1; prop < tokens[propsTok].next && at + 24 < cap; prop = tokens[prop].next) {
+                char pName[128], pVal[256];
+                if (tokens[prop].type != '{') continue;
+                pName[0] = pVal[0] = 0;
+                (void)jstr(json, tokens, jkey(json, tokens, prop, "name"), pName, sizeof(pName));
+                (void)jstr(json, tokens, jkey(json, tokens, prop, "value"), pVal, sizeof(pVal));
+                if (pCount > 0) h_append_cstr_trunc(out, cap, &at, ", ");
+                if (pName[0]) {
+                    h_append_cstr_trunc(out, cap, &at, pName);
+                    h_append_cstr_trunc(out, cap, &at, ": ");
+                }
+                h_append_cstr_trunc(out, cap, &at, pVal[0] ? pVal : "...");
+                ++pCount;
+            }
+            h_append_cstr_trunc(out, cap, &at, "}");
+        } else if (descTok >= 0 && tokens[descTok].type == 's') {
+            tmp[0] = 0;
+            (void)jstr(json, tokens, descTok, tmp, 4096);
+            h_append_cstr_trunc(out, cap, &at, tmp);
+        } else if (unserialTok >= 0 && tokens[unserialTok].type == 's') {
+            tmp[0] = 0;
+            (void)jstr(json, tokens, unserialTok, tmp, 4096);
+            h_append_cstr_trunc(out, cap, &at, tmp);
+        } else if (jeq(json, tokens, typeTok, "undefined")) {
+            h_append_cstr_trunc(out, cap, &at, "undefined");
+        } else {
+            char label[96];
+            label[0] = 0;
+            if (classTok >= 0) (void)jstr(json, tokens, classTok, label, sizeof(label));
+            if (!label[0] && typeTok >= 0) (void)jstr(json, tokens, typeTok, label, sizeof(label));
+            h_append_cstr_trunc(out, cap, &at, "[");
+            h_append_cstr_trunc(out, cap, &at, label[0] ? label : "object");
+            h_append_cstr_trunc(out, cap, &at, "]");
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, tmp);
+}
+
 static void h_dispatch_event(const char *json, DWORD length) {
     JT *tokens = h_event_tokens;
     int params, frame, method;
@@ -3715,7 +4103,14 @@ static void h_dispatch_event(const char *json, DWORD length) {
             h_current_page->ensureAt = GetTickCount() + 2500;
             h_current_page->ensureStage = 0;
             h_current_page->ensurePending = TRUE;
-            h_audit_event("info", "nav", "顶层文档发生页面跳转，已重置界面日志并安排注入补检");
+            if (h_debug_mode) {
+                char urlBuf[512];
+                urlBuf[0] = 0;
+                (void)jstr(json, tokens, jkey(json, tokens, frame, "url"), urlBuf, sizeof(urlBuf));
+                h_audit_debug_multiline("info", "nav", "顶层文档发生页面跳转（已重置界面日志并安排注入补检），URL=", urlBuf[0] ? urlBuf : "(无)");
+            } else {
+                h_audit_event("info", "nav", "顶层文档发生页面跳转，已重置界面日志并安排注入补检");
+            }
         }
     } else if (jeq(json, tokens, method, "Page.domContentEventFired") || jeq(json, tokens, method, "Page.loadEventFired")) {
         /* 弱网页面加载超过 2.5s 后才真正触发 DOMContentLoaded/load；若尚未确认
@@ -3729,7 +4124,7 @@ static void h_dispatch_event(const char *json, DWORD length) {
         h_audit_event("error", "crash", "检测到客户端页面渲染进程崩溃（Inspector.targetCrashed），页面可能已白屏或闪退");
         h_run_log_urgent_tick();
     } else if (jeq(json, tokens, method, "Inspector.detached")) {
-        char rawReason[48], safeReason[48], msg[192];
+        char rawReason[128], safeReason[48], msg[256];
         params = jkey(json, tokens, 0, "params");
         rawReason[0] = safeReason[0] = 0;
         if (params >= 0) {
@@ -3737,21 +4132,61 @@ static void h_dispatch_event(const char *json, DWORD length) {
             (void)h_safe_enum_token(rawReason, safeReason, sizeof(safeReason));
         }
         wsprintfA(msg, "CDP 调试器连接被分离（Inspector.detached，原因=%s）",
-                  safeReason[0] ? safeReason : "目标已关闭或未知");
+                  h_debug_mode ? (rawReason[0] ? rawReason : "目标已关闭或未知")
+                               : (safeReason[0] ? safeReason : "目标已关闭或未知"));
         h_audit_event("warn", "session", msg);
         h_run_log_urgent_tick();
-    } else if (h_capture_console && jeq(json, tokens, method, "Runtime.exceptionThrown")) {
+    } else if ((h_capture_console || h_debug_mode) && jeq(json, tokens, method, "Runtime.exceptionThrown")) {
         int details, excObj, lineNo = -1, colNo = -1, ctxId = -1;
-        char rawClass[40], ownStack[288], msg[512];
-        const char *safeErrType = NULL;
         params = jkey(json, tokens, 0, "params");
         details = params >= 0 ? jkey(json, tokens, params, "exceptionDetails") : -1;
-        rawClass[0] = ownStack[0] = 0;
         if (details >= 0) {
             lineNo = jint(json, tokens, jkey(json, tokens, details, "lineNumber"), -1);
             colNo = jint(json, tokens, jkey(json, tokens, details, "columnNumber"), -1);
             ctxId = jint(json, tokens, jkey(json, tokens, details, "executionContextId"), -1);
-            if (cx_adapter_script_stack_diagnostics_allowed()) {
+        }
+        ++h_report.errors;
+        if (h_debug_mode) {
+            char rawClass[96], rawText[384], rawUrl[512], header[768];
+            char *excDesc = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 6144);
+            char *fullStack = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 6144);
+            DWORD at = 0;
+            rawClass[0] = rawText[0] = rawUrl[0] = header[0] = 0;
+            if (details >= 0) {
+                (void)jstr(json, tokens, jkey(json, tokens, details, "text"), rawText, sizeof(rawText));
+                (void)jstr(json, tokens, jkey(json, tokens, details, "url"), rawUrl, sizeof(rawUrl));
+                excObj = jkey(json, tokens, details, "exception");
+                if (excObj >= 0 && tokens[excObj].type == '{') {
+                    (void)jstr(json, tokens, jkey(json, tokens, excObj, "className"), rawClass, sizeof(rawClass));
+                    if (excDesc) (void)jstr(json, tokens, jkey(json, tokens, excObj, "description"), excDesc, 6144);
+                }
+                if (fullStack) (void)h_extract_cdp_full_stack(json, tokens, details, fullStack, 6144);
+            }
+            {
+                char headPart[160];
+                wsprintfA(headPart, "捕获页面脚本异常（调试模式；上下文=%d，行=%d，列=%d",
+                          ctxId, lineNo >= 0 ? lineNo + 1 : lineNo, colNo >= 0 ? colNo + 1 : colNo);
+                h_append_cstr_trunc(header, sizeof(header), &at, headPart);
+            }
+            if (rawClass[0]) { h_append_cstr_trunc(header, sizeof(header), &at, "，类型="); h_append_cstr_trunc(header, sizeof(header), &at, rawClass); }
+            if (rawUrl[0]) { h_append_cstr_trunc(header, sizeof(header), &at, "，脚本="); h_append_cstr_trunc(header, sizeof(header), &at, rawUrl); }
+            h_append_cstr_trunc(header, sizeof(header), &at, "）：");
+            if (excDesc && excDesc[0]) {
+                h_audit_debug_multiline("error", "page", header, excDesc);
+            } else {
+                h_audit_debug_multiline("error", "page", header, rawText[0] ? rawText : "无异常描述");
+            }
+            if (fullStack && fullStack[0]) {
+                h_audit_debug_multiline("error", "page", "CDP 完整调用栈：", fullStack);
+            }
+            if (excDesc) HeapFree(GetProcessHeap(), 0, excDesc);
+            if (fullStack) HeapFree(GetProcessHeap(), 0, fullStack);
+            h_run_log_urgent_tick();
+        } else {
+            char rawClass[40], ownStack[288], msg[512];
+            const char *safeErrType = NULL;
+            rawClass[0] = ownStack[0] = 0;
+            if (details >= 0 && cx_adapter_script_stack_diagnostics_allowed()) {
                 excObj = jkey(json, tokens, details, "exception");
                 if (excObj >= 0 && tokens[excObj].type == '{') {
                     (void)jstr(json, tokens, jkey(json, tokens, excObj, "className"), rawClass, sizeof(rawClass));
@@ -3759,27 +4194,92 @@ static void h_dispatch_event(const char *json, DWORD length) {
                 }
                 (void)h_extract_cdp_own_stack(json, tokens, details, ownStack, sizeof(ownStack));
             }
+            if (cx_adapter_script_stack_diagnostics_allowed()) {
+                wsprintfA(msg, "捕获页面脚本异常（私密原文已省略；上下文=%d，行=%d，列=%d，错误类型=%s，调用帧=%s）",
+                          ctxId, lineNo, colNo,
+                          safeErrType ? safeErrType : "UnknownError",
+                          ownStack[0] ? ownStack : "非本客户端脚本(已省略)");
+            } else {
+                wsprintfA(msg, "捕获页面脚本异常（私密原文已省略；上下文=%d，行=%d，列=%d）", ctxId, lineNo, colNo);
+            }
+            h_audit_event("warn", "page", msg);
         }
-        ++h_report.errors;
-        if (cx_adapter_script_stack_diagnostics_allowed()) {
-            wsprintfA(msg, "捕获页面脚本异常（私密原文已省略；上下文=%d，行=%d，列=%d，错误类型=%s，调用帧=%s）",
-                      ctxId, lineNo, colNo,
-                      safeErrType ? safeErrType : "UnknownError",
-                      ownStack[0] ? ownStack : "非本客户端脚本(已省略)");
-        } else {
-            wsprintfA(msg, "捕获页面脚本异常（私密原文已省略；上下文=%d，行=%d，列=%d）", ctxId, lineNo, colNo);
-        }
-        h_audit_event("warn", "page", msg);
     } else if (jeq(json, tokens, method, "Runtime.consoleAPICalled")) {
+        BOOL isBridgeMsg;
         params = jkey(json, tokens, 0, "params");
-        h_audit_page_message(json, tokens, params);
-        if (h_capture_console && jeq(json, tokens, jkey(json, tokens, params, "type"), "error")) {
+        isBridgeMsg = h_audit_page_message(json, tokens, params);
+        if (h_debug_mode) {
+            if (!isBridgeMsg) {
+                char consoleType[32], header[160];
+                int ctxId = jint(json, tokens, jkey(json, tokens, params, "executionContextId"), -1);
+                int argsTok = jkey(json, tokens, params, "args");
+                const char *auditLevel = "info";
+                char *argsText = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 6144);
+                consoleType[0] = 0;
+                (void)jstr(json, tokens, jkey(json, tokens, params, "type"), consoleType, sizeof(consoleType));
+                if (!lstrcmpA(consoleType, "error") || !lstrcmpA(consoleType, "assert")) auditLevel = "error";
+                else if (!lstrcmpA(consoleType, "warning") || !lstrcmpA(consoleType, "warn")) auditLevel = "warn";
+                wsprintfA(header, "console.%s（上下文=%d）：", consoleType[0] ? consoleType : "log", ctxId);
+                if (argsText) {
+                    h_format_cdp_console_args(json, tokens, argsTok, argsText, 6144);
+                    h_audit_debug_multiline(auditLevel, "console", header, argsText[0] ? argsText : "(无参数)");
+                    HeapFree(GetProcessHeap(), 0, argsText);
+                } else {
+                    h_audit_event(auditLevel, "console", header);
+                }
+                if (!lstrcmpA(consoleType, "error") || !lstrcmpA(consoleType, "assert") || !lstrcmpA(consoleType, "trace")) {
+                    char *traceBuf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096);
+                    if (traceBuf) {
+                        if (h_extract_cdp_full_stack(json, tokens, params, traceBuf, 4096)) {
+                            h_audit_debug_multiline(auditLevel, "console", "控制台调用栈：", traceBuf);
+                        }
+                        HeapFree(GetProcessHeap(), 0, traceBuf);
+                    }
+                    if (!lstrcmpA(consoleType, "error") || !lstrcmpA(consoleType, "assert")) h_run_log_urgent_tick();
+                }
+            }
+        } else if (h_capture_console && jeq(json, tokens, jkey(json, tokens, params, "type"), "error")) {
             int ctxId = jint(json, tokens, jkey(json, tokens, params, "executionContextId"), -1);
             int argsTok = jkey(json, tokens, params, "args");
             int argCount = (argsTok >= 0 && tokens[argsTok].type == '[') ? tokens[argsTok].count : 0;
             char msg[192];
             wsprintfA(msg, "捕获页面控制台错误（私密原文已省略；上下文=%d，参数数=%d）", ctxId, argCount);
             h_audit_event("warn", "page", msg);
+        }
+    } else if (h_debug_mode && jeq(json, tokens, method, "Log.entryAdded")) {
+        int entryTok;
+        params = jkey(json, tokens, 0, "params");
+        entryTok = params >= 0 ? jkey(json, tokens, params, "entry") : -1;
+        if (entryTok >= 0 && tokens[entryTok].type == '{') {
+            char src[48], lvl[32], urlBuf[512], header[768];
+            char *textBuf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096);
+            int lineNo = jint(json, tokens, jkey(json, tokens, entryTok, "lineNumber"), -1);
+            const char *auditLevel = "info";
+            DWORD at = 0;
+            src[0] = lvl[0] = urlBuf[0] = header[0] = 0;
+            (void)jstr(json, tokens, jkey(json, tokens, entryTok, "source"), src, sizeof(src));
+            (void)jstr(json, tokens, jkey(json, tokens, entryTok, "level"), lvl, sizeof(lvl));
+            (void)jstr(json, tokens, jkey(json, tokens, entryTok, "url"), urlBuf, sizeof(urlBuf));
+            if (textBuf) (void)jstr(json, tokens, jkey(json, tokens, entryTok, "text"), textBuf, 4096);
+            if (!lstrcmpA(lvl, "error")) auditLevel = "error";
+            else if (!lstrcmpA(lvl, "warning")) auditLevel = "warn";
+            {
+                char headPart[144];
+                wsprintfA(headPart, "浏览器内核日志（来源=%s，级别=%s", src[0] ? src : "unknown", lvl[0] ? lvl : "info");
+                h_append_cstr_trunc(header, sizeof(header), &at, headPart);
+            }
+            if (urlBuf[0]) {
+                h_append_cstr_trunc(header, sizeof(header), &at, "，URL=");
+                h_append_cstr_trunc(header, sizeof(header), &at, urlBuf);
+                if (lineNo >= 0) {
+                    char pos[24];
+                    wsprintfA(pos, ":%d", lineNo + 1);
+                    h_append_cstr_trunc(header, sizeof(header), &at, pos);
+                }
+            }
+            h_append_cstr_trunc(header, sizeof(header), &at, "）：");
+            h_audit_debug_multiline(auditLevel, "browser-log", header, (textBuf && textBuf[0]) ? textBuf : "(空)");
+            if (textBuf) HeapFree(GetProcessHeap(), 0, textBuf);
         }
     }
 }
@@ -4082,6 +4582,12 @@ static BOOL h_build_page_config(const CX_OPTIONS *options, const char *style, DW
         while (panelAll[panelAt]) {
             if (at + 1 >= capacity) { h_error(error, errorCap, L"panel flag exceeds size limit"); goto done; }
             expression[at++] = panelAll[panelAt++];
+        }
+    }
+    if (options->debugMode) {
+        static const char debugFlag[] = ";window.__CX_WIN_DEBUG_MODE__=true";
+        if (!h_append_bytes(expression, capacity, &at, debugFlag, sizeof(debugFlag) - 1)) {
+            h_error(error, errorCap, L"debug flag exceeds size limit"); goto done;
         }
     }
     if (at > HOST_EVAL_SOURCE_CAP) { h_error(error, errorCap, L"native page config exceeds CDP expression limit"); goto done; }
@@ -4449,6 +4955,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     h_ui_count = h_ui_head = h_ui_sequence = 0;
     h_zero(&h_report, sizeof(h_report)); h_exit_code = 0;
     cx_adapter_reset_script_stack_diagnostics();
+    cx_adapter_set_script_debug_mode(options->debugMode);
     h_client_handle = NULL;
     h_client_alive_at_stop = FALSE;
     h_tree_crashed_seen = 0;
@@ -4465,7 +4972,8 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     h_created_log_path[0] = 0;
     h_created_report_path[0] = 0;
     h_created_diagnostics_path[0] = 0;
-    h_capture_console = options->captureConsole; h_quiet = options->quiet;
+    h_debug_mode = options->debugMode;
+    h_capture_console = options->debugMode ? TRUE : options->captureConsole; h_quiet = options->quiet;
     h_report.attached = options->attachPortSet;
     h_report.executionMode = options->deleteSuspend ? "delete-suspend" : (options->executionModeMemory ? "memory" : "normal");
     h_report.injectStrategy = h_equal(options->injectStrategy, L"runtime") ? "runtime" : (h_equal(options->injectStrategy, L"script") ? "script" : "hybrid");
@@ -4521,6 +5029,9 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
                       options->debugTimeoutMs, options->bundleTimeoutMs, options->targetPollIntervalMs,
                       options->selfDestructFullscreenExit ? "是" : "否", options->selfDestructKeyCount);
             h_audit_event("info", "config", runConfig);
+            if (options->debugMode) {
+                h_audit_event("info", "debug", "调试模式已开启：已忽略日志白名单过滤、脱敏省略及日志开关限制，将采集并上传全部客户端与页面日志");
+            }
         }
     }
     h_client_pid = 0; h_duration = 0; h_bundles_completed = 0;
@@ -4796,7 +5307,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     if (h_script_session_pending && h_script_session_options &&
         !cx_home_config_preflight_script(h_script_session_options, error, errorCap)) {
         char reasonUtf8[192], msg[320];
-        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
         wsprintfA(msg, "脚本会话预检未通过，未启动客户端（原因=%s）", reasonUtf8[0] ? reasonUtf8 : "会话无效或已有在线实例");
         h_audit_event("error", "script", msg);
         h_report.stopReason = "script-preflight-failed";
@@ -4869,7 +5380,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
                 }
             } else {
                 char reasonUtf8[192], msg[320];
-                cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+                h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
                 wsprintfA(msg, "拉起考试客户端进程失败（Win32错误=%lu，原因=%s）",
                           (unsigned long)launchError, reasonUtf8[0] ? reasonUtf8 : "CreateProcessW 失败");
                 h_audit_event("error", "launch", msg);
@@ -4917,7 +5428,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
        启动被拒绝）都不该计次，也不该让票据变成“已消费、不可转交”。 */
     if (!h_open_pending_script_session(error, errorCap)) {
         char reasonUtf8[192], msg[320];
-        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
         wsprintfA(msg, "脚本会话激活失败（原因=%s）", reasonUtf8[0] ? reasonUtf8 : "令牌校验失败");
         h_audit_event("error", "script", msg);
         h_report.stopReason = "script-activation-failed"; ok = FALSE; goto done;
@@ -4977,7 +5488,7 @@ done:
             lstrcpynA(clientExitPart, h_client_pid ? (h_client_alive_at_stop ? "宿主退出时仍在运行" : "未获取到") : "未启动", sizeof(clientExitPart));
         }
         errPart[0] = 0;
-        if (!ok && error && error[0]) cx_log_sanitize_wide(error, errPart, sizeof(errPart));
+        if (!ok && error && error[0]) h_format_wide_log(error, errPart, sizeof(errPart));
         h_format_last_critical(critPart, sizeof(critPart));
         wsprintfA(summary,
                   "运行结束汇总：结果=%s，退出归因=%s，宿主退出码=%d，需提权=%s，总耗时=%lums，客户端PID=%lu，客户端退出码=%s，端口=%u，停止原因=%s(%s)，引导=%lu，功能=%lu，上下文=%lu，错误=%lu，重连=%lu，页面会话=%lu，端点就绪=%s，哨兵确认=%s，代理确认=%s%s%s，最近关键错误=%s",

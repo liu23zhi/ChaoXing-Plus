@@ -130,7 +130,7 @@ static void h_config_queue(const char *json, DWORD length) {
 invalid:
     {
         char reasonUtf8[192], msg[320];
-        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
         wsprintfA(msg, "已忽略无效的页面配置更新，保留上一份有效设置（原因=%s）",
                   reasonUtf8[0] ? reasonUtf8 : "格式或校验未通过");
         h_audit_event("warn", "config", msg);
@@ -152,7 +152,7 @@ static void h_config_flush(void) {
     } else {
         char reasonUtf8[192], msg[320];
         h_config->writeAt = GetTickCount() + 1500;
-        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
         wsprintfA(msg, "写入本地配置文件失败，继续沿用内存配置（原因=%s）",
                   reasonUtf8[0] ? reasonUtf8 : "磁盘写入不可用");
         h_audit_event("warn", "config", msg);
@@ -191,7 +191,7 @@ static void h_config_tick(H_NATIVE_PAGE *pages) {
     config->defaultStamp = nextDefault; config->selectedStamp = nextSelected;
     if (!h_config_load_candidate(error, 256) || !h_config_finish_candidate(config, config->chosen, &length, error, 256)) {
         char reasonUtf8[192], msg[320];
-        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
         wsprintfA(msg, "配置热重载被拒绝，保留上一份有效设置（原因=%s）",
                   reasonUtf8[0] ? reasonUtf8 : "解析失败");
         h_audit_event("warn", "config", msg);
@@ -204,6 +204,7 @@ static void h_config_tick(H_NATIVE_PAGE *pages) {
 }
 static BOOL h_config_send(H_NATIVE_PAGE *page, WCHAR *error, DWORD cap) {
     const char prefix[] = "window.__CX_WIN_CONFIG_JSON__=";
+    const char debugFlag[] = ";window.__CX_WIN_DEBUG_MODE__=true";
     const char suffix[] = ";(function(){if(typeof window.__CX_WIN_ON_CONFIG__!=='function')return false;window.__CX_WIN_ON_CONFIG__({kind:'config',values:window.__CX_WIN_CONFIG_JSON__,replace:true});return true;})()";
     char *expression;
     DWORD at = 0, size;
@@ -212,11 +213,12 @@ static BOOL h_config_send(H_NATIVE_PAGE *page, WCHAR *error, DWORD cap) {
     /* 脚本会话的令牌是运行期补进 options 的：推送前按 live 设置重算一次，
        免得把激活前的旧快照推给页面（页面会提示“请先填写题库 key”）。 */
     if (h_script_session_options) (void)h_config_refresh(h_script_session_options, error, cap);
-    size = h_config->currentLength + sizeof(prefix) + sizeof(suffix) + 4;
+    size = h_config->currentLength + sizeof(prefix) + sizeof(debugFlag) + sizeof(suffix) + 4;
     expression = (char *)HeapAlloc(GetProcessHeap(), 0, size);
     if (!expression) { h_error(error, cap, L"out of memory broadcasting native settings"); return FALSE; }
     ok = h_append_bytes(expression, size, &at, prefix, sizeof(prefix) - 1)
         && h_append_bytes(expression, size, &at, h_config->current, h_config->currentLength)
+        && (!h_debug_mode || h_append_bytes(expression, size, &at, debugFlag, sizeof(debugFlag) - 1))
         && h_append_bytes(expression, size, &at, suffix, sizeof(suffix) - 1)
         && h_send_eval_checked(page->ws, page->nextId++, expression, at, TRUE, error, cap);
     HeapFree(GetProcessHeap(), 0, expression); return ok;

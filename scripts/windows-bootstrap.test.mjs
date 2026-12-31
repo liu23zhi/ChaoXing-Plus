@@ -1397,3 +1397,60 @@ test('bootstrap 上报全局未捕获错误与 Promise 拒绝时仅发脱敏阶�
   assert.equal(raw.includes('secret-token'), false);
   assert.equal(raw.includes('secret-stack'), false);
 });
+
+test('bootstrap 在调试模式下忽略错误与堆栈白名单过滤，上报完整原始消息、第三方调用帧、页面配置及超过8条异常', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.tiku-adapter.baseurl': 'https://adapter.debug.test',
+      'common.settings.windows-answer-mode': 'manual',
+      'common.settings.windows-answer-key': 'F9',
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    }
+  });
+  harness.window.__CX_WIN_DEBUG_MODE__ = true;
+  await harness.run();
+
+  assert.equal(harness.window.__CX_WIN_HOST__.isDebugMode(), true);
+  const pageConfig = harness.parseMessages().find((message) => message.kind === 'page-config');
+  assert.equal(pageConfig?.detail?.debugMode, true);
+  assert.equal(pageConfig?.detail?.baseurl, 'https://adapter.debug.test');
+  assert.equal(pageConfig?.detail?.answerKey, 'F9');
+  assert.equal(pageConfig?.detail?.panelShortcut, 'Ctrl+Alt+H');
+  assert.equal(pageConfig?.detail?.href, harness.window.location.href);
+
+  const errWithThirdPartyStack = new Error('raw-debug-message-value');
+  errWithThirdPartyStack.name = 'CustomDebugError';
+  errWithThirdPartyStack.stack = [
+    'CustomDebugError: raw-debug-message-value',
+    '    at thirdPartyFrame (https://mooc1.chaoxing.com/exam-ans?cpi=9988&enc=secret:77:9)',
+    '    at bootInit (windows-bootstrap.js:95:4)'
+  ].join('\n');
+
+  harness.fireWindowEvent({
+    type: 'error',
+    error: errWithThirdPartyStack,
+    message: 'raw-debug-message-value',
+    filename: 'https://mooc1.chaoxing.com/exam-ans',
+    lineno: 77,
+    colno: 9
+  });
+  for (let i = 0; i < 12; i += 1) {
+    harness.fireWindowEvent({
+      type: 'unhandledrejection',
+      reason: new Error(`rejection-detail-${i}`)
+    });
+  }
+
+  const runtimeMessages = harness.parseMessages().filter((message) => message.kind === 'page-runtime');
+  assert.equal(runtimeMessages.length, 13, '调试模式应放开 8 条错误上报上限');
+  assert.equal(runtimeMessages[0].detail.errorType, 'CustomDebugError');
+  assert.equal(runtimeMessages[0].detail.message, 'raw-debug-message-value');
+  assert.equal(runtimeMessages[0].detail.stack, errWithThirdPartyStack.stack);
+  assert.equal(runtimeMessages[0].detail.filename, 'https://mooc1.chaoxing.com/exam-ans');
+  assert.equal(runtimeMessages[0].detail.lineno, 77);
+  assert.equal(runtimeMessages[0].detail.colno, 9);
+  assert.equal(runtimeMessages[0].detail.href, harness.window.location.href);
+  assert.equal(runtimeMessages[12].detail.message, 'rejection-detail-11');
+});

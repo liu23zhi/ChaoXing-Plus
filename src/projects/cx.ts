@@ -23,6 +23,7 @@ import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, u
 import { isBrowserExamPreviewPath } from '../extension-exam-preview.js';
 import {
   classifySearchFailureReason,
+  isWinHostDebugMode,
   reportBrowserExamDiagnostic,
   reportSearchDiagnostic
 } from '../runtime/browser-exam-diagnostics.js';
@@ -2956,18 +2957,35 @@ function notifyManualAnswerRequired(results: RetryFailureSnapshot[]) {
   $console.warn(manualAnswerRequiredMessage);
 }
 
+function serializeSearchDebugDetail(infos: SearchInformation[]): string {
+  try {
+    return JSON.stringify(
+      infos.map((info) => ({
+        name: info.name,
+        error: info.error,
+        response: info.response,
+        resultCount: Array.isArray(info.results) ? info.results.length : 0
+      }))
+    );
+  } catch {
+    return infos.map((info) => String(info.error || '')).filter(Boolean).join('; ');
+  }
+}
+
 function reportSearchOutcome(
   kind: 'search' | 'ai-fallback',
   infos: SearchInformation[],
   startedAt: number
 ) {
   const durationMs = Math.max(0, Date.now() - startedAt);
+  const debugMode = isWinHostDebugMode();
+  const rawDetail = debugMode ? serializeSearchDebugDetail(infos) : undefined;
   const answerCount = infos.reduce(
     (sum, info) => sum + (Array.isArray(info.results) ? info.results.filter((item) => Boolean(item && item.answer)).length : 0),
     0
   );
   if (answerCount > 0) {
-    reportSearchDiagnostic({ kind, status: 'ok', durationMs, count: answerCount });
+    reportSearchDiagnostic({ kind, status: 'ok', durationMs, count: answerCount, rawDetail });
     return;
   }
   const hasFailure = infos.some((info) => Boolean(info.error || info.response?.error));
@@ -2977,11 +2995,12 @@ function reportSearchOutcome(
       status: 'error',
       reason: classifySearchFailureReason(infos),
       durationMs,
-      count: 0
+      count: 0,
+      rawDetail
     });
     return;
   }
-  reportSearchDiagnostic({ kind, status: 'empty', reason: 'no-answer', durationMs, count: 0 });
+  reportSearchDiagnostic({ kind, status: 'empty', reason: 'no-answer', durationMs, count: 0, rawDetail });
 }
 
 async function appendAIFallbackSearchInfos(

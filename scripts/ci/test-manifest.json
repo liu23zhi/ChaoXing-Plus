@@ -152,6 +152,7 @@
       "scripts/windows-bootstrap.test.mjs",
       "scripts/windows-build-features.test.mjs",
       "scripts/windows-chrome75.test.mjs",
+      "scripts/windows-debug-mode-diagnostics.test.mjs",
       "scripts/windows-host-options.test.mjs",
       "scripts/windows-script-session-expiry.test.mjs",
       "scripts/windows-store-safety.test.mjs",

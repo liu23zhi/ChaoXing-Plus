@@ -46,10 +46,13 @@ export type PageRuntimeStage =
 
 interface WinHostBridge {
   send?: (kind: string, detail: Record<string, unknown>) => void;
+  getConfig?: () => Record<string, unknown> | undefined;
+  isDebugMode?: () => boolean;
 }
 
 interface ExtensionRuntimeGlobals {
   __CXPLUS_ORDINARY_HOST__?: boolean;
+  __CX_WIN_DEBUG_MODE__?: boolean;
   __CX_WIN_HOST__?: WinHostBridge;
   chrome?: {
     runtime?: {
@@ -58,6 +61,21 @@ interface ExtensionRuntimeGlobals {
       sendMessage?: (msg: unknown) => Promise<unknown> | void;
     };
   };
+}
+
+export function isWinHostDebugMode(): boolean {
+  try {
+    const g = globalThis as ExtensionRuntimeGlobals;
+    if (g.__CX_WIN_DEBUG_MODE__ === true) return true;
+    if (typeof g.__CX_WIN_HOST__?.isDebugMode === 'function' && g.__CX_WIN_HOST__.isDebugMode() === true) {
+      return true;
+    }
+    const cfg = g.__CX_WIN_HOST__?.getConfig?.();
+    if (cfg && cfg['script.ui.debugMode'] === true) return true;
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 function sendExtensionRunLog(
@@ -149,17 +167,20 @@ export function reportSearchDiagnostic(payload: {
   reason?: SearchDiagnosticReason;
   durationMs?: number;
   count?: number;
+  rawDetail?: string;
 }): void {
   const durationMs = sanitizePositiveInt(payload.durationMs, 86_400_000);
   const count = sanitizePositiveInt(payload.count, 10_000) ?? 0;
   const reason: SearchDiagnosticReason = payload.reason ?? (payload.status === 'empty' ? 'no-answer' : 'none');
+  const debugMode = isWinHostDebugMode();
 
   if (sendWinHostEvent('search-status', {
     kind: payload.kind,
     status: payload.status,
     reason,
     durationMs: durationMs ?? 0,
-    count
+    count,
+    ...(debugMode && typeof payload.rawDetail === 'string' && payload.rawDetail ? { rawDetail: payload.rawDetail } : {})
   })) {
     return;
   }
@@ -183,13 +204,21 @@ export function reportPageRuntimeDiagnostic(payload: {
 }): void {
   const isTop = window === window.top;
   const durationMs = sanitizePositiveInt(payload.durationMs, 86_400_000);
-  const safeReason = typeof payload.reason === 'string' && /^[a-z0-9._-]{1,36}$/i.test(payload.reason)
-    ? payload.reason
+  const debugMode = isWinHostDebugMode();
+  const safeReason = debugMode
+    ? (typeof payload.reason === 'string' ? payload.reason : '')
+    : (typeof payload.reason === 'string' && /^[a-z0-9._-]{1,36}$/i.test(payload.reason) ? payload.reason : '');
+  const rawError = payload.error;
+  const rawErrObj = rawError && typeof rawError === 'object' ? (rawError as { name?: unknown; message?: unknown; stack?: unknown }) : undefined;
+  const errorType = debugMode
+    ? (rawError ? (typeof rawErrObj?.name === 'string' && rawErrObj.name ? rawErrObj.name : typeof rawError) : '')
+    : (rawError ? sanitizeJsErrorType(rawError) : '');
+  const rawMessage = debugMode && rawError
+    ? (typeof rawErrObj?.message === 'string' && rawErrObj.message ? rawErrObj.message : String(rawError))
     : '';
-  const errorType = payload.error ? sanitizeJsErrorType(payload.error) : '';
-  const winStack = payload.error
-    ? sanitizeOwnScriptStack(payload.error, { allowedScripts: WINDOWS_EXAM_OWN_SCRIPTS })
-    : '';
+  const winStack = debugMode
+    ? (typeof rawErrObj?.stack === 'string' ? rawErrObj.stack : '')
+    : (rawError ? sanitizeOwnScriptStack(rawError, { allowedScripts: WINDOWS_EXAM_OWN_SCRIPTS }) : '');
 
   if (sendWinHostEvent('page-runtime', {
     stage: payload.stage,
@@ -197,7 +226,9 @@ export function reportPageRuntimeDiagnostic(payload: {
     top: isTop,
     durationMs: durationMs ?? -1,
     ...(errorType ? { errorType } : {}),
-    ...(winStack ? { stack: winStack } : {})
+    ...(rawMessage ? { message: rawMessage } : {}),
+    ...(winStack ? { stack: winStack } : {}),
+    ...(debugMode && window.location?.href ? { href: window.location.href } : {})
   })) {
     return;
   }

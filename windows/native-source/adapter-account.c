@@ -1396,13 +1396,24 @@ static DWORD cx_script_ready_timeout(const CX_OWNED_RUN_GRANT *grant, const CX_O
 }
 
 static volatile LONG cx_script_stack_diag_allowed = 0;
+static volatile LONG cx_script_debug_mode = 0;
+
+void cx_adapter_set_script_debug_mode(BOOL enabled) {
+    InterlockedExchange(&cx_script_debug_mode, enabled ? 1 : 0);
+}
+
+BOOL cx_adapter_script_debug_mode(void) {
+    return InterlockedCompareExchange(&cx_script_debug_mode, 0, 0) != 0;
+}
 
 BOOL cx_adapter_script_stack_diagnostics_allowed(void) {
+    if (cx_adapter_script_debug_mode()) return TRUE;
     return InterlockedCompareExchange(&cx_script_stack_diag_allowed, 0, 0) != 0;
 }
 
 void cx_adapter_reset_script_stack_diagnostics(void) {
     InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+    InterlockedExchange(&cx_script_debug_mode, 0);
 }
 
 BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
@@ -1541,7 +1552,7 @@ BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
         || used + 2 > cap) goto done;
     packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
     for (attempt = 0; attempt < 2; ++attempt) {
-        if (inProgress) {
+        if (inProgress && !cx_adapter_script_debug_mode()) {
             timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
             if (!timeout) break;
             received = cx_http_url_internal(origin, policyPath, L"GET", auth, snapshot->identity, NULL, timeout, 2048,

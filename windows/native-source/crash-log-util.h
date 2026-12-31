@@ -52,6 +52,9 @@ static const char *cx_log_event_zh(const char *event) {
     if (!lstrcmpA(event, "audit")) return "日志文件";
     if (!lstrcmpA(event, "browser")) return "浏览器会话";
     if (!lstrcmpA(event, "channel")) return "授权通道";
+    if (!lstrcmpA(event, "console")) return "控制台";
+    if (!lstrcmpA(event, "browser-log")) return "内核日志";
+    if (!lstrcmpA(event, "debug")) return "调试";
     return event;
 }
 
@@ -262,6 +265,25 @@ static void cx_log_sanitize_wide(const WCHAR *src, char *dst, DWORD cap) {
             dst[i] = 0;
             break;
         }
+        if (c < 32 || c == 127) dst[i] = ' ';
+    }
+}
+
+/* 调试模式专用：将宽字符完整转为单行 UTF-8，不截断查询串与锚点，仅规范控制字符。 */
+static void cx_log_wide_to_utf8_raw(const WCHAR *src, char *dst, DWORD cap) {
+    int n;
+    DWORD i;
+    if (!dst || !cap) return;
+    dst[0] = 0;
+    if (!src || !src[0]) return;
+    n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, (int)cap, NULL, NULL);
+    if (n <= 0) {
+        dst[0] = 0;
+        return;
+    }
+    dst[cap - 1] = 0;
+    for (i = 0; dst[i]; ++i) {
+        BYTE c = (BYTE)dst[i];
         if (c < 32 || c == 127) dst[i] = ' ';
     }
 }

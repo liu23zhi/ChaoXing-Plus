@@ -146,6 +146,11 @@ static BOOL h_page_open(H_NATIVE_PAGE *page, USHORT port, const CX_OPTIONS *opti
         /* 非阻断启用 Inspector，用于在渲染进程崩溃(targetCrashed)或调试分离(detached)时立即落盘诊断。 */
         (void)h_send_command(page, "Inspector.enable", NULL, NULL, NULL, inspectorError, 128);
     }
+    if (options->debugMode) {
+        WCHAR logDomainError[128] = {0};
+        /* 调试模式下非阻断启用 Log 域，采集浏览器内核级网络/安全/控制台日志（Log.entryAdded）。 */
+        (void)h_send_command(page, "Log.enable", NULL, NULL, NULL, logDomainError, 128);
+    }
     params = (char *)HeapAlloc(GetProcessHeap(), 0, size);
     if (!params) { h_error(error, errorCap, L"out of memory registering new-document script"); goto done; }
     if (!h_append_bytes(params, size, &at, "{\"source\":", 10)
@@ -269,7 +274,7 @@ static BOOL h_probe_bundle_sentinel(H_NATIVE_PAGE *page) {
     if (h_last_eval_state == H_EVAL_REJECTED) {
         char reasonUtf8[160], msg[320];
         h_report.injectEvidence.bundleSentinelRejected = TRUE;
-        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
         wsprintfA(msg, "页面主世界哨兵明确拒绝：页面返回 false 或脚本异常（第%lu次探测，上下文=%d，原因=%s）",
                   (unsigned long)page->bundleProbeCount, page->bundleContextId,
                   reasonUtf8[0] ? reasonUtf8 : "脚本返回否定");
@@ -279,7 +284,7 @@ static BOOL h_probe_bundle_sentinel(H_NATIVE_PAGE *page) {
     }
     if (page->bundleProbeCount >= H_BUNDLE_PROBE_MAX) {
         char reasonUtf8[160], msg[320];
-        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
         wsprintfA(msg, "页面主世界哨兵经%lu次探测仍未确认业务脚本运行（上下文=%d，最后状态=%s）",
                   (unsigned long)page->bundleProbeCount, page->bundleContextId,
                   reasonUtf8[0] ? reasonUtf8 : "未收到有效布尔应答");
@@ -375,7 +380,7 @@ static BOOL h_page_pump(H_NATIVE_PAGE *page, const CX_OPTIONS *options, const ch
                           task.contextId, task.top ? "是" : "否", task.ensure ? "是" : "否",
                           (unsigned long)taskElapsed);
             } else {
-                cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+                h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
                 wsprintfA(msg, "%s（上下文=%d，顶层=%s，补检=%s，耗时=%lums，原因=%s）",
                           task.type == CX_SESSION_TASK_CONFIG ? "页面配置同步失败"
                               : (task.type == CX_SESSION_TASK_BUNDLE ? "业务脚本注入失败" : "引导脚本注入失败"),
@@ -504,7 +509,7 @@ static BOOL h_targets_refresh(H_NATIVE_PAGE *pages, USHORT port, const CX_OPTION
                 if (!h_operation_active()) goto done;
                 pages[slot].retryAt = GetTickCount() + 1000;
                 ++h_report.errors;
-                cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+                h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
                 wsprintfA(msg, "CDP 页面连接失败，1秒后重试（槽位=%lu，原因=%s）",
                           (unsigned long)slot, reasonUtf8[0] ? reasonUtf8 : "握手或初始化失败");
                 h_audit_event_ui("warn", "session", "session-retry", msg);
@@ -633,7 +638,7 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
                 char reasonUtf8[180], msg[320];
                 if (!h_operation_active()) break;
                 ++h_report.errors;
-                cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+                h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
                 wsprintfA(msg, "CDP 页面连接已断开，250ms后重试（槽位=%lu，原因=%s）",
                           (unsigned long)i, reasonUtf8[0] ? reasonUtf8 : "对端关闭连接或读取中断");
                 h_audit_event_ui("warn", "session", "session-retry", msg);

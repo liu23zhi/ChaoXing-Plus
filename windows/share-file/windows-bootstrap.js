@@ -425,20 +425,30 @@
     }
   }
 
-  // 一次性把「页面实际拿到的关键设置」报给宿主（只报有无，不含值）：
-  // 页面提示“请先填写题库 key”时，这一行能直接区分“没下发”还是“页面读不到”。
+  // 一次性把「页面实际拿到的关键设置」报给宿主（非调试模式只报有无，不含值；
+  // 管理员调试模式下附带完整地址、按键与页面 URL 等信息，用于开发排查）。
   function reportPageConfig() {
     try {
       var manualAnswer = Boolean(config && config[ANSWER_MODE_KEY] === 'manual');
       var answerBlocked = manualAnswer && Boolean(config && config[ANSWER_KEY_KEY]) && !answerShortcut();
-      send('page-config', {
+      var detail = {
         hasKey: Boolean(config && config['common.settings.tiku-adapter.key']),
         hasIdentity: Boolean(config && config['common.settings.tiku-adapter.script-identity']),
         hasBaseurl: Boolean(config && config['common.settings.tiku-adapter.baseurl']),
         panelMode: String((config && config[PANEL_MODE_KEY]) || ''),
         noDiskWrite: Boolean(config && config[NO_DISK_WRITE_KEY]),
         answerBlocked: answerBlocked
-      });
+      };
+      if (isDebugMode()) {
+        detail.debugMode = true;
+        detail.href = currentLocation().href;
+        detail.baseurl = String((config && config['common.settings.tiku-adapter.baseurl']) || '');
+        detail.answerMode = String((config && config[ANSWER_MODE_KEY]) || '');
+        detail.answerKey = String((config && config[ANSWER_KEY_KEY]) || '');
+        detail.panelShortcut = String((config && config[PANEL_SHORTCUT_KEY]) || '');
+        detail.deepThinking = config ? config['cx.new.study.deepThinking'] : undefined;
+      }
+      send('page-config', detail);
     } catch (error) {
       // ignore
     }
@@ -468,7 +478,12 @@
         if (!event.repeat && shortcutMatches(event, answerShortcut())) {
           // 即使业务 gate 挂在别的文档，也不吞掉原按键：照常放过，只补发副本。
           relayAnswerKey(event);
-          send('hotkey', { action: 'answer' });
+          var hotkeyDetail = { action: 'answer' };
+          if (isDebugMode()) {
+            hotkeyDetail.key = String(event.key || '');
+            hotkeyDetail.code = String(event.code || '');
+          }
+          send('hotkey', hotkeyDetail);
         }
       }, true);
       win.addEventListener('keyup', function (event) {
@@ -1477,6 +1492,17 @@ function isExamRelatedUrl(url) {
     return config[ENABLED_KEY] !== false;
   }
 
+  function isDebugMode() {
+    try {
+      if (win.__CX_WIN_DEBUG_MODE__ === true) {
+        return true;
+      }
+    } catch (error) {
+      // ignore
+    }
+    return Boolean(config && config['script.ui.debugMode'] === true);
+  }
+
   function isPanelEnabled() {
     // “按住显示”模式必须先挂上面板壳（再由按键决定是否可见），
     // 否则壳和业务面板都不会存在，按键就永远没有可显示的东西。
@@ -1748,6 +1774,7 @@ function isExamRelatedUrl(url) {
     getConfig: function getConfig() {
       return config;
     },
+    isDebugMode: isDebugMode,
     setDiagnostics: setDiagnostics,
     getDiagnostics: copyDiagnostics,
     adoptInstance: function adoptInstance(nextInstance, nextConfig) {
@@ -1854,39 +1881,93 @@ function isExamRelatedUrl(url) {
   }
 
   var runtimeErrorReports = 0;
+  function rawErrorName(err) {
+    if (!err) return '';
+    if (typeof err === 'object' && typeof err.name === 'string' && err.name) return err.name;
+    return typeof err;
+  }
+  function rawErrorMessage(err, fallback) {
+    if (err && typeof err === 'object' && typeof err.message === 'string' && err.message) {
+      return err.message;
+    }
+    if (typeof fallback === 'string' && fallback) {
+      return fallback;
+    }
+    if (typeof err === 'string') {
+      return err;
+    }
+    try {
+      return err !== undefined && err !== null ? String(err) : '';
+    } catch (e) {
+      return '';
+    }
+  }
+  function rawErrorStack(err) {
+    if (err && typeof err === 'object' && typeof err.stack === 'string') {
+      return err.stack;
+    }
+    return '';
+  }
   function installRuntimeErrorReporter() {
     try {
       win.addEventListener('error', function (event) {
-        if (!isEnabled() || runtimeErrorReports >= 8) {
+        var debug = isDebugMode();
+        var limit = debug ? 500 : 8;
+        if (!isEnabled() || runtimeErrorReports >= limit) {
           return;
         }
         runtimeErrorReports += 1;
         var err = event && event.error;
         var payload = { stage: 'window-error', top: isTopWindow() };
-        var errType = sanitizeErrorType(err);
-        var ownStack = sanitizeOwnStack(err, event && event.filename, event && event.lineno, event && event.colno);
-        if (errType) {
-          payload.errorType = errType;
-        }
-        if (ownStack) {
-          payload.stack = ownStack;
+        if (debug) {
+          payload.errorType = rawErrorName(err);
+          payload.message = rawErrorMessage(err, event && event.message);
+          payload.stack = rawErrorStack(err);
+          if (event && typeof event.filename === 'string' && event.filename) {
+            payload.filename = event.filename;
+          }
+          if (event && typeof event.lineno === 'number') {
+            payload.lineno = event.lineno;
+          }
+          if (event && typeof event.colno === 'number') {
+            payload.colno = event.colno;
+          }
+          payload.href = currentLocation().href;
+        } else {
+          var errType = sanitizeErrorType(err);
+          var ownStack = sanitizeOwnStack(err, event && event.filename, event && event.lineno, event && event.colno);
+          if (errType) {
+            payload.errorType = errType;
+          }
+          if (ownStack) {
+            payload.stack = ownStack;
+          }
         }
         send('page-runtime', payload);
       });
       win.addEventListener('unhandledrejection', function (event) {
-        if (!isEnabled() || runtimeErrorReports >= 8) {
+        var debug = isDebugMode();
+        var limit = debug ? 500 : 8;
+        if (!isEnabled() || runtimeErrorReports >= limit) {
           return;
         }
         runtimeErrorReports += 1;
         var reason = event && event.reason;
         var payload = { stage: 'unhandled-rejection', top: isTopWindow() };
-        var errType = sanitizeErrorType(reason);
-        var ownStack = sanitizeOwnStack(reason, '', -1, -1);
-        if (errType) {
-          payload.errorType = errType;
-        }
-        if (ownStack) {
-          payload.stack = ownStack;
+        if (debug) {
+          payload.errorType = rawErrorName(reason);
+          payload.message = rawErrorMessage(reason, '');
+          payload.stack = rawErrorStack(reason);
+          payload.href = currentLocation().href;
+        } else {
+          var errType = sanitizeErrorType(reason);
+          var ownStack = sanitizeOwnStack(reason, '', -1, -1);
+          if (errType) {
+            payload.errorType = errType;
+          }
+          if (ownStack) {
+            payload.stack = ownStack;
+          }
         }
         send('page-runtime', payload);
       });
