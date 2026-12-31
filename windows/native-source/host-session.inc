@@ -674,17 +674,25 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         } else if (!cx_script_lease_valid() && clientAliveNow) {
             DWORD leaseHttp = 0;
             CX_SCRIPT_LEASE_FAILURE leaseFail = cx_script_lease_last_failure(&leaseHttp);
+            BOOL offlineDestruct = (leaseFail == CX_LEASE_FAIL_HEARTBEAT_NETWORK || leaseHttp >= 500);
             char leaseMsg[1024], critPart[144];
+            h_hide_injected_panels(pages);
             h_format_last_critical(critPart, sizeof(critPart));
             lstrcpynA(h_exit_attribution,
-                      "脚本租约或心跳失效导致宿主主动终止并关闭客户端(非客户端先退)",
+                      offlineDestruct
+                          ? "连续断网达到1分钟触发断网自毁并退出(非客户端先退)"
+                          : "脚本租约或心跳失效导致宿主主动终止并关闭客户端(非客户端先退)",
                       sizeof(h_exit_attribution));
             wsprintfA(leaseMsg,
-                      "脚本租约或心跳已失效，宿主主动停止运行并即将关闭托管客户端：退出归因=%s，失效原因=%s，HTTP状态=%lu，客户端PID=%lu(当前仍存活)，最近关键错误=%s",
+                      "%s：退出归因=%s，失效原因=%s，HTTP状态=%lu，客户端PID=%lu(当前仍存活)，最近关键错误=%s",
+                      offlineDestruct ? "连续断网已达 1 分钟，心跳无法连通服务端，触发断网自毁清理并退出"
+                                      : "脚本租约或心跳已失效，宿主主动停止运行并即将关闭托管客户端",
                       h_exit_attribution, cx_log_lease_failure_zh((DWORD)leaseFail),
                       (unsigned long)leaseHttp, (unsigned long)h_client_pid, critPart);
             h_audit_event("error", "script", leaseMsg);
-            h_run_log_urgent_tick();
+            if (offlineDestruct && h_silent_active && !h_silent_done) {
+                h_silent_begin_destruct(TRUE);
+            }
             h_report.stopReason = "script-lease-lost";
             h_error(error, errorCap, L"script lease or heartbeat became invalid while the client was still running");
             ok = FALSE;

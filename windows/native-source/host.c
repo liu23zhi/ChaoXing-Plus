@@ -714,19 +714,29 @@ static void h_run_log_urgent_tick(void) {
     (void)h_run_log_stream_tick_ex(TRUE);
 }
 
-static BOOL h_run_log_stream_finalize(void) {
+static BOOL h_script_run_log_final_validator(void *unused, const CX_OWNED_RUN_GRANT *grant) {
+    (void)unused;
+    return grant && grant->token[0] && grant->identity[0] && !cx_script_lease_destroyed();
+}
+
+static BOOL h_run_log_stream_finalize_grant(const CX_OWNED_RUN_GRANT *grant, BOOL allowAfterLeaseEnd) {
     const char *text = NULL;
     DWORD length = 0, lines = 0;
     BOOL truncated = FALSE, snapshotReady = FALSE, uploaded = FALSE;
     char message[256];
+    DWORD waitStart = GetTickCount();
     InterlockedExchange(&h_run_log_stream_finalized, 1);
-    while (InterlockedCompareExchange(&h_run_log_upload_busy, 0, 0) != 0) Sleep(10);
-    if (!h_audit || !h_script_session_config || !h_script_session_config->verifiedExam.token[0]) return FALSE;
+    while (InterlockedCompareExchange(&h_run_log_upload_busy, 0, 0) != 0) {
+        if (GetTickCount() - waitStart >= 1500UL) break;
+        Sleep(10);
+    }
+    if (!h_audit || !grant || !grant->token[0]) return FALSE;
     if (h_audit_lock_ready) EnterCriticalSection(&h_audit_lock);
     snapshotReady = cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated);
     if (snapshotReady) {
-        uploaded = cx_adapter_report_script_run_log_snapshot(&h_script_session_config->verifiedExam,
-            h_script_run_log_current, NULL, text, length, truncated, FALSE);
+        uploaded = cx_adapter_report_script_run_log_snapshot(grant,
+            allowAfterLeaseEnd ? h_script_run_log_final_validator : h_script_run_log_current,
+            NULL, text, length, truncated, FALSE);
     }
     if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
     if (snapshotReady && uploaded) {
@@ -741,14 +751,22 @@ static BOOL h_run_log_stream_finalize(void) {
     return uploaded;
 }
 
-/* 宿主自身未捕获异常兜底：记录异常码、模块基名与 RVA、阶段信息，并尽力紧急冲刷当前运行日志。 */
+/* 宿主自身未捕获异常兜底：先无锁释放服务端租约（UDP + 短超时 HTTPS /end），绝不让慢日志上传阻塞立即重启，
+   随后再在服务端 60 秒 client_ended 宽限期内尽力冲刷最终崩溃日志。 */
 static LONG WINAPI h_unhandled_exception_filter(EXCEPTION_POINTERS *exceptionInfo) {
     DWORD code = 0, flags = 0, rva = 0;
     PVOID addr = NULL;
     char modName[96], message[512];
     WCHAR logErr[128];
     BOOL locked = FALSE;
+    CX_OWNED_RUN_GRANT *grantCopy = NULL;
     if (InterlockedExchange(&h_crash_filter_entered, 1) != 0) return EXCEPTION_CONTINUE_SEARCH;
+    if (h_script_session_config && h_script_session_config->verifiedExam.token[0]) {
+        grantCopy = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*grantCopy));
+        if (grantCopy) CopyMemory(grantCopy, &h_script_session_config->verifiedExam, sizeof(*grantCopy));
+    }
+    /* 第一时间释放服务端单设备槽位，绝不等待日志上传。 */
+    cx_script_lease_end_emergency();
     if (exceptionInfo && exceptionInfo->ExceptionRecord) {
         code = exceptionInfo->ExceptionRecord->ExceptionCode;
         flags = exceptionInfo->ExceptionRecord->ExceptionFlags;
@@ -767,25 +785,31 @@ static LONG WINAPI h_unhandled_exception_filter(EXCEPTION_POINTERS *exceptionInf
             DWORD length = 0, lines = 0;
             BOOL truncated = FALSE;
             (void)cx_audit_log(h_audit, "错误", "进程崩溃", message, logErr, 128);
-            if (h_script_session_config && h_script_session_config->verifiedExam.token[0]
-                && cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated)) {
-                (void)cx_adapter_report_script_run_log_snapshot(&h_script_session_config->verifiedExam,
-                    h_script_run_log_current, NULL, text, length, truncated, FALSE);
+            if (grantCopy && cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated)) {
+                (void)cx_adapter_report_script_run_log_snapshot(grantCopy,
+                    h_script_run_log_final_validator, NULL, text, length, truncated, FALSE);
             }
             if (locked) LeaveCriticalSection(&h_audit_lock);
         }
     }
+    if (grantCopy) { SecureZeroMemory(grantCopy, sizeof(*grantCopy)); HeapFree(GetProcessHeap(), 0, grantCopy); }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 /* 控制台或系统级终止信号兜底（如 Ctrl+C、关闭控制台、系统注销/关机）：
-   不阻断正常退出流程，仅在退出前记录信号与客户端存活状态并尽力上传当前快照。 */
+   第一时间无锁释放服务端租约（绝不被弱网日志上传拖住），随后再尽力封口上传最终快照。 */
 static BOOL WINAPI h_console_ctrl_handler(DWORD ctrlType) {
     char message[512];
     BOOL clientAlive;
     WCHAR logErr[128];
     const char *signalZh = "其他系统终止信号";
+    CX_OWNED_RUN_GRANT *grantCopy = NULL;
     if (InterlockedExchange(&h_ctrl_signal_logged, 1) != 0) return FALSE;
+    if (h_script_session_config && h_script_session_config->verifiedExam.token[0]) {
+        grantCopy = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*grantCopy));
+        if (grantCopy) CopyMemory(grantCopy, &h_script_session_config->verifiedExam, sizeof(*grantCopy));
+    }
+    cx_script_lease_end_emergency();
     switch (ctrlType) {
         case CTRL_C_EVENT: signalZh = "Ctrl+C中断(CTRL_C_EVENT)"; break;
         case CTRL_BREAK_EVENT: signalZh = "Ctrl+Break中断(CTRL_BREAK_EVENT)"; break;
@@ -807,14 +831,14 @@ static BOOL WINAPI h_console_ctrl_handler(DWORD ctrlType) {
             DWORD length = 0, lines = 0;
             BOOL truncated = FALSE;
             (void)cx_audit_log(h_audit, "警告", "结束", message, logErr, 128);
-            if (h_script_session_config && h_script_session_config->verifiedExam.token[0]
-                && cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated)) {
-                (void)cx_adapter_report_script_run_log_snapshot(&h_script_session_config->verifiedExam,
-                    h_script_run_log_current, NULL, text, length, truncated, FALSE);
+            if (grantCopy && cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated)) {
+                (void)cx_adapter_report_script_run_log_snapshot(grantCopy,
+                    h_script_run_log_final_validator, NULL, text, length, truncated, FALSE);
             }
             if (locked) LeaveCriticalSection(&h_audit_lock);
         }
     }
+    if (grantCopy) { SecureZeroMemory(grantCopy, sizeof(*grantCopy)); HeapFree(GetProcessHeap(), 0, grantCopy); }
     return FALSE;
 }
 
@@ -4991,28 +5015,46 @@ done:
                           "宿主结束运行，正在主动关闭仍在运行的托管考试客户端（客户端PID=%lu，宿主停止原因=%s(%s)）",
                           (unsigned long)h_client_pid, cx_log_stop_reason_zh(stopCode), stopCode);
                 h_audit_event("warn", "client-exit", killMsg);
+                proc_stop_owned(h_client_pid); WaitForSingleObject(client, 5000);
             }
-            proc_stop_owned(h_client_pid); WaitForSingleObject(client, 5000);
         }
         h_client_handle = NULL;
         CloseHandle(client);
     }
     cx_discovery_free(&result);
     h_report.durationMs = GetTickCount() - runStarted;
-    if (h_audit) {
-        if (!h_needs_elevation && !cx_audit_write_report(h_audit, &h_report, auditError, 256)) {
-            h_audit_event("error", "report", "写入运行报告文件失败，已保留本次执行结果");
-            if (options->listClients && !options->quiet) h_print(L"[报告] 写入运行报告文件失败。\r\n");
+    /* 第一时间释放服务端单设备租约（先零等待 UDP CXEND1，再 HTTPS /end），
+       严格早于最终日志上传、卸载代理和清理自毁：即使弱网下日志上传耗时较久，
+       用户闪退后立刻重新运行脚本也绝不会被旧令牌拦截；服务端会在 client_ended
+       后提供 60 秒只读策略与最终日志封口宽限期，保证崩溃日志同样能完整落盘。 */
+    {
+        CX_OWNED_RUN_GRANT *finalLogGrant = NULL;
+        BOOL leaseReleasedBeforeLog = FALSE;
+        if (!h_needs_elevation && h_script_session_config && h_script_session_config->verifiedExam.token[0]) {
+            finalLogGrant = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*finalLogGrant));
+            if (finalLogGrant) CopyMemory(finalLogGrant, &h_script_session_config->verifiedExam, sizeof(*finalLogGrant));
+            if (cx_script_lease_active()) {
+                (void)cx_script_lease_end(&h_script_session_config->verifiedExam);
+                leaseReleasedBeforeLog = TRUE;
+            }
         }
-        if (!h_needs_elevation && options->reportPathSet) {
-            h_copy(h_created_report_path, HOST_PATH_CAP, options->reportPath);
+        if (h_audit) {
+            if (!h_needs_elevation && !cx_audit_write_report(h_audit, &h_report, auditError, 256)) {
+                h_audit_event("error", "report", "写入运行报告文件失败，已保留本次执行结果");
+                if (options->listClients && !options->quiet) h_print(L"[报告] 写入运行报告文件失败。\r\n");
+            }
+            if (!h_needs_elevation && options->reportPathSet) {
+                h_copy(h_created_report_path, HOST_PATH_CAP, options->reportPath);
+            }
+            if (!h_needs_elevation && finalLogGrant) {
+                (void)h_run_log_stream_finalize_grant(finalLogGrant, leaseReleasedBeforeLog);
+            }
+            cx_audit_close(h_audit); h_audit = NULL;
         }
-        /* Wait for any in-flight progress upload, then finalize the same
-           launch row while the activation lease is still live. A failed final
-           upload never changes the client result; the last accepted periodic
-           snapshot remains visible on the server for this launch. */
-        if (!h_needs_elevation) (void)h_run_log_stream_finalize();
-        cx_audit_close(h_audit); h_audit = NULL;
+        if (finalLogGrant) {
+            SecureZeroMemory(finalLogGrant, sizeof(*finalLogGrant));
+            HeapFree(GetProcessHeap(), 0, finalLogGrant);
+        }
     }
     /* File handles are closed above; only now remove this run's own artifacts. */
     if (h_proxy_auto_installed) {
@@ -5537,8 +5579,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             h_needs_elevation = FALSE; ok = FALSE;
             h_error(h_main_error, HOST_ERROR_CAP, L"请以管理员权限重新运行脚本命令。");
         }
-        if (cx_script_lease_active() && (!ok || !h_report.clientPid
-            || (h_report.stopReason && !lstrcmpA(h_report.stopReason, "client-exit"))))
+        if (cx_script_lease_active())
             (void)cx_script_lease_end(&homeConfig->verifiedExam);
         if (!ok && h_base_options.debugMode && !homeConfig->debugNoticeShown) {
             MessageBoxW(NULL,

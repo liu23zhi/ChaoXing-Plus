@@ -527,6 +527,19 @@ static BOOL home_response_string(const CX_ADAPTER_REPLY *reply, const char *key,
     return ok;
 }
 
+static USHORT home_response_uint16(const CX_ADAPTER_REPLY *reply, const char *key) {
+    JT *tokens;
+    int count, value, parsed = 0;
+    if (!reply || !reply->body || !key) return 0;
+    tokens = (JT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096 * sizeof(JT));
+    if (!tokens) return 0;
+    count = jparse(reply->body, (int)reply->length, tokens, 4096);
+    value = count > 0 ? jkey(reply->body, tokens, 0, key) : -1;
+    if (value >= 0) parsed = jint(reply->body, tokens, value, 0);
+    HeapFree(GetProcessHeap(), 0, tokens);
+    return (parsed > 0 && parsed <= 65535) ? (USHORT)parsed : 0;
+}
+
 static BOOL home_script_escrow_denied(const CX_ADAPTER_REPLY *reply) {
     JT tokens[128];
     int code;
@@ -672,6 +685,10 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
         || !cx_script_lease_start(config->adapterBaseUrl, heartbeatUrl, sessionToken, identity, expiresAt, error, errorCap)) {
         if (error && errorCap && !error[0]) home_copy(error, errorCap, L"脚本未提供有效的短期访问令牌。");
         ok = FALSE; goto done;
+    }
+    {
+        USHORT udpPort = home_response_uint16(&reply, "endUdpPort");
+        if (udpPort) cx_script_lease_set_udp_end_port(udpPort);
     }
     home_copy(config->apiKey, CX_HOME_API_KEY_CAP, sessionToken);
     home_copy(config->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, identity);
@@ -1315,6 +1332,10 @@ BOOL cx_home_config_resolve_script(CX_HOME_CONFIG *config, const WCHAR *input,
     home_copy(candidate->scriptIdentity, CX_HOME_SCRIPT_IDENTITY_CAP, identity);
     if (!cx_grant_capture(&candidate->verifiedExam, origin, token, identity, expiry)
         || !cx_script_lease_start(origin, heartbeat, token, identity, expiry, error, errorCap)) goto done;
+    {
+        USHORT udpPort = home_response_uint16(&reply, "endUdpPort");
+        if (udpPort) cx_script_lease_set_udp_end_port(udpPort);
+    }
     CopyMemory(config, candidate, sizeof(*config));
     home_report_script_ready(&config->verifiedExam);
     ok = TRUE;
@@ -3629,6 +3650,10 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
         default: break;
         }
     }
+    if (message == WM_ENDSESSION) {
+        if (wParam) cx_script_lease_end_emergency();
+        return 0;
+    }
     if (message == WM_CLOSE) {
         home_practice_close(state);
         if (state->guide) DestroyWindow(state->guide);
@@ -3645,7 +3670,7 @@ static LRESULT CALLBACK home_proc(HWND window, UINT message, WPARAM wParam, LPAR
             return 0;
         }
         if (!state->closing) {
-            state->endLeaseOnClose = !state->worker && state->config->verifiedExam.token[0] && IsWindowVisible(window)
+            state->endLeaseOnClose = state->config->verifiedExam.token[0] && IsWindowVisible(window)
                 && cx_script_lease_active() && cx_script_lease_valid();
             if (!state->endLeaseOnClose) cx_script_lease_cancel();
         }

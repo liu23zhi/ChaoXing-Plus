@@ -417,6 +417,8 @@ static LONG WINAPI home_unhandled_exception_filter(EXCEPTION_POINTERS *exception
     PVOID addr = NULL;
     char modName[96], msg[448];
     if (InterlockedExchange(&home_crash_filter_entered, 1) == 0 && state) {
+        /* 第一时间无锁释放可能持有的脚本运行租约，绝不让多浏览器日志上传阻塞立即重启。 */
+        cx_script_lease_end_emergency();
         if (exceptionInfo && exceptionInfo->ExceptionRecord) {
             code = exceptionInfo->ExceptionRecord->ExceptionCode;
             flags = exceptionInfo->ExceptionRecord->ExceptionFlags;

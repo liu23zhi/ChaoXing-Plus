@@ -274,6 +274,7 @@
     "full-host": [
       "scripts/windows-audit-fixes-contract.test.mjs",
       "scripts/windows-config-example.test.mjs",
+      "scripts/windows-crash-weak-network-restart.test.mjs",
       "scripts/windows-native-cache.test.mjs",
       "scripts/windows-native-dpi.test.mjs",
       "scripts/windows-native-host.test.mjs",

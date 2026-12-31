@@ -1541,26 +1541,28 @@ BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
         || used + 2 > cap) goto done;
     packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
     for (attempt = 0; attempt < 2; ++attempt) {
-        timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
-        if (!timeout) break;
-        received = cx_http_url_internal(origin, policyPath, L"GET", auth, snapshot->identity, NULL, timeout, 2048,
-            &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
-        if (!received) { cx_adapter_reply_free(&reply); continue; }
-        if (reply.status != 200) {
-            if (reply.status >= 500 && reply.status < 600) { cx_adapter_reply_free(&reply); continue; }
-            break;
+        if (inProgress) {
+            timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
+            if (!timeout) break;
+            received = cx_http_url_internal(origin, policyPath, L"GET", auth, snapshot->identity, NULL, timeout, 2048,
+                &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
+            if (!received) { cx_adapter_reply_free(&reply); continue; }
+            if (reply.status != 200) {
+                if (reply.status >= 500 && reply.status < 600) { cx_adapter_reply_free(&reply); continue; }
+                break;
+            }
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
+                InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH)) {
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else {
+                break;
+            }
+            cx_adapter_reply_free(&reply);
         }
-        if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
-            InterlockedExchange(&cx_script_stack_diag_allowed, 1);
-        } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)
-            || cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
-            || cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)
-            || cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH)) {
-            InterlockedExchange(&cx_script_stack_diag_allowed, 0);
-        } else {
-            break;
-        }
-        cx_adapter_reply_free(&reply);
         timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
         if (!timeout) break;
         received = cx_http_url_internal(origin, path, L"POST", auth, snapshot->identity, packet, timeout, 2048,

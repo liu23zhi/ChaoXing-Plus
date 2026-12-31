@@ -38,9 +38,13 @@ BOOL cx_script_lease_destroy_ignored(void);
    调用方应退化为普通 Sleep。 */
 HANDLE cx_script_lease_destroy_event(void);
 BOOL cx_script_lease_current_grant(const CX_OWNED_RUN_GRANT *grant);
+/* 可选：配置服务端在激活响应中通告的 UDP 快速释放端口（仅发零明文凭据的 CXEND1 证明）。 */
+void cx_script_lease_set_udp_end_port(USHORT port);
 void cx_script_lease_cancel(void);
 /* Normal exit only. A matching grant is stopped locally even if its one
    best-effort end request fails. A different active grant is never touched. */
 BOOL cx_script_lease_end(const CX_OWNED_RUN_GRANT *grant);
+/* 崩溃/外部终止信号兜底：无锁优先发送预解析的 UDP CXEND1 快速销毁包，再尽力发短超时 HTTPS /end。 */
+void cx_script_lease_end_emergency(void);
 void cx_script_lease_stop(void);
 #endif
