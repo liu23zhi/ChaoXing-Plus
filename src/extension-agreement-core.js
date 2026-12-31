@@ -14,11 +14,14 @@ export const AGREEMENT_PENDING_CONSENT_KEY = 'agreement.pending-consent.v1';
 // Keep the old preference for earlier notices. Only a confirmed decision
 // for the new notice supersedes it, without rewriting the previous setting.
 export const DIAGNOSTICS_OPT_OUT = 'extension.diagnostics.enabled.v2';
-// 2026-12-31 修订：当前 v1.0 扩展协议包含题图告知以及脱敏错误类型与仅限本扩展自身脚本的调用帧告知。
-export const EXTENSION_STACK_HASH = '6870b60240f47a3db880ba7cde2cfcfa5ee19cbfccc48a98ddbfea0a2bbce887';
+// 2027-01-01 修订：当前 v1.0 扩展协议补充撤回后仍可使用本地题库设置管理服务地址与本地访问令牌的说明。
+export const EXTENSION_STACK_HASH = 'a6036a4ee6e194bc2a085447417596a6f1f4cb585cb6fe4be3d257567aed2a54';
+// 2026-12-31 修订：保留已发布 v1.0 题图与脱敏自身脚本调用帧告知摘要，不覆盖已有发布或历史签收。
+export const EXTENSION_STACK_V1_HASH = '6870b60240f47a3db880ba7cde2cfcfa5ee19cbfccc48a98ddbfea0a2bbce887';
+export const EXTENSION_STACK_HASHES = new Set([EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH]);
 export const EXTENSION_IMAGE_HASH = EXTENSION_STACK_HASH;
 export const EXTENSION_IMAGE_V1_HASH = '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b';
-export const EXTENSION_IMAGE_HASHES = new Set([EXTENSION_STACK_HASH, EXTENSION_IMAGE_V1_HASH]);
+export const EXTENSION_IMAGE_HASHES = new Set([EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH, EXTENSION_IMAGE_V1_HASH]);
 const EXTENSION_V1_HASH = '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016';
 // These documents are signed in their own clients. They cannot replace
 // the browser notice even if a provider returns the same version string.
@@ -34,7 +37,7 @@ const OTHER_CLIENT_NOTICES = new Set([
 const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
   ['v1.3-extension', new Set(['2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'])],
   ['v1.0', new Set([
-    EXTENSION_STACK_HASH, EXTENSION_IMAGE_V1_HASH, EXTENSION_V1_HASH,
+    EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH, EXTENSION_IMAGE_V1_HASH, EXTENSION_V1_HASH,
     '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
     '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
     '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
@@ -52,9 +55,10 @@ const EXTENSION_V1_NOTICE_ORDER = new Map([
   ['3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0', 0],
   [EXTENSION_V1_HASH, 1],
   [EXTENSION_IMAGE_V1_HASH, 2],
-  [EXTENSION_STACK_HASH, 3]
+  [EXTENSION_STACK_V1_HASH, 3],
+  [EXTENSION_STACK_HASH, 4]
 ]);
-// v1.0 body history: shared → scoped extension → image disclosure → image + sanitized own-script stack disclosure.
+// v1.0 body history: shared → scoped extension → image disclosure → image + sanitized own-script stack disclosure → local tiku settings after withdrawal note.
 // Permit the next reviewed body only while a new explicit decision is pending.
 // An earlier receipt, another client's digest or a downgrade can never cross it.
 function knownNoticeUpdate(previous, version, hash) {
@@ -708,7 +712,7 @@ export function createAgreementController({
       return response.status === 204;
     }} : {};
     const runLogCapability = forRunLog ? {
-      stackDiagnosticsAllowed: saved.automaticHash === EXTENSION_STACK_HASH,
+      stackDiagnosticsAllowed: EXTENSION_STACK_HASHES.has(saved.automaticHash),
       async sendRunLog(packet, signal, canDispatch = () => true) {
       const current = await readScope();
       if (localWithdrawal || signal?.aborted || !sameDiagnosticProof(current, saved)) return {status: 403};

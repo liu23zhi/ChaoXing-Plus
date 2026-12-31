@@ -111,6 +111,7 @@ test('exact v1.3 sites retain switch reports, but their policy check and acknowl
 });
 
 for (const [version, hash] of [
+  ['v1.0', 'a6036a4ee6e194bc2a085447417596a6f1f4cb585cb6fe4be3d257567aed2a54'],
   ['v1.0', '6870b60240f47a3db880ba7cde2cfcfa5ee19cbfccc48a98ddbfea0a2bbce887'],
   ['v1.0', '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b'],
   ['v1.0', '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016'],
