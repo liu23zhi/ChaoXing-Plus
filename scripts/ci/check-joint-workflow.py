@@ -268,6 +268,9 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
         opts = step.get("with", {}) or {}
         if action.startswith("actions/upload-artifact@"):
             name = opts.get("name", "")
+            raw_days = str(opts.get("retention-days", "")).strip()
+            days = int(raw_days) if raw_days.isdigit() else 0
+            require(str(opts.get("compression-level", "")).strip() != "0", f"{job_id}/{name}: avoid uncompressed artifact uploads")
             if name == job_id + "-report":
                 tap_uploads += 1
                 paths = ["${{ runner.temp }}/cx-ci/*.tap"]
@@ -280,6 +283,7 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
                     f"{job_id}: upload only file-level TAP reports and approved build metadata",
                 )
                 require(step.get("if") == "${{ !cancelled() }}", f"{job_id}: keep TAP even after a failed test")
+                require(1 <= days <= 2, f"{job_id}: TAP retention-days must stay within 1..2 days")
             elif job_id == "windows-release" and name == "Windows 发布包与校验和":
                 release_uploads += 1
                 require(
@@ -287,6 +291,16 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
                     and opts.get("if-no-files-found") == "error",
                     "windows-release: release artifact must upload windows/native-build/release/",
                 )
+                require(1 <= days <= 7, "windows-release: release artifact retention-days must stay within 1..7 days")
+            else:
+                require(1 <= days <= 2, f"{job_id}/{name}: intermediate artifact retention-days must stay within 1..2 days")
+                if job_id == "windows-build" and name.startswith("Windows 原生测试可执行文件-"):
+                    uploaded_paths = [line.strip() for line in opts.get("path", "").splitlines() if line.strip()]
+                    require(
+                        "windows/native-build/" not in uploaded_paths
+                        and "windows/native-build/bin/" in uploaded_paths,
+                        "windows-build: exclude intermediate build/release directories from shared build artifact",
+                    )
         if action.startswith("actions/checkout@"):
             forbidden_opts = {"submodules", "token", "ssh-key"}
             if not allow_lfs:

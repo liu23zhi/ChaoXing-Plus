@@ -68,7 +68,7 @@ jobs:
           name: source-checks-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   service-contract:
     name: 三模式发送器 × TiKuHelper 实际服务契约
@@ -119,7 +119,7 @@ jobs:
           name: service-contract-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   linux-browser:
     name: 隔离 Chrome 与实际 Gin 服务、重试和撤回
@@ -164,7 +164,7 @@ jobs:
           name: linux-browser-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-build:
     name: 编译 Windows 完整原生宿主与测试产物
@@ -228,9 +228,11 @@ jobs:
           path: |
             dist/
             dist-windows/
-            windows/native-build/
+            windows/native-build/bin/
+            windows/native-build/hook/*.dll
+            windows/native-build/hook/tests/proxy-test.exe
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-contract:
     name: Windows 全量与验收回归
@@ -321,11 +323,10 @@ jobs:
       - name: 阶段三之二：断言幂等与自撤销彻底性
         run: bash scripts/ci/qemu-guest-destruct-linux.sh --phase replay2
       - name: 上传客机证据
-        if: ${{ always() }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: Linux 客机断电自毁测试证据
-          compression-level: 0
           path: |
             ${{ runner.temp }}/cx-linux-guest/user-data
             ${{ runner.temp }}/cx-linux-guest/meta-data
@@ -336,7 +337,7 @@ jobs:
             ${{ runner.temp }}/cx-linux-guest/boot-before-reboot2.txt
             ${{ runner.temp }}/cx-linux-guest/replay2-diagnosis.txt
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 2
       - name: 关停客机并清理临时密钥
         if: ${{ always() }}
         run: bash scripts/ci/qemu-guest-destruct-linux.sh --phase teardown
@@ -396,18 +397,17 @@ jobs:
         if: ${{ steps.havecache.outputs.CACHE_HIT != 'yes' }}
         run: bash scripts/ci/qemu-win-guest-image.sh --phase extract-compress
       - name: 上传 SSH 验证前早期诊断快照
-        if: ${{ always() }}
+        if: ${{ !cancelled() && steps.havecache.outputs.CACHE_HIT != 'yes' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: 客机镜像构建诊断（SSH 验证前）
-          compression-level: 0
           path: |
             ${{ runner.temp }}/guest-snapshot/
             ${{ runner.temp }}/guest/data/
             ${{ runner.temp }}/guest/oem/install.bat
             ${{ runner.temp }}/guest/oem/setup.ps1
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 1
       - name: 验证 Windows 客机镜像 SSH 可达性
         id: verify
         timeout-minutes: 15
@@ -422,17 +422,16 @@ jobs:
           path: ${{ github.workspace }}/guest-cache
           key: ${{ env.GUEST_IMAGE_CACHE_KEY }}
       - name: 上传完整客机镜像诊断快照
-        if: ${{ always() }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: 客机镜像构建诊断（完整现场）
-          compression-level: 0
           path: |
             ${{ runner.temp }}/guest-snapshot/
             ${{ runner.temp }}/guest/oem/install.bat
             ${{ runner.temp }}/guest/oem/setup.ps1
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 2
 
   qemu-shutdown-destruct:
     name: Windows 客机真实关机自毁与开机续删（QEMU + KVM）
@@ -483,15 +482,14 @@ jobs:
       - name: 阶段二后半：重放断言与配对 teardown 核验
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase replay
       - name: 上传 Windows 客机自毁测试证据
-        if: ${{ always() }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: Windows 客机自毁测试证据
-          compression-level: 0
           path: |
             ${{ runner.temp }}/guest-snapshot/
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 2
       - name: 关停客机并清理临时私钥
         if: ${{ always() }}
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase teardown

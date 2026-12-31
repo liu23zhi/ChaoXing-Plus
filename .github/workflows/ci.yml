@@ -47,7 +47,7 @@ jobs:
           name: windows-browser-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-panels:
     name: 悬浮窗、页签、滚动、焦点与主题
@@ -76,7 +76,7 @@ jobs:
           name: windows-panels-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-content:
     name: 课程与交互回归（仅本地模拟页面）
@@ -105,7 +105,7 @@ jobs:
           name: windows-content-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-native:
     name: 原生 HWND、授权边界与回环 WinHTTP
@@ -160,7 +160,7 @@ jobs:
           name: windows-native-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-offline:
     name: 普通 Windows 设备配置跨版本离线兼容
@@ -220,7 +220,7 @@ jobs:
             ${{ runner.temp }}/cx-ci/*.tap
             ${{ runner.temp }}/cx-ci/build.json
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-package:
     name: 构建入口、合成包布局与损坏检测
@@ -250,7 +250,7 @@ jobs:
           name: windows-package-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-device-legacy:
     name: 历史设备登记、WinHTTP 与隔离 MariaDB
@@ -341,7 +341,7 @@ jobs:
           name: windows-full-host-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-full-browser:
     name: 完整原生宿主浏览器注入与配置生命周期回归
@@ -376,7 +376,7 @@ jobs:
           name: windows-full-browser-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-full-window:
     name: 完整原生可见窗口与客户端选择器回归
@@ -412,7 +412,7 @@ jobs:
           name: windows-full-window-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-destructive:
     name: 原生破坏性清理、暂存自删与多文件痕迹清理回归
@@ -447,7 +447,7 @@ jobs:
           name: windows-destructive-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   windows-wiring-probe:
     name: 自毁登记与真 HKCU RunOnce 原文重放验证
@@ -525,16 +525,15 @@ jobs:
             throw "RunOnce 或临时目录存在残留: runOnce=$($leftover -join ',') dirs=$($tempDirs -join ',') files=$($workFiles -join ',')"
           }
       - name: 上传探针证据
-        if: ${{ always() }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: cx-vm-wiring-probe
-          compression-level: 0
           path: |
             ${{ runner.temp }}/cx-purge-*.log
             ${{ runner.temp }}/cx-purge-*.txt
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 2
 
   windows-release:
     name: Windows 完整产品发行验收与产物校验
@@ -577,7 +576,7 @@ jobs:
           name: windows-release-report
           path: ${{ runner.temp }}/cx-ci/*.tap
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
       - name: 上传 Windows 完整发布包与校验和
         id: upload_release
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -757,11 +756,10 @@ jobs:
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: 真实客户端注入报告-${{ matrix.client }}-数据库${{ matrix.database }}
-          compression-level: 0
           path: |
             ${{ runner.temp }}/cx-real-client-*.png
             ${{ runner.temp }}/cx-real-client-*.json
             ${{ runner.temp }}/cx-real-client-*.log
             ${{ runner.temp }}/cx-real-client-*.txt
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 1

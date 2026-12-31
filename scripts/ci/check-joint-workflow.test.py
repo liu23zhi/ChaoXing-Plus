@@ -72,6 +72,31 @@ class JointWorkflowTest(unittest.TestCase):
         ]
         self.assertTrue(guard.validate_windows(changed))
 
+    def test_intermediate_artifacts_stay_slim_and_short_lived(self):
+        changed = copy.deepcopy(self.workflow)
+        build_upload = next(
+            s for s in changed["jobs"]["windows-build"]["steps"]
+            if s.get("uses", "").startswith("actions/upload-artifact@")
+        )
+        build_upload["with"]["path"] = "dist/\ndist-windows/\nwindows/native-build/\n"
+        self.assertTrue(guard.validate(changed))
+
+        changed = copy.deepcopy(self.workflow)
+        build_upload = next(
+            s for s in changed["jobs"]["windows-build"]["steps"]
+            if s.get("uses", "").startswith("actions/upload-artifact@")
+        )
+        build_upload["with"]["retention-days"] = "7"
+        self.assertTrue(guard.validate(changed))
+
+        win = copy.deepcopy(self.windows)
+        real_upload = next(
+            s for s in win["jobs"]["windows-real-client"]["steps"]
+            if s.get("uses", "").startswith("actions/upload-artifact@")
+        )
+        real_upload["with"]["compression-level"] = "0"
+        self.assertTrue(guard.validate_windows(win))
+
     def test_runner_changes_and_self_hosted_fail_guard(self):
         for runner in ("windows-2025", ["self-hosted", "Windows"], "${{ matrix.os }}"):
             with self.subTest(runner=runner):
