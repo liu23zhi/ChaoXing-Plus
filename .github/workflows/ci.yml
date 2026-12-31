@@ -585,7 +585,7 @@ jobs:
           name: Windows 发布包与校验和
           path: windows/native-build/release/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   windows-real-client-discovery:
     name: 发现真实第三方客户端注入矩阵

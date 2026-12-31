@@ -367,7 +367,14 @@ static void test_shortcuts(void) {
     check(validFunctionKeys, "native F1 through F24 shortcuts remain accepted");
     check(rejectedFunctionKeys, "native function shortcuts reject leading zeroes and out-of-range keys");
     check(cx_options_shortcut_allowed(L"F8") && cx_options_shortcut_allowed(L"Ctrl+Shift+7")
+        && cx_options_shortcut_allowed(L"F9") && cx_options_shortcut_allowed(L"Alt+ArrowUp")
         && !cx_options_shortcut_allowed(L"Ctrl+W") && !cx_options_shortcut_allowed(L"Escape")
+        && !cx_options_shortcut_allowed(L"Ctrl+Q") && !cx_options_shortcut_allowed(L"Ctrl+Shift+Q")
+        && !cx_options_shortcut_allowed(L"Ctrl+F4") && !cx_options_shortcut_allowed(L"Ctrl+R")
+        && !cx_options_shortcut_allowed(L"F5") && !cx_options_shortcut_allowed(L"F11")
+        && !cx_options_shortcut_allowed(L"F12") && !cx_options_shortcut_allowed(L"Ctrl+Shift+I")
+        && !cx_options_shortcut_allowed(L"Ctrl+Shift+J") && !cx_options_shortcut_allowed(L"Alt+ArrowLeft")
+        && !cx_options_shortcut_allowed(L"Alt+ArrowRight")
         && !cx_options_shortcut_allowed(L"Alt+F4") && !cx_options_shortcut_allowed(L"Win+A")
         && !cx_options_shortcut_allowed(L"") && !cx_options_shortcut_allowed(L"Ctrl+Ctrl+A"),
         "direct-test shortcut validation shares the exam client's hook restrictions");

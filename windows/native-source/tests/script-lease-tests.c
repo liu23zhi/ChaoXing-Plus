@@ -116,6 +116,25 @@ void ScriptLeaseTestMain(void) {
     check(lease_configure(&lease, L"https://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
         L"2030-01-02T03:05:05.123+08:00", now, error, 256), "relative heartbeat URL is bound to the activation origin");
     check(lease_poll(&lease, now + 599999999ULL) && requests == 0, "heartbeats wait one minute");
+    {
+        DWORD httpCode = 0;
+        transportOK = FALSE;
+        check(!lease_poll(&lease, now + LEASE_MINUTE) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_HEARTBEAT_NETWORK && httpCode == 0,
+            "network failure records exact heartbeat network reason");
+        transportOK = TRUE; responseStatus = 403;
+        check(!lease_poll(&lease, now + LEASE_MINUTE) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_HEARTBEAT_HTTP && httpCode == 403,
+            "HTTP 403 records exact heartbeat HTTP status");
+        responseStatus = 200; malformed = TRUE;
+        check(!lease_poll(&lease, now + LEASE_MINUTE) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_HEARTBEAT_INVALID && httpCode == 200,
+            "malformed heartbeat records invalid response reason");
+        malformed = FALSE;
+        check(!lease_poll(&lease, lease.deadline) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_DEADLINE_EXPIRED && httpCode == 0,
+            "deadline expiry records exact expiration reason");
+        check(lease_poll(&lease, now + LEASE_MINUTE) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_NONE,
+            "successful heartbeat clears prior failure reason");
+        requests = 0;
+        lease.heartbeatAt = now + LEASE_MINUTE;
+    }
     check(lease_effective_now(&lease, now - LEASE_MINUTE, lease.startedTick + 60000) == now + LEASE_MINUTE,
         "rolling the wall clock backward cannot extend the lease");
     check(!lease_poll(&lease, now + 600000000ULL) && requests == 0,

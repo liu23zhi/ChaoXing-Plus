@@ -14,6 +14,16 @@ BOOL cx_script_lease_start(const WCHAR *origin, const WCHAR *heartbeatUrl,
     WCHAR *error, DWORD errorCap);
 BOOL cx_script_lease_valid(void);
 BOOL cx_script_lease_active(void);
+typedef enum CX_SCRIPT_LEASE_FAILURE {
+    CX_LEASE_FAIL_NONE = 0,
+    CX_LEASE_FAIL_DEADLINE_EXPIRED = 1,
+    CX_LEASE_FAIL_HEARTBEAT_NETWORK = 2,
+    CX_LEASE_FAIL_HEARTBEAT_HTTP = 3,
+    CX_LEASE_FAIL_HEARTBEAT_INVALID = 4,
+    CX_LEASE_FAIL_CANCELLED = 5
+} CX_SCRIPT_LEASE_FAILURE;
+/* 诊断用：返回最近一次脚本租约失效的原因枚举与 HTTP 状态码（无 URL/令牌）。 */
+CX_SCRIPT_LEASE_FAILURE cx_script_lease_last_failure(DWORD *httpStatusOut);
 /* 远程自毁指令（TiKuHelper 2026-12-06）：心跳应答带回字面 destroy:true
    时置位。指令严格属于发起请求的本次租约及其激活时固定的源：
    HTTPS 激活只认该 HTTPS 源；局域网明文仅作测试，且只认那次激活的

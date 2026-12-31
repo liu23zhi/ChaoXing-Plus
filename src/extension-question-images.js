@@ -1,7 +1,7 @@
 // Worker-only operations. No web-accessible or page-message bridge.
 import { isDeepThinkingTarget as isChaoxing } from './extension-deep-thinking.js';
 import { isNativeContent, readNativeSession } from './ordinary-native-authority.js';
-import { EXTENSION_IMAGE_HASH, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY, SETTINGS_LOCK_KEYS, settingsLocked } from './extension-agreement-core.js';
+import { EXTENSION_IMAGE_HASHES, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY, SETTINGS_LOCK_KEYS, settingsLocked } from './extension-agreement-core.js';
 
 const maxBytes = 8 << 20;
 const capturePermission = { permissions: ['activeTab'] };
@@ -73,7 +73,7 @@ export function registerQuestionImages(api, native = false) {
     if (prefs[LEARNING_ENABLED_KEY] === false || settingsLocked(prefs)) return false;
     if (native) return (await readNativeSession(api))?.imageAgreement === true;
     return view?.phase === 'accepted' && !view.publicReadOnly && !view.consentPending
-        && view.acceptedVersion === 'v1.0' && view.document?.version === 'v1.0' && view.document.hash === EXTENSION_IMAGE_HASH;
+        && view.acceptedVersion === 'v1.0' && view.document?.version === 'v1.0' && EXTENSION_IMAGE_HASHES.has(view.document.hash);
   }
   async function capture(tab, area, signal) {
     if (!tab.active || signal.aborted || !await api.permissions.contains(capturePermission)) return;

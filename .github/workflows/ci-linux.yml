@@ -336,7 +336,7 @@ jobs:
             ${{ runner.temp }}/cx-linux-guest/boot-before-reboot2.txt
             ${{ runner.temp }}/cx-linux-guest/replay2-diagnosis.txt
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 7
       - name: 关停客机并清理临时密钥
         if: ${{ always() }}
         run: bash scripts/ci/qemu-guest-destruct-linux.sh --phase teardown
@@ -491,7 +491,7 @@ jobs:
           path: |
             ${{ runner.temp }}/guest-snapshot/
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 7
       - name: 关停客机并清理临时私钥
         if: ${{ always() }}
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase teardown

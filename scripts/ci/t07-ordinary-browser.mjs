@@ -440,6 +440,7 @@ async function main() {
       (pending.document?.version === 'v1.3-extension' &&
         pending.document.hash === '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94') ||
       (pending.document?.version === 'v1.0' && [
+        '6870b60240f47a3db880ba7cde2cfcfa5ee19cbfccc48a98ddbfea0a2bbce887',
         '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b',
         '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016',
         '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',

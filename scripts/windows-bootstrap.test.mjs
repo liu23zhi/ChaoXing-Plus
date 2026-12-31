@@ -984,7 +984,7 @@ test('原始客户端的退出或吞键组合不启用手动答题和显示面�
   assert.equal(blockedPanel.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
   assert.deepEqual(blockedPanel.parseMessages().filter((message) => message.kind === 'hotkey'), []);
 
-  for (const raw of ['Alt+F4', 'Alt+Tab', 'Ctrl+W', 'Win+S']) {
+  for (const raw of ['Alt+F4', 'Alt+Tab', 'Ctrl+W', 'Win+S', 'Ctrl+Q', 'Ctrl+F4', 'F5', 'Ctrl+R', 'F11', 'F12', 'Ctrl+Shift+I', 'Ctrl+Shift+J', 'Alt+ArrowLeft', 'Alt+ArrowRight']) {
     const unsafe = createHarness({
       config: {
         'common.settings.extension-enabled': true,
@@ -1347,4 +1347,53 @@ test('焦点在子 frame 时按住显示作用于顶层文档里的面板', asyn
     '面板挂在顶层文档时，子 frame 里的按键也要把它显示出来');
   harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
   assert.equal(topDocument.documentElement.getAttribute('data-cx-win-panel-visible'), null);
+});
+
+test('bootstrap 上报全局未捕获错误与 Promise 拒绝时仅发脱敏阶段与顶层标记，不泄露错误原文且受次数上限保护', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-answer-mode': 'manual',
+      'common.settings.windows-answer-key': 'Ctrl+Q'
+    }
+  });
+  await harness.run();
+  const pageConfig = harness.parseMessages().find((message) => message.kind === 'page-config');
+  assert.equal(pageConfig?.detail?.answerBlocked, true, '危险答题快捷键应在 page-config 中标记为已阻止');
+
+  const errWithMixedStack = new TypeError('secret-message-body-never-upload');
+  errWithMixedStack.stack = [
+    'TypeError: secret-message-body-never-upload',
+    '    at renderPanel (chaoxing-plus.windows.js:412:18)',
+    '    at thirdPartyLeak (https://mooc1.chaoxing.com/exam-ans?cpi=9988&enc=secret:77:9)',
+    '    at bootInit (windows-bootstrap.js:95:4)'
+  ].join('\n');
+  harness.fireWindowEvent({
+    type: 'error',
+    error: errWithMixedStack,
+    message: 'secret-token-should-never-appear'
+  });
+  for (let i = 0; i < 11; i += 1) {
+    harness.fireWindowEvent({
+      type: i % 2 === 0 ? 'unhandledrejection' : 'error',
+      message: 'secret-token-should-never-appear',
+      reason: { stack: 'secret-stack-trace' }
+    });
+  }
+  const runtimeMessages = harness.parseMessages().filter((message) => message.kind === 'page-runtime');
+  assert.equal(runtimeMessages.length, 8, '单文档错误上报应受上限保护，避免洪泛');
+  assert.deepEqual(runtimeMessages[0].detail, {
+    stage: 'window-error',
+    top: true,
+    errorType: 'TypeError',
+    stack: 'renderPanel@chaoxing-plus.windows.js:412:18 <- bootInit@windows-bootstrap.js:95:4'
+  });
+  assert.deepEqual(runtimeMessages[1].detail, { stage: 'unhandled-rejection', top: true });
+  const raw = JSON.stringify(runtimeMessages);
+  assert.equal(raw.includes('secret-message-body'), false);
+  assert.equal(raw.includes('mooc1.chaoxing.com'), false);
+  assert.equal(raw.includes('thirdPartyLeak'), false);
+  assert.equal(raw.includes('cpi=9988'), false);
+  assert.equal(raw.includes('secret-token'), false);
+  assert.equal(raw.includes('secret-stack'), false);
 });

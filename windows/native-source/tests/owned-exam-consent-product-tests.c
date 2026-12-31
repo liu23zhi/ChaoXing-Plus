@@ -235,9 +235,12 @@ int wmain(void) {
     CX_OWNED_EXAM_CONSENT *c;
     CX_OWNED_EXAM_READY e={0};
     int seen;
-    check(xco_approved_v1(NULL,"v1.0",CX_EXAM_IMAGE_HASH) &&
+    check(xco_approved_v1(NULL,"v1.0",CX_EXAM_STACK_HASH) &&
+        !xco_approved_v1(NULL,"v1.0",CX_BROWSER_STACK_HASH) &&
+        !xco_approved_v1(NULL,"custom",CX_EXAM_STACK_HASH) &&
+        xco_approved_v1(NULL,"v1.0",CX_EXAM_IMAGE_HASH) &&
         !xco_approved_v1(NULL,"v1.0",CX_BROWSER_IMAGE_HASH) &&
-        !xco_approved_v1(NULL,"custom",CX_EXAM_IMAGE_HASH), "image notice is pinned to the exam scope");
+        !xco_approved_v1(NULL,"custom",CX_EXAM_IMAGE_HASH), "image and stack notices are pinned to the exam scope");
     check(xco_approved_v1(NULL,"v1.2-retention","5375c27baf3a133e59e9f00e2b636dfb4474d8e258106fb1e67f3db7c2e26567") &&
         !xco_approved_v1(NULL,"v1.2-retention",DIGEST), "configurable retention requires its own exact notice");
     check(xco_approved_v1(NULL,"v1.3-extension","2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94") &&

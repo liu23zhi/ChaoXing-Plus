@@ -85,13 +85,13 @@ export function mountWindowsHostLogPanel(root: HTMLElement, enabled: boolean): H
   const section = document.createElement('section');
   section.dataset.windowsHostLog = 'true';
   section.setAttribute('aria-label', '连接与注入日志');
-  section.style.cssText = 'padding:10px 12px;border:1px solid #e3e3e3;border-radius:12px;background:#fff;font-size:12px;line-height:1.5;color:#525252;';
+  section.style.cssText = 'flex-shrink:0;padding:6px 10px;border:1px solid #e3e3e3;border-radius:10px;background:#fff;font-size:12px;line-height:1.45;color:#525252;';
   const title = document.createElement('div');
   title.textContent = '连接与注入日志 · 最近 100 条';
-  title.style.cssText = 'font-size:12px;font-weight:700;margin-bottom:6px;';
+  title.style.cssText = 'font-size:12px;font-weight:700;margin-bottom:4px;';
   const list = document.createElement('div');
   list.dataset.windowsHostLogEntries = 'true';
-  list.style.cssText = 'max-height:144px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;font-size:12px;line-height:1.5;';
+  list.style.cssText = 'max-height:76px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;font-size:12px;line-height:1.45;';
   section.append(title, list);
 
   let signature = '';

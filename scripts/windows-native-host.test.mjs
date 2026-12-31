@@ -28,7 +28,7 @@ test('native host sources expose ordinary auditable execution boundaries', async
     'the account window UI test process must use the same DPI manifest as the production host');
   assert.ok(/cx_diagnostics_write_page_json\(/.test(host), 'native host must persist the diagnostics schema through the module');
   assert.ok(/if \(task\.top\).*h_collect_page_diagnostics/s.test(host), 'only top-level bundle tasks may trigger diagnostics');
-  assert.ok(/Page diagnostics sample failed; continuing without page diagnostics/.test(host), 'diagnostic failure must remain non-fatal');
+  assert.ok(/页面渲染诊断采样失败，继续运行/.test(host), 'diagnostic failure must remain non-fatal');
   assert.match(host, /windows-bootstrap\.js/);
   assert.match(host, /chaoxing-plus\.windows\.js/);
   assert.match(host, /WinMainCRTStartup/);

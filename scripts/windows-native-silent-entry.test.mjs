@@ -48,7 +48,7 @@ test('real silent-debug CMD creates no exam-test HWND before or after client-exi
       if (scenario === 'client-exit') {
         assert.equal(observed.stopReason, 'client-exit');
         assert.equal(observed.targetLists, 1, 'fixture reaches the real post-endpoint client-exit path');
-        assert.match(await readFile(output + '.log', 'utf8'), /\[error\] \[stop\] client-exit/u);
+        assert.match(await readFile(output + '.log', 'utf8'), /\[错误\] \[结束\][^\r\n]*client-exit/u);
       }
       assert.equal(observed.hostExit, 1, `${scenario}: original failed result is preserved`);
       assert.equal(observed.consoleAllocations, 0, `${scenario}: redirected debug launch must not allocate another terminal`);

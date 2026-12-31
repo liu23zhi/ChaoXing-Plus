@@ -108,7 +108,9 @@ export function onBrowserSettingsLockChanged(listener: () => void) {
   }
 }
 
-export const EXAM_IMAGE_HASH = '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746';
+export const EXAM_IMAGE_HASH = '87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1';
+export const EXAM_IMAGE_V1_HASH = '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746';
+export const EXAM_IMAGE_HASHES = new Set([EXAM_IMAGE_HASH, EXAM_IMAGE_V1_HASH]);
 
 export async function hasImageAgreement(base: string, key: string, scriptIdentity = '', mayDispatch?: () => boolean): Promise<boolean> {
   if (!allowedProviderURL(base) || !key) return false;

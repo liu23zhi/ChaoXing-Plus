@@ -475,6 +475,14 @@ void cx_browser_destroy(CX_BROWSER_SESSION *s) {
 }
 
 DWORD cx_browser_pid(const CX_BROWSER_SESSION *s) { return s ? s->pid : 0; }
+BOOL cx_browser_exit_code(const CX_BROWSER_SESSION *s, DWORD *exitCode) {
+    DWORD code = 0;
+    if (exitCode) *exitCode = 0;
+    if (!s || !s->process || !exitCode) return FALSE;
+    if (!GetExitCodeProcess(s->process, &code) || code == STILL_ACTIVE) return FALSE;
+    *exitCode = code;
+    return TRUE;
+}
 const WCHAR *cx_browser_profile(const CX_BROWSER_SESSION *s) { return s ? s->profile : L""; }
 const WCHAR *cx_browser_extension_id(const CX_BROWSER_SESSION *s) { return s ? s->extensionId : L""; }
 const WCHAR *cx_browser_extension_version(const CX_BROWSER_SESSION *s) { return s ? s->version : NULL; }

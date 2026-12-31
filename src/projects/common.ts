@@ -1233,17 +1233,19 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
 
   const root = panel.root;
   const handle = panel.lockWrapper;
+  const examCompact = isWindowsHostRuntime();
   handle.style.display = 'flex';
   handle.style.alignItems = 'center';
   handle.style.justifyContent = 'space-between';
-  handle.style.margin = '-14px -14px 12px';
+  handle.style.flexShrink = '0';
+  handle.style.margin = examCompact ? '-10px -10px 8px' : '-14px -14px 12px';
   handle.style.cursor = 'move';
   handle.style.userSelect = 'none';
   handle.style.touchAction = 'none';
-  handle.style.padding = '14px 14px 12px';
+  handle.style.padding = examCompact ? '8px 10px' : '14px 14px 12px';
   handle.style.borderBottom = `1px solid ${panelPinkTheme.border}`;
   handle.style.position = 'sticky';
-  handle.style.top = '-14px';
+  handle.style.top = examCompact ? '-10px' : '-14px';
   handle.style.zIndex = '3';
   handle.style.background = panelPinkTheme.surface;
   handle.style.boxShadow = panelPinkTheme.shadow;
@@ -1533,8 +1535,17 @@ function syncWorkResultsPanelVisibility(panel = state.panels.workResults) {
   }
 
   const collapsed = state.workResults.ui.collapsed;
+  const examCompact = isWindowsHostRuntime();
   panel.configsContainer.style.display = collapsed ? 'none' : '';
-  panel.body.style.display = collapsed ? 'none' : '';
+  panel.body.style.display = collapsed ? 'none' : (examCompact ? 'flex' : '');
+  if (examCompact) {
+    panel.body.style.flexDirection = 'column';
+    panel.body.style.flex = '1 1 auto';
+    panel.body.style.minHeight = '0';
+    panel.body.style.overflow = 'hidden';
+    panel.root.style.width = resolvePanelOuterWidth('workResults');
+    snapPanelOuterWidth(panel.root);
+  }
 
   const root = panel.root as HTMLElement & {
     __cxHeaderHandle?: HTMLElement;
@@ -1542,8 +1553,8 @@ function syncWorkResultsPanelVisibility(panel = state.panels.workResults) {
   };
 
   if (root.__cxHeaderHandle) {
-    root.__cxHeaderHandle.style.marginBottom = collapsed ? '-14px' : '12px';
-    root.style.scrollbarGutter = collapsed ? 'auto' : 'stable';
+    root.__cxHeaderHandle.style.marginBottom = collapsed ? (examCompact ? '-10px' : '-14px') : (examCompact ? '8px' : '12px');
+    root.style.scrollbarGutter = collapsed || examCompact ? 'auto' : 'stable';
     root.__cxHeaderHandle.title = collapsed ? '点击展开面板内容' : '点击折叠面板内容';
     root.__cxHeaderHandle.setAttribute('aria-expanded', String(collapsed === false));
   }
@@ -2238,28 +2249,32 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined, display
 function createExamDisplayChip(title: string, metric: string, value: string) {
   const chip = createElement('div');
   chip.dataset.cxExamDisplay = title;
-  chip.style.display = 'grid';
-  chip.style.gap = '4px';
+  chip.style.display = 'inline-flex';
+  chip.style.alignItems = 'baseline';
+  chip.style.justifyContent = 'space-between';
+  chip.style.gap = '6px';
   chip.style.minWidth = '0';
-  chip.style.padding = '12px';
-  chip.style.borderRadius = '10px';
+  chip.style.padding = '4px 8px';
+  chip.style.borderRadius = '8px';
   chip.style.background = panelPinkTheme.surface;
+  chip.style.border = `1px solid ${panelPinkTheme.border}`;
+  chip.style.whiteSpace = 'nowrap';
 
-  const heading = createElement('div', { text: title });
-  heading.style.fontSize = '12px';
-  heading.style.fontWeight = '800';
-  heading.style.color = panelPinkTheme.text;
+  const heading = createElement('span', { text: title });
+  heading.style.fontSize = '11px';
+  heading.style.fontWeight = '700';
+  heading.style.color = panelPinkTheme.muted;
 
-  const number = createElement('div', { text: value });
-  number.style.fontSize = '20px';
+  const number = createElement('span', { text: value });
+  number.style.fontSize = '14px';
   number.style.fontWeight = '800';
-  number.style.lineHeight = '1.3';
+  number.style.lineHeight = '1.2';
   number.style.color = panelPinkTheme.text;
   number.style.fontVariantNumeric = 'tabular-nums';
 
-  const caption = createElement('div', { text: metric });
-  caption.style.fontSize = '11px';
-  caption.style.color = panelPinkTheme.muted;
+  const caption = createElement('span', { text: metric });
+  caption.style.fontSize = '10px';
+  caption.style.color = panelPinkTheme.subtle;
   chip.dataset.cxExamMetric = metric;
   chip.setAttribute('role', 'group');
   chip.setAttribute('aria-label', `${title}：${metric} ${value}`);
@@ -2268,38 +2283,51 @@ function createExamDisplayChip(title: string, metric: string, value: string) {
 }
 
 /**
- * Windows 考试客户端的精简界面：只显示考试答题助手的当前状态、答题进度、
- * 搜题进度与下方答题结果。配置、设置、缓存和页签属于完整扩展/多浏览器面板，
- * 不在这里渲染；这里也不提供操作按钮，避免考试浮层混入控制台功能。
+ * Windows 考试客户端的紧凑 HUD 界面：只显示考试答题助手的当前状态、答题进度、
+ * 搜题进度与答案优先的双栏答题结果。外层面板免滚动即可在常见分辨率（含 720p /
+ * 1080p@150% 缩放）下完整呈现，便于“按住快捷键显示 UI”时一眼读取当前题答案。
  */
 function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultStats>) {
+  const viewportWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+    ? window.innerWidth
+    : 1280;
+  const twoColumn = viewportWidth >= 600;
+
   const container = createElement('div');
   container.dataset.cxExamAssistant = 'true';
-  container.style.display = 'grid';
-  container.style.gap = '14px';
+  container.style.display = 'flex';
+  container.style.flexDirection = 'column';
+  container.style.gap = '8px';
+  container.style.flex = '1 1 auto';
+  container.style.minHeight = '0';
+  container.style.overflow = 'hidden';
 
   const hero = createElement('div');
-  hero.style.padding = '14px';
-  hero.style.borderRadius = '14px';
+  hero.style.padding = '8px 10px';
+  hero.style.borderRadius = '10px';
   hero.style.background = panelPinkTheme.heroGradient;
   hero.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
   hero.style.boxShadow = panelPinkTheme.heroShadow;
-  hero.style.display = 'grid';
-  hero.style.gap = '14px';
+  hero.style.display = 'flex';
+  hero.style.flexWrap = 'wrap';
+  hero.style.alignItems = 'center';
+  hero.style.justifyContent = 'space-between';
+  hero.style.gap = '6px 10px';
+  hero.style.flexShrink = '0';
 
   const title = createElement('div', { text: '考试答题助手' });
-  applySectionTitleStyle(title, 'hero');
-  applyQuestionTextWrapStyle(title);
+  title.style.fontSize = '13px';
+  title.style.fontWeight = '800';
+  title.style.lineHeight = '1.25';
+  title.style.color = panelPinkTheme.text;
+  title.style.whiteSpace = 'nowrap';
 
   const statusSection = createElement('div');
   statusSection.dataset.cxExamSection = 'status';
-  statusSection.style.display = 'grid';
-  statusSection.style.gap = '6px';
-
-  const statusTitle = createElement('div', { text: '状态显示' });
-  statusTitle.style.fontSize = '12px';
-  statusTitle.style.fontWeight = '800';
-  statusTitle.style.color = panelPinkTheme.text;
+  statusSection.style.display = 'inline-flex';
+  statusSection.style.alignItems = 'center';
+  statusSection.style.minWidth = '0';
+  statusSection.style.flex = '1 1 160px';
 
   syncWorkResultsControlDocument();
   const runtimeControls = state.workResults.runtimeControls;
@@ -2312,13 +2340,19 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
     running: isRunning,
     displayOnly: true
   });
-  statusSection.append(statusTitle, statusStrip);
+  statusStrip.style.padding = '3px 8px';
+  statusStrip.style.gap = '4px';
+  statusStrip.style.flex = '1 1 auto';
+  statusStrip.style.minWidth = '0';
+  statusSection.append(statusStrip);
 
   const displays = createElement('div');
   displays.dataset.cxExamSection = 'displays';
-  displays.style.display = 'grid';
-  displays.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
-  displays.style.gap = '10px';
+  displays.style.display = 'flex';
+  displays.style.alignItems = 'center';
+  displays.style.flexWrap = 'wrap';
+  displays.style.gap = '6px';
+  displays.style.flexShrink = '0';
   displays.append(
     createExamDisplayChip('答题显示', '已答题', `${stats.resolvedCount}/${stats.totalQuestionCount}`),
     createExamDisplayChip('搜题显示', '已搜题', `${stats.requestedCount}/${stats.totalQuestionCount}`)
@@ -2330,25 +2364,35 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
   const resultsSection = createElement('div');
   resultsSection.dataset.cxExamSection = 'results';
   applySectionCardStyle(resultsSection, {
-    padding: '14px',
+    padding: '8px 10px',
     background: panelPinkTheme.sectionGradient,
     border: `1px solid ${panelPinkTheme.border}`
   });
-  resultsSection.style.display = 'grid';
-  resultsSection.style.gap = '12px';
+  resultsSection.style.borderRadius = '10px';
+  resultsSection.style.display = 'flex';
+  resultsSection.style.flexDirection = 'column';
+  resultsSection.style.gap = '6px';
+  resultsSection.style.flex = '1 1 auto';
+  resultsSection.style.minHeight = '0';
+  resultsSection.style.overflow = 'hidden';
 
   const resultsHeader = createElement('div');
   resultsHeader.style.display = 'flex';
   resultsHeader.style.alignItems = 'center';
   resultsHeader.style.justifyContent = 'space-between';
-  resultsHeader.style.gap = '8px';
+  resultsHeader.style.gap = '6px';
   resultsHeader.style.flexWrap = 'wrap';
+  resultsHeader.style.flexShrink = '0';
   const resultsTitle = createElement('div', { text: '答题结果' });
-  applySectionTitleStyle(resultsTitle, 'section');
+  resultsTitle.style.fontSize = '13px';
+  resultsTitle.style.fontWeight = '800';
+  resultsTitle.style.lineHeight = '1.25';
+  resultsTitle.style.color = panelPinkTheme.text;
   const summary = createElement('div', {
-    text: `当前共 ${stats.totalQuestionCount} 题，已完成 ${stats.resolvedCount} 题。`
+    text: `共 ${stats.totalQuestionCount} 题 · 已完成 ${stats.resolvedCount} 题`
   });
   applyHintTextStyle(summary);
+  summary.style.fontSize = '11px';
   resultsHeader.append(resultsTitle, summary);
   resultsSection.append(resultsHeader);
 
@@ -2356,8 +2400,9 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
     const empty = createElement('div', { text: '暂无搜索结果。开始答题后，结果会实时显示在这里。' });
     empty.style.color = panelPinkTheme.subtle;
     empty.style.textAlign = 'center';
-    empty.style.padding = '20px 12px';
-    empty.style.borderRadius = '14px';
+    empty.style.fontSize = '12px';
+    empty.style.padding = '14px 10px';
+    empty.style.borderRadius = '8px';
     empty.style.background = panelPinkTheme.surface;
     empty.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
     resultsSection.append(empty);
@@ -2378,7 +2423,8 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
     legend.setAttribute('aria-label', '答题状态图例');
     legend.style.display = 'flex';
     legend.style.flexWrap = 'wrap';
-    legend.style.gap = '6px';
+    legend.style.gap = '4px';
+    legend.style.flexShrink = '0';
     const legendSpecs: Array<{
       key: 'active' | 'success' | 'manual' | 'danger' | 'idle';
       label: string;
@@ -2402,12 +2448,12 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
       chip.dataset.cxResultLegendCount = String(count);
       chip.style.display = 'inline-flex';
       chip.style.alignItems = 'center';
-      chip.style.gap = '4px';
-      chip.style.padding = '3px 8px';
+      chip.style.gap = '3px';
+      chip.style.padding = '1px 6px';
       chip.style.borderRadius = '999px';
-      chip.style.fontSize = '11px';
+      chip.style.fontSize = '10px';
       chip.style.fontWeight = '700';
-      chip.style.lineHeight = '1.35';
+      chip.style.lineHeight = '1.4';
       chip.style.fontVariantNumeric = 'tabular-nums';
       if (count > 0) {
         chip.style.background = spec.bg;
@@ -2421,7 +2467,7 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
       const marker = createElement('span', { text: spec.icon });
       marker.setAttribute('aria-hidden', 'true');
       marker.style.color = count > 0 ? spec.fg : spec.border;
-      marker.style.fontSize = '10px';
+      marker.style.fontSize = '9px';
       marker.style.lineHeight = '1';
       if (spec.key === 'active' && count > 0) {
         marker.dataset.cxPanelPulse = 'true';
@@ -2431,11 +2477,24 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
       legend.append(chip);
     }
 
+    const split = createElement('div');
+    split.dataset.cxExamSplit = twoColumn ? 'columns' : 'stack';
+    split.style.display = 'grid';
+    split.style.gridTemplateColumns = twoColumn ? 'minmax(175px, 38%) minmax(0, 62%)' : 'minmax(0, 1fr)';
+    split.style.gap = '8px';
+    split.style.alignItems = 'stretch';
+    split.style.flex = '1 1 auto';
+    split.style.minHeight = '0';
+    split.style.overflow = 'hidden';
+
     const list = createElement('div');
     list.dataset.workResultsList = 'true';
-    list.style.display = 'grid';
-    list.style.gap = '10px';
-    applyScrollPaneStyle(list, 260);
+    list.style.display = 'flex';
+    list.style.flexDirection = 'column';
+    list.style.gap = '4px';
+    applyScrollPaneStyle(list, twoColumn ? 360 : 168);
+    list.style.maxHeight = twoColumn ? 'min(420px, calc(100vh - 210px))' : '168px';
+    list.style.minHeight = '0';
     list.style.padding = '2px 4px 2px 2px';
 
     const selectResult = (index: number) => {
@@ -2455,96 +2514,187 @@ function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultSt
       item.dataset.cxResultStatus = tone;
       item.dataset.cxResultSelected = isSelected ? 'true' : 'false';
       item.setAttribute('aria-current', isSelected ? 'true' : 'false');
+      item.title = `${index + 1}. ${result.question || '未识别题目'}（${statusText}）`;
+      item.style.display = 'flex';
+      item.style.alignItems = 'center';
+      item.style.justifyContent = 'space-between';
+      item.style.gap = '6px';
       item.style.textAlign = 'left';
-      item.style.padding = '12px';
-      item.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
-      item.style.borderRadius = '10px';
+      item.style.padding = '5px 8px';
+      item.style.minHeight = '30px';
+      item.style.flexShrink = '0';
+      item.style.borderRadius = '8px';
       item.style.cursor = 'pointer';
       item.style.boxShadow = isSelected
-        ? `0 0 0 1px ${panelPinkTheme.primary}, 0 2px 6px ${panelShadowColor(0.10)}`
-        : `0 1px 3px ${panelShadowColor(0.06)}`;
+        ? `0 0 0 1px ${panelPinkTheme.primary}, 0 1px 4px ${panelShadowColor(0.10)}`
+        : 'none';
       let statusIcon = '○';
-      let statusBg = panelPinkTheme.surface;
       let statusFg = panelPinkTheme.muted;
-      let statusBorder = `1px dashed ${panelPinkTheme.borderStrong}`;
       if (tone === 'active') {
         item.style.border = `1px solid ${panelPinkTheme.activeBorder}`;
         item.style.background = panelPinkTheme.activeBg;
         statusIcon = '●';
-        statusBg = panelPinkTheme.surfaceStrong;
         statusFg = panelPinkTheme.activeFg;
-        statusBorder = `1px solid ${panelPinkTheme.activeBorder}`;
       } else if (tone === 'manual') {
         item.style.border = `1px solid ${panelPinkTheme.warningBorder}`;
         item.style.background = panelPinkTheme.warningBg;
         statusIcon = '✎';
-        statusBg = panelPinkTheme.surfaceStrong;
         statusFg = panelPinkTheme.warningFg;
-        statusBorder = `1px solid ${panelPinkTheme.warningBorder}`;
       } else if (tone === 'success') {
         item.style.border = `1px solid ${panelPinkTheme.successBorder}`;
         item.style.background = panelPinkTheme.successBg;
         statusIcon = '✓';
-        statusBg = panelPinkTheme.surfaceStrong;
         statusFg = panelPinkTheme.successFg;
-        statusBorder = `1px solid ${panelPinkTheme.successBorder}`;
       } else if (tone === 'danger') {
         item.style.border = `1px solid ${panelPinkTheme.dangerBorder}`;
         item.style.background = panelPinkTheme.dangerBg;
         statusIcon = '!';
-        statusBg = panelPinkTheme.surfaceStrong;
         statusFg = panelPinkTheme.dangerFg;
-        statusBorder = `1px solid ${panelPinkTheme.dangerBorder}`;
       } else {
         item.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
         item.style.background = panelPinkTheme.surfaceStrong;
       }
-      item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
+      item.style.borderLeft = isSelected ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
 
-      const question = createElement('div', { text: `${index + 1}. ${result.question || '未识别题目'}` });
-      question.style.fontWeight = '700';
-      question.style.wordBreak = 'break-word';
+      const question = createElement('span', { text: `${index + 1}. ${result.question || '未识别题目'}` });
+      question.style.fontSize = '12px';
+      question.style.fontWeight = isSelected ? '700' : '600';
       question.style.color = panelPinkTheme.text;
-      question.style.lineHeight = '1.6';
+      question.style.overflow = 'hidden';
+      question.style.textOverflow = 'ellipsis';
+      question.style.whiteSpace = 'nowrap';
+      question.style.minWidth = '0';
+      question.style.flex = '1 1 auto';
 
-      const statusRow = createElement('div');
-      statusRow.style.display = 'flex';
-      statusRow.style.alignItems = 'center';
-      statusRow.style.justifyContent = 'space-between';
-      statusRow.style.gap = '6px';
-      statusRow.style.flexWrap = 'wrap';
-      statusRow.style.marginTop = '6px';
+      const badge = createElement('span', { text: statusIcon });
+      badge.setAttribute('aria-label', statusText);
+      badge.style.fontSize = '11px';
+      badge.style.fontWeight = '800';
+      badge.style.color = statusFg;
+      badge.style.flexShrink = '0';
+      if (tone === 'active') badge.dataset.cxPanelPulse = 'true';
 
-      const status = createElement('span');
-      status.style.display = 'inline-flex';
-      status.style.alignItems = 'center';
-      status.style.gap = '4px';
-      status.style.padding = '2px 8px';
-      status.style.borderRadius = '999px';
-      status.style.fontSize = '11px';
-      status.style.fontWeight = '700';
-      status.style.background = statusBg;
-      status.style.color = statusFg;
-      status.style.border = statusBorder;
-      const iconSpan = createElement('span', { text: statusIcon });
-      iconSpan.setAttribute('aria-hidden', 'true');
-      if (tone === 'active') iconSpan.dataset.cxPanelPulse = 'true';
-      status.append(iconSpan, createElement('span', { text: statusText }));
-      statusRow.append(status);
-
-      if (isSelected) {
-        const currentTag = createElement('span', { text: '当前选中' });
-        currentTag.style.fontSize = '11px';
-        currentTag.style.fontWeight = '700';
-        currentTag.style.color = panelPinkTheme.primaryDeep;
-        statusRow.append(currentTag);
-      }
-
-      item.append(question, statusRow);
+      item.append(question, badge);
       item.onclick = () => selectResult(index);
       list.append(item);
     });
-    resultsSection.append(legend, list, createWorkResultsDetail(state.workResults.results[state.workResults.currentResultIndex], true));
+
+    const selectedIndex = Math.max(0, Math.min(state.workResults.currentResultIndex, state.workResults.results.length - 1));
+    const selected = state.workResults.results[selectedIndex];
+    const detailCard = createElement('div');
+    detailCard.dataset.cxExamDetail = 'true';
+    detailCard.style.display = 'flex';
+    detailCard.style.flexDirection = 'column';
+    detailCard.style.gap = '6px';
+    detailCard.style.padding = '8px 10px';
+    detailCard.style.borderRadius = '8px';
+    detailCard.style.background = panelPinkTheme.surface;
+    detailCard.style.border = `1px solid ${panelPinkTheme.border}`;
+    detailCard.style.minWidth = '0';
+    detailCard.style.minHeight = '0';
+    applyScrollPaneStyle(detailCard, twoColumn ? 360 : 210);
+    detailCard.style.maxHeight = twoColumn ? 'min(420px, calc(100vh - 210px))' : '210px';
+
+    if (selected) {
+      const detailMeta = createElement('div');
+      detailMeta.style.display = 'flex';
+      detailMeta.style.alignItems = 'center';
+      detailMeta.style.justifyContent = 'space-between';
+      detailMeta.style.gap = '6px';
+      detailMeta.style.flexShrink = '0';
+
+      const qLabel = createElement('div', {
+        text: `第 ${selectedIndex + 1} 题${selected.type ? ` · ${typeof formatQuestionTypeLabel === 'function' ? formatQuestionTypeLabel(selected.type) : selected.type}` : ''}`
+      });
+      qLabel.style.fontSize = '11px';
+      qLabel.style.fontWeight = '700';
+      qLabel.style.color = panelPinkTheme.muted;
+
+      const statusChip = typeof createStatusBadge === 'function'
+        ? createStatusBadge(selected)
+        : createElement('span', { text: formatWorkResultStatus(selected) });
+      detailMeta.append(qLabel, statusChip);
+
+      const stem = createElement('div', { text: selected.question || '未识别题目' });
+      stem.title = selected.question || '未识别题目';
+      stem.style.fontSize = '12px';
+      stem.style.fontWeight = '600';
+      stem.style.lineHeight = '1.4';
+      stem.style.color = panelPinkTheme.text;
+      stem.style.display = '-webkit-box';
+      stem.style.setProperty('-webkit-line-clamp', '2');
+      stem.style.setProperty('-webkit-box-orient', 'vertical');
+      stem.style.overflow = 'hidden';
+      stem.style.flexShrink = '0';
+      applyQuestionTextWrapStyle(stem);
+
+      detailCard.append(detailMeta, stem);
+
+      if (selected.error) {
+        const errBlock = typeof createErrorSummaryBlock === 'function'
+          ? createErrorSummaryBlock(selected.error, [], true)
+          : createElement('div', { text: selected.error });
+        detailCard.append(errBlock);
+      }
+
+      const answerItems: Array<{ provider: string; answer: string }> = [];
+      const infoErrors: string[] = [];
+      for (const info of selected.searchInfos || []) {
+        const provider = String(info.name || '题库').replace(/tiku(?:adapter|helper)/gi, '题库服务');
+        if (info.error) infoErrors.push(info.error);
+        for (const entry of info.results || []) {
+          const text = String(entry[1] || '').trim();
+          if (text) answerItems.push({ provider, answer: text });
+        }
+      }
+
+      if (answerItems.length > 0) {
+        const answersWrap = createElement('div');
+        answersWrap.style.display = 'grid';
+        answersWrap.style.gap = '6px';
+        for (const entry of answerItems) {
+          const answerBox = createElement('div');
+          answerBox.style.padding = '8px 10px';
+          answerBox.style.borderRadius = '8px';
+          answerBox.style.background = panelPinkTheme.surfaceStrong;
+          answerBox.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
+
+          const answerHead = createElement('div', { text: `参考答案 · ${entry.provider}` });
+          answerHead.style.fontSize = '10px';
+          answerHead.style.fontWeight = '700';
+          answerHead.style.color = panelPinkTheme.muted;
+          answerHead.style.marginBottom = '3px';
+
+          const answerText = createElement('div', { text: entry.answer });
+          answerText.style.fontSize = '14px';
+          answerText.style.fontWeight = '800';
+          answerText.style.lineHeight = '1.45';
+          answerText.style.color = panelPinkTheme.text;
+          answerText.style.wordBreak = 'break-word';
+          applyQuestionTextWrapStyle(answerText);
+
+          answerBox.append(answerHead, answerText);
+          answersWrap.append(answerBox);
+        }
+        detailCard.append(answersWrap);
+      } else if (infoErrors.length > 0) {
+        for (const errText of infoErrors) {
+          const errBlock = typeof createErrorSummaryBlock === 'function'
+            ? createErrorSummaryBlock(errText, [], true)
+            : createElement('div', { text: errText });
+          detailCard.append(errBlock);
+        }
+      } else {
+        const noAnswer = createElement('div', { text: selected.searching ? '正在搜题中…' : '题库没有返回答案。' });
+        noAnswer.style.fontSize = '12px';
+        noAnswer.style.color = panelPinkTheme.subtle;
+        noAnswer.style.padding = '6px 0';
+        detailCard.append(noAnswer);
+      }
+    }
+
+    split.append(list, detailCard);
+    resultsSection.append(legend, split);
   }
   container.append(resultsSection);
   return container;
@@ -4591,10 +4741,16 @@ function renderAppsPanel() {
  * 返回本次可用的外宽（含左右各一份安全边距）。
  */
 function resolvePanelOuterWidth(kind: 'workResults' | 'apps') {
-  const desired = kind === 'workResults' ? state.workResultsPanelWidth : 360;
-  const viewport = window.innerWidth || 0;
+  const baseDesired = kind === 'workResults' ? state.workResultsPanelWidth : 360;
+  const examExpanded = kind === 'workResults' && isWindowsHostRuntime() && !state.workResults?.ui?.collapsed;
+  const desired = examExpanded && baseDesired === 460 ? 640 : baseDesired;
+  const viewport = typeof window !== 'undefined' ? (window.innerWidth || 0) : 0;
   if (!Number.isFinite(viewport) || viewport <= 0) {
     return `${desired}px`;
+  }
+  if (examExpanded) {
+    const available = Math.max(240, viewport - PANEL_MIN_VIEWPORT_MARGIN * 2);
+    return `${Math.min(desired, available)}px`;
   }
   if (viewport >= PANEL_NARROW_VIEWPORT_PX) {
     return `${desired}px`;
@@ -4606,6 +4762,7 @@ function resolvePanelOuterWidth(kind: 'workResults' | 'apps') {
 
 function applyPanelVisual(panel: ScriptPanel | undefined, kind: 'workResults' | 'apps') {
   if (!panel) return;
+  const examCompact = kind === 'workResults' && isWindowsHostRuntime();
 
   panel.root.style.position = 'fixed';
   if (kind === 'workResults') {
@@ -4620,10 +4777,20 @@ function applyPanelVisual(panel: ScriptPanel | undefined, kind: 'workResults' | 
   panel.root.style.width = resolvePanelOuterWidth(kind);
   panel.root.style.boxSizing = 'border-box';
   panel.root.style.maxWidth = 'calc(100vw - 24px)';
-  panel.root.style.maxHeight = kind === 'workResults' ? '76vh' : '50vh';
-  panel.root.style.overflow = 'auto';
+  if (examCompact) {
+    const topPx = Number.parseFloat(panel.root.style.top) || 16;
+    panel.root.style.display = 'flex';
+    panel.root.style.flexDirection = 'column';
+    panel.root.style.maxHeight = `calc(100vh - ${Math.min(Math.max(topPx + 12, 24), 120)}px)`;
+    panel.root.style.overflow = 'hidden';
+  } else {
+    panel.root.style.display = '';
+    panel.root.style.flexDirection = '';
+    panel.root.style.maxHeight = kind === 'workResults' ? '76vh' : '50vh';
+    panel.root.style.overflow = 'auto';
+  }
   panel.root.style.overscrollBehavior = 'contain';
-  panel.root.style.scrollbarGutter = 'stable';
+  panel.root.style.scrollbarGutter = examCompact ? 'auto' : 'stable';
   panel.root.style.scrollbarWidth = 'thin';
   panel.root.dataset.chaoxingPlusTheme = resolvePanelThemeName();
   panel.root.style.background = panelPinkTheme.shellGradient;
@@ -4631,12 +4798,12 @@ function applyPanelVisual(panel: ScriptPanel | undefined, kind: 'workResults' | 
   panel.root.style.backdropFilter = 'none';
   panel.root.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
   panel.root.style.boxShadow = panelPinkTheme.shellShadow;
-  panel.root.style.borderRadius = kind === 'workResults' ? '16px' : '14px';
+  panel.root.style.borderRadius = examCompact ? '12px' : (kind === 'workResults' ? '16px' : '14px');
   panel.root.style.fontFamily = 'system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif';
-  panel.root.style.fontSize = '14px';
-  panel.root.style.lineHeight = '1.55';
+  panel.root.style.fontSize = examCompact ? '13px' : '14px';
+  panel.root.style.lineHeight = examCompact ? '1.45' : '1.55';
   panel.root.style.color = panelPinkTheme.text;
-  panel.root.style.padding = kind === 'workResults' ? '14px' : '12px';
+  panel.root.style.padding = examCompact ? '10px' : (kind === 'workResults' ? '14px' : '12px');
   // 干玻璃表面层（78-*.md §6.2，用户裁决 Q78-2）：只保留半透明底 + 高光描边，
   // 默认不含任何模糊。做成独立层而不是改 root 的 background/border —— 那三行与
   // root 的 borderTopColor 已被 pink-panel-ui.test.mjs:160-162 与

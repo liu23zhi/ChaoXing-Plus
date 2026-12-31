@@ -95,19 +95,20 @@
     return digit ? digit[1] : String(event.key || '').toLowerCase();
   }
 
-  // 这些组合由原始 CXExam 自己处理，页面无法用 preventDefault 挽回：
-  // Esc/Ctrl+W/Alt+Tab/Alt+Space/Alt+F1-F24/Win 组合会被其键盘钩子吞掉或
-  // 干预；Ctrl+Shift+Q 已在未注入的原始客户端上实测会直接退出客户端。
+  // 这些组合由原始 CXExam 或系统/CEF 保留，页面无法用 preventDefault 挽回：
+  // Esc/Ctrl+W/Alt+Tab/Alt+Space/Alt+F1-F24/Win 组合会被其键盘钩子吞掉或干预；
+  // Ctrl+Q/Ctrl+Shift+Q/Ctrl+F4 会退出或关闭客户端；F5/Ctrl+R/Alt+Left/Right 会重载或跳转；
+  // F11 会切换全屏（可能误触发退全屏自毁）；F12/Ctrl+Shift+I/J 触发 DevTools。
   // 对服务端下发的存量原始设置再做一次防御性校验，危险组合不启用功能。
   function shortcutBlockedByClient(shortcut) {
     if (!shortcut || !shortcut.key) return true;
     var key = shortcut.key;
     if (shortcut.meta || key === 'escape') return true;
-    if (shortcut.ctrl && key === 'w') return true;
-    if (shortcut.alt && key === 'tab') return true;
-    if (shortcut.alt && key === ' ') return true;
-    if (shortcut.alt && /^f(?:[1-9]|1[0-9]|2[0-4])$/.test(key)) return true;
-    return Boolean(shortcut.ctrl && shortcut.shift && key === 'q');
+    if (shortcut.ctrl && (key === 'w' || key === 'q' || key === 'r' || key === 'f4')) return true;
+    if (shortcut.ctrl && shortcut.shift && (key === 'i' || key === 'j')) return true;
+    if (key === 'f5' || key === 'f11' || key === 'f12') return true;
+    if (shortcut.alt && (key === 'tab' || key === ' ' || key === 'arrowleft' || key === 'arrowright')) return true;
+    return Boolean(shortcut.alt && /^f(?:[1-9]|1[0-9]|2[0-4])$/.test(key));
   }
 
   function shortcutMatches(event, shortcut) {
@@ -334,18 +335,20 @@
     var documents = panelDocuments();
     for (var index = 0; index < documents.length; index += 1) {
       var target = documents[index];
-      if (visible) {
-        // 显示前先补一次标记与样式：按住时文档结构可能刚建立。
-        applyPanelHoldModeIn(target);
-      }
       var root = target && target.documentElement;
       if (!root) {
         continue;
       }
+      if (visible && (root.getAttribute(PANEL_HOLD_ATTR) !== '1' || !target.getElementById(PANEL_HOLD_STYLE_ID))) {
+        // 显示前只在尚未建立标记或样式时补写，避免高频按键反复触发布局和事件。
+        applyPanelHoldModeIn(target);
+      }
       try {
         if (visible) {
-          root.setAttribute(PANEL_VISIBLE_ATTR, '1');
-        } else {
+          if (root.getAttribute(PANEL_VISIBLE_ATTR) !== '1') {
+            root.setAttribute(PANEL_VISIBLE_ATTR, '1');
+          }
+        } else if (root.getAttribute(PANEL_VISIBLE_ATTR) !== null) {
           root.removeAttribute(PANEL_VISIBLE_ATTR);
         }
       } catch (error) {
@@ -426,16 +429,29 @@
   // 页面提示“请先填写题库 key”时，这一行能直接区分“没下发”还是“页面读不到”。
   function reportPageConfig() {
     try {
+      var manualAnswer = Boolean(config && config[ANSWER_MODE_KEY] === 'manual');
+      var answerBlocked = manualAnswer && Boolean(config && config[ANSWER_KEY_KEY]) && !answerShortcut();
       send('page-config', {
         hasKey: Boolean(config && config['common.settings.tiku-adapter.key']),
         hasIdentity: Boolean(config && config['common.settings.tiku-adapter.script-identity']),
         hasBaseurl: Boolean(config && config['common.settings.tiku-adapter.baseurl']),
         panelMode: String((config && config[PANEL_MODE_KEY]) || ''),
-        noDiskWrite: Boolean(config && config[NO_DISK_WRITE_KEY])
+        noDiskWrite: Boolean(config && config[NO_DISK_WRITE_KEY]),
+        answerBlocked: answerBlocked
       });
     } catch (error) {
       // ignore
     }
+  }
+
+  function consumeHotkeyEvent(event) {
+    try { event.preventDefault(); } catch (error) { /* ignore */ }
+    try { event.stopPropagation(); } catch (error2) { /* ignore */ }
+    try {
+      if (typeof event.stopImmediatePropagation === 'function') {
+        event.stopImmediatePropagation();
+      }
+    } catch (error3) { /* ignore */ }
   }
 
   function installHotkeyBridge() {
@@ -446,8 +462,7 @@
         }
         var hold = panelHoldShortcut();
         if (hold && updatePanelHold(event, hold, true)) {
-          try { event.preventDefault(); } catch (error2) { /* ignore */ }
-          try { event.stopPropagation(); } catch (error3) { /* ignore */ }
+          consumeHotkeyEvent(event);
           return;
         }
         if (!event.repeat && shortcutMatches(event, answerShortcut())) {
@@ -458,7 +473,13 @@
       }, true);
       win.addEventListener('keyup', function (event) {
         var hold = panelHoldShortcut();
-        if (hold && event && !event[SYNTHETIC_FLAG]) updatePanelHold(event, hold, false);
+        if (hold && event && !event[SYNTHETIC_FLAG]) {
+          var wasShown = panelIsShown;
+          updatePanelHold(event, hold, false);
+          if (wasShown && !panelIsShown) {
+            consumeHotkeyEvent(event);
+          }
+        }
       }, true);
       // 失焦或切页时，页面可能收不到松键事件。
       win.addEventListener('blur', function () {
@@ -1404,13 +1425,26 @@ function isExamRelatedUrl(url) {
     }
 
     try {
-      var observer = new win.MutationObserver(function () {
+      var panelObserverTimer = null;
+      var flushPanelState = function () {
+        panelObserverTimer = null;
         var state = snapshot();
         if (state.count !== lastCount || state.visible !== lastVisible) {
           var removed = lastCount > state.count ? lastCount - state.count : 0;
           lastCount = state.count;
           lastVisible = state.visible;
           report('panel-state', { removed: removed });
+        }
+      };
+      var observer = new win.MutationObserver(function () {
+        // 合并高频 DOM 突变，避免 CEF75 在按住切换面板或答题渲染时触发同步回流和 CDP 控制台洪泛。
+        if (panelObserverTimer !== null) {
+          return;
+        }
+        if (typeof win.setTimeout === 'function') {
+          panelObserverTimer = win.setTimeout(flushPanelState, 150);
+        } else {
+          flushPanelState();
         }
       });
       observer.observe(doc.documentElement, { childList: true, subtree: true });
@@ -1591,15 +1625,61 @@ function isExamRelatedUrl(url) {
   }
 
   function whenDomReady(callback) {
+    var called = false;
+    var fallbackTimer = null;
+    var pollTimer = null;
+    function clearTimers() {
+      if (fallbackTimer !== null && typeof win.clearTimeout === 'function') {
+        win.clearTimeout(fallbackTimer);
+      }
+      if (pollTimer !== null && typeof win.clearTimeout === 'function') {
+        win.clearTimeout(pollTimer);
+      }
+      fallbackTimer = null;
+      pollTimer = null;
+    }
+    function invoke() {
+      if (called) {
+        return;
+      }
+      called = true;
+      clearTimers();
+      callback();
+    }
     try {
       if (doc.readyState === 'loading') {
-        doc.addEventListener('DOMContentLoaded', callback, { once: true });
+        doc.addEventListener('DOMContentLoaded', invoke, { once: true });
+        // 弱网下外部脚本可能长时间阻塞 DOMContentLoaded；body 就绪后尽早挂载折叠壳，
+        // 若超过 2.5s 仍未完成解析则幂等触发 ready，避免迟迟无法注入业务包和面板。
+        if (typeof win.setTimeout === 'function') {
+          var pollBody = function (remaining) {
+            pollTimer = null;
+            if (called || doc.readyState !== 'loading') {
+              return;
+            }
+            if (doc.body) {
+              try { mountPanelShell(); } catch (ignore) {}
+              if (fallbackTimer === null) {
+                fallbackTimer = win.setTimeout(invoke, 2500);
+              }
+              return;
+            }
+            if (remaining > 0) {
+              pollTimer = win.setTimeout(function () { pollBody(remaining - 1); }, 150);
+            }
+          };
+          if (doc.body) {
+            fallbackTimer = win.setTimeout(invoke, 2500);
+          } else {
+            pollTimer = win.setTimeout(function () { pollBody(20); }, 150);
+          }
+        }
         return;
       }
     } catch (error) {
       // ignore
     }
-    callback();
+    invoke();
   }
 
   // ---- 启动 ----
@@ -1694,8 +1774,130 @@ function isExamRelatedUrl(url) {
     }
   };
 
+  var ALLOWED_ERROR_TYPES = {
+    Error: true, TypeError: true, ReferenceError: true, SyntaxError: true, RangeError: true,
+    URIError: true, EvalError: true, AggregateError: true, DOMException: true, AbortError: true,
+    NetworkError: true, SecurityError: true, QuotaExceededError: true, DataCloneError: true,
+    TimeoutError: true, NotAllowedError: true, InvalidStateError: true, UnknownError: true
+  };
+  var OWN_SCRIPT_NAMES = {
+    'chaoxing-plus.windows.js': true,
+    'windows-bootstrap.js': true,
+    'trampoline.js': true
+  };
+  function sanitizeErrorType(err) {
+    if (!err || typeof err !== 'object') {
+      return '';
+    }
+    var name = typeof err.name === 'string' ? err.name.replace(/^\s+|\s+$/g, '') : '';
+    if (!name) {
+      return '';
+    }
+    return hasOwn(ALLOWED_ERROR_TYPES, name) ? name : 'UnknownError';
+  }
+  function sanitizeOwnScriptName(source) {
+    var text = typeof source === 'string' ? source.replace(/^\s+|\s+$/g, '') : '';
+    if (!text || /[:/\\?#]/.test(text)) {
+      return '';
+    }
+    return hasOwn(OWN_SCRIPT_NAMES, text) ? text : '';
+  }
+  function sanitizeOwnStack(err, fallbackFile, fallbackLine, fallbackCol) {
+    var frames = [];
+    var totalLen = 0;
+    var rawStack = (err && typeof err === 'object' && typeof err.stack === 'string') ? err.stack : '';
+    if (rawStack) {
+      var lines = rawStack.split(/\r?\n/);
+      var idx;
+      for (idx = 0; idx < lines.length && frames.length < 6; idx += 1) {
+        var line = lines[idx].replace(/^\s+|\s+$/g, '');
+        if (line.indexOf('at ') !== 0) {
+          continue;
+        }
+        var body = line.slice(3).replace(/^\s+|\s+$/g, '');
+        var fnName = '';
+        var locPart = body;
+        var openIdx = body.lastIndexOf(' (');
+        if (openIdx >= 0 && body.charAt(body.length - 1) === ')') {
+          var cand = body.slice(0, openIdx).replace(/^async\s+/, '').replace(/^\s+|\s+$/g, '');
+          if (/^[A-Za-z0-9_.$]{1,40}$/.test(cand)) {
+            fnName = cand;
+          }
+          locPart = body.slice(openIdx + 2, -1);
+        }
+        var locMatch = /^(.*):(\d{1,6}):(\d{1,6})$/.exec(locPart.replace(/^\s+|\s+$/g, ''));
+        if (!locMatch) {
+          continue;
+        }
+        var script = sanitizeOwnScriptName(locMatch[1]);
+        if (!script) {
+          continue;
+        }
+        var formatted = (fnName ? (fnName + '@') : '') + script + ':' + locMatch[2] + ':' + locMatch[3];
+        var extraLen = (frames.length > 0 ? 4 : 0) + formatted.length;
+        if (totalLen + extraLen > 280) {
+          break;
+        }
+        frames.push(formatted);
+        totalLen += extraLen;
+      }
+    }
+    if (frames.length === 0 && fallbackFile) {
+      var fbScript = sanitizeOwnScriptName(fallbackFile);
+      var fbLine = Number(fallbackLine);
+      var fbCol = Number(fallbackCol);
+      if (fbScript && isFinite(fbLine) && fbLine >= 0 && fbLine <= 999999 && isFinite(fbCol) && fbCol >= 0 && fbCol <= 999999) {
+        frames.push(fbScript + ':' + Math.floor(fbLine) + ':' + Math.floor(fbCol));
+      }
+    }
+    return frames.join(' <- ');
+  }
+
+  var runtimeErrorReports = 0;
+  function installRuntimeErrorReporter() {
+    try {
+      win.addEventListener('error', function (event) {
+        if (!isEnabled() || runtimeErrorReports >= 8) {
+          return;
+        }
+        runtimeErrorReports += 1;
+        var err = event && event.error;
+        var payload = { stage: 'window-error', top: isTopWindow() };
+        var errType = sanitizeErrorType(err);
+        var ownStack = sanitizeOwnStack(err, event && event.filename, event && event.lineno, event && event.colno);
+        if (errType) {
+          payload.errorType = errType;
+        }
+        if (ownStack) {
+          payload.stack = ownStack;
+        }
+        send('page-runtime', payload);
+      });
+      win.addEventListener('unhandledrejection', function (event) {
+        if (!isEnabled() || runtimeErrorReports >= 8) {
+          return;
+        }
+        runtimeErrorReports += 1;
+        var reason = event && event.reason;
+        var payload = { stage: 'unhandled-rejection', top: isTopWindow() };
+        var errType = sanitizeErrorType(reason);
+        var ownStack = sanitizeOwnStack(reason, '', -1, -1);
+        if (errType) {
+          payload.errorType = errType;
+        }
+        if (ownStack) {
+          payload.stack = ownStack;
+        }
+        send('page-runtime', payload);
+      });
+    } catch (error) {
+      // ignore runtime error listener failures
+    }
+  }
+
   installSilentControl();
   installHotkeyBridge();
+  installRuntimeErrorReporter();
 
   // 初始配置水合：先落 localStorage（业务 runtimeStore 读取主路径），属性在 documentElement 可用后补写。
   applySharedValues(config, false);
@@ -1733,3 +1935,4 @@ function isExamRelatedUrl(url) {
     send('ready', { origin: locationInfo.origin, path: locationInfo.path, version: BOOTSTRAP_VERSION, top: isTopWindow() });
   });
 })();
+//# sourceURL=windows-bootstrap.js

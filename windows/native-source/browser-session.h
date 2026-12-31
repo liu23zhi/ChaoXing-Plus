@@ -37,6 +37,7 @@ BOOL cx_browser_poll(CX_BROWSER_SESSION *session, BOOL *running,
 BOOL cx_browser_close(CX_BROWSER_SESSION *session, WCHAR *error, DWORD errorCapacity);
 void cx_browser_destroy(CX_BROWSER_SESSION *session);
 DWORD cx_browser_pid(const CX_BROWSER_SESSION *session);
+BOOL cx_browser_exit_code(const CX_BROWSER_SESSION *session, DWORD *exitCode);
 const WCHAR *cx_browser_profile(const CX_BROWSER_SESSION *session);
 const WCHAR *cx_browser_extension_id(const CX_BROWSER_SESSION *session);
 const WCHAR *cx_browser_extension_version(const CX_BROWSER_SESSION *session);

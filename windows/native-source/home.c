@@ -20,6 +20,7 @@
 #include "ordinary-channel.h"
 #include "ordinary-receipts.inc"
 #include "audit.h"
+#include "crash-log-util.h"
 
 #define HOME_CLASS L"CXPlusNativeHome"
 #define SETTINGS_CLASS L"CXPlusNativeHomeSettings"
@@ -1532,7 +1533,8 @@ static void home_device_release_stop(HOME_DEVICE_JOB *job) {
 static BOOL home_receipts_enabled(const HOME_STATE *state, const HA_NATIVE_OWNER *owner) {
     WCHAR generation[82];
     if (CompareStringOrdinal(owner->base, 8, L"https://", 8, TRUE) != CSTR_EQUAL && !cx_adapter_private_http(owner->base)) return FALSE;
-    if (lstrcmpA(owner->hash, CX_BROWSER_IMAGE_HASH) && lstrcmpA(owner->hash, CX_BROWSER_NOTICE_HASH)
+    if (lstrcmpA(owner->hash, CX_BROWSER_STACK_HASH) && lstrcmpA(owner->hash, CX_BROWSER_IMAGE_HASH)
+        && lstrcmpA(owner->hash, CX_BROWSER_NOTICE_HASH)
         && lstrcmpA(owner->hash, CX_AUTO_DIAGNOSTIC_HASH) && lstrcmpA(owner->hash, CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))
         return cx_ordinary_receipts_local_enabled(state->options->dataDir);
     if (lstrcmpA(owner->version, "v1.0")) return FALSE;
@@ -2165,9 +2167,26 @@ static void home_poll_sessions(HOME_STATE *state) {
     /* 远程自毁（TiKuHelper 2026-12-07）：窗口模式独立于 CDP 轮询；收到指令即关闭窗口，
        让宿主退出。本模式的删除目标由程序的既有自毁配置决定，这里不另开删除面。 */
     if (cx_script_lease_destroyed() && !state->closing) {
+        for (i = 0; i < state->sessionCapacity; ++i) {
+            if (state->sessions[i].runLog)
+                home_run_log_event(state->sessions[i].runLog, "warn", "stop",
+                    "收到服务端远程自毁指令，准备关闭多浏览器会话并退出，退出归因=收到服务端远程自毁指令");
+        }
         SendMessageW(state->window, WM_CLOSE, 0, 0); return;
     }
     if (!cx_script_lease_valid() && !state->closing) {
+        DWORD leaseHttp = 0;
+        CX_SCRIPT_LEASE_FAILURE leaseFail = cx_script_lease_last_failure(&leaseHttp);
+        for (i = 0; i < state->sessionCapacity; ++i) {
+            if (state->sessions[i].runLog) {
+                char critPart[144], leaseMsg[1024];
+                home_run_log_format_last_critical(state->sessions[i].runLog, critPart, sizeof(critPart));
+                wsprintfA(leaseMsg,
+                          "脚本租约或心跳已失效，宿主主动关闭多浏览器会话并退出：退出归因=脚本租约或心跳失效导致宿主主动关闭多浏览器会话(非浏览器先退)，失效原因=%s，HTTP状态=%lu，最近关键错误=%s",
+                          cx_log_lease_failure_zh((DWORD)leaseFail), (unsigned long)leaseHttp, critPart);
+                home_run_log_event(state->sessions[i].runLog, "error", "stop", leaseMsg);
+            }
+        }
         SendMessageW(state->window, WM_CLOSE, 0, 0); return;
     }
     if (state->worker) return;
@@ -2176,10 +2195,51 @@ static void home_poll_sessions(HOME_STATE *state) {
         if (!state->sessions[i].session) continue;
         error[0] = 0;
         if (!cx_browser_poll(state->sessions[i].session, &running, error, 256)) {
+            if (state->sessions[i].runLog) {
+                char reasonUtf8[192], msg[320];
+                cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+                wsprintfA(msg, "轮询浏览器进程状态失败（原因=%s）", reasonUtf8[0] ? reasonUtf8 : "无法查询作业对象状态");
+                home_run_log_event(state->sessions[i].runLog, "warn", "browser", msg);
+            }
             if (error[0]) home_status(state, error);
         } else if (!running) {
             /* 时机 2/4（141 §5.3）：进程自己退出 → 会话数 -1 后立即上报。 */
-            home_run_log_event(state->sessions[i].runLog, "info", "stop", "Browser process exited on its own");
+            if (state->sessions[i].runLog) {
+                HOME_RUN_LOG *rl = state->sessions[i].runLog;
+                DWORD exitCode = 0;
+                BOOL hasExitCode = cx_browser_exit_code(state->sessions[i].session, &exitCode);
+                BOOL isCrash = hasExitCode && cx_log_exit_code_is_crash(exitCode);
+                DWORD elapsedMs = rl->startedTick ? (GetTickCount() - rl->startedTick) : 0;
+                BOOL earlyExit = !isCrash && elapsedMs < 10000UL && (!hasExitCode || exitCode != 0);
+                const char *attribution = isCrash
+                    ? "独立浏览器主进程异常崩溃导致会话退出"
+                    : (earlyExit ? "独立浏览器启动后短时间内闪退导致会话退出" : "独立浏览器自行正常退出或由用户关闭");
+                char exitPart[160], critPart[144], msg[1024];
+                if (hasExitCode) {
+                    wsprintfA(exitPart, "0x%08lX（%s）", (unsigned long)exitCode, cx_log_exit_code_zh(exitCode));
+                } else {
+                    lstrcpynA(exitPart, "未获取到(可能为短生命周期启动器交接后退出)", sizeof(exitPart));
+                }
+                home_run_log_format_last_critical(rl, critPart, sizeof(critPart));
+                wsprintfA(msg, "%s：退出归因=%s，浏览器=%s，PID=%lu，主进程退出码=%s，已运行时长=%lums，退出前最近关键错误=%s",
+                          (isCrash || earlyExit) ? "独立浏览器进程异常退出/疑似闪退" : "独立浏览器进程已自行退出",
+                          attribution,
+                          rl->browserName[0] ? rl->browserName : "浏览器",
+                          (unsigned long)rl->browserPid, exitPart, (unsigned long)elapsedMs, critPart);
+                home_run_log_event(rl, (isCrash || earlyExit) ? "error" : "info",
+                                   (isCrash || earlyExit) ? "crash" : "stop", msg);
+                if (isCrash || earlyExit) {
+                    char stopLine[384];
+                    wsprintfA(stopLine, "会话因浏览器进程异常退出结束，退出归因=%s", attribution);
+                    home_run_log_event(rl, "error", "stop", stopLine);
+                }
+                if (error[0]) {
+                    char cleanErr[192], cleanMsg[320];
+                    cx_log_sanitize_wide(error, cleanErr, sizeof(cleanErr));
+                    wsprintfA(cleanMsg, "浏览器退出后临时资料清理提示：%s", cleanErr);
+                    home_run_log_event(rl, "warn", "cleanup", cleanMsg);
+                }
+            }
             home_ordinary_close_channel(&state->sessions[i]);
             cx_browser_destroy(state->sessions[i].session);
             state->sessions[i].session = NULL;
@@ -2188,6 +2248,8 @@ static void home_poll_sessions(HOME_STATE *state) {
             state->sessions[i].runLog = NULL;
             changed = TRUE;
             if (error[0]) home_status(state, error);
+        } else {
+            home_run_log_tick(state->sessions[i].runLog);
         }
     }
     home_refresh_list(state);
@@ -2295,8 +2357,20 @@ static DWORD WINAPI home_work(LPVOID context) {
         for (i = 0; i < state->sessionCapacity; ++i) {
             if (state->operation == HOME_CLOSE_SESSION && i != state->pendingSlot) continue;
             if (!state->sessions[i].session) continue;
-            home_run_log_event(state->sessions[i].runLog, "info", "stop", state->operation == HOME_CLOSE_SESSION
-                ? "Browser session close requested by user" : "Browser session close requested by application");
+            if (state->sessions[i].runLog) {
+                HOME_RUN_LOG *rl = state->sessions[i].runLog;
+                DWORD elapsedMs = rl->startedTick ? (GetTickCount() - rl->startedTick) : 0;
+                char stopMsg[384];
+                const char *attribution = state->operation == HOME_CLOSE_SESSION
+                    ? "用户主动关闭当前浏览器会话"
+                    : (state->operation == HOME_CLOSE_ALL ? "用户主动关闭全部浏览器会话" : "主程序退出主动关闭浏览器会话");
+                wsprintfA(stopMsg, "%s（浏览器=%s，PID=%lu，已运行时长=%lums），退出归因=%s",
+                          state->operation == HOME_CLOSE_SESSION ? "用户主动请求关闭当前浏览器会话"
+                              : (state->operation == HOME_CLOSE_ALL ? "用户请求关闭全部浏览器会话" : "主程序退出，正在关闭浏览器会话"),
+                          rl->browserName[0] ? rl->browserName : "浏览器",
+                          (unsigned long)rl->browserPid, (unsigned long)elapsedMs, attribution);
+                home_run_log_event(rl, "info", "stop", stopMsg);
+            }
             if (cx_browser_close(state->sessions[i].session, state->error, 512)) {
                 home_ordinary_close_channel(&state->sessions[i]);
                 cx_browser_destroy(state->sessions[i].session); state->sessions[i].session = NULL;
@@ -2305,7 +2379,13 @@ static DWORD WINAPI home_work(LPVOID context) {
                 else home_run_log_finish(state->sessions[i].runLog);
                 state->sessions[i].runLog = NULL;
             } else {
-                home_run_log_event(state->sessions[i].runLog, "warn", "stop", "Browser did not close; session kept active");
+                if (state->sessions[i].runLog) {
+                    char reasonUtf8[192], failMsg[320];
+                    cx_log_sanitize_wide(state->error, reasonUtf8, sizeof(reasonUtf8));
+                    wsprintfA(failMsg, "关闭浏览器会话未完成，会话继续保持活跃（原因=%s）",
+                              reasonUtf8[0] ? reasonUtf8 : "等待进程组退出超时");
+                    home_run_log_event(state->sessions[i].runLog, "warn", "stop", failMsg);
+                }
                 state->operationOK = FALSE;
             }
         }
@@ -2409,7 +2489,8 @@ static DWORD WINAPI home_work(LPVOID context) {
     native.instance = state->injectInstance;
     native.attach = home_ordinary_attach_channel;
     native.context = scope->channel;
-    native.imageAgreement = !lstrcmpA(scope->owner.version, "v1.0") && !lstrcmpA(scope->owner.hash, CX_BROWSER_IMAGE_HASH);
+    native.imageAgreement = !lstrcmpA(scope->owner.version, "v1.0")
+        && (!lstrcmpA(scope->owner.hash, CX_BROWSER_STACK_HASH) || !lstrcmpA(scope->owner.hash, CX_BROWSER_IMAGE_HASH));
     options.ordinary = &native;
     state->operationOK = cx_browser_start(&options, &state->pendingSession, state->error, 512);
     if (state->operationOK) {
@@ -4064,12 +4145,18 @@ BOOL cx_home_run(CX_OPTIONS *options, CX_HOME_CONFIG *config,
         if (!state->closing) home_auto_verify_start(state, TRUE);
     }
 message_loop:
+    home_crash_state = state;
+    InterlockedExchange(&home_crash_filter_entered, 0);
+    home_prev_exception_filter = SetUnhandledExceptionFilter(home_unhandled_exception_filter);
     while ((got = GetMessageW(&message, NULL, 0, 0)) > 0) {
         if (state->guide && (message.hwnd == state->guide || IsChild(state->guide, message.hwnd)))
             home_dispatch(state->guide, NULL, &message);
         else home_dispatch(window, state->examPage || !state->examRun ? &state->scriptView
             : state->ordinaryLayout ? &state->view : NULL, &message);
     }
+    SetUnhandledExceptionFilter(home_prev_exception_filter);
+    home_prev_exception_filter = NULL;
+    home_crash_state = NULL;
     home_practice_close(state);
     home_device_stop_diagnostics(state);
     if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
@@ -4094,7 +4181,8 @@ message_loop:
         home_ordinary_close_channel(&state->sessions[i]);
         if (state->sessions[i].session) cx_browser_destroy(state->sessions[i].session);
         if (state->sessions[i].runLog) {
-            home_run_log_event(state->sessions[i].runLog, "info", "stop", "Application exited while browser session was active");
+            home_run_log_event(state->sessions[i].runLog, "info", "stop",
+                "主程序退出时浏览器会话仍处于活跃状态，已收尾并封口日志，退出归因=主程序退出主动关闭浏览器会话");
             home_run_log_finish_sync(state->sessions[i].runLog);
             state->sessions[i].runLog = NULL;
         }

@@ -32,6 +32,9 @@ static volatile LONG lease_active, lease_invalid;
 static volatile LONG lease_destroy;
 /* 明文通道上收到（因而被忽略的）销毁指令：仅供诊断上报，不参与任何动作。 */
 static volatile LONG lease_destroy_ignored;
+/* 最近一次租约失效原因与 HTTP 状态码，用于区分租约心跳失败和客户端自身退出。 */
+static volatile LONG lease_last_failure;
+static volatile LONG lease_last_http_status;
 
 /* origin 是否以 https:// 开头（大小写不敏感）。只做前缀判断，不解析 URL ——
    path/origin 的一致性已由 cx_adapter_same_origin_path 校验。 */
@@ -264,20 +267,31 @@ static BOOL lease_fixed_control_fields(const char *body, const JT *tokens, int c
 }
 
 static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
-    CX_ADAPTER_REPLY reply; WCHAR authorization[LEASE_TOKEN_CAP + 8], error[256]; BOOL ok;
+    CX_ADAPTER_REPLY reply; WCHAR authorization[LEASE_TOKEN_CAP + 8], error[256]; BOOL ok, transportOk;
     JT tokens[32]; int count, value; WCHAR expiresAt[64]; ULONGLONG responseDeadline;
     int destroy; BOOL destroyDirective = FALSE;
-    if (now >= lease->deadline) return FALSE;
+    DWORD httpStatus = 0;
+    if (now >= lease->deadline) {
+        InterlockedExchange(&lease_last_failure, (LONG)CX_LEASE_FAIL_DEADLINE_EXPIRED);
+        InterlockedExchange(&lease_last_http_status, 0);
+        return FALSE;
+    }
     if (now < lease->heartbeatAt) return TRUE;
     lstrcpyW(authorization, L"Bearer "); lstrcatW(authorization, lease->token);
     ZeroMemory(&reply, sizeof(reply));
-    ok = cx_adapter_request_identity(lease->origin, L"POST", lease->path, authorization, lease->identity,
-        NULL, 10000, 65536, &reply, error, 256) && reply.status >= 200 && reply.status < 300;
+    transportOk = cx_adapter_request_identity(lease->origin, L"POST", lease->path, authorization, lease->identity,
+        NULL, 10000, 65536, &reply, error, 256);
+    httpStatus = reply.status;
+    ok = transportOk && reply.status >= 200 && reply.status < 300;
     if (ok) {
         count = jparse(reply.body, (int)reply.length, tokens, 32);
         value = count > 0 ? jkey(reply.body, tokens, 0, "expiresAt") : -1;
         ok = value >= 0 && jwstr(reply.body, tokens, value, expiresAt, 64)
             && lease_parse_deadline(expiresAt, &responseDeadline) && responseDeadline > now;
+        if (!ok) {
+            InterlockedExchange(&lease_last_failure, (LONG)CX_LEASE_FAIL_HEARTBEAT_INVALID);
+            InterlockedExchange(&lease_last_http_status, (LONG)httpStatus);
+        }
         /* 远程自毁（TiKuHelper 2026-12-06）：服务端销毁指令经心跳应答带回。
            只认 JSON 原始类型（type='p'）的字面 true —— 字符串 "true" 的
            token 同样指向 4 个字符 'true'，但 type='s'，必须区分；另外整个
@@ -290,6 +304,12 @@ static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
             if (length == 4 && fragment[0] == 't' && fragment[1] == 'r' && fragment[2] == 'u' && fragment[3] == 'e')
                 destroyDirective = TRUE;
         }
+    } else if (!transportOk) {
+        InterlockedExchange(&lease_last_failure, (LONG)CX_LEASE_FAIL_HEARTBEAT_NETWORK);
+        InterlockedExchange(&lease_last_http_status, 0);
+    } else {
+        InterlockedExchange(&lease_last_failure, (LONG)CX_LEASE_FAIL_HEARTBEAT_HTTP);
+        InterlockedExchange(&lease_last_http_status, (LONG)httpStatus);
     }
     cx_adapter_reply_free(&reply); SecureZeroMemory(authorization, sizeof(authorization));
     /* 公网明文上的销毁指令整条忽略：既不能执行（会被中间人伪造），也不能当作
@@ -302,7 +322,11 @@ static BOOL lease_poll(CX_SCRIPT_LEASE *lease, ULONGLONG now) {
             if (lease_destroy_event) SetEvent(lease_destroy_event);
         } else InterlockedExchange(&lease_destroy_ignored, TRUE);
     }
-    if (ok) lease->heartbeatAt = now + LEASE_MINUTE;
+    if (ok) {
+        InterlockedExchange(&lease_last_failure, (LONG)CX_LEASE_FAIL_NONE);
+        InterlockedExchange(&lease_last_http_status, 0);
+        lease->heartbeatAt = now + LEASE_MINUTE;
+    }
     return ok;
 }
 
@@ -325,6 +349,8 @@ static void lease_forget(void) {
     InterlockedExchange(&lease_invalid, FALSE);
     InterlockedExchange(&lease_destroy, FALSE);
     InterlockedExchange(&lease_destroy_ignored, FALSE);
+    InterlockedExchange(&lease_last_failure, (LONG)CX_LEASE_FAIL_NONE);
+    InterlockedExchange(&lease_last_http_status, 0);
     if (lease_destroy_event) ResetEvent(lease_destroy_event);
     SecureZeroMemory(&lease_current, sizeof(lease_current));
 }
@@ -339,9 +365,29 @@ void cx_script_lease_stop(void) {
 
 void cx_script_lease_cancel(void) {
     AcquireSRWLockExclusive(&lease_lifecycle);
-    if (cx_script_lease_active()) InterlockedExchange(&lease_invalid, TRUE);
+    if (cx_script_lease_active()) {
+        InterlockedExchange(&lease_last_failure, (LONG)CX_LEASE_FAIL_CANCELLED);
+        InterlockedExchange(&lease_last_http_status, 0);
+        InterlockedExchange(&lease_invalid, TRUE);
+    }
     if (lease_stop) SetEvent(lease_stop);
     ReleaseSRWLockExclusive(&lease_lifecycle);
+}
+
+CX_SCRIPT_LEASE_FAILURE cx_script_lease_last_failure(DWORD *httpStatusOut) {
+    CX_SCRIPT_LEASE_FAILURE reason = (CX_SCRIPT_LEASE_FAILURE)InterlockedCompareExchange(&lease_last_failure, 0, 0);
+    DWORD status = (DWORD)InterlockedCompareExchange(&lease_last_http_status, 0, 0);
+    if (reason == CX_LEASE_FAIL_NONE && cx_script_lease_active()) {
+        AcquireSRWLockShared(&lease_lifecycle);
+        if (cx_script_lease_active()
+            && lease_effective_now(&lease_current, lease_now(), GetTickCount()) >= lease_current.deadline) {
+            reason = CX_LEASE_FAIL_DEADLINE_EXPIRED;
+            status = 0;
+        }
+        ReleaseSRWLockShared(&lease_lifecycle);
+    }
+    if (httpStatusOut) *httpStatusOut = status;
+    return reason;
 }
 
 BOOL cx_script_lease_start(const WCHAR *origin, const WCHAR *heartbeatUrl,

@@ -340,12 +340,17 @@ test('an existing device acceptance cannot authorize image collection under an u
 });
 
 test('only a pending one-way upgrade from an earlier reviewed v1.0 notice prompts a new image decision', async () => {
-  const { canReviewUpdatedNotice, EXTENSION_IMAGE_HASH } = await import('../src/extension-agreement-core.js');
+  const { canReviewUpdatedNotice, EXTENSION_IMAGE_HASH, EXTENSION_IMAGE_V1_HASH, EXTENSION_STACK_HASH } = await import('../src/extension-agreement-core.js');
   const old = { version: 'v1.0', hash: '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016' };
+  const imgV1 = { version: 'v1.0', hash: EXTENSION_IMAGE_V1_HASH };
   const next = { version: 'v1.0', content_hash: EXTENSION_IMAGE_HASH, needsAcceptance: true };
+  assert.equal(EXTENSION_IMAGE_HASH, EXTENSION_STACK_HASH);
   assert.equal(canReviewUpdatedNotice(old, next), true);
+  assert.equal(canReviewUpdatedNotice(imgV1, next), true);
+  assert.equal(canReviewUpdatedNotice(imgV1, { ...next, needsAcceptance: false }), false);
   assert.equal(canReviewUpdatedNotice(old, { ...next, needsAcceptance: false }), false);
   assert.equal(canReviewUpdatedNotice({ ...old, hash: '0'.repeat(64) }, next), false);
   assert.equal(canReviewUpdatedNotice(old, { ...next, content_hash: '0'.repeat(64) }), false);
   assert.equal(canReviewUpdatedNotice({ ...old, hash: EXTENSION_IMAGE_HASH }, { ...next, content_hash: old.hash }), false);
+  assert.equal(canReviewUpdatedNotice({ ...old, hash: EXTENSION_STACK_HASH }, { ...next, content_hash: EXTENSION_IMAGE_V1_HASH }), false);
 });

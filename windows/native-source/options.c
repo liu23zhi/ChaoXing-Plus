@@ -194,8 +194,20 @@ static BOOL cx_shortcut_blocked(const WCHAR *value) {
     if (cx_token_eq(value + baseBegin, baseLen, L"Space")) return hasAlt;
     /* 钩子只判断"Ctrl 按住 + 基础键 W"，Shift/Alt 都救不回来。 */
     if (cx_token_eq(value + baseBegin, baseLen, L"W")) return hasCtrl;
-    /* 已证实会让原始 CXExam 退出的组合；Alt 存在时也保守拒绝。 */
-    if (hasCtrl && hasShift && cx_token_eq(value + baseBegin, baseLen, L"Q")) return TRUE;
+    /* 已证实会让原始 CXExam 退出的组合（Ctrl+Shift+Q）以及关闭/重载/开发者工具保留键。 */
+    if (hasCtrl && (cx_token_eq(value + baseBegin, baseLen, L"Q")
+        || cx_token_eq(value + baseBegin, baseLen, L"R")
+        || cx_token_eq(value + baseBegin, baseLen, L"F4"))) return TRUE;
+    if (hasCtrl && hasShift && (cx_token_eq(value + baseBegin, baseLen, L"I")
+        || cx_token_eq(value + baseBegin, baseLen, L"J"))) return TRUE;
+    /* F5（重载）、F11（切换全屏，可能误触退全屏自毁）、F12（DevTools）均保留给客户端/系统。 */
+    if (cx_token_eq(value + baseBegin, baseLen, L"F5")
+        || cx_token_eq(value + baseBegin, baseLen, L"F11")
+        || cx_token_eq(value + baseBegin, baseLen, L"F12")) return TRUE;
+    if (hasAlt && (cx_token_eq(value + baseBegin, baseLen, L"ArrowLeft")
+        || cx_token_eq(value + baseBegin, baseLen, L"ArrowRight")
+        || cx_token_eq(value + baseBegin, baseLen, L"Left")
+        || cx_token_eq(value + baseBegin, baseLen, L"Right"))) return TRUE;
     if (hasAlt && baseLen >= 2 && baseLen <= 3 && cx_upper(value[baseBegin]) == L'F') {
         int k, digits = 0, number = 0;
         for (k = baseBegin + 1; k < baseBegin + baseLen; ++k) {
@@ -1307,12 +1319,12 @@ BOOL cx_options_finalize(CX_OPTIONS *o, WCHAR *error, DWORD errorCap) {
     if (o->port != 0 && (o->port < 1024 || o->port > 65534)) { cx_error(error, errorCap, L"CEF75 launch port must be 0 (automatic) or 1024 to 65534"); return FALSE; }
     if (o->answerKey[0] && !cx_shortcut(o->answerKey)) { cx_error(error, errorCap, L"answer-key must contain one base key"); return FALSE; }
     if (o->answerKey[0] && cx_shortcut_blocked(o->answerKey)) {
-        cx_error(error, errorCap, L"answer-key is swallowed by the exam client keyboard hook or reserved to exit CXExam: avoid Esc, Ctrl+W, Ctrl+Shift+Q, Alt+Tab, Alt+Space, Alt+F1-F24 and any Win combination");
+        cx_error(error, errorCap, L"answer-key is swallowed by the exam client keyboard hook or reserved by CXExam: avoid Esc, Ctrl+W/Q/R/F4, Ctrl+Shift+I/J, F5/F11/F12, Alt+Tab/Space/Left/Right/F1-F24 and any Win combination");
         return FALSE;
     }
     { int k; for (k = 0; k < o->selfDestructKeyCount; ++k) {
         if (cx_shortcut_blocked(o->selfDestructKeys[k])) {
-            cx_error(error, errorCap, L"self-destruct-key is swallowed by the exam client keyboard hook or reserved to exit CXExam: avoid Esc, Ctrl+W, Ctrl+Shift+Q, Alt+Tab, Alt+Space, Alt+F1-F24 and any Win combination");
+            cx_error(error, errorCap, L"self-destruct-key is swallowed by the exam client keyboard hook or reserved by CXExam: avoid Esc, Ctrl+W/Q/R/F4, Ctrl+Shift+I/J, F5/F11/F12, Alt+Tab/Space/Left/Right/F1-F24 and any Win combination");
             return FALSE;
         }
     } }

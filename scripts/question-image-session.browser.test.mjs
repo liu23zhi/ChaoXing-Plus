@@ -54,7 +54,7 @@ for (const mode of ['extension', 'native_browser', 'script']) {
         const realFetch = window.fetch;
         window.fetch = async (url, init) => {
           if (String(url).startsWith('data:')) return realFetch(url, init);
-          if (url.endsWith('/health')) return Response.json({imageEvidenceVersion:v2 ? 2 : undefined, imageAgreementHash:'97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746'});
+          if (url.endsWith('/health')) return Response.json({imageEvidenceVersion:v2 ? 2 : undefined, imageAgreementHash:'87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1'});
           const payload = JSON.parse(init.body);
           const e = payload.questionEvidence;
           posts.push([new URL(url).pathname, e.stemImages.filter(i => i.base64).length,

@@ -1,11 +1,10 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$LogPath,
     [Parameter(Mandatory = $true)][string]$StopFile,
     [Parameter(Mandatory = $true)][int]$ParentPid
 )
 
-# Deliberate, visible diagnostic capture for the disposable test sandbox only.
-# It records key transitions and the foreground window while the launcher runs.
+# 仅供隔离测试沙盒使用的本地按键与前台窗口时间线观测器（不拦截、不合成按键）。
 $source = @'
 using System;
 using System.Diagnostics;
@@ -85,11 +84,11 @@ public static class SandboxKeyTrace
     public static void Run(string logPath, string stopPath, int parentPid)
     {
         bool[] wasDown = new bool[256];
-        UTF8Encoding encoding = new UTF8Encoding(false);
+        UTF8Encoding encoding = new UTF8Encoding(true);
         using (StreamWriter writer = new StreamWriter(logPath, false, encoding))
         {
             writer.AutoFlush = true;
-            writer.WriteLine("timestamp\tevent\tvk\tkey\tforeground_pid\tforeground_process\tforeground_title");
+            writer.WriteLine("时间\t动作\t虚拟键码\t按键名\t前台PID\t前台进程\t前台窗口标题");
             while (!File.Exists(stopPath))
             {
                 try { Process.GetProcessById(parentPid); }
@@ -110,7 +109,7 @@ public static class SandboxKeyTrace
                     wasDown[vk] = down;
                     string line = String.Format(System.Globalization.CultureInfo.InvariantCulture,
                         "{0:yyyy-MM-ddTHH:mm:ss.fffK}\t{1}\t0x{2:X2}\t{3}\t{4}\t{5}\t{6}",
-                        DateTime.Now, down ? "down" : "up", vk, KeyName(vk), processId, Clean(processName), windowTitle);
+                        DateTime.Now, down ? "按下" : "松开", vk, KeyName(vk), processId, Clean(processName), windowTitle);
                     writer.WriteLine(line);
                 }
                 Thread.Sleep(8);

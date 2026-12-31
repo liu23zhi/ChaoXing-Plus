@@ -11,6 +11,7 @@
 #include "session.h"
 #include "selection.h"
 #include "audit.h"
+#include "crash-log-util.h"
 #include "silent.h"
 #include "purge.h"
 #include "wipe.h"
@@ -52,6 +53,7 @@ typedef struct H_NATIVE_PAGE {
     CX_SESSION *state;
     DWORD nextId;
     DWORD ensureAt;
+    DWORD ensureStage;
     DWORD retryAt;
     BOOL ensurePending;
     BOOL seen;
@@ -112,7 +114,24 @@ typedef enum H_EVAL_STATE {
 } H_EVAL_STATE;
 static H_EVAL_STATE h_last_eval_state = H_EVAL_UNCONFIRMED;
 static DWORD h_client_pid, h_started, h_duration;
+static HANDLE h_client_handle = NULL;
 static DWORD h_bundles_completed;
+static const char *h_active_stage = "初始化";
+static DWORD h_last_client_exit_code = 0;
+static BOOL h_last_client_exit_known = FALSE;
+static BOOL h_client_exit_diagnosed = FALSE;
+static BOOL h_client_alive_at_stop = FALSE;
+static DWORD h_tree_crashed_seen = 0;
+static DWORD h_last_health_check_at = 0;
+static DWORD h_last_client_handles = 0;
+static DWORD h_last_client_ws_mb = 0;
+static char h_exit_attribution[160];
+static char h_last_critical_event[24];
+static char h_last_critical_msg[224];
+static DWORD h_last_critical_at = 0;
+static DWORD h_run_log_last_urgent_tick = 0;
+static volatile LONG h_crash_filter_entered = 0;
+static volatile LONG h_ctrl_signal_logged = 0;
 static int h_exit_code;
 static CX_AUDIT *h_audit;
 static CX_DIAGNOSTICS *h_diagnostics;
@@ -516,21 +535,17 @@ static void h_ui_reset_document(H_NATIVE_PAGE *page) {
     page->uiReady = FALSE; page->uiContext = 0;
     ++page->uiEpoch; page->uiDelivered = 0; page->uiRetryAt = 0;
 }
-static void h_ui_audit_event(const char *level, const char *event, const char *message) {
-    const char *code = NULL;
+static void h_ui_audit_event_ex(const char *level, const char *event, const char *explicitCode) {
+    const char *code = explicitCode;
     BOOL success = lstrcmpA(level, "info") == 0;
-    if (lstrcmpA(event, "start") == 0) code = "host-started";
-    else if (lstrcmpA(event, "launch") == 0 && lstrcmpA(message, "Owned client started") == 0) code = "client-started";
-    else if (lstrcmpA(event, "session") == 0) {
-        if (lstrcmpA(message, "CDP page connected") == 0) code = "session-connected";
-        else if (lstrcmpA(message, "CDP page reconnected") == 0) code = "session-reconnected";
-        else if (lstrcmpA(message, "CDP connection failed; retry scheduled") == 0
-            || lstrcmpA(message, "CDP connection closed; retry scheduled") == 0) code = "session-retry";
-    } else if (lstrcmpA(event, "bootstrap") == 0) code = success ? "bootstrap-ready" : "bootstrap-failed";
-    else if (lstrcmpA(event, "bundle") == 0) code = success ? "bundle-ready" : "bundle-failed";
-    else if (lstrcmpA(event, "config") == 0) code = success ? "config-updated" : "config-failed";
-    else if (lstrcmpA(event, "page") == 0) code = "page-error";
-    else if (lstrcmpA(event, "nav") == 0) code = "top-navigated";
+    if (!code) {
+        if (lstrcmpA(event, "start") == 0) code = "host-started";
+        else if (lstrcmpA(event, "bootstrap") == 0) code = success ? "bootstrap-ready" : "bootstrap-failed";
+        else if (lstrcmpA(event, "bundle") == 0) code = success ? "bundle-ready" : "bundle-failed";
+        else if (lstrcmpA(event, "config") == 0) code = success ? "config-updated" : "config-failed";
+        else if (lstrcmpA(event, "page") == 0 && !success) code = "page-error";
+        else if (lstrcmpA(event, "nav") == 0) code = "top-navigated";
+    }
     if (success && h_task_pending && !h_current_task.top
         && (lstrcmpA(event, "bootstrap") == 0 || lstrcmpA(event, "bundle") == 0 || lstrcmpA(event, "config") == 0)) return;
     if (code) h_ui_record(success ? "info" : (lstrcmpA(level, "error") == 0 ? "error" : "warn"), code);
@@ -539,14 +554,27 @@ static void h_ui_audit_event(const char *level, const char *event, const char *m
 static CRITICAL_SECTION h_audit_lock;
 static BOOL h_audit_lock_ready = FALSE;
 
-static void h_audit_event(const char *level, const char *event, const char *message) {
+static void h_audit_event_ui(const char *level, const char *event, const char *uiCode, const char *message) {
     WCHAR error[256];
     BOOL logged;
+    const char *zhLevel = cx_log_level_zh(level);
+    const char *zhEvent = cx_log_event_zh(event);
     if (h_audit_lock_ready) EnterCriticalSection(&h_audit_lock);
-    h_ui_audit_event(level, event, message);
-    logged = !h_audit || cx_audit_log(h_audit, level, event, message, error, 256);
+    h_ui_audit_event_ex(level, event, uiCode);
+    if ((lstrcmpA(level, "error") == 0 || lstrcmpA(level, "warn") == 0)
+        && lstrcmpA(event, "report") != 0 && lstrcmpA(event, "summary") != 0
+        && lstrcmpA(event, "stop") != 0 && lstrcmpA(event, "client-exit") != 0) {
+        cx_log_copy_utf8_trunc(h_last_critical_event, sizeof(h_last_critical_event), zhEvent);
+        cx_log_copy_utf8_trunc(h_last_critical_msg, sizeof(h_last_critical_msg), message ? message : "");
+        h_last_critical_at = GetTickCount();
+        if (!h_last_critical_at) h_last_critical_at = 1;
+    }
+    logged = !h_audit || cx_audit_log(h_audit, zhLevel, zhEvent, message, error, 256);
     if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
-    if (!logged && !h_quiet) h_print(L"[audit] File logging failed; continuing without the log file.\r\n");
+    if (!logged && !h_quiet) h_print(L"[日志] 本地日志文件写入失败，继续在内存中记录并上报。\r\n");
+}
+static void h_audit_event(const char *level, const char *event, const char *message) {
+    h_audit_event_ui(level, event, NULL, message);
 }
 static BOOL h_script_run_log_current(void *unused, const CX_OWNED_RUN_GRANT *grant) {
     (void)unused;
@@ -597,8 +625,9 @@ static DWORD WINAPI h_run_log_snapshot_work(LPVOID opaque) {
         const char *latestText = NULL;
         DWORD latestLength = 0, latestLines = 0;
         BOOL latestTruncated = FALSE;
-        wsprintfA(message, "Run log snapshot uploaded: bytes=%lu lines=%lu truncated=%d in_progress=%d",
-                  job->length, job->lines, job->truncated ? 1 : 0, job->inProgress ? 1 : 0);
+        wsprintfA(message, "运行日志周期快照上传成功：字节=%lu，行数=%lu，截断=%s，状态=%s",
+                  (unsigned long)job->length, (unsigned long)job->lines,
+                  job->truncated ? "是" : "否", job->inProgress ? "运行中" : "已封口");
         h_audit_event("info", "report", message);
         /* The confirmation line itself is new audit data. Absorb it into the
            high-water mark so acknowledging an idle snapshot cannot schedule
@@ -611,8 +640,9 @@ static DWORD WINAPI h_run_log_snapshot_work(LPVOID opaque) {
         if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
         InterlockedExchange(&h_run_log_stream_retry, 0);
     } else {
-        wsprintfA(message, "Run log snapshot upload failed; next interval will retry: bytes=%lu lines=%lu truncated=%d in_progress=%d",
-                  job->length, job->lines, job->truncated ? 1 : 0, job->inProgress ? 1 : 0);
+        wsprintfA(message, "运行日志周期快照上传失败，将在下一周期重试：字节=%lu，行数=%lu，截断=%s，状态=%s",
+                  (unsigned long)job->length, (unsigned long)job->lines,
+                  job->truncated ? "是" : "否", job->inProgress ? "运行中" : "已封口");
         h_audit_event("warn", "report", message);
         InterlockedExchange(&h_run_log_stream_retry, 1);
     }
@@ -665,7 +695,7 @@ static BOOL h_run_log_stream_tick_ex(BOOL immediate) {
         BOOL hadJob = job != NULL;
         h_run_log_snapshot_free(job);
         InterlockedExchange(&h_run_log_upload_busy, 0);
-        if (hadJob) h_audit_event("warn", "report", "Run log snapshot could not be scheduled for upload");
+        if (hadJob) h_audit_event("warn", "report", "运行日志快照投递后台线程失败");
         return FALSE;
     }
     return TRUE;
@@ -675,11 +705,20 @@ static void h_run_log_stream_tick(void) {
     (void)h_run_log_stream_tick_ex(FALSE);
 }
 
+/* 快捷键触发、页面崩溃或注入失败等关键诊断节点，带 800ms 最小节流立即触发一次快照上传，
+   避免客户端或宿主随后闪退导致关键日志留在内存未发出。 */
+static void h_run_log_urgent_tick(void) {
+    DWORD now = GetTickCount();
+    if (h_run_log_last_urgent_tick && now - h_run_log_last_urgent_tick < 800UL) return;
+    h_run_log_last_urgent_tick = now ? now : 1;
+    (void)h_run_log_stream_tick_ex(TRUE);
+}
+
 static BOOL h_run_log_stream_finalize(void) {
     const char *text = NULL;
     DWORD length = 0, lines = 0;
     BOOL truncated = FALSE, snapshotReady = FALSE, uploaded = FALSE;
-    char message[160];
+    char message[256];
     InterlockedExchange(&h_run_log_stream_finalized, 1);
     while (InterlockedCompareExchange(&h_run_log_upload_busy, 0, 0) != 0) Sleep(10);
     if (!h_audit || !h_script_session_config || !h_script_session_config->verifiedExam.token[0]) return FALSE;
@@ -691,15 +730,143 @@ static BOOL h_run_log_stream_finalize(void) {
     }
     if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
     if (snapshotReady && uploaded) {
-        wsprintfA(message, "Final run log uploaded: bytes=%lu lines=%lu truncated=%d in_progress=0",
-                  length, lines, truncated ? 1 : 0);
+        wsprintfA(message, "最终运行日志已封口上传：字节=%lu，行数=%lu，截断=%s",
+                  (unsigned long)length, (unsigned long)lines, truncated ? "是" : "否");
         h_audit_event("info", "report", message);
     } else if (snapshotReady) {
-        wsprintfA(message, "Final run log upload did not complete: bytes=%lu lines=%lu truncated=%d in_progress=0; last progress snapshot remains available",
-                  length, lines, truncated ? 1 : 0);
+        wsprintfA(message, "最终运行日志封口上传未完成（保留最近一次进度快照）：字节=%lu，行数=%lu，截断=%s",
+                  (unsigned long)length, (unsigned long)lines, truncated ? "是" : "否");
         h_audit_event("warn", "report", message);
     }
     return uploaded;
+}
+
+/* 宿主自身未捕获异常兜底：记录异常码、模块基名与 RVA、阶段信息，并尽力紧急冲刷当前运行日志。 */
+static LONG WINAPI h_unhandled_exception_filter(EXCEPTION_POINTERS *exceptionInfo) {
+    DWORD code = 0, flags = 0, rva = 0;
+    PVOID addr = NULL;
+    char modName[96], message[512];
+    WCHAR logErr[128];
+    BOOL locked = FALSE;
+    if (InterlockedExchange(&h_crash_filter_entered, 1) != 0) return EXCEPTION_CONTINUE_SEARCH;
+    if (exceptionInfo && exceptionInfo->ExceptionRecord) {
+        code = exceptionInfo->ExceptionRecord->ExceptionCode;
+        flags = exceptionInfo->ExceptionRecord->ExceptionFlags;
+        addr = exceptionInfo->ExceptionRecord->ExceptionAddress;
+    }
+    cx_log_module_from_addr(addr, modName, sizeof(modName), &rva);
+    wsprintfA(message,
+              "宿主程序发生未捕获异常（闪退）：异常码=0x%08lX（%s），标志=0x%08lX，模块=%s+0x%08lX，线程ID=%lu，当前阶段=%s，托管客户端PID=%lu",
+              (unsigned long)code, cx_log_exit_code_zh(code), (unsigned long)flags,
+              modName, (unsigned long)rva, (unsigned long)GetCurrentThreadId(),
+              h_active_stage ? h_active_stage : "未知", (unsigned long)h_client_pid);
+    if (h_audit) {
+        if (h_audit_lock_ready) locked = TryEnterCriticalSection(&h_audit_lock);
+        if (!h_audit_lock_ready || locked) {
+            const char *text = NULL;
+            DWORD length = 0, lines = 0;
+            BOOL truncated = FALSE;
+            (void)cx_audit_log(h_audit, "错误", "进程崩溃", message, logErr, 128);
+            if (h_script_session_config && h_script_session_config->verifiedExam.token[0]
+                && cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated)) {
+                (void)cx_adapter_report_script_run_log_snapshot(&h_script_session_config->verifiedExam,
+                    h_script_run_log_current, NULL, text, length, truncated, FALSE);
+            }
+            if (locked) LeaveCriticalSection(&h_audit_lock);
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* 控制台或系统级终止信号兜底（如 Ctrl+C、关闭控制台、系统注销/关机）：
+   不阻断正常退出流程，仅在退出前记录信号与客户端存活状态并尽力上传当前快照。 */
+static BOOL WINAPI h_console_ctrl_handler(DWORD ctrlType) {
+    char message[512];
+    BOOL clientAlive;
+    WCHAR logErr[128];
+    const char *signalZh = "其他系统终止信号";
+    if (InterlockedExchange(&h_ctrl_signal_logged, 1) != 0) return FALSE;
+    switch (ctrlType) {
+        case CTRL_C_EVENT: signalZh = "Ctrl+C中断(CTRL_C_EVENT)"; break;
+        case CTRL_BREAK_EVENT: signalZh = "Ctrl+Break中断(CTRL_BREAK_EVENT)"; break;
+        case CTRL_CLOSE_EVENT: signalZh = "控制台窗口被关闭(CTRL_CLOSE_EVENT)"; break;
+        case CTRL_LOGOFF_EVENT: signalZh = "系统注销(CTRL_LOGOFF_EVENT)"; break;
+        case CTRL_SHUTDOWN_EVENT: signalZh = "系统关机(CTRL_SHUTDOWN_EVENT)"; break;
+        default: break;
+    }
+    clientAlive = h_client_pid ? proc_alive(h_client_pid) : FALSE;
+    wsprintfA(message,
+              "宿主收到外部终止信号：%s（托管客户端PID=%lu，此时客户端存活=%s，当前阶段=%s，退出归因=宿主收到外部终止信号）",
+              signalZh, (unsigned long)h_client_pid, clientAlive ? "是" : "否",
+              h_active_stage ? h_active_stage : "未知");
+    if (h_audit) {
+        BOOL locked = FALSE;
+        if (h_audit_lock_ready) locked = TryEnterCriticalSection(&h_audit_lock);
+        if (!h_audit_lock_ready || locked) {
+            const char *text = NULL;
+            DWORD length = 0, lines = 0;
+            BOOL truncated = FALSE;
+            (void)cx_audit_log(h_audit, "警告", "结束", message, logErr, 128);
+            if (h_script_session_config && h_script_session_config->verifiedExam.token[0]
+                && cx_audit_snapshot(h_audit, &text, &length, &lines, &truncated)) {
+                (void)cx_adapter_report_script_run_log_snapshot(&h_script_session_config->verifiedExam,
+                    h_script_run_log_current, NULL, text, length, truncated, FALSE);
+            }
+            if (locked) LeaveCriticalSection(&h_audit_lock);
+        }
+    }
+    return FALSE;
+}
+
+static void h_format_last_critical(char *out, DWORD cap) {
+    char ev[24], msg[160];
+    DWORD at = 0;
+    if (!out || cap < 8) return;
+    out[0] = 0;
+    ev[0] = msg[0] = 0;
+    if (h_audit_lock_ready) EnterCriticalSection(&h_audit_lock);
+    if (h_last_critical_at && h_last_critical_msg[0]) {
+        cx_log_copy_utf8_trunc(ev, sizeof(ev), h_last_critical_event);
+        cx_log_copy_utf8_trunc(msg, sizeof(msg), h_last_critical_msg);
+        at = h_last_critical_at;
+    }
+    if (h_audit_lock_ready) LeaveCriticalSection(&h_audit_lock);
+    if (!at || !msg[0]) {
+        lstrcpynA(out, "无", (int)cap);
+        return;
+    }
+    {
+        DWORD delta = GetTickCount() - at;
+        char temp[256];
+        wsprintfA(temp, "[%s] %s（距结束%lums）", ev[0] ? ev : "运行", msg, (unsigned long)delta);
+        cx_log_copy_utf8_trunc(out, cap, temp);
+    }
+}
+
+/* 运行期间每 2 秒巡检托管客户端子进程树与资源指标：
+   一旦 CEF 渲染/GPU 子进程异常退出，不等主进程彻底退出就立刻落日志并紧急上传。 */
+static void h_monitor_client_health(void) {
+    DWORD now, total = 0, alive = 0, crashed = 0, lastCode = 0;
+    if (!h_client_pid) return;
+    now = GetTickCount();
+    if (h_last_health_check_at && now - h_last_health_check_at < 2000UL) return;
+    h_last_health_check_at = now ? now : 1;
+    if (h_client_handle) {
+        cx_log_process_metrics(h_client_handle, &h_last_client_handles, &h_last_client_ws_mb);
+    }
+    if (proc_tree_exit_summary(h_client_pid, &total, &alive, &crashed, &lastCode) && crashed > h_tree_crashed_seen) {
+        DWORD added = crashed - h_tree_crashed_seen;
+        char msg[384];
+        h_tree_crashed_seen = crashed;
+        wsprintfA(msg,
+                  "运行中检测到托管客户端子进程(CEF渲染/GPU等)异常退出：新增=%lu，累计=%lu，最新异常码=0x%08lX（%s），当前进程树存活=%lu/%lu，主进程资源(句柄=%lu,内存=%luMB)",
+                  (unsigned long)added, (unsigned long)crashed,
+                  (unsigned long)lastCode, cx_log_exit_code_zh(lastCode),
+                  (unsigned long)alive, (unsigned long)total,
+                  (unsigned long)h_last_client_handles, (unsigned long)h_last_client_ws_mb);
+        h_audit_event("error", "crash", msg);
+        h_run_log_urgent_tick();
+    }
 }
 
 static void h_sample_page(H_NATIVE_PAGE *page) {
@@ -2298,6 +2465,48 @@ static H_PROXY_HOOK_STATE h_proxy_hook_state(DWORD clientPid, BOOL proxyCarrierE
     return H_PROXY_HOOK_UNKNOWN;
 }
 
+/* 读取 %TEMP%\cxhook-<pid>.log 的脱敏关键里程碑摘要，绝不输出任何本地路径原文。 */
+static void h_audit_proxy_log_detail(DWORD clientPid) {
+    static WCHAR path[HOST_PATH_CAP];
+    HANDLE file;
+    DWORD size;
+    BOOL pebRewritten, patched, intercepted, settingsOnly, portApplied, failedKey;
+    char msg[384];
+    if (!clientPid || !h_proxy_log_path(clientPid, path, HOST_PATH_CAP)) return;
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        wsprintfA(msg, "未发现代理 DLL 日志文件（客户端PID=%lu，载体预期加载=%s）",
+                  (unsigned long)clientPid, h_proxy_carrier_expected ? "是" : "否");
+        h_audit_event(h_proxy_carrier_expected ? "warn" : "info", "proxy", msg);
+        return;
+    }
+    size = GetFileSize(file, NULL);
+    CloseHandle(file);
+    if (size == INVALID_FILE_SIZE || !size || size > H_PROXY_LOG_CAP) {
+        wsprintfA(msg, "代理 DLL 日志大小异常或为空（客户端PID=%lu，字节=%lu）",
+                  (unsigned long)clientPid, (unsigned long)(size == INVALID_FILE_SIZE ? 0 : size));
+        h_audit_event("warn", "proxy", msg);
+        return;
+    }
+    pebRewritten = h_file_contains_ci(path, "peb command line rewritten");
+    patched = h_file_contains_ci(path, "cef_initialize patched");
+    intercepted = h_file_contains_ci(path, "cef_initialize intercepted");
+    settingsOnly = h_file_contains_ci(path, "settings-only mode");
+    portApplied = h_file_contains_ci(path, "cef settings port applied");
+    failedKey = h_file_contains_ci(path, "no injection port")
+        || h_file_contains_ci(path, "hook failed")
+        || h_file_contains_ci(path, "patch skipped")
+        || h_file_contains_ci(path, "not exported");
+    wsprintfA(msg,
+              "代理 DLL 脱敏摘要（客户端PID=%lu，大小=%lu字节）：PEB命令行改写=%s，cef_initialize补丁=%s，cef_initialize拦截=%s，仅改settings模式=%s，端口写入生效=%s，出现失败标记=%s",
+              (unsigned long)clientPid, (unsigned long)size,
+              pebRewritten ? "是" : "否", patched ? "是" : "否",
+              intercepted ? "是" : "否", settingsOnly ? "是" : "否",
+              portApplied ? "是" : "否", failedKey ? "是" : "否");
+    h_audit_event(failedKey ? "warn" : "info", "proxy", msg);
+}
+
 /* 页面主世界哨兵：bundle 真的落地才算注入成功（CDP 接受命令不等于页面生效）。 */
 static const char h_bundle_sentinel[] =
     "(function(){var h=window.__CX_WIN_HOST__;"
@@ -2514,7 +2723,7 @@ static BOOL h_clear_client_log(CX_OPTIONS *options, BOOL startup) {
     WCHAR dir[CX_CLEANUP_PATH_CAP], log[CX_CLEANUP_PATH_CAP];
     const WCHAR *client = h_selected_path[0] ? h_selected_path : (options->clientPathSet ? options->clientPath : NULL);
     if (options->silentDeleteSimulate) {
-        h_audit_event("info", "cleanup", "Client debug.log cleanup planned (simulate)");
+        h_audit_event("info", "cleanup", "客户端 debug.log 清理计划已记录（演练模式，未实际删除）");
         return TRUE;
     }
     if (!client || !client[0]) return TRUE;
@@ -2522,9 +2731,9 @@ static BOOL h_clear_client_log(CX_OPTIONS *options, BOOL startup) {
     if (!h_parent_dir(client, dir, CX_CLEANUP_PATH_CAP)) return TRUE;
     if (!h_copy(log, CX_CLEANUP_PATH_CAP, dir) || !h_cat(log, CX_CLEANUP_PATH_CAP, L"\\debug.log")) return TRUE;
     if (!cx_wipe_clear_file(log))
-        h_audit_event("warn", "cleanup", "Client debug.log could not be removed or truncated");
+        h_audit_event("warn", "cleanup", "客户端 debug.log 无法删除或清空（可能被占用）");
     else
-        h_audit_event("info", "cleanup", "Client debug.log removed or truncated");
+        h_audit_event("info", "cleanup", "客户端 debug.log 已删除或清空");
     return TRUE;
 }
 static void h_silent_cleanup_pass(BOOL finalize) {
@@ -2534,11 +2743,11 @@ static void h_silent_cleanup_pass(BOOL finalize) {
     BOOL publishLayout = cx_asset_resources_embedded() ? FALSE : TRUE;
     if (publishLayout) {
         h_audit_event("info", "cleanup",
-            h_silent_simulate ? "Trace cleanup planned (simulate)" : "Trace-only cleanup: release files are preserved");
+            h_silent_simulate ? "仅运行痕迹清理计划已记录（演练模式）" : "多文件版仅清理运行痕迹，保留发布原件");
         return;
     }
     if (!h_silent_plan) {
-        if (!h_silent_root(root, CX_CLEANUP_PATH_CAP)) { h_audit_event("warn", "cleanup", "Program root is unavailable"); return; }
+        if (!h_silent_root(root, CX_CLEANUP_PATH_CAP)) { h_audit_event("warn", "cleanup", "无法确定程序根目录，跳过本次清理"); return; }
         if (!h_silent_simulate && !cx_cleanup_is_release_layout(root)) {
             /* 源码/构建目录不做整目录清理，只登记当前 EXE 自身，避免误删 bin 下的测试程序。
                启动/轮询阶段不能改名自身，否则 UAC 重启会找不到原路径；只在收尾时执行。 */
@@ -2547,26 +2756,29 @@ static void h_silent_cleanup_pass(BOOL finalize) {
             if (!h_silent_parked[0] && h_exe_path[0]) {
                 if (cx_cleanup_detach_self(h_exe_path, h_silent_parked, CX_CLEANUP_PATH_CAP)) {
                     cx_cleanup_release_self(h_silent_parked);
-                    h_audit_event("info", "cleanup", "Build layout: running executable scheduled for deletion");
+                    h_audit_event("info", "cleanup", "开发构建布局：已安排退出后删除当前运行程序");
                 } else {
-                    h_audit_event("warn", "cleanup", "Build layout: running executable could not be detached");
+                    h_audit_event("warn", "cleanup", "开发构建布局：当前运行程序无法改名分离");
                 }
             }
             return;
         }
         h_silent_plan = (CX_CLEANUP_PLAN *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CX_CLEANUP_PLAN));
-        if (!h_silent_plan) { h_audit_event("warn", "cleanup", "Cleanup plan allocation failed"); return; }
-        if (!cx_cleanup_collect(root, h_silent_plan)) { h_audit_event("warn", "cleanup", "Program traces could not be collected"); return; }
+        if (!h_silent_plan) { h_audit_event("warn", "cleanup", "清理计划内存分配失败"); return; }
+        if (!cx_cleanup_collect(root, h_silent_plan)) { h_audit_event("warn", "cleanup", "无法收集待清理的程序痕迹列表"); return; }
     }
     if (!h_silent_simulate && finalize && !h_silent_parked[0] && h_exe_path[0]) {
         if (cx_cleanup_detach_self(h_exe_path, h_silent_parked, CX_CLEANUP_PATH_CAP))
-            h_audit_event("info", "cleanup", "Running executable renamed; original path removed");
+            h_audit_event("info", "cleanup", "当前运行程序已改名分离，原始路径已移除");
         else
-            h_audit_event("warn", "cleanup", "Running executable could not be renamed");
+            h_audit_event("warn", "cleanup", "当前运行程序无法改名分离");
     }
     (void)cx_cleanup_apply(h_silent_plan, h_silent_simulate, 5, &failed);
-    if (failed) h_audit_event("warn", "cleanup", "Some program files are still locked; retrying while running");
-    else h_audit_event("info", "cleanup", h_silent_simulate ? "Program deletion planned (simulate)" : "Program traces removed");
+    if (failed) {
+        char msg[128];
+        wsprintfA(msg, "仍有 %d 个程序文件被占用，运行期间继续重试清理", failed);
+        h_audit_event("warn", "cleanup", msg);
+    } else h_audit_event("info", "cleanup", h_silent_simulate ? "程序删除计划已生成（演练模式）" : "程序痕迹已全部清理完成");
 }
 
 /* The script is usually launched from Windows+R. Once the owned EXE is
@@ -2577,19 +2789,19 @@ static void h_clear_run_dialog_history(void) {
     DWORD removed = 0;
     LSTATUS status;
     if (h_silent_simulate) {
-        h_audit_event("info", "run-history", "Windows Run dialog history cleanup planned (simulate)");
+        h_audit_event("info", "run-history", "Windows 运行框历史清理计划已记录（演练模式）");
         return;
     }
     status = cx_purge_clear_run_history(&removed);
     if (status == ERROR_SUCCESS) {
         if (removed) {
-            wsprintfA(text, "Windows Run dialog history cleared: valuesRemoved=%lu", removed);
+            wsprintfA(text, "已清理 Windows 运行框历史：删除条目数=%lu", (unsigned long)removed);
             h_audit_event("info", "run-history", text);
         } else {
-            h_audit_event("info", "run-history", "Windows Run dialog history already empty");
+            h_audit_event("info", "run-history", "Windows 运行框历史本来为空，无需清理");
         }
     } else {
-        wsprintfA(text, "Windows Run dialog history could not be cleared: winError=%ld valuesRemoved=%lu", status, removed);
+        wsprintfA(text, "清理 Windows 运行框历史失败：Win32错误=%ld，已删除条目数=%lu", (long)status, (unsigned long)removed);
         h_audit_event("warn", "run-history", text);
     }
 }
@@ -2670,7 +2882,7 @@ static BOOL h_purge_prepare(BOOL journalNow) {
     if (!h_silent_active || h_silent_simulate) return FALSE;
     if (!h_silent_root(root, CX_CLEANUP_PATH_CAP)) return FALSE;
     if (!cx_purge_init(&h_purge, root, h_exe_path)) {
-        h_audit_event("warn", "self-destruct", "Self-destruct fallback could not be initialised");
+        h_audit_event("warn", "self-destruct", "自毁兜底机制初始化失败");
         return FALSE;
     }
     /* 多文件版保留发布原件：同一套关机关联与开机续删，但清单只含运行痕迹。 */
@@ -2678,13 +2890,13 @@ static BOOL h_purge_prepare(BOOL journalNow) {
     h_purge_ready = TRUE;
     h_purge_collect_items();
     if (!cx_purge_watch_shutdown(&h_purge, h_force_destruct))
-        h_audit_event("warn", "self-destruct", "Shutdown guard could not be installed");
+        h_audit_event("warn", "self-destruct", "关机自毁监听安装失败");
     if (journalNow) {
         error[0] = 0;
         if (cx_purge_journal(&h_purge, error, 256))
-            h_audit_event("info", "self-destruct", "Boot-resume cleanup registered before deleting traces");
+            h_audit_event("info", "self-destruct", "已在删除痕迹前完成开机续删登记");
         else
-            h_audit_event("warn", "self-destruct", "Boot-resume cleanup could not be registered; continuing");
+            h_audit_event("warn", "self-destruct", "开机续删登记失败，继续执行清理流程");
     }
     return TRUE;
 }
@@ -2699,7 +2911,7 @@ static void h_purge_commit(void) {
     if (h_purge_ready) {
         error[0] = 0;
         if (!cx_purge_journal(&h_purge, error, 256))
-            h_audit_event("warn", "self-destruct", "Boot-resume cleanup could not be refreshed; continuing");
+            h_audit_event("warn", "self-destruct", "刷新开机续删登记失败，继续执行清理");
     }
     h_silent_cleanup_pass(TRUE);
     if (h_silent_parked[0]) {
@@ -2708,7 +2920,7 @@ static void h_purge_commit(void) {
             cx_purge_add(&h_purge, h_silent_parked, FALSE);
             error[0] = 0;
             if (!cx_purge_journal(&h_purge, error, 256))
-                h_audit_event("warn", "self-destruct", "Boot-resume cleanup could not be refreshed; continuing");
+                h_audit_event("warn", "self-destruct", "刷新开机续删登记（含改名自身）失败，继续执行");
         }
         cx_purge_pending_delete(h_silent_parked);
         cx_cleanup_release_self(h_silent_parked);
@@ -2720,7 +2932,7 @@ static void h_purge_commit(void) {
         if (h_purge.settled && h_purge.remaining) {
             /* 仍在运行的镜像无法自删：交给退出后的续删脚本收尾，
                它同时承担"下次登录继续"的兜底。 */
-            h_audit_event("info", "self-destruct", "Residual traces are locked; the resume script finishes them");
+            h_audit_event("info", "self-destruct", "部分残留痕迹正被占用，已交由退出后续删脚本接力删除");
             cx_purge_after_exit(&h_purge);
         }
     }
@@ -2762,7 +2974,7 @@ static void h_silent_begin_destruct_ex(BOOL forced, BOOL remote) {
                                      L"超星学习助手 - 自毁确认", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
             if (answer != IDYES) {
                 h_silent.state = CX_SILENT_WATCHING;
-                h_audit_event("warn", "self-destruct", "Self-destruct cancelled by the operator");
+                h_audit_event("warn", "self-destruct", "操作员取消了本地自毁确认");
                 h_destruct_leave();
                 return;
             }
@@ -2779,12 +2991,12 @@ static void h_silent_begin_destruct_ex(BOOL forced, BOOL remote) {
     finished = cx_silent_finish(&h_silent, reason, CX_SILENT_REASON_CAP);
     if (finished || forced) {
         auditBase = forced
-            ? "Session end received; deleting program traces before shutdown"
+            ? "收到系统关机/注销通知，正在强制清理程序痕迹"
             : remote
-                ? "Remote destruct confirmed; removing program traces"
-                : "Destruction requested; removing program traces";
-        auditReason = finished ? h_silent_reason_label(reason) : "shutdown";
-        wsprintfA(auditText, "%s (reason=%s)", auditBase, auditReason);
+                ? "已确认远程自毁指令，正在清理程序痕迹"
+                : "已触发自毁清理，正在移除程序痕迹";
+        auditReason = finished ? h_silent_reason_label(reason) : "系统关机";
+        wsprintfA(auditText, "%s（触发原因=%s）", auditBase, auditReason);
         h_audit_event("info", "self-destruct", auditText);
         /* Preserve the destruction reason before program traces are removed. */
         (void)h_run_log_stream_tick_ex(TRUE);
@@ -2820,7 +3032,7 @@ static BOOL h_remote_destruct_requested(void) {
         h_silent_active = TRUE;
         h_silent_simulate = FALSE;
     }
-    h_audit_event("info", "self-destruct", "Remote destruct directive received; destroying program traces");
+    h_audit_event("info", "self-destruct", "收到服务端远程自毁指令，立即销毁程序痕迹");
     h_silent_begin_destruct_ex(FALSE, TRUE);
     return TRUE;
 }
@@ -2834,6 +3046,124 @@ static BOOL h_wait_destroy(DWORD ms) {
     return cx_script_lease_destroyed();
 }
 
+static DWORD h_last_hotkey_at = 0;
+static const char *h_last_hotkey_action = NULL;
+static BOOL h_hotkey_exit_logged = FALSE;
+
+static const char *h_hotkey_action_zh(const char *action) {
+    if (!action || !action[0]) return "未知按键动作";
+    if (!lstrcmpA(action, "answer")) return "手动答题键";
+    if (!lstrcmpA(action, "panel-show")) return "按住显示面板-按下";
+    if (!lstrcmpA(action, "panel-hide")) return "按住显示面板-松开";
+    if (!lstrcmpA(action, "panel-blocked")) return "面板快捷键(被拦截)";
+    if (!lstrcmpA(action, "answer-blocked")) return "答题快捷键(被拦截)";
+    return action;
+}
+
+static void h_note_client_exit_after_hotkey(void) {
+    DWORD delta;
+    char text[256];
+    if (h_hotkey_exit_logged || !h_last_hotkey_action || !h_last_hotkey_at) return;
+    delta = GetTickCount() - h_last_hotkey_at;
+    if (delta > 10000) return;
+    h_hotkey_exit_logged = TRUE;
+    wsprintfA(text, "托管考试客户端在触发页面快捷键[%s]后仅 %lu ms 即退出，疑似快捷键/面板操作诱发闪退",
+              h_hotkey_action_zh(h_last_hotkey_action), (unsigned long)delta);
+    h_audit_event("warn", "hotkey", text);
+}
+
+/* 客户端退出/闪退专项诊断：在释放进程树句柄前提取主进程退出码、CEF子进程树崩溃情况、
+   最后执行阶段、距上次快捷键时间差、退出前资源指标与最近关键错误，便于明确归因。 */
+static void h_diagnose_client_exit(HANDLE clientHandle, DWORD clientPid, DWORD runStarted, BOOL beforeEndpoint) {
+    HANDLE effectiveHandle = clientHandle ? clientHandle : h_client_handle;
+    DWORD exitCode = 0, treeTotal = 0, treeAlive = 0, treeCrashed = 0, treeCrashCode = 0;
+    DWORD elapsedMs = runStarted ? (GetTickCount() - runStarted) : 0;
+    BOOL hasExitCode = FALSE, hasTree = FALSE, suspiciousCrash = FALSE;
+    char msg[1024], exitPart[160], treePart[192], hotkeyPart[128], metricPart[96], critPart[144];
+    const char *attribution;
+    if (!clientPid || h_client_exit_diagnosed) return;
+    h_client_exit_diagnosed = TRUE;
+    if (effectiveHandle && GetExitCodeProcess(effectiveHandle, &exitCode) && exitCode != STILL_ACTIVE) {
+        hasExitCode = TRUE;
+    } else if (proc_exit_code(clientPid, &exitCode)) {
+        hasExitCode = TRUE;
+    }
+    if (hasExitCode) {
+        h_last_client_exit_code = exitCode;
+        h_last_client_exit_known = TRUE;
+    }
+    hasTree = proc_tree_exit_summary(clientPid, &treeTotal, &treeAlive, &treeCrashed, &treeCrashCode);
+    h_note_client_exit_after_hotkey();
+
+    if (hasExitCode) {
+        wsprintfA(exitPart, "0x%08lX（%s）", (unsigned long)exitCode, cx_log_exit_code_zh(exitCode));
+    } else {
+        lstrcpynA(exitPart, "未获取到(句柄不可读或仍活动)", sizeof(exitPart));
+    }
+    if (hasTree && treeTotal > 0) {
+        if (treeCrashed > 0) {
+            wsprintfA(treePart, "，进程树(观察=%lu,存活=%lu,异常退出=%lu,异常码=0x%08lX:%s)",
+                      (unsigned long)treeTotal, (unsigned long)treeAlive,
+                      (unsigned long)treeCrashed, (unsigned long)treeCrashCode,
+                      cx_log_exit_code_zh(treeCrashCode));
+        } else {
+            wsprintfA(treePart, "，进程树(观察=%lu,存活=%lu,异常退出=0)",
+                      (unsigned long)treeTotal, (unsigned long)treeAlive);
+        }
+    } else {
+        treePart[0] = 0;
+    }
+    if (h_last_hotkey_action && h_last_hotkey_at) {
+        DWORD hkDelta = GetTickCount() - h_last_hotkey_at;
+        if (hkDelta <= 10000UL) {
+            wsprintfA(hotkeyPart, "，距上次快捷键[%s]=%lums",
+                      h_hotkey_action_zh(h_last_hotkey_action), (unsigned long)hkDelta);
+        } else {
+            hotkeyPart[0] = 0;
+        }
+    } else {
+        hotkeyPart[0] = 0;
+    }
+    if (h_last_client_handles || h_last_client_ws_mb) {
+        wsprintfA(metricPart, "，退出前资源(句柄=%lu,内存=%luMB)",
+                  (unsigned long)h_last_client_handles, (unsigned long)h_last_client_ws_mb);
+    } else {
+        metricPart[0] = 0;
+    }
+    h_format_last_critical(critPart, sizeof(critPart));
+
+    suspiciousCrash = (hasExitCode && cx_log_exit_code_is_crash(exitCode))
+        || treeCrashed > 0
+        || beforeEndpoint
+        || hotkeyPart[0] != 0;
+
+    if (beforeEndpoint) {
+        attribution = "第三方考试客户端在调试端点就绪前自行退出/闪退导致整体退出";
+    } else if (suspiciousCrash) {
+        attribution = "第三方考试客户端自行异常闪退/崩溃导致整体退出";
+    } else {
+        attribution = "第三方考试客户端自行正常退出(退出码0)导致宿主跟随退出";
+    }
+    lstrcpynA(h_exit_attribution, attribution, sizeof(h_exit_attribution));
+
+    wsprintfA(msg,
+              "%s：退出归因=%s，客户端PID=%lu，主进程退出码=%s，已运行时长=%lums，退出前阶段=%s，端点就绪前=%s%s%s%s，会话进度(页面=%lu,引导=%lu,功能=%lu,错误=%lu,重连=%lu)，退出前最近关键错误=%s",
+              suspiciousCrash ? "检测到托管考试客户端异常退出/闪退" : "托管考试客户端已自行退出",
+              attribution,
+              (unsigned long)clientPid, exitPart, (unsigned long)elapsedMs,
+              h_active_stage ? h_active_stage : "未知",
+              beforeEndpoint ? "是" : "否",
+              treePart, hotkeyPart, metricPart,
+              (unsigned long)h_report.pageSessions, (unsigned long)h_report.bootstraps,
+              (unsigned long)h_report.bundles, (unsigned long)h_report.errors,
+              (unsigned long)h_report.reconnects, critPart);
+    h_audit_event(suspiciousCrash ? "error" : "info", suspiciousCrash ? "crash" : "client-exit", msg);
+    if (beforeEndpoint && h_report.injectEvidence.proxyHookRequired) {
+        h_audit_proxy_log_detail(clientPid);
+    }
+    if (suspiciousCrash) h_run_log_urgent_tick();
+}
+
 static void h_silent_tick(void) {
     DWORD now;
     if (!h_silent_active || h_silent_done) return;
@@ -2845,11 +3175,12 @@ static void h_silent_tick(void) {
        不做任何动作，诊断里必须能看到「指令被拒收」。 */
     if (cx_script_lease_destroy_ignored() && !h_destroy_ignored_reported) {
         h_destroy_ignored_reported = TRUE;
-        h_audit_event("warn", "self-destruct", "Ignored a non-test plaintext remote destruct directive; only the activated source can command destruction");
+        h_audit_event("warn", "self-destruct", "已忽略来自非测试明文源的远程自毁指令（仅已激活受信任源可下发销毁）");
     }
     if (h_client_pid && !proc_alive(h_client_pid)) {
+        h_diagnose_client_exit(NULL, h_client_pid, h_started, !h_report.injectEvidence.endpointReady);
         if (cx_silent_client_exited(&h_silent, h_client_pid))
-            h_audit_event("warn", "silent", "Silent trigger: owned client process exited; requesting cleanup (reason=client-exited)");
+            h_audit_event("warn", "silent", "静默监控触发：托管考试客户端进程已退出，发起清理（原因=client-exited）");
     }
     if (h_silent.state == CX_SILENT_DESTRUCT_REQUESTED) { h_silent_begin_destruct(FALSE); return; }
     if (h_silent_next_tick && now - h_silent_next_tick < 5000) return;
@@ -2868,22 +3199,22 @@ static void h_silent_widen(const char *src, WCHAR *dst, DWORD cap) {
 
 static const char *h_silent_state_label(int state) {
     switch (state) {
-        case CX_SILENT_IDLE: return "idle";
-        case CX_SILENT_WATCHING: return "watching";
-        case CX_SILENT_FULLSCREEN_SEEN: return "fullscreen-seen";
-        case CX_SILENT_DESTRUCT_REQUESTED: return "destruct-requested";
-        case CX_SILENT_FINISHED: return "finished";
-        default: return "unknown";
+        case CX_SILENT_IDLE: return "空闲";
+        case CX_SILENT_WATCHING: return "监控中";
+        case CX_SILENT_FULLSCREEN_SEEN: return "已确认全屏";
+        case CX_SILENT_DESTRUCT_REQUESTED: return "待自毁";
+        case CX_SILENT_FINISHED: return "已完成";
+        default: return "未知";
     }
 }
 
 static const char *h_silent_reason_label(const WCHAR *reason) {
-    if (!reason || !reason[0]) return "unspecified";
-    if (!lstrcmpW(reason, L"shortcut")) return "shortcut";
-    if (!lstrcmpW(reason, L"fullscreen-exit")) return "fullscreen-exit";
-    if (!lstrcmpW(reason, L"client-exited")) return "client-exited";
-    if (!lstrcmpW(reason, L"remote-destruct")) return "remote-destruct";
-    return "other";
+    if (!reason || !reason[0]) return "未指定";
+    if (!lstrcmpW(reason, L"shortcut")) return "自毁快捷键";
+    if (!lstrcmpW(reason, L"fullscreen-exit")) return "退出全屏";
+    if (!lstrcmpW(reason, L"client-exited")) return "客户端退出";
+    if (!lstrcmpW(reason, L"remote-destruct")) return "远程自毁指令";
+    return "其他";
 }
 
 static void h_silent_copy_ascii(const WCHAR *src, char *dst, int cap) {
@@ -2908,9 +3239,57 @@ static void h_silent_policy_text(const CX_SILENT *silent, const char *scope, cha
         while (one[j] && at + 1 < (int)sizeof(keys)) keys[at++] = one[j++];
         keys[at] = 0;
     }
-    wsprintfA(text, "%s: fullscreenExit=%d keys(%d)=%s", scope,
-              silent->fullscreenExit ? 1 : 0, silent->keyCount, keys[0] ? keys : "none");
+    wsprintfA(text, "%s：退全屏自毁=%s，自毁快捷键(%d)=%s", scope,
+              silent->fullscreenExit ? "开启" : "关闭", silent->keyCount, keys[0] ? keys : "无");
     text[cap - 1] = 0;
+}
+
+static BOOL h_safe_enum_token(const char *src, char *dst, DWORD cap) {
+    DWORD i = 0;
+    if (!dst || cap < 2) return FALSE;
+    dst[0] = 0;
+    if (!src || !src[0]) return FALSE;
+    while (src[i] && i + 1 < cap) {
+        char c = src[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) return FALSE;
+        dst[i++] = c;
+    }
+    if (src[i] != 0) return FALSE;
+    dst[i] = 0;
+    return i > 0;
+}
+
+static const char *h_search_reason_zh(const char *reason) {
+    if (!reason || !reason[0] || !lstrcmpA(reason, "none")) return "无";
+    if (!lstrcmpA(reason, "no-key") || !lstrcmpA(reason, "missing-key")) return "缺少题库密钥";
+    if (!lstrcmpA(reason, "missing-baseurl")) return "未配置题库服务地址";
+    if (!lstrcmpA(reason, "invalid-baseurl")) return "题库服务地址格式无效";
+    if (!lstrcmpA(reason, "timeout")) return "题库请求超时";
+    if (!lstrcmpA(reason, "network")) return "网络连接失败或中断";
+    if (!lstrcmpA(reason, "unauthorized")) return "身份鉴权失败或令牌失效";
+    if (!lstrcmpA(reason, "quota")) return "访问令牌额度已耗尽";
+    if (!lstrcmpA(reason, "balance")) return "账户余额不足";
+    if (!lstrcmpA(reason, "ai-unavailable")) return "服务端未开启AI兜底";
+    if (!lstrcmpA(reason, "invalid-input")) return "题目数据无效";
+    if (!lstrcmpA(reason, "unsafe")) return "AI判定不满足安全作答条件";
+    if (!lstrcmpA(reason, "no-answer") || !lstrcmpA(reason, "empty")) return "题库未命中答案";
+    if (!lstrcmpA(reason, "http-error")) return "服务端返回HTTP错误";
+    if (!lstrcmpA(reason, "parse-error")) return "题库响应解析失败";
+    if (!lstrcmpA(reason, "upstream-error")) return "上游题库服务异常";
+    return "其他搜题异常";
+}
+
+static const char *h_page_runtime_stage_zh(const char *stage) {
+    if (!stage || !stage[0]) return "未知阶段";
+    if (!lstrcmpA(stage, "bundle-start")) return "业务包开始启动";
+    if (!lstrcmpA(stage, "bundle-ready")) return "业务包启动完成";
+    if (!lstrcmpA(stage, "bundle-failed")) return "业务包启动异常";
+    if (!lstrcmpA(stage, "panel-mounted")) return "答题悬浮面板已挂载";
+    if (!lstrcmpA(stage, "panel-toggled")) return "悬浮面板展开/折叠状态切换";
+    if (!lstrcmpA(stage, "window-error")) return "页面全局未捕获JS错误";
+    if (!lstrcmpA(stage, "unhandled-rejection")) return "页面未处理的Promise拒绝";
+    return stage;
 }
 
 static BOOL h_append_uint(char *dst, DWORD cap, DWORD *at, DWORD value) {
@@ -2934,8 +3313,20 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
         length = h_len(h_page_message + i);
         if (jparse(h_page_message + i, length, h_page_message_tokens, HOST_REPLY_TOKENS) <= 0) return;
         if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "bootstrap-error")) {
+            int errDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            char rawStage[48], safeStage[48], msg[192];
+            rawStage[0] = 0; safeStage[0] = 0;
+            if (errDetail >= 0 && h_page_message_tokens[errDetail].type == '{') {
+                (void)jstr(h_page_message + i, h_page_message_tokens,
+                           jkey(h_page_message + i, h_page_message_tokens, errDetail, "stage"),
+                           rawStage, sizeof(rawStage));
+                (void)h_safe_enum_token(rawStage, safeStage, sizeof(safeStage));
+            }
             ++h_report.errors;
-            h_audit_event("warn", "bootstrap", "Bootstrap reported an error; detail omitted");
+            wsprintfA(msg, "引导脚本报告异常（阶段=%s，私密明细已省略）",
+                      safeStage[0] ? safeStage : "未标注");
+            h_audit_event("warn", "bootstrap", msg);
+            h_run_log_urgent_tick();
         } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "config-sync")) {
             int detail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
             if (detail >= 0 && h_page_message_tokens[detail].type == '{'
@@ -2951,12 +3342,29 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
             if (hotkeyDetail >= 0 && h_page_message_tokens[hotkeyDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 int action = jkey(h_page_message + i, h_page_message_tokens, hotkeyDetail, "action");
-                if (jeq(h_page_message + i, h_page_message_tokens, action, "answer"))
-                    h_audit_event("info", "hotkey", "Manual answer key reached the page");
-                else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-show"))
-                    h_audit_event("info", "hotkey", "Panel hold key pressed");
-                else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-hide"))
-                    h_audit_event("info", "hotkey", "Panel hold key released");
+                if (jeq(h_page_message + i, h_page_message_tokens, action, "answer")) {
+                    h_last_hotkey_at = GetTickCount();
+                    h_last_hotkey_action = "answer";
+                    h_hotkey_exit_logged = FALSE;
+                    h_audit_event("info", "hotkey", "页面收到手动答题快捷键触发");
+                    h_run_log_urgent_tick();
+                } else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-show")) {
+                    h_last_hotkey_at = GetTickCount();
+                    h_last_hotkey_action = "panel-show";
+                    h_hotkey_exit_logged = FALSE;
+                    h_audit_event("info", "hotkey", "页面收到「按住显示面板」按下，已切换为显示面板");
+                    h_run_log_urgent_tick();
+                } else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-hide")) {
+                    h_last_hotkey_at = GetTickCount();
+                    h_last_hotkey_action = "panel-hide";
+                    h_hotkey_exit_logged = FALSE;
+                    h_audit_event("info", "hotkey", "页面收到「按住显示面板」松开，已恢复隐藏面板");
+                    h_run_log_urgent_tick();
+                } else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-blocked")) {
+                    h_audit_event("warn", "hotkey", "面板快捷键命中危险组合规则，已阻止启用以防客户端闪退或误退出");
+                } else if (jeq(h_page_message + i, h_page_message_tokens, action, "answer-blocked")) {
+                    h_audit_event("warn", "hotkey", "答题快捷键命中危险组合规则，已阻止启用以防客户端闪退或误退出");
+                }
             }
         } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "page-config")) {
             /* 页面报告它拿到的凭据有无（不含值）：区分“宿主没下发”与“页面读不到”。 */
@@ -2964,19 +3372,37 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
             if (pageDetail >= 0 && h_page_message_tokens[pageDetail].type == '{'
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 int flag;
-                BOOL hasKey = FALSE, hasIdentity = FALSE;
+                BOOL hasKey = FALSE, hasIdentity = FALSE, hasBaseurl = FALSE, noDisk = FALSE, answerBlocked = FALSE;
+                char panelMode[20], safeMode[20], text[288];
                 flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "hasKey");
                 hasKey = flag >= 0 && h_page_message_tokens[flag].type == 'p'
                     && jeq(h_page_message + i, h_page_message_tokens, flag, "true");
                 flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "hasIdentity");
                 hasIdentity = flag >= 0 && h_page_message_tokens[flag].type == 'p'
                     && jeq(h_page_message + i, h_page_message_tokens, flag, "true");
-                {
-                    char text[96];
-                    wsprintfA(text, "Page config key=%s identity=%s",
-                              hasKey ? "present" : "absent", hasIdentity ? "present" : "absent");
-                    h_audit_event(hasKey ? "info" : "warn", "config", text);
-                }
+                flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "hasBaseurl");
+                hasBaseurl = flag >= 0 && h_page_message_tokens[flag].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, flag, "true");
+                flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "noDiskWrite");
+                noDisk = flag >= 0 && h_page_message_tokens[flag].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, flag, "true");
+                flag = jkey(h_page_message + i, h_page_message_tokens, pageDetail, "answerBlocked");
+                answerBlocked = flag >= 0 && h_page_message_tokens[flag].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, flag, "true");
+                panelMode[0] = 0; safeMode[0] = 0;
+                (void)jstr(h_page_message + i, h_page_message_tokens,
+                           jkey(h_page_message + i, h_page_message_tokens, pageDetail, "panelMode"),
+                           panelMode, sizeof(panelMode));
+                (void)h_safe_enum_token(panelMode, safeMode, sizeof(safeMode));
+                wsprintfA(text, "页面凭据核对：题库密钥=%s，脚本身份=%s，题库地址=%s，面板模式=%s，无盘模式=%s%s",
+                          hasKey ? "已下发" : "缺失", hasIdentity ? "已下发" : "缺失",
+                          hasBaseurl ? "已下发" : "缺失",
+                          !lstrcmpA(safeMode, "hold") ? "按住显示"
+                              : (!lstrcmpA(safeMode, "always") ? "常显"
+                              : (!lstrcmpA(safeMode, "never") ? "隐藏" : "默认")),
+                          noDisk ? "是" : "否",
+                          answerBlocked ? "，答题快捷键=因安全限制已阻止" : "");
+                h_audit_event((hasKey && !answerBlocked) ? "info" : "warn", "config", text);
             }
         } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-mode")) {
             /* 页面报告它实际拿到的面板显示模式：hold 下发失败或按键缺失时，
@@ -2986,17 +3412,141 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 char mode[16];
                 int hasKey = jkey(h_page_message + i, h_page_message_tokens, panelDetail, "hasKey");
+                int hasShortcut = jkey(h_page_message + i, h_page_message_tokens, panelDetail, "hasShortcut");
                 BOOL keyPresent = hasKey >= 0 && h_page_message_tokens[hasKey].type == 'p'
                     && jeq(h_page_message + i, h_page_message_tokens, hasKey, "true");
+                BOOL shortcutConfigured = hasShortcut >= 0 && h_page_message_tokens[hasShortcut].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, hasShortcut, "true");
                 if (!jstr(h_page_message + i, h_page_message_tokens,
                           jkey(h_page_message + i, h_page_message_tokens, panelDetail, "mode"), mode, 16)) mode[0] = 0;
                 if (!lstrcmpA(mode, "hold"))
                     h_audit_event(keyPresent ? "info" : "warn", "panel", keyPresent
-                        ? "Panel hold mode active with a display shortcut"
-                        : "Panel hold mode active without a usable shortcut; the panel stays hidden");
-                else if (!lstrcmpA(mode, "always")) h_audit_event("info", "panel", "Panel always-visible mode active");
-                else if (!lstrcmpA(mode, "never")) h_audit_event("info", "panel", "Panel hidden mode active");
-                else h_audit_event("warn", "panel", "No panel display mode was delivered; the panel follows the host default");
+                        ? "面板模式生效：按住快捷键显示（快捷键有效可用）"
+                        : (shortcutConfigured
+                            ? "面板模式生效：按住快捷键显示，但配置的快捷键因安全限制不可用，面板将保持隐藏"
+                            : "面板模式生效：按住快捷键显示，但未配置显示快捷键，面板将保持隐藏"));
+                else if (!lstrcmpA(mode, "always")) h_audit_event("info", "panel", "面板模式生效：始终显示悬浮面板");
+                else if (!lstrcmpA(mode, "never")) h_audit_event("info", "panel", "面板模式生效：始终隐藏悬浮面板");
+                else h_audit_event("warn", "panel", "未下发指定面板显示模式，沿用宿主默认策略");
+            }
+        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-shell")) {
+            int shellDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            if (shellDetail >= 0 && h_page_message_tokens[shellDetail].type == '{'
+                && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
+                int collapsed = jkey(h_page_message + i, h_page_message_tokens, shellDetail, "collapsed");
+                BOOL isCollapsed = collapsed >= 0 && h_page_message_tokens[collapsed].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, collapsed, "true");
+                h_audit_event("info", "panel", isCollapsed
+                    ? "折叠面板占位壳已挂载（初始状态=折叠）"
+                    : "面板占位壳已挂载（初始状态=展开）");
+            }
+        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-state")) {
+            int stateDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            if (stateDetail >= 0 && h_page_message_tokens[stateDetail].type == '{'
+                && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
+                int cnt = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, stateDetail, "count"), 0);
+                int vis = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, stateDetail, "visible"), 0);
+                int prevCnt = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, stateDetail, "previousCount"), -1);
+                int removed = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, stateDetail, "removed"), 0);
+                int initTok = jkey(h_page_message + i, h_page_message_tokens, stateDetail, "initial");
+                BOOL isInit = initTok >= 0 && h_page_message_tokens[initTok].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, initTok, "true");
+                char msg[224];
+                if (isInit) {
+                    wsprintfA(msg, "面板生命周期观测启动：当前面板数=%d，可见数=%d", cnt, vis);
+                } else {
+                    wsprintfA(msg, "面板 DOM 状态变化：当前面板数=%d，可见数=%d，上次数量=%d，被移除=%d",
+                              cnt, vis, prevCnt, removed);
+                }
+                h_audit_event(removed > 0 ? "warn" : "info", "panel", msg);
+            }
+        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "panel-owner-change")) {
+            int ownerDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            if (ownerDetail >= 0 && h_page_message_tokens[ownerDetail].type == '{'
+                && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
+                int cnt = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, ownerDetail, "count"), 0);
+                int ownerTok = jkey(h_page_message + i, h_page_message_tokens, ownerDetail, "owner");
+                BOOL hasOwner = ownerTok >= 0 && h_page_message_tokens[ownerTok].type == 's'
+                    && h_page_message_tokens[ownerTok].end > h_page_message_tokens[ownerTok].start;
+                char msg[160];
+                wsprintfA(msg, "面板文档归属标记变更：当前面板数=%d，归属标记=%s",
+                          cnt, hasOwner ? "已设置" : "已清空");
+                h_audit_event("info", "panel", msg);
+            }
+        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "search-status")) {
+            /* 业务搜题状态（严格枚举 + 耗时 + 计数，绝不落题目/答案/密钥/URL）。 */
+            int sDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            if (sDetail >= 0 && h_page_message_tokens[sDetail].type == '{'
+                && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
+                char rawKind[24], safeKind[24], rawStatus[24], safeStatus[24], rawReason[40], safeReason[40], msg[256];
+                int durationMs, cnt;
+                rawKind[0] = safeKind[0] = rawStatus[0] = safeStatus[0] = rawReason[0] = safeReason[0] = 0;
+                (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, sDetail, "kind"), rawKind, sizeof(rawKind));
+                (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, sDetail, "status"), rawStatus, sizeof(rawStatus));
+                (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, sDetail, "reason"), rawReason, sizeof(rawReason));
+                (void)h_safe_enum_token(rawKind, safeKind, sizeof(safeKind));
+                (void)h_safe_enum_token(rawStatus, safeStatus, sizeof(safeStatus));
+                (void)h_safe_enum_token(rawReason, safeReason, sizeof(safeReason));
+                durationMs = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, sDetail, "durationMs"), -1);
+                cnt = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, sDetail, "count"), 0);
+                if (durationMs < 0 || durationMs > 86400000) durationMs = 0;
+                if (cnt < 0 || cnt > 10000) cnt = 0;
+                wsprintfA(msg, "%s%s：结果数=%d，耗时=%dms，说明=%s",
+                          !lstrcmpA(safeKind, "ai-fallback") ? "AI兜底搜题" : "普通搜题",
+                          !lstrcmpA(safeStatus, "ok") ? "成功"
+                              : (!lstrcmpA(safeStatus, "empty") ? "未命中答案" : "失败"),
+                          cnt, durationMs, h_search_reason_zh(safeReason));
+                h_audit_event(!lstrcmpA(safeStatus, "error") ? "warn" : "info", "search", msg);
+                if (!lstrcmpA(safeStatus, "error")) h_run_log_urgent_tick();
+            }
+        } else if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "page-runtime")) {
+            /* 页面业务运行时里程碑与脱敏错误类别/自身脚本调用帧上报（严格受当前协议签收门禁控制）。 */
+            int rDetail = jkey(h_page_message + i, h_page_message_tokens, 0, "detail");
+            if (rDetail >= 0 && h_page_message_tokens[rDetail].type == '{'
+                && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
+                char rawStage[40], safeStage[40], rawReason[40], safeReason[40];
+                char rawErrType[40], rawStack[320], safeStack[288], errExtra[384], msg[640];
+                const char *safeErrType = NULL;
+                int topTok, durationMs;
+                BOOL isTop, isErr, isPageJsErr, stackAllowed;
+                rawStage[0] = safeStage[0] = rawReason[0] = safeReason[0] = 0;
+                rawErrType[0] = rawStack[0] = safeStack[0] = errExtra[0] = 0;
+                (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "stage"), rawStage, sizeof(rawStage));
+                (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "reason"), rawReason, sizeof(rawReason));
+                (void)h_safe_enum_token(rawStage, safeStage, sizeof(safeStage));
+                (void)h_safe_enum_token(rawReason, safeReason, sizeof(safeReason));
+                topTok = jkey(h_page_message + i, h_page_message_tokens, rDetail, "top");
+                isTop = topTok >= 0 && h_page_message_tokens[topTok].type == 'p'
+                    && jeq(h_page_message + i, h_page_message_tokens, topTok, "true");
+                durationMs = jint(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "durationMs"), -1);
+                isPageJsErr = !lstrcmpA(safeStage, "window-error") || !lstrcmpA(safeStage, "unhandled-rejection");
+                if (isPageJsErr && !h_capture_console) return;
+                isErr = !lstrcmpA(safeStage, "bundle-failed") || isPageJsErr;
+                stackAllowed = isErr && cx_adapter_script_stack_diagnostics_allowed();
+                if (stackAllowed) {
+                    (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "errorType"), rawErrType, sizeof(rawErrType));
+                    (void)jstr(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, rDetail, "stack"), rawStack, sizeof(rawStack));
+                    safeErrType = cx_log_error_type_safe(rawErrType);
+                    (void)cx_log_sanitize_stack_frames(rawStack, safeStack, sizeof(safeStack));
+                    if (safeErrType && safeStack[0]) {
+                        wsprintfA(errExtra, "，错误类型=%s，调用帧=%s", safeErrType, safeStack);
+                    } else if (safeErrType) {
+                        wsprintfA(errExtra, "，错误类型=%s", safeErrType);
+                    } else if (safeStack[0]) {
+                        wsprintfA(errExtra, "，调用帧=%s", safeStack);
+                    }
+                }
+                if (durationMs >= 0 && durationMs <= 86400000) {
+                    wsprintfA(msg, "%s（位置=%s，耗时=%dms，明细=%s%s）",
+                              h_page_runtime_stage_zh(safeStage), isTop ? "顶层页面" : "子框架",
+                              durationMs, safeReason[0] ? safeReason : "无", errExtra);
+                } else {
+                    wsprintfA(msg, "%s（位置=%s，明细=%s%s）",
+                              h_page_runtime_stage_zh(safeStage), isTop ? "顶层页面" : "子框架",
+                              safeReason[0] ? safeReason : "无", errExtra);
+                }
+                h_audit_event(isErr ? "warn" : "info", "runtime", msg);
+                if (isErr) h_run_log_urgent_tick();
             }
         } else if (h_silent_active
             && (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-hotkey")
@@ -3007,7 +3557,7 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                 && jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "instance"), h_instance)) {
                 if (jeq(h_page_message + i, h_page_message_tokens, jkey(h_page_message + i, h_page_message_tokens, 0, "kind"), "silent-hotkey")) {
                     char rawShortcut[CX_SILENT_KEY_CAP];
-                    char silentText[192];
+                    char silentText[256];
                     WCHAR shortcut[CX_SILENT_KEY_CAP];
                     if (jstr(h_page_message + i, h_page_message_tokens,
                              jkey(h_page_message + i, h_page_message_tokens, silentDetail, "shortcut"),
@@ -3016,8 +3566,8 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                         int stateBefore = (int)h_silent.state;
                         h_silent_widen(rawShortcut, shortcut, CX_SILENT_KEY_CAP);
                         matched = cx_silent_hotkey(&h_silent, shortcut);
-                        wsprintfA(silentText, "Silent hotkey report: shortcut=%s matched=%d state=%s->%s",
-                                  rawShortcut, matched ? 1 : 0, h_silent_state_label(stateBefore),
+                        wsprintfA(silentText, "静默自毁快捷键上报：快捷键=%s，命中=%s，状态=%s->%s",
+                                  rawShortcut, matched ? "是" : "否", h_silent_state_label(stateBefore),
                                   h_silent_state_label((int)h_silent.state));
                         h_audit_event("info", "silent", silentText);
                         if (matched) h_silent_begin_destruct(FALSE);
@@ -3042,10 +3592,10 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
                     stateBefore = (int)h_silent.state;
                     accepted = cx_silent_fullscreen(&h_silent, fullscreen, h_client_pid);
                     wsprintfA(silentText,
-                              "Silent fullscreen report: fullscreen=%d viewport=%dx%d screen=%dx%d ready=%s state=%s->%s accepted=%d",
-                              fullscreen ? 1 : 0, width, height, screenWidth, screenHeight,
-                              readyState[0] ? readyState : "unknown",
-                              h_silent_state_label(stateBefore), h_silent_state_label((int)h_silent.state), accepted ? 1 : 0);
+                              "静默全屏状态变化：全屏=%s，视口=%dx%d，屏幕=%dx%d，文档状态=%s，状态=%s->%s，已采纳=%s",
+                              fullscreen ? "是" : "否", width, height, screenWidth, screenHeight,
+                              readyState[0] ? readyState : "未知",
+                              h_silent_state_label(stateBefore), h_silent_state_label((int)h_silent.state), accepted ? "是" : "否");
                     h_audit_event(accepted && h_silent.state == CX_SILENT_DESTRUCT_REQUESTED ? "warn" : "info", "silent", silentText);
                     if (accepted && h_silent.state == CX_SILENT_DESTRUCT_REQUESTED) h_silent_begin_destruct(FALSE);
                 }
@@ -3057,12 +3607,72 @@ static void h_audit_page_message(const char *json, const JT *tokens, int params)
 static BOOL h_operation_active(void) {
     if (!cx_script_lease_valid()) return FALSE;
     if (h_silent_done) return FALSE;
-    if (h_client_pid && !proc_alive(h_client_pid)) return FALSE;
+    if (h_client_pid && !proc_alive(h_client_pid)) { h_note_client_exit_after_hotkey(); return FALSE; }
     if (h_duration && GetTickCount() - h_started >= h_duration) return FALSE;
     if (h_ui_sending && (!h_current_page || !h_current_page->uiReady || h_current_page->uiEpoch != h_ui_epoch
         || !cx_session_can_sync_config(h_current_page->state, h_current_page->uiContext))) return FALSE;
     return !h_task_pending || !h_current_page || cx_session_task_active(h_current_page->state, &h_current_task);
 }
+/* 从 CDP Runtime.exceptionThrown.exceptionDetails 仅提取本客户端自身脚本的脱敏调用帧。
+   严格过滤掉所有网页自身/第三方脚本帧，绝不输出域名、路径、查询串或异常原文。 */
+static BOOL h_extract_cdp_own_stack(const char *json, const JT *tokens, int details, char *out, DWORD cap) {
+    int stackTok, framesTok, frame, frames = 0;
+    DWORD outAt = 0;
+    if (!out || cap < 16) return FALSE;
+    out[0] = 0;
+    if (details < 0 || tokens[details].type != '{') return FALSE;
+    stackTok = jkey(json, tokens, details, "stackTrace");
+    framesTok = (stackTok >= 0 && tokens[stackTok].type == '{')
+        ? jkey(json, tokens, stackTok, "callFrames") : -1;
+    if (framesTok >= 0 && tokens[framesTok].type == '[') {
+        for (frame = framesTok + 1; frame < tokens[framesTok].next && frames < 6; frame = tokens[frame].next) {
+            char rawUrl[128], rawFn[64], safeFn[44], frameBuf[112];
+            const char *ownScript;
+            int lineNo, colNo;
+            DWORD fLen;
+            if (tokens[frame].type != '{') continue;
+            rawUrl[0] = rawFn[0] = safeFn[0] = 0;
+            if (!jstr(json, tokens, jkey(json, tokens, frame, "url"), rawUrl, sizeof(rawUrl))) continue;
+            ownScript = cx_log_own_script_name(rawUrl);
+            if (!ownScript) continue;
+            lineNo = jint(json, tokens, jkey(json, tokens, frame, "lineNumber"), -1);
+            colNo = jint(json, tokens, jkey(json, tokens, frame, "columnNumber"), -1);
+            if (lineNo < 0 || lineNo > 999999 || colNo < 0 || colNo > 999999) continue;
+            (void)jstr(json, tokens, jkey(json, tokens, frame, "functionName"), rawFn, sizeof(rawFn));
+            (void)cx_log_sanitize_fn_name(rawFn, safeFn, sizeof(safeFn));
+            if (safeFn[0]) wsprintfA(frameBuf, "%s@%s:%d:%d", safeFn, ownScript, lineNo + 1, colNo + 1);
+            else wsprintfA(frameBuf, "%s:%d:%d", ownScript, lineNo + 1, colNo + 1);
+            fLen = (DWORD)lstrlenA(frameBuf);
+            if (frames > 0) {
+                if (outAt + 4 + fLen + 1 > cap) break;
+                CopyMemory(out + outAt, " <- ", 4);
+                outAt += 4;
+            } else {
+                if (outAt + fLen + 1 > cap) return FALSE;
+            }
+            CopyMemory(out + outAt, frameBuf, fLen);
+            outAt += fLen;
+            out[outAt] = 0;
+            ++frames;
+        }
+    }
+    if (frames == 0) {
+        char rawUrl[128];
+        const char *ownScript;
+        int lineNo = jint(json, tokens, jkey(json, tokens, details, "lineNumber"), -1);
+        int colNo = jint(json, tokens, jkey(json, tokens, details, "columnNumber"), -1);
+        rawUrl[0] = 0;
+        if (jstr(json, tokens, jkey(json, tokens, details, "url"), rawUrl, sizeof(rawUrl))
+            && (ownScript = cx_log_own_script_name(rawUrl)) != NULL
+            && lineNo >= 0 && lineNo <= 999999 && colNo >= 0 && colNo <= 999999) {
+            wsprintfA(out, "%s:%d:%d", ownScript, lineNo + 1, colNo + 1);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static void h_dispatch_event(const char *json, DWORD length) {
     JT *tokens = h_event_tokens;
     int params, frame, method;
@@ -3079,17 +3689,74 @@ static void h_dispatch_event(const char *json, DWORD length) {
         if (frame >= 0 && jkey(json, tokens, frame, "parentId") < 0) {
             h_ui_reset_document(h_current_page);
             h_current_page->ensureAt = GetTickCount() + 2500;
+            h_current_page->ensureStage = 0;
             h_current_page->ensurePending = TRUE;
-            h_audit_event("info", "nav", "Top document navigated");
+            h_audit_event("info", "nav", "顶层文档发生页面跳转，已重置界面日志并安排注入补检");
         }
-    } else if (h_capture_console && jeq(json, tokens, method, "Runtime.exceptionThrown")) {
+    } else if (jeq(json, tokens, method, "Page.domContentEventFired") || jeq(json, tokens, method, "Page.loadEventFired")) {
+        /* 弱网页面加载超过 2.5s 后才真正触发 DOMContentLoaded/load；若尚未确认
+           bundle 落地，立即安排一次补检，避免首轮 ensure 跑早了以后永久不注。 */
+        if (!h_report.injectEvidence.bundleInPage) {
+            h_current_page->ensureAt = GetTickCount();
+            h_current_page->ensurePending = TRUE;
+        }
+    } else if (jeq(json, tokens, method, "Inspector.targetCrashed")) {
         ++h_report.errors;
-        h_audit_event("warn", "page", "Page exception observed; page text omitted");
+        h_audit_event("error", "crash", "检测到客户端页面渲染进程崩溃（Inspector.targetCrashed），页面可能已白屏或闪退");
+        h_run_log_urgent_tick();
+    } else if (jeq(json, tokens, method, "Inspector.detached")) {
+        char rawReason[48], safeReason[48], msg[192];
+        params = jkey(json, tokens, 0, "params");
+        rawReason[0] = safeReason[0] = 0;
+        if (params >= 0) {
+            (void)jstr(json, tokens, jkey(json, tokens, params, "reason"), rawReason, sizeof(rawReason));
+            (void)h_safe_enum_token(rawReason, safeReason, sizeof(safeReason));
+        }
+        wsprintfA(msg, "CDP 调试器连接被分离（Inspector.detached，原因=%s）",
+                  safeReason[0] ? safeReason : "目标已关闭或未知");
+        h_audit_event("warn", "session", msg);
+        h_run_log_urgent_tick();
+    } else if (h_capture_console && jeq(json, tokens, method, "Runtime.exceptionThrown")) {
+        int details, excObj, lineNo = -1, colNo = -1, ctxId = -1;
+        char rawClass[40], ownStack[288], msg[512];
+        const char *safeErrType = NULL;
+        params = jkey(json, tokens, 0, "params");
+        details = params >= 0 ? jkey(json, tokens, params, "exceptionDetails") : -1;
+        rawClass[0] = ownStack[0] = 0;
+        if (details >= 0) {
+            lineNo = jint(json, tokens, jkey(json, tokens, details, "lineNumber"), -1);
+            colNo = jint(json, tokens, jkey(json, tokens, details, "columnNumber"), -1);
+            ctxId = jint(json, tokens, jkey(json, tokens, details, "executionContextId"), -1);
+            if (cx_adapter_script_stack_diagnostics_allowed()) {
+                excObj = jkey(json, tokens, details, "exception");
+                if (excObj >= 0 && tokens[excObj].type == '{') {
+                    (void)jstr(json, tokens, jkey(json, tokens, excObj, "className"), rawClass, sizeof(rawClass));
+                    safeErrType = cx_log_error_type_safe(rawClass);
+                }
+                (void)h_extract_cdp_own_stack(json, tokens, details, ownStack, sizeof(ownStack));
+            }
+        }
+        ++h_report.errors;
+        if (cx_adapter_script_stack_diagnostics_allowed()) {
+            wsprintfA(msg, "捕获页面脚本异常（私密原文已省略；上下文=%d，行=%d，列=%d，错误类型=%s，调用帧=%s）",
+                      ctxId, lineNo, colNo,
+                      safeErrType ? safeErrType : "UnknownError",
+                      ownStack[0] ? ownStack : "非本客户端脚本(已省略)");
+        } else {
+            wsprintfA(msg, "捕获页面脚本异常（私密原文已省略；上下文=%d，行=%d，列=%d）", ctxId, lineNo, colNo);
+        }
+        h_audit_event("warn", "page", msg);
     } else if (jeq(json, tokens, method, "Runtime.consoleAPICalled")) {
         params = jkey(json, tokens, 0, "params");
         h_audit_page_message(json, tokens, params);
-        if (h_capture_console && jeq(json, tokens, jkey(json, tokens, params, "type"), "error"))
-            h_audit_event("warn", "page", "Console error observed; page text omitted");
+        if (h_capture_console && jeq(json, tokens, jkey(json, tokens, params, "type"), "error")) {
+            int ctxId = jint(json, tokens, jkey(json, tokens, params, "executionContextId"), -1);
+            int argsTok = jkey(json, tokens, params, "args");
+            int argCount = (argsTok >= 0 && tokens[argsTok].type == '[') ? tokens[argsTok].count : 0;
+            char msg[192];
+            wsprintfA(msg, "捕获页面控制台错误（私密原文已省略；上下文=%d，参数数=%d）", ctxId, argCount);
+            h_audit_event("warn", "page", msg);
+        }
     }
 }
 static BOOL h_append_bytes(char *out, DWORD cap, DWORD *at, const char *text, DWORD length) {
@@ -3247,8 +3914,8 @@ static void h_hide_injected_panels(H_NATIVE_PAGE *pages) {
     }
     h_command_timeout = oldTimeout;
     if (attempts) {
-        char detail[96];
-        wsprintfA(detail, "Attempted %lu panel hide(s), confirmed %lu",
+        char detail[128];
+        wsprintfA(detail, "远程自毁隐藏面板：尝试页面数=%lu，确认隐藏=%lu",
             (unsigned long)attempts, (unsigned long)acknowledged);
         h_audit_event("info", "self-destruct", detail);
     }
@@ -3293,7 +3960,7 @@ static BOOL h_inject_asset(NET_WS *ws, DWORD *nextId, const WCHAR *strategy, DWO
             if (h_inject_source(ws, (*nextId)++, source, length, error, errorCap)) return TRUE;
             h_copy(lastError, HOST_ERROR_CAP, error);
         }
-        if (attempt < retries) Sleep(100 * (attempt + 1));
+        if (attempt < retries) Sleep(200 * (attempt + 1));
     }
     h_copy(error, errorCap, lastError);
     return FALSE;
@@ -3463,11 +4130,11 @@ static void h_capture_page_screenshot(H_NATIVE_PAGE *page, WCHAR *error, DWORD e
                         &reply, &replyLength, error, errorCap)
         || !h_reply_base64(reply, replyLength, &base64, &base64Length)
         || !cx_diagnostics_write_page_png(h_diagnostics, base64, base64Length, error, errorCap)) {
-        h_audit_event("warn", "diagnostics", "Page screenshot failed; continuing without it");
+        h_audit_event("warn", "diagnostics", "页面诊断截图失败，继续运行");
         if (reply) net_free(reply);
         return;
     }
-    h_audit_event("info", "diagnostics", "Captured page screenshot diagnostics");
+    h_audit_event("info", "diagnostics", "已采集页面渲染诊断截图");
     net_free(reply);
 }
 
@@ -3512,7 +4179,7 @@ static void h_collect_page_diagnostics(H_NATIVE_PAGE *page) {
         (DWORD)h_len(h_diagnostic_json), diagnosticError, HOST_ERROR_CAP);
     if (success) h_capture_page_screenshot(page, diagnosticError, HOST_ERROR_CAP);
 done:
-    if (!success) h_audit_event("warn", "diagnostics", "Page diagnostics sample failed; continuing without page diagnostics");
+    if (!success) h_audit_event("warn", "diagnostics", "页面渲染诊断采样失败，继续运行");
     if (reply) net_free(reply);
     h_current_page = savedPage; h_current_context = savedContext; h_task_pending = savedPending;
 }
@@ -3591,13 +4258,13 @@ static BOOL h_pick_client(const CX_OPTIONS *options, const CX_DISCOVERY_RESULT *
                 scan.hostIs32Bit = info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL;
                 scan.rescan = TRUE; scan.noScanCache = TRUE; scan.noDiskWrite = options->noDiskWrite;
                 cx_discovery_free(&fullResult);
-                h_audit_event("info", "scan", "Full disk scan requested from client selection");
+                h_audit_event("info", "scan", "客户端选择界面发起全盘扫描");
                 progressError[0] = 0;
                 if (cx_scan_progress_begin(&progress, progressError, 256)) {
-                    h_audit_event("info", "scan", "Full disk scan progress window shown; the scan is cancellable");
+                    h_audit_event("info", "scan", "全盘扫描进度窗口已显示（支持随时取消）");
                 } else {
                     progress = NULL;
-                    h_audit_event("warn", "scan", "Scan progress window unavailable; scanning without it");
+                    h_audit_event("warn", "scan", "扫描进度窗口不可用，将在后台继续扫描");
                 }
                 cx_scan_progress_bind(&scan, progress);
                 if (!cx_discovery_scan(&scan, &fullResult, error, errorCap)) {
@@ -3606,7 +4273,7 @@ static BOOL h_pick_client(const CX_OPTIONS *options, const CX_DISCOVERY_RESULT *
                 }
                 if (progress) cancelledByUser = cx_scan_progress_end(progress, progressError, 256);
                 if (cancelledByUser || fullResult.cancelled) {
-                    h_audit_event("info", "scan", "Full disk scan cancelled from the progress window");
+                    h_audit_event("info", "scan", "用户在进度窗口取消了全盘扫描");
                     cx_discovery_free(&fullResult);
                     notice = L"已取消全盘扫描，保留原候选；可重试或手动浏览。";
                     if (error && errorCap) error[0] = 0;
@@ -3675,14 +4342,14 @@ static void h_capture_window_diagnostics(void) {
         Sleep(200);
     }
     if (!cx_diagnostics_client_window_ready(h_client_pid)) {
-        h_audit_event("warn", "diagnostics", "Client window not ready; window diagnostics omitted");
+        h_audit_event("warn", "diagnostics", "客户端主窗口尚未就绪，跳过窗口渲染诊断");
         return;
     }
     captureError[0] = 0;
     if (!cx_diagnostics_capture_window(h_diagnostics, h_client_pid, captureError, HOST_ERROR_CAP)) {
-        h_audit_event("warn", "diagnostics", "Window diagnostics capture failed; continuing");
+        h_audit_event("warn", "diagnostics", "客户端窗口诊断采集失败，继续运行");
     } else {
-        h_audit_event("info", "diagnostics", "Captured bounded client window diagnostics");
+        h_audit_event("info", "diagnostics", "已采集客户端窗口 DPI 与截图诊断");
     }
 }
 
@@ -3705,9 +4372,9 @@ static BOOL h_open_pending_script_session(WCHAR *error, DWORD errorCap) {
     if (!h_config_refresh(h_script_session_options, error, errorCap)) return FALSE;
     /* 只记「有没有凭据」，不落令牌本身：页面报“缺少题库 key”时可据此一眼定责。 */
     h_audit_event("info", "script", h_script_session_config->apiKey[0]
-        ? "Page settings carry the session credential"
-        : "Page settings have no session credential");
-    h_audit_event("info", "script", "Script session activated after the client started");
+        ? "页面配置已携带有效脚本会话凭据"
+        : "页面配置未携带脚本会话凭据（可能导致搜题缺少密钥）");
+    h_audit_event("info", "script", "客户端启动后脚本会话已成功激活");
     return TRUE;
 }
 static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
@@ -3740,6 +4407,14 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     h_run_log_stream_next_tick = 0;
     h_run_log_stream_last_length = 0;
     h_run_log_stream_last_truncated = FALSE;
+    h_run_log_last_urgent_tick = 0;
+    h_last_hotkey_at = 0;
+    h_last_hotkey_action = NULL;
+    h_hotkey_exit_logged = FALSE;
+    h_last_client_exit_code = 0;
+    h_last_client_exit_known = FALSE;
+    h_client_exit_diagnosed = FALSE;
+    h_active_stage = "启动初始化";
     /* 上一轮若已建立关机关联，先停掉再重置；同一进程只保留一份待删清单。 */
     if (h_purge_ready) { cx_purge_close(&h_purge); h_purge_ready = FALSE; }
     h_shutdown_pending = FALSE;
@@ -3749,6 +4424,17 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     h_ui_active = TRUE; h_ui_sending = FALSE; h_ui_started = runStarted;
     h_ui_count = h_ui_head = h_ui_sequence = 0;
     h_zero(&h_report, sizeof(h_report)); h_exit_code = 0;
+    cx_adapter_reset_script_stack_diagnostics();
+    h_client_handle = NULL;
+    h_client_alive_at_stop = FALSE;
+    h_tree_crashed_seen = 0;
+    h_last_health_check_at = 0;
+    h_last_client_handles = 0;
+    h_last_client_ws_mb = 0;
+    h_exit_attribution[0] = 0;
+    h_last_critical_event[0] = 0;
+    h_last_critical_msg[0] = 0;
+    h_last_critical_at = 0;
     h_needs_elevation = FALSE;
     h_diagnostics = NULL; h_diagnostics_sampled = FALSE;
     h_zero(h_diagnostic_json, sizeof(h_diagnostic_json));
@@ -3784,22 +4470,32 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_audit = cx_audit_create(auditOptions, auditError, 256);
         if (!h_audit) { h_error(error, errorCap, L"cannot allocate native audit state"); goto done; }
         h_copy(h_created_log_path, HOST_PATH_CAP, cx_audit_log_path(h_audit));
-        if (auditError[0]) h_audit_event("warn", "audit", "Some file output is unavailable; continuing");
-        h_audit_event("info", "start", "Native host started");
+        if (auditError[0]) h_audit_event("warn", "audit", "本地日志文件暂不可用，继续使用内存缓冲与远端上报");
         {
-            char runConfig[512], injectStrategyText[32], injectModeText[32];
+            char osVer[64], startMsg[256];
+            BOOL isAdmin = FALSE;
+            cx_log_os_version_utf8(osVer, sizeof(osVer));
+            (void)cx_elevation_query(&isAdmin);
+            wsprintfA(startMsg, "原生考试宿主已启动（宿主PID=%lu，系统=%s，宿主架构=x86，管理员权限=%s，打包形态=%s）",
+                      (unsigned long)GetCurrentProcessId(), osVer,
+                      isAdmin ? "是" : "否",
+                      cx_asset_resources_embedded() ? "单文件内嵌" : "多文件外置");
+            h_audit_event("info", "start", startMsg);
+        }
+        {
+            char runConfig[640], injectStrategyText[32], injectModeText[32];
             h_silent_copy_ascii(options->injectStrategy, injectStrategyText, (int)sizeof(injectStrategyText));
             h_silent_copy_ascii(options->injectMode, injectModeText, (int)sizeof(injectModeText));
             wsprintfA(runConfig,
-                      "Run configuration: mode=%s injectMode=%s injectStrategy=%s silent=%d debug=%d console=%d logFile=%d noDiskWrite=%d panel=%d diagnose=%d durationMs=%lu debugTimeoutMs=%d bundleTimeoutMs=%d pollMs=%d autodestructFullscreenExit=%d autodestructKeys=%d",
-                      options->executionModeMemory ? "memory" : "normal",
+                      "运行配置：执行模式=%s，注入方式=%s，注入策略=%s，静默=%s，调试=%s，控制台=%s，落盘日志=%s，无盘模式=%s，面板=%s，渲染诊断=%s，限时=%lums，调试超时=%dms，注入超时=%dms，轮询间隔=%dms，退全屏自毁=%s，自毁快捷键数=%d",
+                      options->executionModeMemory ? "内存(无盘)" : (options->deleteSuspend ? "启动清理" : "普通"),
                       injectModeText[0] ? injectModeText : "auto",
                       injectStrategyText[0] ? injectStrategyText : "hybrid",
-                      options->silentScenario ? 1 : 0, options->debugMode ? 1 : 0, options->consoleWindow ? 1 : 0,
-                      options->logFileEnabled ? 1 : 0, options->noDiskWrite ? 1 : 0, options->panelEnabled ? 1 : 0,
-                      options->diagnose ? 1 : 0, options->durationSet ? (DWORD)options->durationMs : 0,
+                      options->silentScenario ? "是" : "否", options->debugMode ? "是" : "否", options->consoleWindow ? "是" : "否",
+                      options->logFileEnabled ? "是" : "否", options->noDiskWrite ? "是" : "否", options->panelEnabled ? "开启" : "关闭",
+                      options->diagnose ? "开启" : "关闭", (unsigned long)(options->durationSet ? (DWORD)options->durationMs : 0),
                       options->debugTimeoutMs, options->bundleTimeoutMs, options->targetPollIntervalMs,
-                      options->selfDestructFullscreenExit ? 1 : 0, options->selfDestructKeyCount);
+                      options->selfDestructFullscreenExit ? "是" : "否", options->selfDestructKeyCount);
             h_audit_event("info", "config", runConfig);
         }
     }
@@ -3820,10 +4516,10 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     }
         h_silent_cleanup_pass(FALSE);
         h_silent_next_tick = GetTickCount();
-        h_audit_event("info", "silent", "Silent scenario active: no panel/log/console, program cleanup enabled");
+        h_audit_event("info", "silent", "静默考试场景已激活：禁用控制台与本地落盘，启用痕迹清理");
         {
             char policy[384];
-            h_silent_policy_text(&h_silent, "Silent trigger policy", policy, (int)sizeof(policy));
+            h_silent_policy_text(&h_silent, "静默触发策略", policy, (int)sizeof(policy));
             h_audit_event("info", "silent", policy);
         }
     } else if (options->selfDestructKeyCount > 0 || options->selfDestructFullscreenExit) {
@@ -3836,15 +4532,16 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_silent_simulate = FALSE;
         /* 热键自毁按需登记：正常退出不应该在下次登录删掉程序目录。 */
         h_purge_prepare(FALSE);
-        h_silent_policy_text(&h_silent, "Self-destruct triggers configured", policy, (int)sizeof(policy));
+        h_silent_policy_text(&h_silent, "自毁触发策略已配置", policy, (int)sizeof(policy));
         h_audit_event("info", "self-destruct", policy);
     }
     if (options->deleteSuspend) {
         h_silent_active = TRUE;
         h_silent_simulate = FALSE;
         h_purge_prepare(TRUE);
-        h_audit_event("info", "delete-suspend", "Program cleanup will start after the client launches");
+        h_audit_event("info", "delete-suspend", "已启用启动清理：客户端启动后自动开始清理程序痕迹");
     }
+    h_active_stage = "扫描与选择客户端";
     if (!options->attachPortSet) {
         /* Only a choice made in the local test UI replaces the ordinary home
            picker. A path from the default configuration is not a user choice. */
@@ -3887,7 +4584,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
             if (result.fallbackScanned) h_print(L"常用目录没有匹配项，已进行全盘查找。\r\n");
             h_print_candidates(&result);
         }
-        if (result.cacheHit) h_audit_event("info", "scan-cache", "Validated positive native scan cache hit");
+        if (result.cacheHit) h_audit_event("info", "scan-cache", "命中本机客户端扫描缓存并校验有效");
         if (options->listClients) {
             h_print_candidates(&result);
             h_report.stopReason = "list-clients"; ok = TRUE; goto done;
@@ -4010,7 +4707,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
                     h_needs_elevation = TRUE;
                     h_report.stopReason = "elevation-requested";
                     h_report.injectEvidence.reason = "elevation-requested";
-                    h_audit_event("info", "elevation", "Client requires administrator rights; requesting Windows UAC before installing dll-proxy");
+                    h_audit_event("info", "elevation", "客户端目录需要管理员权限，正在请求 Windows UAC 提权以安装代理 DLL");
                     if (!options->quiet) h_print(L"客户端需要管理员权限，正在请求 UAC 以安装 DLL 代理…\n");
                     ok = TRUE;
                     goto done;
@@ -4025,6 +4722,12 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
                     h_print(L"\n");
                     h_print(L"临时安装失败（目录写权限？）；已停止，不会静默退回 cdp-port。");
                     h_print(L"可先手工执行 --install-proxy --client <CXExam.exe> 再重试。\n");
+                }
+                {
+                    char proxyErrMsg[256];
+                    wsprintfA(proxyErrMsg, "代理 DLL 临时安装失败（Win32错误=%lu），已中止启动且不降级到端口模式",
+                              (unsigned long)h_proxy_install_error);
+                    h_audit_event("error", "inject", proxyErrMsg);
                 }
                 h_report.stopReason = "inject-proxy-install-failed";
                 h_report.injectEvidence.reason = "proxy-install-failed";
@@ -4041,10 +4744,19 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
                 else
                     h_print(L"auto: 检测到加壳客户端，已自动启用 dll-proxy\n");
             }
-            h_audit_event("info", "inject", h_inject_plan_reason_name(plan.reason));
-        } else if (!options->quiet) {
-            if (explicitAuto) h_print(L"auto: 未加壳且无已装代理 → cdp-port\n");
-            h_audit_event("info", "inject", "portable");
+            {
+                char planMsg[256], carrierUtf8[32];
+                h_silent_copy_ascii(h_proxy_target, carrierUtf8, (int)sizeof(carrierUtf8));
+                wsprintfA(planMsg, "注入方案确定：启用 DLL 代理模式（依据=%s，加壳=%s，载体=%s.dll，临时安装=%s）",
+                          h_inject_plan_reason_name(plan.reason),
+                          plan.packed ? "是" : "否",
+                          carrierUtf8[0] ? carrierUtf8 : "winmm",
+                          h_proxy_auto_installed ? "是" : "否");
+                h_audit_event("info", "inject", planMsg);
+            }
+        } else {
+            if (!options->quiet && explicitAuto) h_print(L"auto: 未加壳且无已装代理 → cdp-port\n");
+            h_audit_event("info", "inject", "注入方案确定：未加壳客户端，启用直连调试端口模式（cdp-port）");
         }
     } else {
         h_report.injectMode = "cdp-port";
@@ -4052,17 +4764,26 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
 
     h_zero(auditError, sizeof(auditError));
     h_diagnostics = cx_diagnostics_create(options, auditError, 256);
-    if (!h_diagnostics) h_audit_event("warn", "diagnostics", "Page diagnostics unavailable; continuing without page diagnostics");
-    else if (auditError[0]) h_audit_event("warn", "diagnostics", "Page diagnostics path unavailable; continuing without page diagnostics");
+    if (!h_diagnostics) h_audit_event("warn", "diagnostics", "渲染诊断模块不可用，继续运行");
+    else if (auditError[0]) h_audit_event("warn", "diagnostics", "渲染诊断目录不可用，继续运行");
     /* The managed ticket is activated only after the client starts so a local
        launch failure cannot consume it. Check the same lease without consuming
        the ticket first: an already-online script must not create a client. */
     if (h_script_session_pending && h_script_session_options &&
         !cx_home_config_preflight_script(h_script_session_options, error, errorCap)) {
+        char reasonUtf8[192], msg[320];
+        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        wsprintfA(msg, "脚本会话预检未通过，未启动客户端（原因=%s）", reasonUtf8[0] ? reasonUtf8 : "会话无效或已有在线实例");
+        h_audit_event("error", "script", msg);
         h_report.stopReason = "script-preflight-failed";
         goto done;
     }
-    for (attempt = 0; attempt < 2; ++attempt) {    if (options->attachPortSet) port = (USHORT)options->attachPort;
+    for (attempt = 0; attempt < 2; ++attempt) {
+    h_client_exit_diagnosed = FALSE;
+    h_last_client_exit_known = FALSE;
+    h_last_client_exit_code = 0;
+    h_active_stage = "拉起考试客户端";
+    if (options->attachPortSet) port = (USHORT)options->attachPort;
     else {
         CX_DPI_OVERRIDE *dpi = NULL;
         BOOL launched;
@@ -4070,6 +4791,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_report.stopReason = "process-check-failed";
         if (!proc_check_instances(h_selected_path, &running, error, errorCap)) goto done;
         if (running) {
+            h_audit_event("warn", "launch", "检测到目标考试客户端已在运行，拒绝重复启动");
             h_report.stopReason = "client-already-running";
             h_error(error, errorCap, L"CXExam is already running; close existing clients before starting a new owned client");
             goto done;
@@ -4081,7 +4803,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
             h_report.stopReason = "dpi-override-failed";
             dpi = cx_dpi_begin(h_selected_path, error, errorCap);
             if (!dpi) goto done;
-            h_audit_event("info", "dpi", "Applying temporary system DPI compatibility for owned client launch");
+            h_audit_event("info", "dpi", "已为本次客户端启动临时应用系统高 DPI 兼容设置");
         }
         h_report.stopReason = "launch-failed";
         if (!cx_script_lease_valid()) {
@@ -4100,24 +4822,33 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
             launched = proc_launch(h_selected_path, port, &h_client_pid, &client, error, errorCap);
         }
         launchError = GetLastError();
-        if (launched) { h_report.clientPid = h_client_pid; h_report.port = port; }
+        if (launched) { h_client_handle = client; h_report.clientPid = h_client_pid; h_report.port = port; }
         if (dpi) {
             WCHAR restoreError[HOST_ERROR_CAP];
             if (!cx_dpi_restore(dpi, restoreError, HOST_ERROR_CAP)) {
                 h_report.stopReason = "dpi-restore-failed";
                 h_error(error, errorCap, restoreError); goto done;
             }
-            h_audit_event("info", "dpi", "Restored the original DPI compatibility setting");
+            h_audit_event("info", "dpi", "已恢复客户端原有的 DPI 兼容设置");
         }
         if (!launched) {
             if (launchError == ERROR_ELEVATION_REQUIRED) {
                 if (cx_elevation_can_restart(launchError, options->noElevate, options->elevated)) {
                     h_needs_elevation = TRUE; ok = TRUE;
                     h_report.stopReason = "elevation-requested";
-                    h_audit_event("info", "elevation", "Client requires administrator rights; requesting Windows UAC for the host");
-                } else h_error(error, errorCap, options->noElevate
+                    h_audit_event("info", "elevation", "目标客户端需要管理员权限（Win32 740），正在请求 Windows UAC 提权重启宿主");
+                } else {
+                    h_audit_event("error", "elevation", "目标客户端需要管理员权限，但当前禁止或无法自动提权");
+                    h_error(error, errorCap, options->noElevate
                     ? L"Client requires administrator rights; --no-elevate disables the Windows UAC restart"
                     : L"Client requires administrator rights; cannot restart again or verify permissions. Run the host as administrator");
+                }
+            } else {
+                char reasonUtf8[192], msg[320];
+                cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+                wsprintfA(msg, "拉起考试客户端进程失败（Win32错误=%lu，原因=%s）",
+                          (unsigned long)launchError, reasonUtf8[0] ? reasonUtf8 : "CreateProcessW 失败");
+                h_audit_event("error", "launch", msg);
             }
             goto done;
         }
@@ -4127,25 +4858,44 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     if (options->deleteSuspend) {
         h_silent_cleanup_pass(TRUE);
         h_silent_next_tick = GetTickCount();
-        h_audit_event("info", "delete-suspend", "Client launched; program cleanup started");
+        h_audit_event("info", "delete-suspend", "客户端已启动，开始执行启动后痕迹清理");
     }
-    h_audit_event("info", "launch", options->attachPortSet ? "Using explicitly attached debug endpoint" : "Owned client started");
+    h_audit_event_ui("info", "launch", options->attachPortSet ? NULL : "client-started",
+                     options->attachPortSet ? "使用显式附加调试端口连接客户端" : "已成功拉起托管考试客户端");
     /* Requirement: erase Run-dialog evidence only after CXExam was actually
        started by this host. Attach/debug-only runs do not own that launch. */
     if (!options->attachPortSet && h_client_pid) h_clear_run_dialog_history();
     {
-        char launchText[256], modeText[32], strategyText[32];
+        char launchText[384], modeText[32], strategyText[32], clientVerUtf8[64];
+        WCHAR clientVerW[64];
+        WORD machine = 0, subMaj = 0, subMin = 0;
+        const char *archText = "未知";
+        clientVerUtf8[0] = 0;
+        if (!options->attachPortSet && h_selected_path[0] && proc_pe(h_selected_path, &machine, &subMaj, &subMin, clientVerW, 64)) {
+            archText = machine == 0x8664 ? "x64" : (machine == 0x014c ? "x86" : "其他");
+            h_silent_copy_ascii(clientVerW, clientVerUtf8, (int)sizeof(clientVerUtf8));
+        }
         h_silent_copy_ascii(options->injectMode, modeText, (int)sizeof(modeText));
         h_silent_copy_ascii(options->injectStrategy, strategyText, (int)sizeof(strategyText));
-        wsprintfA(launchText, "Client runtime: pid=%lu port=%u injectMode=%s injectStrategy=%s commandLineInjected=%d silent=%d debug=%d",
-                  h_client_pid, (unsigned)port, modeText[0] ? modeText : h_report.injectMode,
+        wsprintfA(launchText,
+                  "客户端运行参数：客户端PID=%lu，客户端版本=%s，架构=%s，调试端口=%u，注入方式=%s，注入策略=%s，命令行已代理=%s，静默=%s，调试=%s，第%d次尝试",
+                  (unsigned long)h_client_pid,
+                  clientVerUtf8[0] ? clientVerUtf8 : (options->attachPortSet ? "附加模式" : "未知"),
+                  archText, (unsigned)port,
+                  modeText[0] ? modeText : h_report.injectMode,
                   strategyText[0] ? strategyText : h_report.injectStrategy,
-                  h_report.commandLineInjected ? 1 : 0, options->silentScenario ? 1 : 0, options->debugMode ? 1 : 0);
+                  h_report.commandLineInjected ? "是" : "否",
+                  options->silentScenario ? "是" : "否",
+                  options->debugMode ? "是" : "否", attempt + 1);
         h_audit_event("info", "launch", launchText);
     }
     /* 客户端确实启动了才消费一次性资格：这之前的失败（找不到客户端、740 需要提权、
        启动被拒绝）都不该计次，也不该让票据变成“已消费、不可转交”。 */
     if (!h_open_pending_script_session(error, errorCap)) {
+        char reasonUtf8[192], msg[320];
+        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        wsprintfA(msg, "脚本会话激活失败（原因=%s）", reasonUtf8[0] ? reasonUtf8 : "令牌校验失败");
+        h_audit_event("error", "script", msg);
         h_report.stopReason = "script-activation-failed"; ok = FALSE; goto done;
     }
     /* First cumulative snapshot immediately after activation, including silent
@@ -4166,7 +4916,7 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         }
         if (ok || h_needs_elevation || options->attachPortSet) break;
         if (attempt == 0 && h_selfheal_worthwhile() && h_selfheal_retry(options, &client)) {
-            h_audit_event("warn", "inject", "Endpoint unavailable; retrying with settings-only proxy");
+            h_audit_event("warn", "inject", "直连调试端口未拿到端点，自动切换为 settings-only 代理模式重试");
             if (!options->quiet) h_print(L"端口方式未拿到端点，改用 settings-only 代理重试\n");
             continue;
         }
@@ -4177,9 +4927,13 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         WCHAR summaryError[256];
         summaryError[0] = 0;
         if (!cx_diagnostics_write_host_summary(h_diagnostics, options->attachPortSet, summaryError, 256))
-            h_audit_event("warn", "diagnostics", "Host diagnostics summary failed; continuing");
+            h_audit_event("warn", "diagnostics", "写入宿主渲染诊断汇总失败，继续收尾");
     }
 done:
+    h_active_stage = "收尾与上传最终日志";
+    if (h_client_pid && !proc_alive(h_client_pid)) {
+        h_diagnose_client_exit(client, h_client_pid, h_started ? h_started : runStarted, !h_report.injectEvidence.endpointReady);
+    }
     if (h_diagnostics) {
         h_copy(h_created_diagnostics_path, HOST_PATH_CAP, cx_diagnostics_output_path(h_diagnostics));
         cx_diagnostics_close(h_diagnostics);
@@ -4189,33 +4943,66 @@ done:
     h_config_close();
     h_report.success = ok && h_exit_code == 0 && !h_needs_elevation;
     {
-        char summary[384];
+        char summary[1024], clientExitPart[112], errPart[128], critPart[144];
+        const char *stopCode = h_report.stopReason && h_report.stopReason[0] ? h_report.stopReason : "unknown";
+        const char *attrText = h_exit_attribution[0] ? h_exit_attribution : cx_log_stop_reason_zh(stopCode);
+        if (h_last_client_exit_known) {
+            wsprintfA(clientExitPart, "0x%08lX(%s)", (unsigned long)h_last_client_exit_code,
+                      cx_log_exit_code_zh(h_last_client_exit_code));
+        } else {
+            lstrcpynA(clientExitPart, h_client_pid ? (h_client_alive_at_stop ? "宿主退出时仍在运行" : "未获取到") : "未启动", sizeof(clientExitPart));
+        }
+        errPart[0] = 0;
+        if (!ok && error && error[0]) cx_log_sanitize_wide(error, errPart, sizeof(errPart));
+        h_format_last_critical(critPart, sizeof(critPart));
         wsprintfA(summary,
-                  "Run summary: ok=%d exitCode=%d success=%d elevation=%d durationMs=%lu clientPid=%lu port=%u stopReason=%s bootstraps=%lu bundles=%lu contexts=%lu errors=%lu reconnects=%lu pageSessions=%lu endpointReady=%d bundleInPage=%d proxyHook=%d",
-                  ok ? 1 : 0, h_exit_code, h_report.success ? 1 : 0, h_needs_elevation ? 1 : 0,
-                  GetTickCount() - runStarted, h_client_pid, (unsigned)h_report.port,
-                  h_report.stopReason && h_report.stopReason[0] ? h_report.stopReason : "unknown",
-                  h_report.bootstraps, h_report.bundles, h_report.contexts, h_report.errors,
-                  h_report.reconnects, h_report.pageSessions, h_report.injectEvidence.endpointReady ? 1 : 0,
-                  h_report.injectEvidence.bundleInPage ? 1 : 0, h_report.injectEvidence.proxyHook ? 1 : 0);
+                  "运行结束汇总：结果=%s，退出归因=%s，宿主退出码=%d，需提权=%s，总耗时=%lums，客户端PID=%lu，客户端退出码=%s，端口=%u，停止原因=%s(%s)，引导=%lu，功能=%lu，上下文=%lu，错误=%lu，重连=%lu，页面会话=%lu，端点就绪=%s，哨兵确认=%s，代理确认=%s%s%s，最近关键错误=%s",
+                  h_report.success ? "成功" : "失败", attrText,
+                  h_exit_code, h_needs_elevation ? "是" : "否",
+                  (unsigned long)(GetTickCount() - runStarted), (unsigned long)h_client_pid,
+                  clientExitPart, (unsigned)h_report.port,
+                  cx_log_stop_reason_zh(stopCode), stopCode,
+                  (unsigned long)h_report.bootstraps, (unsigned long)h_report.bundles,
+                  (unsigned long)h_report.contexts, (unsigned long)h_report.errors,
+                  (unsigned long)h_report.reconnects, (unsigned long)h_report.pageSessions,
+                  h_report.injectEvidence.endpointReady ? "是" : "否",
+                  h_report.injectEvidence.bundleInPage ? "是" : "否",
+                  h_report.injectEvidence.proxyHook ? "是" : "否",
+                  errPart[0] ? "，最后错误=" : "", errPart[0] ? errPart : "",
+                  critPart);
         h_audit_event("info", "summary", summary);
     }
-    if (!ok) { ++h_report.errors; h_audit_event("error", "stop", h_report.stopReason); }
-    else h_audit_event("info", "stop", h_report.stopReason);
+    {
+        char stopMsg[512];
+        const char *stopCode = h_report.stopReason && h_report.stopReason[0] ? h_report.stopReason : "unknown";
+        const char *attrText = h_exit_attribution[0] ? h_exit_attribution : cx_log_stop_reason_zh(stopCode);
+        wsprintfA(stopMsg, "运行结束：%s，退出归因=%s，停止代码=%s", cx_log_stop_reason_zh(stopCode), attrText, stopCode);
+        if (!ok) { ++h_report.errors; h_audit_event("error", "stop", stopMsg); }
+        else h_audit_event("info", "stop", stopMsg);
+    }
     if (!ok && !options->quiet) h_print(error[0] ? error : L"native host failed");
     if (bootstrap) HeapFree(GetProcessHeap(), 0, bootstrap); if (bundle) HeapFree(GetProcessHeap(), 0, bundle); if (style) HeapFree(GetProcessHeap(), 0, style); if (trampoline) HeapFree(GetProcessHeap(), 0, trampoline);
     if (client) {
         if (!options->selfDestructCompleted && (!ok || options->stopClientOnExit || cx_script_lease_active())) {
+            if (h_client_pid && proc_alive(h_client_pid)) {
+                char killMsg[320];
+                const char *stopCode = h_report.stopReason && h_report.stopReason[0] ? h_report.stopReason : "unknown";
+                wsprintfA(killMsg,
+                          "宿主结束运行，正在主动关闭仍在运行的托管考试客户端（客户端PID=%lu，宿主停止原因=%s(%s)）",
+                          (unsigned long)h_client_pid, cx_log_stop_reason_zh(stopCode), stopCode);
+                h_audit_event("warn", "client-exit", killMsg);
+            }
             proc_stop_owned(h_client_pid); WaitForSingleObject(client, 5000);
         }
+        h_client_handle = NULL;
         CloseHandle(client);
     }
     cx_discovery_free(&result);
     h_report.durationMs = GetTickCount() - runStarted;
     if (h_audit) {
         if (!h_needs_elevation && !cx_audit_write_report(h_audit, &h_report, auditError, 256)) {
-            h_audit_event("error", "report", "Run report could not be written; execution result retained");
-            if (options->listClients && !options->quiet) h_print(L"[report] Run report could not be written.\r\n");
+            h_audit_event("error", "report", "写入运行报告文件失败，已保留本次执行结果");
+            if (options->listClients && !options->quiet) h_print(L"[报告] 写入运行报告文件失败。\r\n");
         }
         if (!h_needs_elevation && options->reportPathSet) {
             h_copy(h_created_report_path, HOST_PATH_CAP, options->reportPath);
@@ -4482,6 +5269,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
     /* 自毁收尾与审计输出会被关机线程并发进入，先用临界区串行化。 */
     if (!h_destruct_lock_ready) { InitializeCriticalSection(&h_destruct_lock); h_destruct_lock_ready = TRUE; }
     if (!h_audit_lock_ready) { InitializeCriticalSection(&h_audit_lock); h_audit_lock_ready = TRUE; }
+    SetUnhandledExceptionFilter(h_unhandled_exception_filter);
+    (void)SetConsoleCtrlHandler(h_console_ctrl_handler, TRUE);
     if (h_base_options.wipeOwnedFilesOnStart) {
         CX_WIPE_POLICY policy = CX_WIPE_RETRY;
         if (h_equal(h_base_options.wipeFailurePolicy, L"background")) policy = CX_WIPE_BACKGROUND;

@@ -107,7 +107,7 @@ failed:
 static void h_config_queue(const char *json, DWORD length) {
     H_CONFIG *config = h_config;
     DWORD patchLength, chosenLength, selectedLength, mergedLength;
-    WCHAR error[256];
+    WCHAR error[256] = {0};
     if (!config) return;
     if (!cx_config_merge_settings("{}", 2, json, length, config->journal, sizeof(config->journal), &patchLength, error, 256)) goto invalid;
     if (patchLength == 2) return;
@@ -128,7 +128,13 @@ static void h_config_queue(const char *json, DWORD length) {
     }
     return;
 invalid:
-    h_audit_event("warn", "config", "Invalid page configuration ignored; keeping the last valid settings");
+    {
+        char reasonUtf8[192], msg[320];
+        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        wsprintfA(msg, "已忽略无效的页面配置更新，保留上一份有效设置（原因=%s）",
+                  reasonUtf8[0] ? reasonUtf8 : "格式或校验未通过");
+        h_audit_event("warn", "config", msg);
+    }
 }
 static void h_config_publish(H_NATIVE_PAGE *pages, const char *settings, DWORD length, BOOL enabled) {
     DWORD i;
@@ -137,15 +143,19 @@ static void h_config_publish(H_NATIVE_PAGE *pages, const char *settings, DWORD l
     for (i = 0; i < HOST_MAX_PAGES; ++i) if (pages[i].state) cx_session_update_config(pages[i].state, enabled);
 }
 static void h_config_flush(void) {
-    WCHAR error[256];
+    WCHAR error[256] = {0};
     if (!h_config || h_config->noDiskWrite || !h_config->dirtySet) return;
     if (cx_config_patch_file(h_config->selectedPath, h_config->dirty, h_config->dirtyLength, error, 256)) {
         h_config->dirtySet = FALSE;
         h_config->dirty[0] = '{'; h_config->dirty[1] = '}'; h_config->dirty[2] = 0; h_config->dirtyLength = 2;
-        h_audit_event("info", "config", "Shared configuration saved");
+        h_audit_event("info", "config", "共享配置已保存到本地配置文件");
     } else {
+        char reasonUtf8[192], msg[320];
         h_config->writeAt = GetTickCount() + 1500;
-        h_audit_event("warn", "config", "Configuration write unavailable; continuing with the in-memory settings");
+        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        wsprintfA(msg, "写入本地配置文件失败，继续沿用内存配置（原因=%s）",
+                  reasonUtf8[0] ? reasonUtf8 : "磁盘写入不可用");
+        h_audit_event("warn", "config", msg);
     }
 }
 static BOOL h_config_load_candidate(WCHAR *error, DWORD cap) {
@@ -161,13 +171,13 @@ static void h_config_tick(H_NATIVE_PAGE *pages) {
     H_CONFIG_STAMP nextDefault, nextSelected;
     H_CONFIG *config = h_config;
     DWORD now = GetTickCount(), length;
-    WCHAR error[256];
+    WCHAR error[256] = {0};
     BOOL changed;
     if (!config || !h_operation_active()) return;
     if (config->pendingSet) {
         h_config_publish(pages, config->pending, config->pendingLength, config->pendingEnabled);
         config->pendingSet = FALSE;
-        h_audit_event("info", "config", "Shared page settings queued for all live contexts");
+        h_audit_event("info", "config", "共享页面设置已进入广播队列，准备同步到全部活跃页面上下文");
     }
     if (config->dirtySet && (LONG)(now - config->writeAt) >= 0) h_config_flush();
     if ((LONG)(now - config->pollAt) < 0) return;
@@ -180,11 +190,16 @@ static void h_config_tick(H_NATIVE_PAGE *pages) {
     if (config->dirtySet) return;
     config->defaultStamp = nextDefault; config->selectedStamp = nextSelected;
     if (!h_config_load_candidate(error, 256) || !h_config_finish_candidate(config, config->chosen, &length, error, 256)) {
-        h_audit_event("warn", "config", "Configuration reload rejected; keeping the last valid settings"); return;
+        char reasonUtf8[192], msg[320];
+        cx_log_sanitize_wide(error, reasonUtf8, sizeof(reasonUtf8));
+        wsprintfA(msg, "配置热重载被拒绝，保留上一份有效设置（原因=%s）",
+                  reasonUtf8[0] ? reasonUtf8 : "解析失败");
+        h_audit_event("warn", "config", msg);
+        return;
     }
     if (length != config->currentLength || lstrcmpA(config->chosen, config->current) != 0) {
         h_config_publish(pages, config->chosen, length, config->candidate.extensionEnabled);
-        h_audit_event("info", "config", "Configuration reloaded; shared settings queued for all live contexts");
+        h_audit_event("info", "config", "配置已热重载，共享设置已加入全部活跃页面上下文同步队列");
     }
 }
 static BOOL h_config_send(H_NATIVE_PAGE *page, WCHAR *error, DWORD cap) {

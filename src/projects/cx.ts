@@ -21,7 +21,11 @@ import { sleep } from '../runtime/dom.js';
 import { readOrdinaryCourseAttachments } from '../runtime/ordinary-course-attachments.js';
 import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { isBrowserExamPreviewPath } from '../extension-exam-preview.js';
-import { reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
+import {
+  classifySearchFailureReason,
+  reportBrowserExamDiagnostic,
+  reportSearchDiagnostic
+} from '../runtime/browser-exam-diagnostics.js';
 import { requestExamPreviewConfirmation } from '../runtime/browser-exam-preview.js';
 import { usesOrdinaryDeviceAdmission } from '../runtime/device-identity.js';
 import { commonWork, enableCopy, playMedia } from '../utils/index.js';
@@ -2952,6 +2956,34 @@ function notifyManualAnswerRequired(results: RetryFailureSnapshot[]) {
   $console.warn(manualAnswerRequiredMessage);
 }
 
+function reportSearchOutcome(
+  kind: 'search' | 'ai-fallback',
+  infos: SearchInformation[],
+  startedAt: number
+) {
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  const answerCount = infos.reduce(
+    (sum, info) => sum + (Array.isArray(info.results) ? info.results.filter((item) => Boolean(item && item.answer)).length : 0),
+    0
+  );
+  if (answerCount > 0) {
+    reportSearchDiagnostic({ kind, status: 'ok', durationMs, count: answerCount });
+    return;
+  }
+  const hasFailure = infos.some((info) => Boolean(info.error || info.response?.error));
+  if (hasFailure) {
+    reportSearchDiagnostic({
+      kind,
+      status: 'error',
+      reason: classifySearchFailureReason(infos),
+      durationMs,
+      count: 0
+    });
+    return;
+  }
+  reportSearchDiagnostic({ kind, status: 'empty', reason: 'no-answer', durationMs, count: 0 });
+}
+
 async function appendAIFallbackSearchInfos(
   searchInfos: SearchInformation[],
   workOptions: Pick<CommonWorkOptions, 'enableAIFallbackAnswer' | 'deepThinking' | 'aiFallbackFailureAction'>,
@@ -2967,6 +2999,7 @@ async function appendAIFallbackSearchInfos(
     return searchInfos;
   }
 
+  const aiStartedAt = Date.now();
   const fallbackEvidence = await payload.fallbackEvidence?.() ?? payload.questionEvidence;
   const fallbackInfos = await requestTikuAdapterAIFallback(getStoredTikuAdapterConfig(), {
     title: payload.title,
@@ -2977,6 +3010,7 @@ async function appendAIFallbackSearchInfos(
     questionEvidence: fallbackEvidence,
     deepThinking: workOptions.deepThinking === true
   });
+  reportSearchOutcome('ai-fallback', fallbackInfos, aiStartedAt);
   const fallbackError = fallbackInfos[0]?.response?.error;
   await notifyTikuAdapterInsufficientBalance(fallbackInfos);
 
@@ -6380,6 +6414,7 @@ const JobRunner = {
             const request = async () => {
               await sleep((searchDelaySeconds ?? 3) * 1000);
               images.check();
+              const searchStartedAt = Date.now();
               const baseInfos = workerOptions.forceAIFallbackOnly
                 ? []
                 : await defaultAnswerWrapperHandler(answererWrappers, {
@@ -6390,6 +6425,9 @@ const JobRunner = {
                     deepThinking,
                     skipCache: Boolean(workerOptions.skipCache)
                   });
+              if (!workerOptions.forceAIFallbackOnly) {
+                reportSearchOutcome('search', baseInfos, searchStartedAt);
+              }
               images.observe(baseInfos);
               return withTikuAdapterAdminWarnings(
                 appendAIFallbackSearchInfos(
@@ -7725,6 +7763,7 @@ function workOrExam(
           const request = async () => {
             await sleep((searchDelaySeconds ?? 3) * 1000);
             images.check();
+            const searchStartedAt = Date.now();
             const baseInfos = await defaultAnswerWrapperHandler(answererWrappers, {
               type: questionType,
               title,
@@ -7733,6 +7772,7 @@ function workOrExam(
               deepThinking,
               skipCache: Boolean(workerOptions.skipCache)
             });
+            reportSearchOutcome('search', baseInfos, searchStartedAt);
             images.observe(baseInfos);
             return withTikuAdapterAdminWarnings(
               appendAIFallbackSearchInfos(

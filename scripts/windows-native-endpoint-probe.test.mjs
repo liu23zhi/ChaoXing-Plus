@@ -61,9 +61,11 @@ async function probe({ status = 200, body, reason, stopReason, successful = fals
     const names = await readdir(path.join(dataDir, 'chaoxing', 'logs'));
     assert.equal(names.length, 1);
     const log = await readFile(path.join(dataDir, 'chaoxing', 'logs', names[0]), 'utf8');
-    const summaries = log.split(/\r?\n/u).filter(line => line.includes('[endpoint-probe]'));
-    assert.equal(summaries.length, successful ? 0 : 1, 'failed probes emit one final summary, not one per retry');
-    if (!successful) assert.ok(summaries[0].endsWith(` ${reason}`));
+    const summaries = log.split(/\r?\n/u).filter(line => line.includes('[调试端点]'));
+    assert.equal(summaries.length, 1, 'endpoint probe emits exactly one summary line per run, never one per retry');
+    const failedSummaries = summaries.filter(line => line.includes('[警告] [调试端点]'));
+    assert.equal(failedSummaries.length, successful ? 0 : 1, 'failed probes emit one warning summary');
+    assert.ok(summaries[0].includes(`(${reason})`), `expected endpoint reason (${reason}) in summary: ${summaries[0]}`);
     assert.equal((text + log).includes(privateResponse), false);
     if (!successful) assert.equal(requests.some(url => url !== '/json/version'), false, 'rejected version must never enumerate targets');
   } finally {
