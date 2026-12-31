@@ -243,6 +243,52 @@ static BOOL p_reg_delete(const WCHAR *subKey, const WCHAR *name) {
     return ok;
 }
 
+LSTATUS cx_purge_clear_run_history_at(const WCHAR *subKey, DWORD *removed) {
+    HKEY key = NULL;
+    WCHAR *name = NULL;
+    LSTATUS status;
+    DWORD count = 0;
+    if (removed) *removed = 0;
+    if (!subKey || !subKey[0]) return ERROR_INVALID_PARAMETER;
+    status = RegOpenKeyExW(HKEY_CURRENT_USER, subKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    /* No key means this Windows profile never persisted Run history. */
+    if (status == ERROR_FILE_NOT_FOUND) return ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS) return status;
+    name = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 16384u * sizeof(WCHAR));
+    if (!name) {
+        RegCloseKey(key);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    for (;;) {
+        DWORD nameLength = 16384u;
+        /* Always delete index zero: deleting registry values shifts the rest.
+           Names and types are not recorded; every value belongs to Run history. */
+        status = RegEnumValueW(key, 0, name, &nameLength, NULL, NULL, NULL, NULL);
+        if (status == ERROR_NO_MORE_ITEMS) {
+            status = ERROR_SUCCESS;
+            break;
+        }
+        if (status != ERROR_SUCCESS) break;
+        status = RegDeleteValueW(key, name);
+        if (status != ERROR_SUCCESS) break;
+        ++count;
+        /* Explorer keeps at most 26 entries. Bound hostile or racing writers. */
+        if (count >= 1024u) {
+            status = ERROR_MORE_DATA;
+            break;
+        }
+    }
+    SecureZeroMemory(name, 16384u * sizeof(WCHAR));
+    HeapFree(GetProcessHeap(), 0, name);
+    RegCloseKey(key);
+    if (removed) *removed = count;
+    return status;
+}
+
+LSTATUS cx_purge_clear_run_history(DWORD *removed) {
+    return cx_purge_clear_run_history_at(CX_PURGE_RUNMRU_KEY, removed);
+}
+
 /* ---------- 生命周期 ---------- */
 
 BOOL cx_purge_set_run_key(CX_PURGE *purge, const WCHAR *subKey) {

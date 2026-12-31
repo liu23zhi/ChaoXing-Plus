@@ -95,6 +95,21 @@
     return digit ? digit[1] : String(event.key || '').toLowerCase();
   }
 
+  // 这些组合由原始 CXExam 自己处理，页面无法用 preventDefault 挽回：
+  // Esc/Ctrl+W/Alt+Tab/Alt+Space/Alt+F1-F24/Win 组合会被其键盘钩子吞掉或
+  // 干预；Ctrl+Shift+Q 已在未注入的原始客户端上实测会直接退出客户端。
+  // 对服务端下发的存量原始设置再做一次防御性校验，危险组合不启用功能。
+  function shortcutBlockedByClient(shortcut) {
+    if (!shortcut || !shortcut.key) return true;
+    var key = shortcut.key;
+    if (shortcut.meta || key === 'escape') return true;
+    if (shortcut.ctrl && key === 'w') return true;
+    if (shortcut.alt && key === 'tab') return true;
+    if (shortcut.alt && key === ' ') return true;
+    if (shortcut.alt && /^f(?:[1-9]|1[0-9]|2[0-4])$/.test(key)) return true;
+    return Boolean(shortcut.ctrl && shortcut.shift && key === 'q');
+  }
+
   function shortcutMatches(event, shortcut) {
     if (!event || event[SYNTHETIC_FLAG] || !shortcut || !shortcut.key) {
       return false;
@@ -215,14 +230,16 @@
     if (!panelHoldMode()) {
       return null;
     }
-    return parseShortcut(config[PANEL_SHORTCUT_KEY]);
+    var shortcut = parseShortcut(config[PANEL_SHORTCUT_KEY]);
+    return shortcut && !shortcutBlockedByClient(shortcut) ? shortcut : null;
   }
 
   function answerShortcut() {
     if (!config || config[ANSWER_MODE_KEY] !== 'manual') {
       return null;
     }
-    return parseShortcut(config[ANSWER_KEY_KEY] || 'F8');
+    var shortcut = parseShortcut(config[ANSWER_KEY_KEY] || 'F8');
+    return shortcut && !shortcutBlockedByClient(shortcut) ? shortcut : null;
   }
 
   function panelHoldStyleText() {

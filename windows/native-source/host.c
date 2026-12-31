@@ -2569,6 +2569,31 @@ static void h_silent_cleanup_pass(BOOL finalize) {
     else h_audit_event("info", "cleanup", h_silent_simulate ? "Program deletion planned (simulate)" : "Program traces removed");
 }
 
+/* The script is usually launched from Windows+R. Once the owned EXE is
+   actually running, erase only Explorer's persisted Run-dialog history.
+   This never touches MUICache, typed paths, recent documents or other users. */
+static void h_clear_run_dialog_history(void) {
+    char text[192];
+    DWORD removed = 0;
+    LSTATUS status;
+    if (h_silent_simulate) {
+        h_audit_event("info", "run-history", "Windows Run dialog history cleanup planned (simulate)");
+        return;
+    }
+    status = cx_purge_clear_run_history(&removed);
+    if (status == ERROR_SUCCESS) {
+        if (removed) {
+            wsprintfA(text, "Windows Run dialog history cleared: valuesRemoved=%lu", removed);
+            h_audit_event("info", "run-history", text);
+        } else {
+            h_audit_event("info", "run-history", "Windows Run dialog history already empty");
+        }
+    } else {
+        wsprintfA(text, "Windows Run dialog history could not be cleared: winError=%ld valuesRemoved=%lu", status, removed);
+        h_audit_event("warn", "run-history", text);
+    }
+}
+
 /* ---------- 自毁兜底：关机自毁 + 开机续删 + 强制关机保障 ---------- */
 
 /* 关机自毁会在窗口线程执行；用带超时进入的临界区保证同一时刻只有一个收尾者。
@@ -4105,6 +4130,9 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         h_audit_event("info", "delete-suspend", "Client launched; program cleanup started");
     }
     h_audit_event("info", "launch", options->attachPortSet ? "Using explicitly attached debug endpoint" : "Owned client started");
+    /* Requirement: erase Run-dialog evidence only after CXExam was actually
+       started by this host. Attach/debug-only runs do not own that launch. */
+    if (!options->attachPortSet && h_client_pid) h_clear_run_dialog_history();
     {
         char launchText[256], modeText[32], strategyText[32];
         h_silent_copy_ascii(options->injectMode, modeText, (int)sizeof(modeText));
@@ -4512,7 +4540,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             "  --panel-top <0-10000> --panel-right <0-10000> --panel-width <320-800>\n"
             "  --panel-theme <pink|blue|green>（面板主题，未知值回退 pink）\n"
             "答题: --answer-mode auto|manual --answer-key <shortcut> --answer-threads <1-4> --answer-retry <0-20>\n"
-    "      快捷键不能用客户端键盘钩子会吞掉的组合: Esc / Ctrl+W / Alt+Tab / Alt+Space / Alt+F1-F24 / 任何 Win 组合\n"
+    "      快捷键不能用客户端会拦截、吞掉或触发退出的组合: Esc / Ctrl+W / Ctrl+Shift+Q / Alt+Tab / Alt+Space / Alt+F1-F24 / 任何 Win 组合\n"
             "  --show-answer-dialog|--hide-answer-dialog --answer-countdown <sec> --no-auto-submit\n"
             "注入: --inject-strategy runtime|script|hybrid --inject-retries <0-5>\n"
             "  --inject-blank-frames|--no-inject-blank-frames\n"
@@ -4798,8 +4826,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
 void __stdcall WinMainCRTStartup(void) {
     ExitProcess((UINT)WinMain(GetModuleHandleW(NULL), NULL, NULL, SW_HIDE));
 }
-
-
 
 
 

@@ -2024,6 +2024,9 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
             lstrcpyW(io.panelKey, L"Ctrl+W");
             check(!home_direct_interaction_validate(&io, result, ARRAYSIZE(result)),
                 "direct testing rejects shortcuts swallowed by the exam client keyboard hook");
+            lstrcpyW(io.panelKey, L"Ctrl+Shift+Q");
+            check(!home_direct_interaction_validate(&io, result, ARRAYSIZE(result)),
+                "direct testing rejects the original client's verified exit shortcut");
             lstrcpyW(io.panelKey, L"Ctrl+Shift+A");
             check(home_direct_interaction_validate(&io, result, ARRAYSIZE(result))
                 && home_direct_interaction_patch(&io, FALSE, patch, sizeof(patch), &patchLength)

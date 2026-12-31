@@ -41,11 +41,12 @@ const workPage = `<!doctype html><html><head><title>Local chapter test</title></
   </form></div>
 </body></html>`;
 
-async function openPage(t, { withTask = false, existingPage, pageKind = 'course' } = {}) {
+async function openPage(t, { withTask = false, existingPage, pageKind = 'course', hangFontTable = false, fontMarker = false } = {}) {
   const page = existingPage ?? await browser.newPage();
   page.setDefaultTimeout(20000);
   await page.setViewport({ width: 1200, height: 1000 });
   const errors = [], searches = [];
+  const heldFontRequests = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => {
     // Individual script initialization failures do not prevent panel mounting.
@@ -80,11 +81,16 @@ async function openPage(t, { withTask = false, existingPage, pageKind = 'course'
         return await provider.mockSearch(request);
       }
       if (url.pathname.includes('/resources/font/table.json')) {
+        if (hangFontTable) {
+          heldFontRequests.push(request);
+          return;
+        }
         return await request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: '{}' });
       }
       if (request.isNavigationRequest() && url.origin === origin) {
+        const markedFont = fontMarker ? '<span class="font-cxsecret">Fixture encrypted glyph</span>' : '';
         const html = url.pathname === '/knowledge/cards' ? cardsPage
-          : ['/mooc-ans/api/work', '/mooc2/work/dowork'].includes(url.pathname) ? workPage
+          : ['/mooc-ans/api/work', '/mooc2/work/dowork'].includes(url.pathname) ? workPage.replace('<body>', `<body>${markedFont}`)
           : url.pathname === '/mycourse/studentstudy' ? coursePage(withTask) : null;
         if (html) return await request.respond({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
       }
@@ -97,7 +103,7 @@ async function openPage(t, { withTask = false, existingPage, pageKind = 'course'
   await page.goto(pageKind === 'work' ? workUrl : courseUrl);
   await page.waitForSelector('#panel-common-work-results', { timeout: 45000 });
   await page.waitForSelector('[data-chaoxing-plus-tab-pause-ready="extension"]');
-  return { page, searches };
+  return { page, searches, heldFontRequests };
 }
 
 async function expectSearch(page, click) {
@@ -170,6 +176,19 @@ describe('packaged MV3 course UI', { concurrency: false }, () => {
     assert.deepEqual(searches, []);
     await expectSearch(page, () => page.click('.swal2-confirm'));
     assert.equal(searches.at(-1), 'POST /api/search');
+  });
+
+  test('weak network: a hanging remote font table cannot delay the embedded panel', { timeout: 30000 }, async t => {
+    const startedAt = Date.now();
+    const { page, heldFontRequests } = await openPage(t, { pageKind: 'work', hangFontTable: true, fontMarker: true });
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(heldFontRequests.length, 1, 'the marked page should start its optional background font lookup');
+    assert.ok(await page.$('#panel-common-work-results'), 'local panel must render even while the remote font request is pending');
+    assert.ok(elapsedMs < 5000, `panel startup must not wait for the remote 15s font budget (elapsed=${elapsedMs}ms)`);
+    // Release the intercepted request so the background task can settle before teardown.
+    for (const request of heldFontRequests) {
+      await request.respond({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: '{}' });
+    }
   });
 
   test('complete extension bundle keeps an available panel control and isolates pause by browser tab', { timeout: 60000 }, async t => {

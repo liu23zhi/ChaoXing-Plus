@@ -966,6 +966,52 @@ test('按住显示面板：未按下隐藏、按下显示、松开/失焦收起'
   assert.deepEqual(hotkeys.map((message) => message.detail.action), ['panel-show', 'panel-hide', 'panel-show', 'panel-hide']);
 });
 
+test('原始客户端的退出或吞键组合不启用手动答题和显示面板热键', async () => {
+  const blockedPanel = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Shift+Q'
+    }
+  });
+  await blockedPanel.run();
+  const panelMode = blockedPanel.parseMessages().find((message) => message.kind === 'panel-mode');
+  assert.equal(panelMode.detail.hasShortcut, true, '原始配置仍来自宿主，便于诊断');
+  assert.equal(panelMode.detail.hasKey, false, '已证实会退出客户端的组合必须判定为不可用');
+  assert.ok(blockedPanel.document.documentElement.getAttribute('data-cx-win-panel-hold'),
+    '按住显示仍保持默认隐藏的挂载语义');
+  blockedPanel.fireWindowEvent({ type: 'keydown', key: 'Q', code: 'KeyQ', ctrlKey: true, shiftKey: true });
+  assert.equal(blockedPanel.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
+  assert.deepEqual(blockedPanel.parseMessages().filter((message) => message.kind === 'hotkey'), []);
+
+  for (const raw of ['Alt+F4', 'Alt+Tab', 'Ctrl+W', 'Win+S']) {
+    const unsafe = createHarness({
+      config: {
+        'common.settings.extension-enabled': true,
+        'script.ui.panelMode': 'hold',
+        'script.ui.panelShortcut': raw
+      }
+    });
+    await unsafe.run();
+    const mode = unsafe.parseMessages().find((message) => message.kind === 'panel-mode');
+    assert.equal(mode.detail.hasKey, false, `${raw} 不应被页面当成可用显示键`);
+  }
+
+  const blockedAnswer = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-answer-mode': 'manual',
+      'common.settings.windows-answer-key': 'Ctrl+Shift+Q'
+    }
+  });
+  await blockedAnswer.run();
+  blockedAnswer.fireWindowEvent({ type: 'keydown', key: 'Q', code: 'KeyQ', ctrlKey: true, shiftKey: true });
+  assert.deepEqual(blockedAnswer.parseMessages().filter((message) => message.kind === 'hotkey'), [],
+    '危险组合不应触发手动答题或转发到其它文档');
+  assert.equal(blockedAnswer.dispatched.filter((event) => event.type === 'keydown').length, 0,
+    '危险组合不应生成合成键盘事件');
+});
+
 test('按键只匹配完整组合：缺少修饰键或多按修饰键都不显示', async () => {
   const harness = createHarness({
     config: {

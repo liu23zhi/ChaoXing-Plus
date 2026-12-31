@@ -3587,7 +3587,13 @@ export const CXProject = Project.create({
         ['作业', '/mooc2/work/dowork']
       ],
       async oncomplete() {
-        await mappingRecognize(document);
+        // Optional encrypted-font restoration may wait for a remote mapping.
+        // Run it in the background so its network budget cannot delay later
+        // scripts or panel rendering. The answer path may still await the same
+        // shared in-flight lookup before it actually searches this document.
+        void mappingRecognize(document).catch((error) => {
+          console.error('[chaoxing-plus] script 超星学习通.cxSecretFontRecognize failed:', error);
+        });
       }
     },
     jfkGuide: {
@@ -8788,6 +8794,10 @@ async function readerAndFillHandle(searchInfos: SearchInformation[], list: HTMLE
 }
 
 async function mappingRecognize(doc: Document = document) {
+  // The overwhelming majority of pages have no font-cxsecret markers at all.
+  // Do not perform any remote lookup in that case.
+  const evidence = collectSecretFontEvidence(doc);
+  if (evidence.markedElementCount === 0) return;
   let typrMapping: Record<string, number> = Object.create({});
   try {
     const unsafeTop = topWindow as Window & Record<string, any>;
@@ -8822,10 +8832,7 @@ async function mappingRecognize(doc: Document = document) {
   // 以前这里是一道静默闸门：fontFaceEl 或映射表任一为假就整块跳过、**一个日志都不打**，
   // 页面继续留着 .font-cxsecret 的错位字形送去题库搜索，表现为「答案明明对却填错」，
   // 用户和日志都无从发现。现在把两种失败分开报出来。
-  const restorability = evaluateSecretFontRestorability(
-    collectSecretFontEvidence(doc),
-    typrMapping
-  );
+  const restorability = evaluateSecretFontRestorability(evidence, typrMapping);
   const restorabilityWarning = describeSecretFontRestorability(restorability);
   if (restorabilityWarning) {
     $console.warn(`[chaoxing-plus] ${restorabilityWarning}`, {
@@ -8905,26 +8912,37 @@ async function mappingRecognize(doc: Document = document) {
   }
 }
 
+let typrMappingLoad: Promise<Record<string, number> | undefined> | undefined;
+
 async function loadTyprMapping(): Promise<Record<string, number> | undefined> {
-  try {
-    $console.log('正在加载繁体字库。');
-    const result = await request('https://cdn.ocsjs.com/resources/font/table.json', {
-      authorize: usesBrowserAgreementGate() ? isTikuWorkAllowed : undefined,
-      type: 'fetch',
-      method: 'get',
-      responseType: 'json',
-      timeoutMs: 15000,
-      retry: { maxAttempts: 3, delayMs: 500 }
-    });
-    return result && typeof result === 'object' && Object.keys(result).length > 0
-      ? (result as Record<string, number>)
-      : undefined;
-  } catch (err) {
-    // A denied or transiently failed lookup must not cache an empty mapping.
-    if (err instanceof AgreementRequiredError) return undefined;
-    $console.error('繁体字库加载失败，请刷新页面重试：', String(err));
-    return undefined;
-  }
+  if (typrMappingLoad) return typrMappingLoad;
+  const pending = (async () => {
+    try {
+      $console.log('正在加载繁体字库。');
+      const result = await request('https://cdn.ocsjs.com/resources/font/table.json', {
+        authorize: usesBrowserAgreementGate() ? isTikuWorkAllowed : undefined,
+        type: 'fetch',
+        method: 'get',
+        responseType: 'json',
+        timeoutMs: 15000,
+        retry: { maxAttempts: 3, delayMs: 500 }
+      });
+      return result && typeof result === 'object' && Object.keys(result).length > 0
+        ? (result as Record<string, number>)
+        : undefined;
+    } catch (err) {
+      // A denied or transiently failed lookup must not cache an empty mapping.
+      if (err instanceof AgreementRequiredError) return undefined;
+      $console.error('繁体字库加载失败，请刷新页面重试：', String(err));
+      return undefined;
+    }
+  })();
+  typrMappingLoad = pending;
+  const result = await pending;
+  // Successful non-empty mappings stay shared for this document. Empty or
+  // failed attempts are cleared so a later explicit retry can fetch again.
+  if (!result || Object.keys(result).length === 0) typrMappingLoad = undefined;
+  return result;
 }
 
 export function hasFaceRecognition(root: Document | HTMLElement = topWindow.document): boolean {
