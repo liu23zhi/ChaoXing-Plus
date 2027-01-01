@@ -294,6 +294,14 @@ class JointWorkflowTest(unittest.TestCase):
             self.assertEqual(0, run.returncode, run.stderr)
             self.assertIn("外部 fork PR 跳过", summary.read_text(encoding="utf-8"))
 
+    def test_rejects_unnamed_or_english_only_steps(self):
+        changed = copy.deepcopy(self.windows)
+        changed["jobs"]["windows-browser"]["steps"][0].pop("name", None)
+        self.assertTrue(any("Chinese display name" in err for err in guard.validate_windows(changed)))
+        english = copy.deepcopy(self.workflow)
+        english["jobs"]["source-checks"]["steps"][0]["name"] = "Checkout code"
+        self.assertTrue(any("Chinese display name" in err for err in guard.validate(english)))
+
 
 if __name__ == "__main__":
     unittest.main()

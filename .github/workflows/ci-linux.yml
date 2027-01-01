@@ -33,10 +33,12 @@ jobs:
     env:
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
@@ -53,12 +55,16 @@ jobs:
         run: |
           python3 -B scripts/ci/release-archive.test.py
           bash scripts/ci/qemu-win-guest-scripts.test.sh
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 执行 TypeScript 类型检查
+        run: npm run typecheck
+      - name: 构建浏览器扩展产物
+        run: npm run build
       - name: 第一方回归与原分组覆盖率阈值
         run: node scripts/ci/owned-unit.mjs
-      - run: node scripts/ci/check-coverage.mjs "$RUNNER_TEMP/cx-ci/source.tap"
+      - name: 校验第一方源码覆盖率门禁
+        run: node scripts/ci/check-coverage.mjs "$RUNNER_TEMP/cx-ci/source.tap"
       - name: 逐组核对实跑文件
         run: node scripts/ci/run-suite.mjs --verify source-checks
       - name: 上传脱敏检查记录
@@ -77,11 +83,13 @@ jobs:
     env:
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       # Private provider. Only the pinned checkouts receive its read-only deploy key.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出联合契约服务端（TiKuHelper 旧基线）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
           ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
@@ -89,7 +97,8 @@ jobs:
           ref: 56acb76dc6a92b875abf26781bfab44e787a3880
           path: .joint-service
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出现行服务端（TiKuHelper 基线）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
           ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
@@ -97,15 +106,18 @@ jobs:
           ref: a04db1d49b72ecc1c8c53ffe8162c28a99fd395c
           path: .current-service
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - name: 配置 Go 环境
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: .joint-service/go.mod
           cache-dependency-path: .joint-service/go.sum
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
       - name: 历史三模式与设备名额兼容
         env:
           TIKUHELPER_ROOT: ${{ github.workspace }}/.joint-service
@@ -132,10 +144,12 @@ jobs:
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出现行服务端（TiKuHelper 基线）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
           ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
@@ -143,16 +157,20 @@ jobs:
           ref: 1b7076d44d0fe96d30ffb187ae430f5e66dd574e
           path: .current-service
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - name: 配置 Go 环境
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: .current-service/go.mod
           cache-dependency-path: .current-service/go.sum
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - run: npm run build
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 构建浏览器扩展产物
+        run: npm run build
       - name: 准备离线服务依赖
         working-directory: .current-service
         run: go mod download
@@ -179,17 +197,23 @@ jobs:
     env:
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - run: npm run build
-      - run: npm run build:windows -- --release
-      - run: npm run build:native
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 构建浏览器扩展产物
+        run: npm run build
+      - name: 构建 Windows 发行版页面资源
+        run: npm run build:windows -- --release
+      - name: 编译 Windows 完整原生宿主与测试程序
+        run: npm run build:native
       - name: 校验完整构建产物并运行代理自测
         shell: pwsh
         run: |
@@ -294,7 +318,8 @@ jobs:
       CX_LINUX_GUEST_SSH_PORT: '2223'
       CX_LINUX_GUEST_BOOT_TIMEOUT_SEC: '420'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: KVM 提权并确认 QEMU KVM 加速器
@@ -362,7 +387,8 @@ jobs:
       GUEST_USER: runner
       GUEST_IMAGE_REBUILD: ${{ github.event.inputs.guest_image_rebuild || 'false' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: 尝试从 Actions Cache 恢复 Windows 客机镜像
@@ -455,7 +481,8 @@ jobs:
       CX_QEMU_HOSTFWD_SSH: '2222'
       CX_QEMU_BOOT_TIMEOUT_SEC: '900'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: 从 Actions Cache 恢复 Windows 客机镜像

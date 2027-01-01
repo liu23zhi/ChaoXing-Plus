@@ -31,16 +31,21 @@ jobs:
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - run: npm run build
-      - run: node scripts/ci/run-suite.mjs extension
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 构建浏览器扩展产物
+        run: npm run build
+      - name: 运行打包扩展、签署与撤回回归
+        run: node scripts/ci/run-suite.mjs extension
       - name: 逐组核对实跑文件
         run: node scripts/ci/run-suite.mjs --verify windows-browser
       - name: 上传脱敏检查记录
@@ -59,17 +64,23 @@ jobs:
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - run: npm run build
-      - run: npm run build:windows
-      - run: node scripts/ci/run-suite.mjs panels
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 构建浏览器扩展产物
+        run: npm run build
+      - name: 构建 Windows 页面资源
+        run: npm run build:windows
+      - name: 运行悬浮窗、页签与主题回归
+        run: node scripts/ci/run-suite.mjs panels
       - name: 逐组核对实跑文件
         run: node scripts/ci/run-suite.mjs --verify windows-panels
       - name: 上传脱敏检查记录
@@ -88,17 +99,23 @@ jobs:
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - run: npm run build
-      - run: npm run build:windows
-      - run: node scripts/ci/run-suite.mjs content
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 构建浏览器扩展产物
+        run: npm run build
+      - name: 构建 Windows 页面资源
+        run: npm run build:windows
+      - name: 运行课程与页面交互回归
+        run: node scripts/ci/run-suite.mjs content
       - name: 逐组核对实跑文件
         run: node scripts/ci/run-suite.mjs --verify windows-content
       - name: 上传脱敏检查记录
@@ -118,10 +135,12 @@ jobs:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
       GOMAXPROCS: '2'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出联合契约服务端（TiKuHelper 旧基线）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
           ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
@@ -129,7 +148,8 @@ jobs:
           ref: 724b497a03ad6b8d27377cd437e440007de70341
           path: .joint-service
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出协议授权服务端（TiKuHelper T04）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
           ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
@@ -137,16 +157,20 @@ jobs:
           ref: 323227b75fa8ae2151a5f0cb361d1006a6c1aa2a
           path: .t04-owned-provider
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - name: 配置 Go 环境
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: .joint-service/go.mod
           cache-dependency-path: .t04-owned-provider/go.sum
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - run: npm run build
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 构建浏览器扩展产物
+        run: npm run build
       - name: 编译并运行自有 x86 窗口、名额、授权与 WinHTTP 夹具
         shell: pwsh
         run: |
@@ -178,13 +202,15 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           sparse-checkout: |
             scripts/ci/t06-offline
             windows/native-source
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出旧版客户端基线（T06 兼容对比）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: be11a38bf1db3f62d8d15442eaba9053d9d6d416
           path: .t06-old-client
@@ -201,15 +227,19 @@ jobs:
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - run: npm run build:windows
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 构建 Windows 页面资源
+        run: npm run build:windows
       - name: 编译并严格执行窗口、组件和复制后校验
         shell: pwsh
         env:
@@ -240,15 +270,19 @@ jobs:
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - run: node scripts/ci/run-suite.mjs package
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 运行构建入口与合成包布局回归
+        run: node scripts/ci/run-suite.mjs package
       - name: 非交互构建入口与错误传播
         shell: pwsh
         run: ./scripts/ci/windows-build-entry.test.ps1
@@ -270,10 +304,12 @@ jobs:
     env:
       GOMAXPROCS: '2'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出历史设备登记服务端（TiKuHelper D04）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
           ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
@@ -281,7 +317,8 @@ jobs:
           ref: 82a8017e48d9051a13f878691bd188b70ab254d8
           path: .d04-owned-provider
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - name: 配置 Go 环境
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: .d04-owned-provider/go.mod
           cache-dependency-path: .d04-owned-provider/go.sum
@@ -299,10 +336,12 @@ jobs:
     env:
       GOMAXPROCS: '2'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出现行设备登记服务端（TiKuHelper D04）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
           ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
@@ -310,7 +349,8 @@ jobs:
           ref: a04db1d49b72ecc1c8c53ffe8162c28a99fd395c
           path: .d04-owned-provider
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+      - name: 配置 Go 环境
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: .d04-owned-provider/go.mod
           cache-dependency-path: .d04-owned-provider/go.sum
@@ -329,24 +369,31 @@ jobs:
       CXPLUS_NO_LOG_FILE: '1'
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 下载共享原生构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.build_artifact_name }}
           path: .
       - name: 准备完整原生测试环境
         shell: pwsh
         run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
-      - run: node scripts/ci/run-suite.mjs full-host
-      - run: node scripts/ci/run-suite.mjs real-client-unit
-      - run: node scripts/ci/run-suite.mjs desktop-env
+      - name: 运行完整原生宿主与注入判据回归
+        run: node scripts/ci/run-suite.mjs full-host
+      - name: 运行真实客户端清理单元测试
+        run: node scripts/ci/run-suite.mjs real-client-unit
+      - name: 运行桌面环境辅助单元测试
+        run: node scripts/ci/run-suite.mjs desktop-env
       - name: 逐组核对实跑文件
         run: node scripts/ci/run-suite.mjs --verify windows-full-host
       - name: 上传脱敏检查记录
@@ -366,22 +413,27 @@ jobs:
       CXPLUS_NO_LOG_FILE: '1'
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 下载共享原生构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.build_artifact_name }}
           path: .
       - name: 准备完整原生测试环境
         shell: pwsh
         run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
-      - run: node scripts/ci/run-suite.mjs full-host-browser
+      - name: 运行原生宿主浏览器注入与配置生命周期回归
+        run: node scripts/ci/run-suite.mjs full-host-browser
       - name: 逐组核对实跑文件
         run: node scripts/ci/run-suite.mjs --verify windows-full-browser
       - name: 上传脱敏检查记录
@@ -402,22 +454,27 @@ jobs:
       CX_TEST_NATIVE_WINDOW: '1'
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 下载共享原生构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.build_artifact_name }}
           path: .
       - name: 准备完整原生测试环境
         shell: pwsh
         run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
-      - run: node scripts/ci/run-suite.mjs full-window
+      - name: 运行原生可见窗口与客户端选择器回归
+        run: node scripts/ci/run-suite.mjs full-window
       - name: 逐组核对实跑文件
         run: node scripts/ci/run-suite.mjs --verify windows-full-window
       - name: 上传脱敏检查记录
@@ -437,22 +494,27 @@ jobs:
       CXPLUS_NO_LOG_FILE: '1'
       PUPPETEER_SKIP_DOWNLOAD: 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 下载共享原生构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.build_artifact_name }}
           path: .
       - name: 准备完整原生测试环境
         shell: pwsh
         run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
-      - run: node scripts/ci/run-suite.mjs destructive
+      - name: 运行原生破坏性清理与多文件痕迹清理回归
+        run: node scripts/ci/run-suite.mjs destructive
       - name: 逐组核对实跑文件
         run: node scripts/ci/run-suite.mjs --verify windows-destructive
       - name: 上传脱敏检查记录
@@ -472,10 +534,12 @@ jobs:
       group: cx-wiring-probe-${{ github.ref }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: 下载共享原生构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.build_artifact_name }}
           path: .
@@ -560,15 +624,19 @@ jobs:
     outputs:
       release-artifact-url: ${{ steps.upload_release.outputs.artifact-url }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - name: 配置 Node.js 环境
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - run: npm ci
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: 安装锁定版本的 Node 依赖
+        run: npm ci
+      - name: 下载共享原生构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.build_artifact_name }}
           path: .
@@ -609,7 +677,8 @@ jobs:
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: 扫描 LFS 客户端与数据库变量
@@ -684,7 +753,8 @@ jobs:
         with:
           lfs: true
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: 下载共享原生构建产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.build_artifact_name }}
           path: .

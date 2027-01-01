@@ -22,6 +22,7 @@ ALLOWED_ACTION_RE = re.compile(
     r"actions/(?:checkout|setup-node|setup-go|upload-artifact|download-artifact|cache/restore|cache/save)@[0-9a-f]{40}"
 )
 DISALLOWED_JOB_ENV_CONTEXT_RE = re.compile(r"\$\{\{[^}]*\b(?:runner|steps|job)\.", re.IGNORECASE)
+CHINESE_RE = re.compile(r"[\u3400-\u9fff]")
 
 REQUIRED_RUN = {
     "source-checks": (
@@ -259,10 +260,15 @@ def check_commands(require, name, job, commands):
 
 
 def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft_fail=False):
+    require(bool(CHINESE_RE.search(str(job.get("name", "")))), f"{job_id}: job must have a Chinese display name")
     providers = {}
     tap_uploads = 0
     release_uploads = 0
-    for step in job.get("steps", []):
+    for idx, step in enumerate(job.get("steps", []), 1):
+        require(
+            bool(CHINESE_RE.search(str(step.get("name", "")))),
+            f"{job_id}#{idx}: every step must have a Chinese display name",
+        )
         action = step.get("uses", "")
         step_run = str(step.get("run", ""))
         is_prep_soft = allow_prep_soft_fail and "prepare-windows-real-client-environment.ps1" in step_run
@@ -323,7 +329,7 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
                 require(
                     path in pinned and path not in providers
                     and action == PROVIDER_CHECKOUT
-                    and set(step) == {"uses", "with"}
+                    and set(step) == {"name", "uses", "with"}
                     and opts == {
                         "repository": "liu23zhi/TiKuHelper",
                         "path": path,
