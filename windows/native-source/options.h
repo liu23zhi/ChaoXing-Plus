@@ -32,6 +32,8 @@ typedef struct CX_OPTIONS {
     WCHAR ui[CX_OPTIONS_SHORT_CAP];
     /* CLI-only handoff state; never accepted as a configuration setting. */
     WCHAR elevatedClientPath[32768];
+    WCHAR auxDeviceSn[16];
+    BOOL auxDeviceSnSet;
     BOOL elevatedClientSet;
     BOOL elevated;
     BOOL noElevate;

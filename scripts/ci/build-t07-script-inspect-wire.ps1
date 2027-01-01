@@ -26,7 +26,7 @@ $cl = (Get-Command cl.exe -CommandType Application -ErrorAction Stop | Select-Ob
 
 $source = Join-Path $repo 'windows/native-source'
 $files = @('tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-    'device-quota.c', 'adapter-account.c', 'script-lease.c', 'audit.c') |
+    'device-quota.c', 'aux-device-sn.c', 'adapter-account.c', 'script-lease.c', 'audit.c') |
     ForEach-Object { (Get-Item -LiteralPath (Join-Path $source $_)).FullName }
 $flags = @('/nologo', '/TC', '/utf-8', '/DUNICODE', '/D_UNICODE', '/O1', '/Gy', '/MT',
     '/GS-', '/Gs9999999', '/Zl', '/Fe:owned-script-inspect-wire.exe')

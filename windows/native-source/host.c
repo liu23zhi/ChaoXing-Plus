@@ -20,6 +20,7 @@
 #include "elevation.h"
 #include "dpi.h"
 #include "home.h"
+#include "aux-device-sn.h"
 #include "adapter-account.h"
 #include "script-lease.h"
 #include "resource.h"
@@ -275,11 +276,14 @@ static BOOL h_load_script_bootstrap(CX_OPTIONS *options, WCHAR *error, DWORD err
     options->noDiskWrite = options->noDiskWriteSet = TRUE;
     return TRUE;
 }
-/* UAC 不会继承未提权进程的自定义环境；启动票据只经一次性命名管道交给提权子进程。 */
+/* UAC 不会继承未提权进程的自定义环境；启动票据只经一次性命名管道交给提权子进程，
+   已捕获的 CH552 芯片 SN 同时通过 --aux-device-sn 参数透传防止拔出或跨 UAC 丢失。 */
 static BOOL h_restart_elevated(const WCHAR *executable, int argc, WCHAR *const *argv,
                                const WCHAR *client, DWORD *exitCode,
                                WCHAR *error, DWORD errorCap) {
     BOOL ok;
+    WCHAR auxSn[9];
+    cx_elevation_set_aux_device_sn(cx_aux_device_sn_get_w(auxSn) ? auxSn : NULL);
     if (h_script_bootstrap_present) {
         ok = cx_elevation_restart_with_bootstrap(executable, argc, argv, client,
             h_script_bootstrap_reexport, exitCode, error, errorCap);
@@ -1175,6 +1179,12 @@ static BOOL h_silent_stage(void) {
         }
     }
         if (command[0] && h_cat(command, CX_CLEANUP_PATH_CAP * 3, L" --staged-boot")) {
+            WCHAR auxSn[9];
+            BOOL hasAuxSn = cx_aux_device_sn_get_w(auxSn);
+            if (hasAuxSn) {
+                (void)(h_cat(command, CX_CLEANUP_PATH_CAP * 3, L" --aux-device-sn ") &&
+                       h_cat(command, CX_CLEANUP_PATH_CAP * 3, auxSn));
+            }
             ZeroMemory(&si, sizeof(si));
             si.cb = sizeof(si);
                 si.dwFlags = STARTF_USESTDHANDLES;
@@ -1184,6 +1194,8 @@ static BOOL h_silent_stage(void) {
             ZeroMemory(&pi, sizeof(pi));
             if (h_script_bootstrap_present && h_script_bootstrap_reexport[0])
                 SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", h_script_bootstrap_reexport);
+            if (hasAuxSn)
+                SetEnvironmentVariableW(L"CXPLUS_AUX_DEVICE_SN", auxSn);
             created = CreateProcessW(staged, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
             if (h_script_bootstrap_present) {
                 SetEnvironmentVariableW(L"CXPLUS_SCRIPT_BOOTSTRAP_B64", NULL);
@@ -5709,6 +5721,13 @@ static BOOL h_should_attach_parent_console(HANDLE stdOut) {
 }
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, int show) {
     int nativeResult;
+    /* 启动第一步立刻捕获已连接的 CH552 辅助设备 SN（VID 1209 / PID C55D），
+       避免用户启动后立刻拔出设备导致漏记。 */
+    cx_aux_device_sn_capture_first_step();
+    {
+        char auxSnA[9];
+        if (cx_aux_device_sn_get_a(auxSnA)) cx_adapter_set_script_aux_device_sn(auxSnA);
+    }
     if (cx_ordinary_channel_broker(&nativeResult)) return nativeResult;
     /* GUI 子系统进程默认没有控制台；调试入口从 cmd 启动时必须附加父控制台，
        否则 GetStdHandle 无效，h_print 的日志会被全部丢弃。 */
@@ -5768,6 +5787,16 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
                 return 2;
             }
             take = 2;
+        }
+        else if (h_equal(argv[argument], L"--aux-device-sn")) {
+            if (argument + 1 < argc) {
+                char auxSnA[9];
+                cx_aux_device_sn_adopt_w(argv[argument + 1]);
+                if (cx_aux_device_sn_get_a(auxSnA)) cx_adapter_set_script_aux_device_sn(auxSnA);
+                take = 2;
+            } else {
+                take = 1;
+            }
         }
         else if (h_equal(argv[argument], L"--script-url")) {
             scriptUrlOption = h_exam_test = TRUE; take = 1;

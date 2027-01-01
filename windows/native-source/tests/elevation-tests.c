@@ -153,12 +153,23 @@ static void script_bootstrap_handoff(void) {
     DWORD code = 0;
     shellAllowed = FALSE;
     shellError = ERROR_CANCELLED;
+    cx_elevation_set_aux_device_sn(L"1a2b3c4d");
     check(!cx_elevation_restart_with_bootstrap(L"C:\\host.exe", 0, NULL, NULL,
         L"synthetic-one-time-activation-ticket", &code, errorText, 256),
         "script bootstrap UAC handoff still reports a cancelled prompt");
     check(contains_wide(capturedParameters, L"--script-bootstrap-pipe")
+        && contains_wide(capturedParameters, L"--aux-device-sn")
+        && contains_wide(capturedParameters, L"1A2B3C4D")
         && !contains_wide(capturedParameters, L"synthetic-one-time-activation-ticket"),
-        "UAC command line carries only a pipe address, never the activation ticket");
+        "UAC command line carries pipe address and normalized aux-device-sn, never the activation ticket");
+    /* Invalid placeholder SN (00000000) must be dropped cleanly */
+    cx_elevation_set_aux_device_sn(L"00000000");
+    check(!cx_elevation_restart_with_bootstrap(L"C:\\host.exe", 0, NULL, NULL,
+        L"synthetic-one-time-activation-ticket", &code, errorText, 256),
+        "script bootstrap UAC handoff with placeholder SN reports cancel");
+    check(!contains_wide(capturedParameters, L"--aux-device-sn"),
+        "invalid placeholder aux SN is never forwarded across UAC");
+    cx_elevation_set_aux_device_sn(NULL);
     shellAllowed = TRUE;
     shellError = ERROR_CANCELLED;
 }

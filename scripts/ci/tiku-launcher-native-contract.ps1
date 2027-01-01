@@ -57,7 +57,7 @@ try {
     $units = @('tests/tiku-launcher-contract-tests.c', 'json.c', 'net.c', 'process.c', 'discovery.c', 'options.c',
         'assets.c', 'selection.c', 'session.c', 'audit.c', 'config-store.c', 'device-quota.c', 'diagnostics.c',
         'elevation.c', 'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c', 'browser-session.c',
-        'adapter-account.c', 'account-window.c', 'script-lease.c', 'home.c') | ForEach-Object { Join-Path $src $_ }
+        'aux-device-sn.c', 'adapter-account.c', 'account-window.c', 'script-lease.c', 'home.c') | ForEach-Object { Join-Path $src $_ }
     Invoke-Checked 'compile real native bootstrap and URL parser (x86)' cl.exe (@('/nologo', '/TC', '/utf-8', '/DUNICODE', '/D_UNICODE', '/O1', '/Gy', '/MT', '/Fe:tiku-launcher-contract.exe') + $units + @(
         '/link', '/INCREMENTAL:NO', '/OPT:REF', '/MACHINE:X86', 'user32.lib', 'gdi32.lib', 'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
         'comdlg32.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib'

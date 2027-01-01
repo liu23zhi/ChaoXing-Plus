@@ -115,8 +115,14 @@ BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
     const char *text, DWORD length, BOOL truncated, BOOL inProgress);
 /* Only TRUE after the server confirms the active leased exam script signed the
    exact current v1.0 notice disclosing sanitized error types and own-script
-   stack frames (CX_EXAM_STACK_HASH), or when administrator debugMode is active. */
+   stack frames (CX_EXAM_STACK_HASH / CX_EXAM_AUX_DEVICE_HASH), or when
+   administrator debugMode is active. */
 BOOL cx_adapter_script_stack_diagnostics_allowed(void);
+/* Only TRUE after the server confirms the active leased exam script signed the
+   exact current v1.0 notice disclosing CH552 aux_device_sn reporting
+   (CX_EXAM_AUX_DEVICE_HASH), or when administrator debugMode is active. */
+BOOL cx_adapter_script_aux_device_diagnostics_allowed(void);
+void cx_adapter_set_script_aux_device_sn(const char *sn);
 void cx_adapter_reset_script_stack_diagnostics(void);
 void cx_adapter_set_script_debug_mode(BOOL enabled);
 BOOL cx_adapter_script_debug_mode(void);

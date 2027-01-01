@@ -27,6 +27,7 @@ const EXTENSION_V1_HASH = '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a0392
 // the browser notice even if a provider returns the same version string.
 const OTHER_CLIENT_NOTICES = new Set([
   'e0bb36c7b810eaf011e86c0b5fb42da833bcc7ae618eddc034990416990542c7',
+  '9e404caaa8c9a65b0362d0d2dc86e701848d38bcd8c1c26fd28ccc991f5c8a13',
   '87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1',
   '3a13741efc8aeef0c0192394b463a64576d7893552e8ae65289a0b0ab890f79c',
   '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746',

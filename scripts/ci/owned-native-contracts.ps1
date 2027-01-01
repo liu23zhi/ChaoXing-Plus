@@ -60,7 +60,7 @@ try {
 
     # home-tests.c includes home.c, whose in-memory run log uses the real audit module.
     # The cold-start test substitutes quota, and the lease-end test includes script-lease.c itself.
-    $homeCommon = @('memory.c', 'json.c', 'options.c', 'config-store.c', 'adapter-account.c', 'audit.c')
+    $homeCommon = @('memory.c', 'json.c', 'options.c', 'config-store.c', 'aux-device-sn.c', 'adapter-account.c', 'audit.c')
     $homeDependencies = $homeCommon + @('device-quota.c', 'script-lease.c')
     $homeTests = @('tests/home-tests.c') + $homeDependencies
     $coldSources = @('tests/home-tests.c', 'tests/owned-cold-host-quota.c', 'script-lease.c') + $homeCommon
@@ -200,7 +200,7 @@ try {
         'tests/elevation-host-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c',
         'assets.c', 'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c',
         'elevation.c', 'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c',
-        'browser-session.c', 'adapter-account.c', 'account-window.c', 'home.c', 'device-quota.c',
+        'browser-session.c', 'aux-device-sn.c', 'adapter-account.c', 'account-window.c', 'home.c', 'device-quota.c',
         'script-lease.c', 'json.c', 'memory.c'
     ) @($shortcutRes, '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
         'shell32.lib', 'comdlg32.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib'
@@ -271,7 +271,7 @@ try {
         'tests/silent-entry-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c', 'assets.c',
         'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c', 'elevation.c',
         'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c', 'browser-session.c',
-        'adapter-account.c', 'account-window.c', 'device-quota.c', 'script-lease.c', 'json.c', 'memory.c'
+        'aux-device-sn.c', 'adapter-account.c', 'account-window.c', 'device-quota.c', 'script-lease.c', 'json.c', 'memory.c'
     ) @('/SUBSYSTEM:WINDOWS', '/ENTRY:SilentEntryTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'shell32.lib', 'comdlg32.lib', 'ws2_32.lib',
         'advapi32.lib', 'iphlpapi.lib', 'version.lib')
     $previousSilentEntry = $env:CX_NATIVE_SILENT_ENTRY_EXE

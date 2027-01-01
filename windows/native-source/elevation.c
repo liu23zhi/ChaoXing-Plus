@@ -11,6 +11,33 @@
 
 typedef struct E_WRITER { WCHAR *out; DWORD capacity, used; BOOL ok; } E_WRITER;
 
+static WCHAR e_aux_device_sn[9];
+
+static BOOL e_valid_aux_sn(const WCHAR *sn, WCHAR out[9]) {
+    DWORD i;
+    if (!sn || !out) return FALSE;
+    for (i = 0; i < 8; ++i) {
+        WCHAR c = sn[i];
+        if (c >= L'0' && c <= L'9') out[i] = c;
+        else if (c >= L'A' && c <= L'F') out[i] = c;
+        else if (c >= L'a' && c <= L'f') out[i] = (WCHAR)(c - L'a' + L'A');
+        else return FALSE;
+    }
+    if (sn[8] != 0) return FALSE;
+    out[8] = 0;
+    if (lstrcmpW(out, L"00000000") == 0 || lstrcmpW(out, L"FFFFFFFF") == 0) return FALSE;
+    return TRUE;
+}
+
+void cx_elevation_set_aux_device_sn(const WCHAR *sn) {
+    WCHAR norm[9];
+    if (e_valid_aux_sn(sn, norm)) {
+        CopyMemory(e_aux_device_sn, norm, sizeof(e_aux_device_sn));
+    } else {
+        ZeroMemory(e_aux_device_sn, sizeof(e_aux_device_sn));
+    }
+}
+
 static void e_put(E_WRITER *w, WCHAR c) {
     if (!w->ok || w->used + 1 >= w->capacity) { w->ok = FALSE; return; }
     w->out[w->used++] = c;
@@ -60,7 +87,7 @@ BOOL cx_elevation_can_restart(DWORD launchError, BOOL noElevate, BOOL restarted)
 
 static BOOL e_parameters(int argc, WCHAR *const *argv, const WCHAR *client,
                          const WCHAR *pipeName, WCHAR *out, DWORD capacity) {
-    E_WRITER w; int i;
+    E_WRITER w; int i; BOOL hasAuxSn = FALSE;
     if (out && capacity) out[0] = 0;
     if (argc < 0 || (argc && !argv) || (client && !*client)
         || (pipeName && !*pipeName) || !out || capacity < 2) {
@@ -69,12 +96,17 @@ static BOOL e_parameters(int argc, WCHAR *const *argv, const WCHAR *client,
     w.out = out; w.capacity = capacity; w.used = 0; w.ok = TRUE;
     for (i = 0; i < argc && w.ok; ++i) {
         if (!argv[i]) { w.ok = FALSE; break; }
+        if (lstrcmpW(argv[i], L"--aux-device-sn") == 0) hasAuxSn = TRUE;
         if (i) e_put(&w, L' ');
         e_quote(&w, argv[i]);
     }
     if (argc) e_put(&w, L' ');
     if (pipeName) {
         e_quote(&w, L"--script-bootstrap-pipe"); e_put(&w, L' '); e_quote(&w, pipeName);
+        e_put(&w, L' ');
+    }
+    if (!hasAuxSn && e_aux_device_sn[0]) {
+        e_quote(&w, L"--aux-device-sn"); e_put(&w, L' '); e_quote(&w, e_aux_device_sn);
         e_put(&w, L' ');
     }
     e_quote(&w, L"--elevated");

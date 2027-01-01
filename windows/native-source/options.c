@@ -597,6 +597,11 @@ BOOL cx_options_parse_cli(CX_OPTIONS *o, int argc, WCHAR **argv,
                 || !cx_copy_arg(o, o->elevatedClientPath, 32768, raw, error, errorCap)) return FALSE;
             o->elevatedClientSet = TRUE; continue;
         }
+        if (cx_streq(name, L"--aux-device-sn")) {
+            if (!cx_take_value(inlineValue, argc, argv, &i, &raw, error, errorCap)
+                || !cx_copy_arg(o, o->auxDeviceSn, 16, raw, error, errorCap)) return FALSE;
+            o->auxDeviceSnSet = TRUE; continue;
+        }
         if (isOption) { cx_error(error, errorCap, L"unknown command line option (try --help)"); return FALSE; }
         cx_error(error, errorCap, L"unexpected positional argument"); return FALSE;
     }

@@ -22,5 +22,8 @@ BOOL cx_elevation_write_bootstrap_pipe(HANDLE pipe, const WCHAR *bootstrap,
                           WCHAR *error, DWORD errorCap);
 BOOL cx_elevation_read_bootstrap_pipe(const WCHAR *pipeName, WCHAR *bootstrap,
                           DWORD capacity, WCHAR *error, DWORD errorCap);
+/* Preserve a captured CH552 auxiliary device SN (8 uppercase hex) across
+ * UAC ShellExecuteExW("runas") restarts (which drop custom env vars). */
+void cx_elevation_set_aux_device_sn(const WCHAR *sn);
 
 #endif

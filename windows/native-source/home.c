@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <limits.h>
 #include "home.h"
+#include "aux-device-sn.h"
 #include "browser-session.h"
 #include "browser-extension.h"
 #include "adapter-account.h"
@@ -644,8 +645,20 @@ static BOOL home_activate_script(CX_HOME_CONFIG *config, const WCHAR *activation
     if (!home_json_append_char(json, 65536, &used, '"') || !home_json_append_char(json, 65536, &used, ':')
         || !home_json_append_char(json, 65536, &used, '"')
         || !home_json_append_utf8(json, 65536, &used, identity)
-        || !home_json_append_char(json, 65536, &used, '"')
-        || !home_json_append_char(json, 65536, &used, '}')) goto done;
+        || !home_json_append_char(json, 65536, &used, '"')) goto done;
+    if (!preflight) {
+        WCHAR auxSn[9];
+        if (cx_aux_device_sn_get_w(auxSn)) {
+            if (!home_json_append_char(json, 65536, &used, ',') || !home_json_append_char(json, 65536, &used, '"')) goto done;
+            for (i = 0; L"auxDeviceSn"[i]; ++i)
+                if (!home_json_append_char(json, 65536, &used, (char)L"auxDeviceSn"[i])) goto done;
+            if (!home_json_append_char(json, 65536, &used, '"') || !home_json_append_char(json, 65536, &used, ':')
+                || !home_json_append_char(json, 65536, &used, '"')
+                || !home_json_append_utf8(json, 65536, &used, auxSn)
+                || !home_json_append_char(json, 65536, &used, '"')) goto done;
+        }
+    }
+    if (!home_json_append_char(json, 65536, &used, '}')) goto done;
     json[used] = 0; jsonLength = used;
     /* A managed script launch may activate the exact loopback/LAN HTTP base
        that its one-time bootstrap named. Approval stays process-local and
@@ -741,6 +754,19 @@ static BOOL home_config_apply_options(CX_HOME_CONFIG *config, const CX_OPTIONS *
     key = jkey(json, tokens, 0, "common.settings.tiku-adapter.key");
     if (base >= 0 && !jwstr(json, tokens, base, copy->adapterBaseUrl, CX_HOME_ADAPTER_URL_CAP)) goto done;
     if (key >= 0 && !jwstr(json, tokens, key, copy->apiKey, CX_HOME_API_KEY_CAP)) goto done;
+    {
+        int auxSnKey = jkey(json, tokens, 0, "common.settings.tiku-adapter.aux-device-sn");
+        if (auxSnKey >= 0) {
+            WCHAR auxSnVal[16];
+            if (jwstr(json, tokens, auxSnKey, auxSnVal, ARRAYSIZE(auxSnVal))) {
+                cx_aux_device_sn_adopt_w(auxSnVal);
+            }
+        }
+        {
+            char auxSnA[9];
+            if (cx_aux_device_sn_get_a(auxSnA)) cx_adapter_set_script_aux_device_sn(auxSnA);
+        }
+    }
     if (!inspectOnly) {
         activationText = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
             (SIZE_T)CX_HOME_API_KEY_CAP * sizeof(WCHAR));

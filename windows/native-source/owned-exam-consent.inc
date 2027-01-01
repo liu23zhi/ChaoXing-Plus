@@ -245,7 +245,8 @@ static BOOL xco_approved_v1(void *ctx,const char *version,const char *digest) {
     /* Older sites can still publish the original v1.0 body. Neither text
        changes the requirement for a separate explicit exam decision. */
     return (!lstrcmpA(version,"v1.0") &&
-        (!lstrcmpA(digest,CX_EXAM_STACK_HASH) ||
+        (!lstrcmpA(digest,CX_EXAM_AUX_DEVICE_HASH) ||
+         !lstrcmpA(digest,CX_EXAM_STACK_HASH) ||
          !lstrcmpA(digest,CX_EXAM_IMAGE_HASH) ||
          !lstrcmpA(digest,"93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2") ||
          !lstrcmpA(digest,"bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed"))) ||

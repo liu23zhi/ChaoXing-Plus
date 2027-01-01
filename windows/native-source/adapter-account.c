@@ -1396,7 +1396,42 @@ static DWORD cx_script_ready_timeout(const CX_OWNED_RUN_GRANT *grant, const CX_O
 }
 
 static volatile LONG cx_script_stack_diag_allowed = 0;
+static volatile LONG cx_script_aux_diag_allowed = 0;
 static volatile LONG cx_script_debug_mode = 0;
+static SRWLOCK cx_script_aux_sn_lock = SRWLOCK_INIT;
+static char cx_script_aux_sn[9];
+
+void cx_adapter_set_script_aux_device_sn(const char *sn) {
+    char buf[9];
+    DWORD i;
+    BOOL valid = FALSE;
+    if (sn && lstrlenA(sn) == 8) {
+        valid = TRUE;
+        for (i = 0; i < 8; ++i) {
+            char c = sn[i];
+            if (c >= '0' && c <= '9') buf[i] = c;
+            else if (c >= 'A' && c <= 'F') buf[i] = c;
+            else if (c >= 'a' && c <= 'f') buf[i] = (char)(c - 'a' + 'A');
+            else { valid = FALSE; break; }
+        }
+        buf[8] = 0;
+        if (valid && (lstrcmpA(buf, "00000000") == 0 || lstrcmpA(buf, "FFFFFFFF") == 0)) valid = FALSE;
+    }
+    AcquireSRWLockExclusive(&cx_script_aux_sn_lock);
+    if (valid) CopyMemory(cx_script_aux_sn, buf, 9);
+    else ZeroMemory(cx_script_aux_sn, sizeof(cx_script_aux_sn));
+    ReleaseSRWLockExclusive(&cx_script_aux_sn_lock);
+}
+
+static BOOL cx_adapter_get_script_aux_device_sn(char out[9]) {
+    BOOL ok = FALSE;
+    if (!out) return FALSE;
+    out[0] = 0;
+    AcquireSRWLockShared(&cx_script_aux_sn_lock);
+    if (cx_script_aux_sn[0]) { CopyMemory(out, cx_script_aux_sn, 9); ok = TRUE; }
+    ReleaseSRWLockShared(&cx_script_aux_sn_lock);
+    return ok;
+}
 
 void cx_adapter_set_script_debug_mode(BOOL enabled) {
     InterlockedExchange(&cx_script_debug_mode, enabled ? 1 : 0);
@@ -1411,8 +1446,14 @@ BOOL cx_adapter_script_stack_diagnostics_allowed(void) {
     return InterlockedCompareExchange(&cx_script_stack_diag_allowed, 0, 0) != 0;
 }
 
+BOOL cx_adapter_script_aux_device_diagnostics_allowed(void) {
+    if (cx_adapter_script_debug_mode()) return TRUE;
+    return InterlockedCompareExchange(&cx_script_aux_diag_allowed, 0, 0) != 0;
+}
+
 void cx_adapter_reset_script_stack_diagnostics(void) {
     InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+    InterlockedExchange(&cx_script_aux_diag_allowed, 0);
     InterlockedExchange(&cx_script_debug_mode, 0);
 }
 
@@ -1440,21 +1481,30 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
             &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
         policyHash = NULL;
         if (received) {
-            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_AUX_DEVICE_HASH)) {
+                policyHash = CX_EXAM_AUX_DEVICE_HASH;
+                InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 1);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
                 policyHash = CX_EXAM_STACK_HASH;
                 InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 0);
             } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)) {
                 policyHash = CX_EXAM_IMAGE_HASH;
                 InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 0);
             } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)) {
                 policyHash = CX_EXAM_NOTICE_HASH;
                 InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 0);
             } else if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)) {
                 policyHash = CX_AUTO_DIAGNOSTIC_HASH;
                 InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 0);
             } else if (cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH)) {
                 policyHash = CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH;
                 InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 0);
             }
         }
         if (policyHash) {
@@ -1542,11 +1592,20 @@ BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
     if (n < 19 || n > 256) goto done;
     lstrcpyW(auth, L"Bearer ");
     lstrcpyW(auth + 7, snapshot->token);
-    cap = length * 6 + 256;
+    cap = length * 6 + 320;
     packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
     if (!packet) goto done;
-    wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"in_progress\":%s,\"text\":\"", cx_exam_version,
-              truncated ? "true" : "false", inProgress ? "true" : "false");
+    {
+        char auxSn[9];
+        BOOL includeAux = cx_adapter_get_script_aux_device_sn(auxSn) && cx_adapter_script_aux_device_diagnostics_allowed();
+        if (includeAux) {
+            wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"in_progress\":%s,\"aux_device_sn\":\"%s\",\"text\":\"",
+                      cx_exam_version, truncated ? "true" : "false", inProgress ? "true" : "false", auxSn);
+        } else {
+            wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"in_progress\":%s,\"text\":\"", cx_exam_version,
+                      truncated ? "true" : "false", inProgress ? "true" : "false");
+        }
+    }
     used = (DWORD)lstrlenA(packet);
     if (!cx_script_run_log_escape(packet, cap, &used, text, length)
         || used + 2 > cap) goto done;
@@ -1562,17 +1621,35 @@ BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
                 if (reply.status >= 500 && reply.status < 600) { cx_adapter_reply_free(&reply); continue; }
                 break;
             }
-            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_AUX_DEVICE_HASH)) {
                 InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 1);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
+                InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 0);
             } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)
                 || cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
                 || cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)
                 || cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH)) {
                 InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+                InterlockedExchange(&cx_script_aux_diag_allowed, 0);
             } else {
                 break;
             }
             cx_adapter_reply_free(&reply);
+            /* Re-evaluate aux_device_sn inclusion if policy just confirmed CX_EXAM_AUX_DEVICE_HASH. */
+            {
+                char auxSn[9];
+                if (cx_adapter_get_script_aux_device_sn(auxSn) && cx_adapter_script_aux_device_diagnostics_allowed()) {
+                    /* Rebuild header with aux_device_sn when first confirmed on streaming check. */
+                    DWORD u2;
+                    wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"in_progress\":%s,\"aux_device_sn\":\"%s\",\"text\":\"",
+                              cx_exam_version, truncated ? "true" : "false", inProgress ? "true" : "false", auxSn);
+                    u2 = (DWORD)lstrlenA(packet);
+                    if (!cx_script_run_log_escape(packet, cap, &u2, text, length) || u2 + 2 > cap) goto done;
+                    packet[u2++] = '"'; packet[u2++] = '}'; packet[u2] = 0;
+                }
+            }
         }
         timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
         if (!timeout) break;

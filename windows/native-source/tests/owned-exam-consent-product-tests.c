@@ -235,7 +235,9 @@ int wmain(void) {
     CX_OWNED_EXAM_CONSENT *c;
     CX_OWNED_EXAM_READY e={0};
     int seen;
-    check(xco_approved_v1(NULL,"v1.0",CX_EXAM_STACK_HASH) &&
+    check(xco_approved_v1(NULL,"v1.0",CX_EXAM_AUX_DEVICE_HASH) &&
+        !xco_approved_v1(NULL,"custom",CX_EXAM_AUX_DEVICE_HASH) &&
+        xco_approved_v1(NULL,"v1.0",CX_EXAM_STACK_HASH) &&
         !xco_approved_v1(NULL,"v1.0",CX_BROWSER_STACK_HASH) &&
         !xco_approved_v1(NULL,"custom",CX_EXAM_STACK_HASH) &&
         xco_approved_v1(NULL,"v1.0",CX_EXAM_IMAGE_HASH) &&
