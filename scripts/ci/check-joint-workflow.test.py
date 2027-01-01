@@ -190,6 +190,20 @@ class JointWorkflowTest(unittest.TestCase):
         changed["jobs"]["windows-wiring-probe"]["continue-on-error"] = "true"
         self.assertTrue(guard.validate_windows(changed))
 
+    def test_second_native_script_cannot_mask_first_failure(self):
+        steps = self.windows["jobs"]["windows-native"]["steps"]
+        native = "./scripts/ci/owned-native-contracts.ps1"
+        step = next(step for step in steps if native in step.get("run", "").splitlines())
+        self.assertEqual(step["shell"], "pwsh")
+        self.assertEqual(step["run"].splitlines(), [
+            native,
+            "$nativeExit = $LASTEXITCODE",
+            native + " -IsolatedLauncherDiagnosticOnly",
+            "$diagnosticExit = $LASTEXITCODE",
+            "if ($nativeExit -ne 0) { exit $nativeExit }",
+            "exit $diagnosticExit",
+        ])
+
     def test_current_and_legacy_providers_cannot_be_substituted(self):
         provider = self.windows["jobs"]["windows-device-current"]["steps"][1]["with"]
         provider["ref"] = guard.PROVIDERS["windows-device-legacy"][".d04-owned-provider"]
