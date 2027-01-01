@@ -59,7 +59,27 @@ onBrowserSettingsLockChanged(() => {
   }
 });
 
-export function createQuestionImageSession(config: () => TikuAdapterConfig, generation: () => number) {
+export function createQuestionImageSession(config: () => TikuAdapterConfig, generation: () => number,
+  options: { disableOptionalImages?: boolean } = {}) {
+  // Windows exam hosts run an older embedded CEF. Optional image enrichment
+  // must never sit on their text-answer critical path: no capability probe,
+  // no image download, no screenshot and no new rejection path. Keep the
+  // session shape so callers and extension/browser multimodal mode are unchanged.
+  if (options.disableOptionalImages === true) {
+    return {
+      expire() {},
+      async prepare(_root: HTMLElement, _titleNodes: (HTMLElement | undefined)[], _options: HTMLElement[],
+        _title: string, _optionsText: string, legacy: QuestionEvidence, _forceFallback: boolean) {
+        return {
+          check() {},
+          evidence: legacy,
+          identity: imageIdentity(legacy),
+          fallback: async () => legacy,
+          observe(_results: SearchInformation[]) {}
+        };
+      }
+    };
+  }
   let entries = new WeakMap<HTMLElement, Entry>();
   const recent = new Set<Entry>();
   let bytes = 0;

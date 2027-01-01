@@ -1,6 +1,6 @@
 /// <reference path="../types.d.ts" />
 import md5 from 'md5';
-import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, hasImageAgreement, EXAM_IMAGE_HASH, allowedProviderURL, fetchProvider, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
+import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, hasImageAgreement, EXAM_IMAGE_HASHES, allowedProviderURL, fetchProvider, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { type SearchInformation, type QuestionEvidence } from '../core/index.js';
 import type { AnswererWrapper } from '../core/answer-wrapper/interface.js';
 import { pollTikuAdapterSearchTask, pollTikuAdapterTask, type TikuAdapterTaskEnvelope } from '../core/answer-wrapper/task-poller.js';
@@ -154,7 +154,7 @@ export async function canSendQuestionImages(config: TikuAdapterConfig): Promise<
         method: 'GET', timeoutMs: TIKU_ADAPTER_SEARCH_HEALTH_TIMEOUT_MS,
         retryAttempts: 1, retryDelayMs: 0, scriptIdentity: config.scriptIdentity
       });
-    return probe.imageEvidenceVersion === 2 && (!config.scriptIdentity || probe.imageAgreementHash === EXAM_IMAGE_HASH);
+    return probe.imageEvidenceVersion === 2 && (!config.scriptIdentity || EXAM_IMAGE_HASHES.has(String(probe.imageAgreementHash || '')));
   } catch {
     // Older providers keep URL-only search. Normal transport independently
     // rechecks agreement/identity even when image negotiation failed.
@@ -1261,14 +1261,12 @@ export function createTikuAdapterAnswererWrapper(config: TikuAdapterConfig): Ans
       maxAttempts: TIKU_ADAPTER_AI_FALLBACK_RETRY_ATTEMPTS,
       delayMs: TIKU_ADAPTER_AI_FALLBACK_RETRY_DELAY_MS
     },
-    ...(usesBrowserAgreementGate() ? {
-      prepareRequestData: (env: Record<string, any>) => ({
-        qid: '', question: staticTikuFields.question(env), options: staticTikuFields.options(env),
-        type: staticTikuFields.type(env), courseName: '', extra: '', skipCache: staticTikuFields.skipCache(env),
-        deepThinking: staticTikuFields.deepThinking(env), questionEvidence: staticTikuFields.questionEvidence(env)
-      }),
-      parseResponse: staticTikuResponse
-    } : {}),
+    prepareRequestData: (env: Record<string, any>) => ({
+      qid: '', question: staticTikuFields.question(env), options: staticTikuFields.options(env),
+      type: staticTikuFields.type(env), courseName: '', extra: '', skipCache: staticTikuFields.skipCache(env),
+      deepThinking: staticTikuFields.deepThinking(env), questionEvidence: staticTikuFields.questionEvidence(env)
+    }),
+    parseResponse: staticTikuResponse,
     data: {
       qid: '',
       question: {
@@ -1313,7 +1311,8 @@ export function createTikuAdapterAnswererWrapper(config: TikuAdapterConfig): Ans
         handler: `return (env) => env.deepThinking === true ? true : undefined`
       },
       questionEvidence: {
-        handler: `return (env) => { const value = env.questionEvidence; if (value?.version === 2) return value; if (!value || typeof value !== 'object') return undefined; const normalize = (items) => Array.isArray(items) ? items.map((item, index) => ({ url: String(item && item.url || ''), alt: String(item && item.alt || ''), index: Number.isInteger(item && item.index) ? item.index : index })).filter((item) => item.url || item.alt) : []; return { stemImages: normalize(value.stemImages), optionImages: normalize(value.optionImages) }; }`
+        // 保持 ES2019 语法（兼容 CEF/Chromium 75，禁用 ?. / ??）。
+        handler: `return (env) => { const value = env.questionEvidence; if (value && value.version === 2) return value; if (!value || typeof value !== 'object') return undefined; const normalize = (items) => Array.isArray(items) ? items.map((item, index) => ({ url: String(item && item.url || ''), alt: String(item && item.alt || ''), index: Number.isInteger(item && item.index) ? item.index : index })).filter((item) => item.url || item.alt) : []; return { stemImages: normalize(value.stemImages), optionImages: normalize(value.optionImages) }; }`
       }
     },
     handler: `return (res) => {

@@ -201,3 +201,87 @@ test('requested but unresolved unanswered results do not become manual just beca
     false
   );
 });
+
+test('observeManualAnswerChanges syncs trusted user edits and ignores synthetic bot events', async () => {
+  const mod = await loadHelperModule();
+  const listeners = new Map();
+  let answered = false;
+  const root = {
+    querySelectorAll(selector) {
+      if (selector === 'input[type="radio"], input[type="checkbox"], label input') {
+        return [{ checked: answered, getAttribute: () => null }];
+      }
+      return [];
+    },
+    querySelector: () => null,
+    addEventListener(name, fn) {
+      const list = listeners.get(name) ?? [];
+      list.push(fn);
+      listeners.set(name, list);
+    },
+    removeEventListener(name, fn) {
+      const list = listeners.get(name) ?? [];
+      listeners.set(name, list.filter((item) => item !== fn));
+    }
+  };
+  const emit = (name, isTrusted) => {
+    for (const fn of listeners.get(name) ?? []) fn({ isTrusted });
+  };
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 15));
+
+  const results = [
+    { requested: false, searching: false, retrying: false, resolved: false, finish: false, manual: false }
+  ];
+  const patches = [];
+  const stop = mod.observeManualAnswerChanges({
+    targets: [{ root, index: 0, type: 'single' }],
+    getResult: (index) => results[index],
+    onSync: (index, patch) => {
+      patches.push([index, patch]);
+      Object.assign(results[index], patch);
+    }
+  });
+
+  try {
+    // Untrusted synthetic clicks must never mark a question as manually answered.
+    answered = true;
+    emit('click', false);
+    await flush();
+    assert.deepEqual(patches, []);
+
+    // Trusted user click before search immediately marks manual.
+    emit('click', true);
+    await flush();
+    assert.deepEqual(patches.at(-1), [0, { manual: true }]);
+
+    // Trusted user click clearing the choice returns to unanswered.
+    answered = false;
+    emit('change', true);
+    await flush();
+    assert.deepEqual(patches.at(-1), [0, { manual: false, finish: false }]);
+
+    // After a failed search, trusted manual answering marks manual + finish and clears error.
+    results[0] = { requested: true, searching: false, retrying: false, resolved: true, finish: false, manual: false, error: '未找到答案' };
+    answered = true;
+    emit('click', true);
+    await flush();
+    assert.deepEqual(patches.at(-1), [0, { manual: true, finish: true, resolved: true, error: undefined }]);
+
+    // Subsequent status recomputation keeps manual=true while DOM remains answered and no new search/retry started.
+    assert.equal(mod.resolveManualAnswerState({ root, type: 'single', result: { requested: true, resolved: true, finish: false } }), true);
+
+    // Starting a retry clears the manual override immediately.
+    assert.equal(mod.resolveManualAnswerState({ root, type: 'single', result: { retrying: true, requested: false, resolved: false } }), false);
+    assert.equal(mod.resolveManualAnswerState({ root, type: 'single', result: { requested: true, resolved: true, finish: true } }), false);
+  } finally {
+    stop();
+  }
+
+  // Disposed observer stops listening.
+  results[0] = { requested: false, searching: false, retrying: false, resolved: false, finish: false, manual: false };
+  answered = true;
+  const countBefore = patches.length;
+  emit('click', true);
+  await flush();
+  assert.equal(patches.length, countBefore);
+});

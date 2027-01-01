@@ -94,6 +94,7 @@ function copyStaticFiles() {
   ].join('\n'));
 
   copyFileSync('src/extension-diagnostic-receipt.js', output('extension-diagnostic-receipt.js'));
+  copyFileSync('src/extension-run-log.js', output('extension-run-log.js'));
   mkdirSync(output('runtime'), { recursive: true });
   copyFileSync('src/runtime/diagnostic-outbox.js', output('runtime/diagnostic-outbox.js'));
 

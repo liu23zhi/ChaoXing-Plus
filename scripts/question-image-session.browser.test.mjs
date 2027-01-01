@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import puppeteer from 'puppeteer';
 import { build } from 'vite';
 import { resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
 
 for (const mode of ['extension', 'native_browser', 'script']) {
   const browserMode = mode !== 'script';
@@ -15,7 +16,7 @@ for (const mode of ['extension', 'native_browser', 'script']) {
       resolve: { extensions: ['.ts', '.mts', '.js', '.mjs', '.json'] },
       plugins: [{
         name: 'image-session-fixture',
-        resolveId(id) { if (id === resolve('fixture')) return '\0fixture'; },
+        resolveId(id) { if (id === 'fixture' || resolve(id) === resolve('fixture')) return '\0fixture'; },
         load(id) {
           if (id === '\0fixture') return ['projects/question-image-session.ts', 'projects/tiku-adapter-config.ts',
             'core/answer-wrapper/answer.wrapper.handler.ts'].map(path => 'export * from ' + JSON.stringify(resolve('src', path))).join(';');
@@ -53,7 +54,7 @@ for (const mode of ['extension', 'native_browser', 'script']) {
         const realFetch = window.fetch;
         window.fetch = async (url, init) => {
           if (String(url).startsWith('data:')) return realFetch(url, init);
-          if (url.endsWith('/health')) return Response.json({imageEvidenceVersion:v2 ? 2 : undefined, imageAgreementHash:'97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746'});
+          if (url.endsWith('/health')) return Response.json({imageEvidenceVersion:v2 ? 2 : undefined, imageAgreementHash:'87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1'});
           const payload = JSON.parse(init.body);
           const e = payload.questionEvidence;
           posts.push([new URL(url).pathname, e.stemImages.filter(i => i.base64).length,
@@ -102,3 +103,49 @@ for (const mode of ['extension', 'native_browser', 'script']) {
     } finally { await b.close(); }
   });
 }
+
+test('Windows host exam native keeps optional question images off the answer path', async () => {
+  const result = await build({
+    configFile: false, logLevel: 'silent',
+    define: { __CXPLUS_BROWSER_AGREEMENT_GATE__: 'false', __CXPLUS_ORDINARY_NATIVE__: 'false' },
+    resolve: { extensions: ['.ts', '.mts', '.js', '.mjs', '.json'] },
+    plugins: [{
+      name: 'image-session-safe-mode-fixture',
+      resolveId(id) { if (id === resolve('fixture')) return '\0fixture'; },
+      load(id) {
+        if (id === '\0fixture') return 'export * from ' + JSON.stringify(resolve('src/projects/question-image-session.ts')) + ';';
+      }
+    }],
+    build: { write: false, target: 'chrome75', lib: { entry: 'fixture', name: 'App', formats: ['iife'] } }
+  });
+  const b = await puppeteer.launch({ headless: true, executablePath: process.env.CX_BROWSER_EXECUTABLE });
+  try {
+    const page = await b.newPage();
+    await page.setRequestInterception(true);
+    page.on('request', r => r.isNavigationRequest() ? r.respond({ contentType: 'text/html', body: '<!doctype html><main></main>' }) : r.abort());
+    await page.goto('https://fixture.chaoxing.com/');
+    await page.addScriptTag({ content: result[0].output.find(n => n.isEntry).code });
+    const state = await page.evaluate(async () => {
+      let fetches = 0;
+      window.fetch = async () => { fetches++; throw new Error('optional image work must not reach the network'); };
+      const legacy = { stemImages: [{ url: 'https://fixture.chaoxing.com/q.png', alt: '题图', index: 0 }], optionImages: [] };
+      const session = App.createQuestionImageSession(() => ({
+        baseurl: 'https://fixture.chaoxing.com', key: 'sr_' + 'a'.repeat(43), scriptIdentity: 'b'.repeat(64)
+      }), () => 1, { disableOptionalImages: true });
+      const prepared = await session.prepare(document.querySelector('main'), [], [], '题', 'A. B.', legacy, true);
+      prepared.check();
+      prepared.observe([{ results: [], response: { answer: { bestAnswer: [] } } }]);
+      const fallback = await prepared.fallback();
+      session.expire();
+      return { fetches, evidenceExact: prepared.evidence === legacy, fallbackExact: fallback === legacy,
+        identityHasBytes: JSON.stringify(prepared.identity).includes('base64') };
+    });
+    assert.deepEqual(state, { fetches: 0, evidenceExact: true, fallbackExact: true, identityHasBytes: false });
+  } finally { await b.close(); }
+});
+
+test('Windows exam workers explicitly select the optional-image safe mode', async () => {
+  const source = await readFile(resolve('src/projects/cx.ts'), 'utf8');
+  const calls = source.match(/createQuestionImageSession\(getStoredTikuAdapterConfig,\s*answerRun\.capture,\s*\{ disableOptionalImages: isWindowsHostRuntime\(\) \}\)/g) || [];
+  assert.equal(calls.length, 2);
+});

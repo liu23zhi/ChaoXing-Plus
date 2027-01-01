@@ -67,8 +67,16 @@ test('compiled host transfers a 740 launch after cleanup and keeps the selected 
   const directory = await mkdtemp(join(tmpdir(), 'cx-native-uac-home-'));
   try {
     const result = spawnSync(process.env.CX_NATIVE_ELEVATION_HOST_EXE, [], {
-      cwd: directory, encoding: 'utf8', timeout: 10_000, windowsHide: true
+      // This fixture runs the full sequence of desktop cases in one process.
+      cwd: directory, encoding: 'utf8', timeout: 45_000, windowsHide: true
     });
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      // Keep hosted diagnostics limited to numeric positions, never raw output.
+      const cases = result.stdout.split(/\r?\n/).filter(line => /^(?:PASS|FAIL) /.test(line));
+      const failed = cases.flatMap((line, i) => line.startsWith('FAIL ') ? [i + 1] : []);
+      console.error(`Fixture summary exit=${result.status} cases=${cases.length} failed=${failed.join(',') || 'none'}`);
+    }
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.match(result.stdout, /NATIVE ELEVATION HOST TESTS PASS/);
     assert.match(result.stdout, /PASS no-argument entry opens the homepage before the secondary common scan despite configured client path or CLI mode/);

@@ -13,6 +13,11 @@ const plan = JSON.parse(readFileSync(new URL('./test-manifest.json', import.meta
 // Do not include assertion values, arbitrary error bodies, URLs or request logs.
 export function failureContext(line) {
   const text = line.trim();
+  // Keep only the known test stage. Never relay the underlying error or its arguments.
+  const stage = text.match(/^# Owned T04 ((?:candidate-browser|(?:stock-baseline|stock-restored|wrong-origin|missing-host)-profile)-(?:launch|worker-target|worker-seed|probe|close)|candidate-(?:pending|accepted|rotated|reaccepted)-probe|provider-(?:start|accept|rotate|reaccept)|registry-(?:register|unregister)|(?:extension|broker)-package|candidate-(?:restore|close)|wrong-page-probe|verify-stock-build|owned-page-start|scratch-prepare):/);
+  if (stage) return 'T04 fixture stage ' + stage[1];
+  const fixture = text.match(/^# (Fixture summary exit=(?:null|-?\d{1,10}) cases=\d{1,4} failed=(?:none|\d{1,4}(?:,\d{1,4}){0,39}))$/);
+  if (fixture) return fixture[1];
   const frame = text.match(/(?:^location: |\bfile:|\bat ).*?[/\\]scripts[/\\]([a-zA-Z0-9_./\\-]+\.mjs:\d+:\d+)/);
   if (frame) return 'scripts/' + frame[1].replaceAll('\\', '/');
   if (/^(failureType: '[A-Za-z]+'|code: 'ERR_[A-Z_]+')$/.test(text)) return text;
@@ -82,7 +87,8 @@ export function runSuite(id, extra = []) {
   const evidence = join(work, 'events.jsonl');
   let records = [], tap = '', verified = false;
   try {
-    const argv = [...extra, '--test', '--test-timeout=' + (id.endsWith('-service') ? 1_000_000 : 300_000),
+    const timeoutMs = id.endsWith('-service') ? 1_000_000 : (id === 'full-host-browser' ? 600_000 : 300_000);
+    const argv = [...extra, '--test', '--test-timeout=' + timeoutMs,
       '--test-concurrency=' + (id === 'source' ? '2' : '1'),
       '--test-reporter=tap', '--test-reporter-destination=stdout',
       '--test-reporter=./scripts/ci/summary-reporter.mjs', '--test-reporter-destination=' + evidence, ...files];
@@ -138,13 +144,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (process.argv[2] === '--verify') verifyJob(process.argv[3]);
   else {
     const id = process.argv[2];
-    if (['extension', 'panels', 'content', 'preferences', 'identity'].includes(id)) {
+    if (['extension', 'panels', 'content', 'preferences', 'identity', 'full-host-browser'].includes(id)) {
       const chrome = process.env.CX_BROWSER_EXECUTABLE || await (await import('puppeteer')).default.executablePath();
       if (!chrome || !existsSync(chrome)) throw Error('Missing test Chrome executable');
       process.env.CX_BROWSER_EXECUTABLE = chrome;
       if (!existsSync(join(root, 'dist/manifest.json'))) throw Error('Build the browser extension first');
     }
-    if (['panels', 'content', 'artifact'].includes(id) &&
+    if (['panels', 'content', 'artifact', 'full-host-browser'].includes(id) &&
         !existsSync(join(root, 'dist-windows/chaoxing-plus.windows.js'))) throw Error('Build Windows web assets first');
     runSuite(id);
   }

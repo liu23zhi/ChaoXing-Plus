@@ -26,6 +26,7 @@ async function declarations(path, names) {
 
 async function createRuntime(responses, action = 'pause', modalConfirmResponses = [true], answerRetry) {
   const notifications = [];
+  const outcomes = [];
   const root = {};
   let requests = 0;
   let modalConfirmCalls = 0;
@@ -56,6 +57,7 @@ async function createRuntime(responses, action = 'pause', modalConfirmResponses 
       ? configuredAnswerRetry
       : fallback,
     resetTikuAdapterBalanceGuard: () => {},
+    reportSearchOutcome: (kind, infos) => outcomes.push({ kind, infos }),
     requestTikuAdapterAIFallback: async () => {
       const response = responses[Math.min(requests++, responses.length - 1)];
       const detail = response.error?.message || 'upstream detail';
@@ -106,6 +108,7 @@ async function createRuntime(responses, action = 'pause', modalConfirmResponses 
     ...runtime,
     createWorker,
     notifications,
+    outcomes,
     setAnswerRetry(value) { configuredAnswerRetry = value; },
     get requests() { return requests; },
     get modalConfirmCalls() { return modalConfirmCalls; },
@@ -120,6 +123,9 @@ test('AI failure stays quiet during answering and preserves its final error', as
   const runtime = await createRuntime([failure]);
   const results = await runtime.createWorker().doWork();
   assert.deepEqual(runtime.notifications, []);
+  assert.equal(runtime.outcomes.length, 1);
+  assert.equal(runtime.outcomes[0].kind, 'ai-fallback');
+  assert.equal(runtime.outcomes[0].infos[0].response, failure);
   assert.match(results[0].error, /AI 兜底未返回可用答案/);
   assert.equal(results[0].error.includes(manualMessage), false);
 });

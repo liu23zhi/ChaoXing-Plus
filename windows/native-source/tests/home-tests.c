@@ -140,6 +140,13 @@ static BOOL test_browser_poll(CX_BROWSER_SESSION *session, BOOL *running, WCHAR 
     return TRUE;
 }
 static DWORD test_browser_pid(const CX_BROWSER_SESSION *session) { (void)session; return 123; }
+static BOOL test_browser_exit_code_known;
+static DWORD test_browser_exit_code_value;
+static BOOL test_browser_exit_code(const CX_BROWSER_SESSION *session, DWORD *exitCode) {
+    (void)session;
+    if (exitCode) *exitCode = test_browser_exit_code_value;
+    return test_browser_exit_code_known;
+}
 static const WCHAR *test_browser_id(const CX_BROWSER_SESSION *session) {
     (void)session; return L"lcmeenlnjihhjcjoakekikoaldigonac";
 }
@@ -202,7 +209,8 @@ static BOOL test_script_ready(const CX_OWNED_RUN_GRANT *grant,
     return FALSE; /* a disabled provider must not change the launch result */
 }
 static DWORD nativeBrowserLogUploads, nativeBrowserLogRejected, nativeBrowserLogTextLength;
-static BOOL nativeBrowserLogTruncated, nativeBrowserLogHasStart, nativeBrowserLogHasStop;
+static DWORD nativeBrowserLogLastOffset, nativeBrowserLogLastChunkIndex, nativeBrowserLogFinalCalls;
+static BOOL nativeBrowserLogTruncated, nativeBrowserLogHasStart, nativeBrowserLogHasStop, nativeBrowserLogHasCrash, nativeBrowserLogLastInProgress;
 static char nativeBrowserLogVersion[32], nativeBrowserLogDevice[129], nativeBrowserLogBrowser[129];
 static char nativeBrowserLogLaunch[37], nativeBrowserLogStartedAt[25];
 static WCHAR nativeBrowserLogBase[256], nativeBrowserLogToken[256], nativeBrowserLogProof[64];
@@ -215,9 +223,12 @@ static BOOL test_contains_text(const char *text, const char *needle) {
     }
     return FALSE;
 }
-static BOOL test_native_browser_run_log(const WCHAR *base, const WCHAR *token, const WCHAR *proof,
+static CX_RUN_LOG_SEGMENT_STATUS test_native_browser_run_log_segment(
+    const WCHAR *base, const WCHAR *token, const WCHAR *proof,
     const char *version, const char *device, const char *browser, const char *launch,
-    const char *startedAt, const char *text, DWORD length, BOOL truncated) {
+    const char *startedAt, DWORD offset, DWORD chunkIndex, BOOL inProgress,
+    const char *text, DWORD length, BOOL truncated, DWORD *outExpectedOffset) {
+    if (outExpectedOffset) *outExpectedOffset = 0;
     ++nativeBrowserLogUploads;
     lstrcpynW(nativeBrowserLogBase, base ? base : L"", ARRAYSIZE(nativeBrowserLogBase));
     lstrcpynW(nativeBrowserLogToken, token ? token : L"", ARRAYSIZE(nativeBrowserLogToken));
@@ -227,12 +238,24 @@ static BOOL test_native_browser_run_log(const WCHAR *base, const WCHAR *token, c
     lstrcpynA(nativeBrowserLogBrowser, browser ? browser : "", ARRAYSIZE(nativeBrowserLogBrowser));
     lstrcpynA(nativeBrowserLogLaunch, launch ? launch : "", ARRAYSIZE(nativeBrowserLogLaunch));
     lstrcpynA(nativeBrowserLogStartedAt, startedAt ? startedAt : "", ARRAYSIZE(nativeBrowserLogStartedAt));
-    nativeBrowserLogTextLength = length;
+    nativeBrowserLogLastOffset = offset;
+    nativeBrowserLogLastChunkIndex = chunkIndex;
+    nativeBrowserLogLastInProgress = inProgress;
+    if (!inProgress) ++nativeBrowserLogFinalCalls;
+    nativeBrowserLogTextLength = offset + length;
     nativeBrowserLogTruncated = truncated;
-    nativeBrowserLogHasStart = test_contains_text(text, "[start] Native multi-browser host started");
-    nativeBrowserLogHasStop = test_contains_text(text, "[stop]");
-    if (nativeBrowserLogRejected) return FALSE;
-    return text && length > 0 && length <= CX_AUDIT_TEXT_LIMIT;
+    if (text && test_contains_text(text, "[\xE5\x90\xAF\xE5\x8A\xA8]")) nativeBrowserLogHasStart = TRUE;
+    if (text && test_contains_text(text, "[\xE7\xBB\x93\xE6\x9D\x9F]")) nativeBrowserLogHasStop = TRUE;
+    if (text && test_contains_text(text, "[\xE8\xBF\x9B\xE7\xA8\x8B\xE5\xB4\xA9\xE6\xBA\x83]")) nativeBrowserLogHasCrash = TRUE;
+    if (nativeBrowserLogRejected) return CX_RUN_LOG_SEG_REJECTED;
+    return (length > 0 || (offset > 0 && !inProgress)) && length <= (256UL * 1024UL)
+        ? CX_RUN_LOG_SEG_OK : CX_RUN_LOG_SEG_REJECTED;
+}
+static BOOL test_native_browser_run_log(const WCHAR *base, const WCHAR *token, const WCHAR *proof,
+    const char *version, const char *device, const char *browser, const char *launch,
+    const char *startedAt, const char *text, DWORD length, BOOL truncated) {
+    return test_native_browser_run_log_segment(base, token, proof, version, device, browser, launch,
+        startedAt, 0, 0, FALSE, text, length, truncated, NULL) == CX_RUN_LOG_SEG_OK;
 }
 
 /* Deterministic carrier catalog for the real picker controls. Production
@@ -289,6 +312,7 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #define cx_browser_destroy test_browser_destroy
 #define cx_browser_poll test_browser_poll
 #define cx_browser_pid test_browser_pid
+#define cx_browser_exit_code test_browser_exit_code
 #define cx_browser_extension_id test_browser_id
 #define cx_browser_extension_version test_browser_version
 #define cx_ordinary_channel_open test_channel_open
@@ -299,6 +323,7 @@ static BOOL WINAPI test_get_monitor_info(HMONITOR monitor, LPMONITORINFO info) {
 #define cx_ordinary_open_website test_open_website
 #define cx_adapter_report_script_ready test_script_ready
 #define cx_adapter_report_native_browser_run_log test_native_browser_run_log
+#define cx_adapter_report_native_browser_run_log_segment test_native_browser_run_log_segment
 #define QueueUserWorkItem test_queue_script_work
 #define cx_adapter_request test_script_request
 #define cx_adapter_script_address_check test_script_address_check
@@ -330,6 +355,7 @@ static BOOL test_diagnostic_agreement_request(const WCHAR *base, const WCHAR *me
 #undef QueueUserWorkItem
 #undef cx_adapter_report_script_ready
 #undef cx_adapter_report_native_browser_run_log
+#undef cx_adapter_report_native_browser_run_log_segment
 #undef cx_adapter_diagnostic_agreement_request
 #undef cx_adapter_diagnostic_device_probe
 #undef cx_adapter_agreement_request
@@ -1678,13 +1704,18 @@ static void native_browser_run_log_tests(void) {
         "multi-browser session list shows the browser UUID after the PID");
     GetSystemTimeAsFileTime(&state->pendingReadyAt);
     nativeBrowserLogUploads = 0; nativeBrowserLogRejected = FALSE;
+    nativeBrowserLogHasStart = FALSE; nativeBrowserLogHasStop = FALSE; nativeBrowserLogHasCrash = FALSE; nativeBrowserLogFinalCalls = 0;
     check(home_run_log_begin(state, &state->sessions[0]) && state->sessions[0].runLog,
         "native multi-browser start creates an in-memory complete audit");
-    check(nativeBrowserLogUploads == 0, "an active browser session does not upload before it ends");
+    home_run_log_tick(state->sessions[0].runLog);
+    check(nativeBrowserLogUploads == 1 && nativeBrowserLogHasStart && nativeBrowserLogLastOffset == 0
+        && nativeBrowserLogLastInProgress && !nativeBrowserLogFinalCalls,
+        "an active browser session streams its initial log segment before exit");
     home_run_log_event(state->sessions[0].runLog, "info", "stop", "Browser session closed in native test");
     home_run_log_finish(state->sessions[0].runLog);
     state->sessions[0].runLog = NULL;
-    check(nativeBrowserLogUploads == 1 && nativeBrowserLogHasStart && nativeBrowserLogHasStop &&
+    check(nativeBrowserLogUploads == 2 && nativeBrowserLogHasStart && nativeBrowserLogHasStop &&
+        nativeBrowserLogLastOffset > 0 && !nativeBrowserLogLastInProgress && nativeBrowserLogFinalCalls == 1 &&
         nativeBrowserLogTextLength > 0 && !nativeBrowserLogTruncated &&
         !lstrcmpA(nativeBrowserLogVersion, "6.3.1") && !lstrcmpA(nativeBrowserLogDevice, "host-device-id") &&
         !lstrcmpA(nativeBrowserLogBrowser, "11111111-2222-4333-8444-555555555555") &&
@@ -1692,14 +1723,15 @@ static void native_browser_run_log_tests(void) {
         !lstrcmpW(nativeBrowserLogBase, L"https://fixture.invalid") &&
         !lstrcmpW(nativeBrowserLogToken, L"tk_native_browser_complete_log_fixture") &&
         !lstrcmpW(nativeBrowserLogProof, L"agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"),
-        "finished multi-browser session uploads start/stop complete log with receipt-v1 identity");
+        "finished multi-browser session appends remaining delta and seals the segmented log");
     lstrcpynA(firstLaunch, nativeBrowserLogLaunch, ARRAYSIZE(firstLaunch));
     GetSystemTimeAsFileTime(&state->pendingReadyAt);
     check(home_run_log_begin(state, &state->sessions[0]) && state->sessions[0].runLog,
         "a second browser session creates a separately scoped complete audit");
+    home_run_log_event(state->sessions[0].runLog, "error", "crash", "Simulated browser crash 0xC0000005");
     home_run_log_finish(state->sessions[0].runLog); state->sessions[0].runLog = NULL;
-    check(nativeBrowserLogUploads == 2 && lstrcmpA(firstLaunch, nativeBrowserLogLaunch) != 0,
-        "each native multi-browser session has its own run-log launch UUID");
+    check(nativeBrowserLogUploads == 3 && nativeBrowserLogHasCrash && lstrcmpA(firstLaunch, nativeBrowserLogLaunch) != 0,
+        "each native multi-browser session has its own run-log launch UUID and records crash events in Chinese");
     free_home(state);
 }
 
@@ -1732,6 +1764,16 @@ static void notice_scope_tests(void) {
     lstrcpyA(record->hash, CX_BROWSER_IMAGE_HASH);
     lstrcpyA(status.hash, CX_BROWSER_NOTICE_HASH);
     check(ha_same_version_conflict(&status, record), "no same-version downgrade to the URL-only notice");
+    lstrcpyA(record->hash, CX_BROWSER_IMAGE_HASH);
+    lstrcpyA(status.hash, CX_BROWSER_STACK_HASH);
+    check(!ha_same_version_conflict(&status, record) && !ha_same(&status, record),
+        "stack-disclosure notice must be read and explicitly signed after image-only v1.0");
+    status.pending = FALSE;
+    check(ha_same_version_conflict(&status, record), "no automatic v1.0 stack-disclosure acceptance");
+    status.pending = TRUE;
+    lstrcpyA(record->hash, CX_BROWSER_STACK_HASH);
+    lstrcpyA(status.hash, CX_BROWSER_IMAGE_HASH);
+    check(ha_same_version_conflict(&status, record), "no same-version downgrade from stack-disclosure notice");
     home->ordinaryLayout = TRUE; home->options = options;
     scope->home = home; scope->cacheAllowed = 1;
     lstrcpyW(scope->owner.base, L"https://fixture.invalid");
@@ -2024,6 +2066,9 @@ static void CALLBACK home_tick(HWND window, UINT message, UINT_PTR timer, DWORD 
             lstrcpyW(io.panelKey, L"Ctrl+W");
             check(!home_direct_interaction_validate(&io, result, ARRAYSIZE(result)),
                 "direct testing rejects shortcuts swallowed by the exam client keyboard hook");
+            lstrcpyW(io.panelKey, L"Ctrl+Shift+Q");
+            check(!home_direct_interaction_validate(&io, result, ARRAYSIZE(result)),
+                "direct testing rejects the original client's verified exit shortcut");
             lstrcpyW(io.panelKey, L"Ctrl+Shift+A");
             check(home_direct_interaction_validate(&io, result, ARRAYSIZE(result))
                 && home_direct_interaction_patch(&io, FALSE, patch, sizeof(patch), &patchLength)

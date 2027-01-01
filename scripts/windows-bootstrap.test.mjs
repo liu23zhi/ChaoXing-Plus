@@ -181,15 +181,21 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
     }
   };
 
+  const intervals = new Map();
+  let nextIntervalId = 1;
   const sandbox = {
     window: windowObject,
     document: documentObject,
     console: consoleObject,
     CustomEvent: windowObject.CustomEvent,
     Element: FakeElement,
-    // 静默全屏轮询只需要一个不产生真实定时器的桩。
-    setInterval: () => 0,
-    clearInterval: () => {}
+    // 静默全屏轮询使用可控的假定时器，测试显式调用 tickIntervals()。
+    setInterval: (callback, milliseconds) => {
+      const id = nextIntervalId++;
+      intervals.set(id, { callback, milliseconds });
+      return id;
+    },
+    clearInterval: (id) => { intervals.delete(id); }
   };
   const context = vm.createContext(sandbox);
 
@@ -217,6 +223,10 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
     return documentObject.dispatchEvent(event);
   }
 
+  function tickIntervals() {
+    for (const { callback } of [...intervals.values()]) callback();
+  }
+
   return {
     window: windowObject,
     document: documentObject,
@@ -228,7 +238,9 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
     run,
     fireDomContentLoaded,
     fireWindowEvent,
-    fireDocumentEvent
+    fireDocumentEvent,
+    tickIntervals,
+    intervals
   };
 }
 
@@ -795,14 +807,76 @@ test('静默全屏状态按顶层文档尺寸上报进入与退出', async () =>
   });
   await harness.run();
   let messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
-  assert.equal(messages.length, 1, '安装时先上报一次初始全屏状态');
+  assert.equal(messages.length, 0, '文档启动的一次瞬时尺寸不立即上报全屏');
+  harness.tickIntervals();
+  assert.equal(messages.length, 0, '首次轮询只建立候选，连续稳定前不上报');
+  harness.tickIntervals();
+  messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.equal(messages.length, 1, '连续两次轮询确认全屏后上报一次');
   assert.equal(messages[0].detail.fullscreen, true);
   assert.equal(messages[0].detail.pid, 777);
+  assert.equal(messages[0].detail.width, 1920);
+  assert.equal(messages[0].detail.height, 1080);
+  assert.equal(messages[0].detail.screenWidth, 1920);
+  assert.equal(messages[0].detail.screenHeight, 1080);
 
   harness.window.innerHeight = 900;
   harness.fireWindowEvent({ type: 'resize' });
   messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
-  assert.equal(messages.at(-1).detail.fullscreen, false, '窗口退出全屏要上报 false');
+  assert.equal(messages.length, 2);
+  assert.equal(messages.at(-1).detail.fullscreen, false, '已确认全屏后的窗口退出要上报 false');
+  assert.equal(messages.at(-1).detail.height, 900);
+});
+
+test('新文档需连续轮询确认全屏，确认后的真实退出仍即时上报', async () => {
+  const harness = createHarness({
+    config: {},
+    silent: { clientPid: 778, selfDestructKeys: [] },
+    screen: { width: 1920, height: 1080 },
+    viewport: { width: 1904, height: 1040 }
+  });
+  await harness.run();
+
+  // 新文档首次轮询若瞬时达到全屏阈值，只算一个候选采样。
+  harness.window.innerWidth = 1920;
+  harness.window.innerHeight = 1080;
+  harness.tickIntervals();
+  harness.tickIntervals();
+  let messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].detail.fullscreen, true);
+
+  // 真实退出仍即时上报。
+  harness.window.innerHeight = 1040;
+  harness.fireWindowEvent({ type: 'resize' });
+  messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.equal(messages.at(-1).detail.fullscreen, false);
+});
+
+test('首次布局的单个全屏或非全屏毛刺不产生进入或退出报告', async () => {
+  const harness = createHarness({
+    config: {},
+    silent: { clientPid: 779, selfDestructKeys: [] },
+    screen: { width: 1920, height: 1080 },
+    viewport: { width: 1920, height: 1080 }
+  });
+  await harness.run();
+  harness.tickIntervals(); // 一次全屏候选
+  harness.window.innerHeight = 1000;
+  harness.fireWindowEvent({ type: 'resize' }); // 布局恢复非全屏：候选作废，绝不上报退出
+  harness.tickIntervals();
+  harness.fireWindowEvent({ type: 'resize' });
+  let messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.deepEqual(messages, [], '从未确认全屏时，非全屏读数既不上报进入也不上报退出');
+
+  // 后续真正稳定进入再退出仍然正常上报。
+  harness.window.innerHeight = 1080;
+  harness.tickIntervals();
+  harness.tickIntervals();
+  harness.window.innerHeight = 1000;
+  harness.fireWindowEvent({ type: 'resize' });
+  messages = harness.parseMessages().filter((message) => message.kind === 'silent-fullscreen');
+  assert.deepEqual(messages.map((message) => message.detail.fullscreen), [true, false]);
 });
 
 test('没有 __CX_WIN_SILENT__ 时扩展注入不安装静默控制', async () => {
@@ -890,6 +964,52 @@ test('按住显示面板：未按下隐藏、按下显示、松开/失焦收起'
 
   const hotkeys = harness.parseMessages().filter((message) => message.kind === 'hotkey');
   assert.deepEqual(hotkeys.map((message) => message.detail.action), ['panel-show', 'panel-hide', 'panel-show', 'panel-hide']);
+});
+
+test('原始客户端的退出或吞键组合不启用手动答题和显示面板热键', async () => {
+  const blockedPanel = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Shift+Q'
+    }
+  });
+  await blockedPanel.run();
+  const panelMode = blockedPanel.parseMessages().find((message) => message.kind === 'panel-mode');
+  assert.equal(panelMode.detail.hasShortcut, true, '原始配置仍来自宿主，便于诊断');
+  assert.equal(panelMode.detail.hasKey, false, '已证实会退出客户端的组合必须判定为不可用');
+  assert.ok(blockedPanel.document.documentElement.getAttribute('data-cx-win-panel-hold'),
+    '按住显示仍保持默认隐藏的挂载语义');
+  blockedPanel.fireWindowEvent({ type: 'keydown', key: 'Q', code: 'KeyQ', ctrlKey: true, shiftKey: true });
+  assert.equal(blockedPanel.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
+  assert.deepEqual(blockedPanel.parseMessages().filter((message) => message.kind === 'hotkey'), []);
+
+  for (const raw of ['Alt+F4', 'Alt+Tab', 'Ctrl+W', 'Win+S', 'Ctrl+Q', 'Ctrl+F4', 'F5', 'Ctrl+R', 'F11', 'F12', 'Ctrl+Shift+I', 'Ctrl+Shift+J', 'Alt+ArrowLeft', 'Alt+ArrowRight']) {
+    const unsafe = createHarness({
+      config: {
+        'common.settings.extension-enabled': true,
+        'script.ui.panelMode': 'hold',
+        'script.ui.panelShortcut': raw
+      }
+    });
+    await unsafe.run();
+    const mode = unsafe.parseMessages().find((message) => message.kind === 'panel-mode');
+    assert.equal(mode.detail.hasKey, false, `${raw} 不应被页面当成可用显示键`);
+  }
+
+  const blockedAnswer = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-answer-mode': 'manual',
+      'common.settings.windows-answer-key': 'Ctrl+Shift+Q'
+    }
+  });
+  await blockedAnswer.run();
+  blockedAnswer.fireWindowEvent({ type: 'keydown', key: 'Q', code: 'KeyQ', ctrlKey: true, shiftKey: true });
+  assert.deepEqual(blockedAnswer.parseMessages().filter((message) => message.kind === 'hotkey'), [],
+    '危险组合不应触发手动答题或转发到其它文档');
+  assert.equal(blockedAnswer.dispatched.filter((event) => event.type === 'keydown').length, 0,
+    '危险组合不应生成合成键盘事件');
 });
 
 test('按键只匹配完整组合：缺少修饰键或多按修饰键都不显示', async () => {
@@ -1229,3 +1349,108 @@ test('焦点在子 frame 时按住显示作用于顶层文档里的面板', asyn
   assert.equal(topDocument.documentElement.getAttribute('data-cx-win-panel-visible'), null);
 });
 
+test('bootstrap 上报全局未捕获错误与 Promise 拒绝时仅发脱敏阶段与顶层标记，不泄露错误原文且受次数上限保护', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.windows-answer-mode': 'manual',
+      'common.settings.windows-answer-key': 'Ctrl+Q'
+    }
+  });
+  await harness.run();
+  const pageConfig = harness.parseMessages().find((message) => message.kind === 'page-config');
+  assert.equal(pageConfig?.detail?.answerBlocked, true, '危险答题快捷键应在 page-config 中标记为已阻止');
+
+  const errWithMixedStack = new TypeError('secret-message-body-never-upload');
+  errWithMixedStack.stack = [
+    'TypeError: secret-message-body-never-upload',
+    '    at renderPanel (chaoxing-plus.windows.js:412:18)',
+    '    at thirdPartyLeak (https://mooc1.chaoxing.com/exam-ans?cpi=9988&enc=secret:77:9)',
+    '    at bootInit (windows-bootstrap.js:95:4)'
+  ].join('\n');
+  harness.fireWindowEvent({
+    type: 'error',
+    error: errWithMixedStack,
+    message: 'secret-token-should-never-appear'
+  });
+  for (let i = 0; i < 11; i += 1) {
+    harness.fireWindowEvent({
+      type: i % 2 === 0 ? 'unhandledrejection' : 'error',
+      message: 'secret-token-should-never-appear',
+      reason: { stack: 'secret-stack-trace' }
+    });
+  }
+  const runtimeMessages = harness.parseMessages().filter((message) => message.kind === 'page-runtime');
+  assert.equal(runtimeMessages.length, 8, '单文档错误上报应受上限保护，避免洪泛');
+  assert.deepEqual(runtimeMessages[0].detail, {
+    stage: 'window-error',
+    top: true,
+    errorType: 'TypeError',
+    stack: 'renderPanel@chaoxing-plus.windows.js:412:18 <- bootInit@windows-bootstrap.js:95:4'
+  });
+  assert.deepEqual(runtimeMessages[1].detail, { stage: 'unhandled-rejection', top: true });
+  const raw = JSON.stringify(runtimeMessages);
+  assert.equal(raw.includes('secret-message-body'), false);
+  assert.equal(raw.includes('mooc1.chaoxing.com'), false);
+  assert.equal(raw.includes('thirdPartyLeak'), false);
+  assert.equal(raw.includes('cpi=9988'), false);
+  assert.equal(raw.includes('secret-token'), false);
+  assert.equal(raw.includes('secret-stack'), false);
+});
+
+test('bootstrap 在调试模式下忽略错误与堆栈白名单过滤，上报完整原始消息、第三方调用帧、页面配置及超过8条异常', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'common.settings.tiku-adapter.baseurl': 'https://adapter.debug.test',
+      'common.settings.windows-answer-mode': 'manual',
+      'common.settings.windows-answer-key': 'F9',
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    }
+  });
+  harness.window.__CX_WIN_DEBUG_MODE__ = true;
+  await harness.run();
+
+  assert.equal(harness.window.__CX_WIN_HOST__.isDebugMode(), true);
+  const pageConfig = harness.parseMessages().find((message) => message.kind === 'page-config');
+  assert.equal(pageConfig?.detail?.debugMode, true);
+  assert.equal(pageConfig?.detail?.baseurl, 'https://adapter.debug.test');
+  assert.equal(pageConfig?.detail?.answerKey, 'F9');
+  assert.equal(pageConfig?.detail?.panelShortcut, 'Ctrl+Alt+H');
+  assert.equal(pageConfig?.detail?.href, harness.window.location.href);
+
+  const errWithThirdPartyStack = new Error('raw-debug-message-value');
+  errWithThirdPartyStack.name = 'CustomDebugError';
+  errWithThirdPartyStack.stack = [
+    'CustomDebugError: raw-debug-message-value',
+    '    at thirdPartyFrame (https://mooc1.chaoxing.com/exam-ans?cpi=9988&enc=secret:77:9)',
+    '    at bootInit (windows-bootstrap.js:95:4)'
+  ].join('\n');
+
+  harness.fireWindowEvent({
+    type: 'error',
+    error: errWithThirdPartyStack,
+    message: 'raw-debug-message-value',
+    filename: 'https://mooc1.chaoxing.com/exam-ans',
+    lineno: 77,
+    colno: 9
+  });
+  for (let i = 0; i < 12; i += 1) {
+    harness.fireWindowEvent({
+      type: 'unhandledrejection',
+      reason: new Error(`rejection-detail-${i}`)
+    });
+  }
+
+  const runtimeMessages = harness.parseMessages().filter((message) => message.kind === 'page-runtime');
+  assert.equal(runtimeMessages.length, 13, '调试模式应放开 8 条错误上报上限');
+  assert.equal(runtimeMessages[0].detail.errorType, 'CustomDebugError');
+  assert.equal(runtimeMessages[0].detail.message, 'raw-debug-message-value');
+  assert.equal(runtimeMessages[0].detail.stack, errWithThirdPartyStack.stack);
+  assert.equal(runtimeMessages[0].detail.filename, 'https://mooc1.chaoxing.com/exam-ans');
+  assert.equal(runtimeMessages[0].detail.lineno, 77);
+  assert.equal(runtimeMessages[0].detail.colno, 9);
+  assert.equal(runtimeMessages[0].detail.href, harness.window.location.href);
+  assert.equal(runtimeMessages[12].detail.message, 'rejection-detail-11');
+});

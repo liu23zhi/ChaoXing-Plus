@@ -14,11 +14,20 @@ export const AGREEMENT_PENDING_CONSENT_KEY = 'agreement.pending-consent.v1';
 // Keep the old preference for earlier notices. Only a confirmed decision
 // for the new notice supersedes it, without rewriting the previous setting.
 export const DIAGNOSTICS_OPT_OUT = 'extension.diagnostics.enabled.v2';
-export const EXTENSION_IMAGE_HASH = '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b';
+// 2027-01-01 修订：当前 v1.0 扩展协议补充撤回后仍可使用本地题库设置管理服务地址与本地访问令牌的说明。
+export const EXTENSION_STACK_HASH = 'a6036a4ee6e194bc2a085447417596a6f1f4cb585cb6fe4be3d257567aed2a54';
+// 2026-12-31 修订：保留已发布 v1.0 题图与脱敏自身脚本调用帧告知摘要，不覆盖已有发布或历史签收。
+export const EXTENSION_STACK_V1_HASH = '6870b60240f47a3db880ba7cde2cfcfa5ee19cbfccc48a98ddbfea0a2bbce887';
+export const EXTENSION_STACK_HASHES = new Set([EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH]);
+export const EXTENSION_IMAGE_HASH = EXTENSION_STACK_HASH;
+export const EXTENSION_IMAGE_V1_HASH = '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b';
+export const EXTENSION_IMAGE_HASHES = new Set([EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH, EXTENSION_IMAGE_V1_HASH]);
 const EXTENSION_V1_HASH = '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016';
 // These documents are signed in their own clients. They cannot replace
 // the browser notice even if a provider returns the same version string.
 const OTHER_CLIENT_NOTICES = new Set([
+  'e0bb36c7b810eaf011e86c0b5fb42da833bcc7ae618eddc034990416990542c7',
+  '87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1',
   '3a13741efc8aeef0c0192394b463a64576d7893552e8ae65289a0b0ab890f79c',
   '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746',
   'd92f689502726f75984f057de15bb130fcee4e1296543585dad853afca5bc799',
@@ -28,7 +37,7 @@ const OTHER_CLIENT_NOTICES = new Set([
 const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
   ['v1.3-extension', new Set(['2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'])],
   ['v1.0', new Set([
-    EXTENSION_IMAGE_HASH, EXTENSION_V1_HASH,
+    EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH, EXTENSION_IMAGE_V1_HASH, EXTENSION_V1_HASH,
     '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
     '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
     '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
@@ -39,14 +48,24 @@ const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
 const ORIGINAL_V1_HASH = 'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed';
 const isDigestBoundNotice = (version, hash) => version === 'v1.0'
   && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version).has(hash);
-// v1.0 body history: shared → scoped extension → scoped extension with images.
+const EXTENSION_V1_NOTICE_ORDER = new Map([
+  [ORIGINAL_V1_HASH, 0],
+  ['93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2', 0],
+  ['30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305', 0],
+  ['3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0', 0],
+  [EXTENSION_V1_HASH, 1],
+  [EXTENSION_IMAGE_V1_HASH, 2],
+  [EXTENSION_STACK_V1_HASH, 3],
+  [EXTENSION_STACK_HASH, 4]
+]);
+// v1.0 body history: shared → scoped extension → image disclosure → image + sanitized own-script stack disclosure → local tiku settings after withdrawal note.
 // Permit the next reviewed body only while a new explicit decision is pending.
 // An earlier receipt, another client's digest or a downgrade can never cross it.
 function knownNoticeUpdate(previous, version, hash) {
-  if (previous?.version !== 'v1.0' || version !== 'v1.0' ||
-      previous.hash === hash || previous.hash === EXTENSION_IMAGE_HASH) return false;
-  return (hash === EXTENSION_V1_HASH || hash === EXTENSION_IMAGE_HASH)
-    && (isDigestBoundNotice('v1.0', previous.hash) || previous.hash === ORIGINAL_V1_HASH);
+  if (previous?.version !== 'v1.0' || version !== 'v1.0' || previous.hash === hash) return false;
+  const previousRank = EXTENSION_V1_NOTICE_ORDER.get(previous.hash);
+  const nextRank = EXTENSION_V1_NOTICE_ORDER.get(hash);
+  return previousRank !== undefined && nextRank !== undefined && nextRank > previousRank && nextRank >= 1;
 }
 export function canReviewUpdatedNotice(previous, status) {
   return status?.needsAcceptance === true && knownNoticeUpdate(previous, status.version, status.content_hash);
@@ -618,7 +637,7 @@ export function createAgreementController({
   }
   // Internal service-worker capability only. Unlike the agreement UI flow, a
   // diagnostic check never enrolls a device or trusts a persisted display phase.
-  async function diagnosticAuthority({ forSwitch = false } = {}) {
+  async function diagnosticAuthority({ forSwitch = false, forRunLog = false } = {}) {
     if (forSwitch && offline()) return null;
     const {hold} = await withdrawalState();
     if (hold) return { state: hold };
@@ -692,7 +711,29 @@ export function createAgreementController({
       void response.body?.cancel().catch(() => {});
       return response.status === 204;
     }} : {};
-    return {binding, deviceId: cfg.sharedDevice, ...switchCapability, ...statusCapability, async send(packet, signal, canDispatch = () => true) {
+    const runLogCapability = forRunLog ? {
+      stackDiagnosticsAllowed: EXTENSION_STACK_HASHES.has(saved.automaticHash),
+      async sendRunLog(packet, signal, canDispatch = () => true) {
+      const current = await readScope();
+      if (localWithdrawal || signal?.aborted || !sameDiagnosticProof(current, saved)) return {status: 403};
+      if (!canDispatch()) return {status: 410};
+      const timeout = AbortSignal.timeout(10000);
+      const response = await request(cfg.base + '/api/extension-logs/extension-run-log', {
+        method: 'POST',
+        headers: {...extensionMode, Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': saved.deviceCredential,
+          'Content-Type': 'application/json'},
+        body: JSON.stringify(packet), credentials: 'omit', redirect: 'error',
+        cache: 'no-store', referrerPolicy: 'no-referrer',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+      });
+      if (response.status === 409) {
+        const body = await readAgreementJSON(response, 1024).catch(() => null);
+        return {status: 409, body};
+      }
+      void response.body?.cancel().catch(() => {});
+      return {status: response.status};
+    }} : {};
+    return {binding, deviceId: cfg.sharedDevice, ...switchCapability, ...statusCapability, ...runLogCapability, async send(packet, signal, canDispatch = () => true) {
       const generation = packet === null ? ++policyGeneration : undefined;
       if (packet === null) policyAt = undefined;
       const current = await readScope();
@@ -1245,7 +1286,7 @@ export function createAgreementController({
       const view = await refresh(cfg);
       const current = await ensureCurrent(cfg);
       const matched = operation !== 'authorize-images' || (view.acceptedVersion === 'v1.0'
-        && view.document?.version === 'v1.0' && view.document.hash === EXTENSION_IMAGE_HASH);
+        && view.document?.version === 'v1.0' && EXTENSION_IMAGE_HASHES.has(view.document.hash));
       return { allowed: matched && current.learningEnabled && view.phase === 'accepted' && !offline() };
     }
     if (operation === 'refresh') return refresh(cfg, data.online === true);

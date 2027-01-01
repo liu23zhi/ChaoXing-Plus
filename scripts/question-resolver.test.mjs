@@ -553,3 +553,38 @@ test('compiled judgement resolver recognizes both sides of each documented polar
   }
   for (const rejected of ['-1', '+1', '-0', 'UNKNOWN']) await exercise(rejected, ['正确', '错误'], undefined);
 });
+
+test('AI answerParts match backend-normalized option text without enabling fuzzy guesses', async t => {
+  const mod = await loadResolverModule();
+  const vector = (...answerParts) => ({ answer: answerParts.join('#'), extra_data: { ai: true, answerParts } });
+  for (const mode of ['exact', 'similar']) await t.test(mode, async () => {
+    const singleOptions = ['A. 光合作用释放氧气。', 'B. 呼吸作用消耗氧气。'].map(createOption);
+    const singleSelected = [];
+    const failedNormalSearch = { name: 'normal-search', results: [], error: '未授权的key' };
+    const single = await mod.createDefaultQuestionResolver({ answerMatchMode: mode, answerSeparators: ['#'] }).single(
+      [failedNormalSearch, { name: 'ai-fallback', results: [vector('光合作用释放氧气')] }], singleOptions,
+      (_type, _answer, option) => singleSelected.push(singleOptions.indexOf(option))
+    );
+    assert.equal(single.finish, true, 'page trailing full-width period must match the normalized AI part');
+    assert.deepEqual(singleSelected, [0]);
+
+    const multipleOptions = ['A. “量子”效应。', 'B. 相对论。', 'C. 牛顿力学。'].map(createOption);
+    const multipleSelected = [];
+    const multiple = await mod.createDefaultQuestionResolver({ answerMatchMode: mode, answerSeparators: ['#'] }).multiple(
+      [failedNormalSearch, { name: 'ai-fallback', results: [vector('"量子"效应', '相对论')] }], multipleOptions,
+      (_type, _answer, option) => multipleSelected.push(multipleOptions.indexOf(option))
+    );
+    assert.equal(multiple.finish, true, 'curly quotes and trailing punctuation must use the same projection');
+    assert.deepEqual(multipleSelected, [0, 1]);
+
+    // Normalization only reconciles representation. A different answer (here
+    // dropping the quoted phrase) remains unresolved instead of being fuzzed.
+    const rejected = [];
+    const unresolvedResult = await mod.createDefaultQuestionResolver({ answerMatchMode: mode, answerSeparators: ['#'] }).single(
+      [{ name: 'ai-fallback', results: [vector('量子效应')] }], multipleOptions,
+      (_type, _answer, option) => rejected.push(multipleOptions.indexOf(option))
+    );
+    assert.equal(unresolvedResult.finish, false);
+    assert.deepEqual(rejected, []);
+  });
+});

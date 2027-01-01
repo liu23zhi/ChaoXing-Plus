@@ -494,6 +494,66 @@ BOOL proc_alive(DWORD pid) {
     return alive;
 }
 
+BOOL proc_exit_code(DWORD pid, DWORD *exitCode) {
+    HANDLE process;
+    DWORD code = 0;
+    BOOL ok = FALSE;
+    OwnedRoot *root;
+    if (exitCode) *exitCode = 0;
+    if (!pid || !exitCode || pid == GetCurrentProcessId()) return FALSE;
+    p_lock();
+    root = p_root(pid);
+    if (root && root->count && root->seen[0].query) {
+        if (GetExitCodeProcess(root->seen[0].query, &code) && code != STILL_ACTIVE) {
+            *exitCode = code;
+            ok = TRUE;
+        }
+        p_unlock();
+        return ok;
+    }
+    p_unlock();
+    process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return FALSE;
+    if (GetExitCodeProcess(process, &code) && code != STILL_ACTIVE) {
+        *exitCode = code;
+        ok = TRUE;
+    }
+    CloseHandle(process);
+    return ok;
+}
+
+BOOL proc_tree_exit_summary(DWORD rootPid, DWORD *totalSeen, DWORD *stillAlive,
+                            DWORD *crashedCount, DWORD *lastCrashCode) {
+    OwnedRoot *root;
+    DWORD i, total = 0, alive = 0, crashed = 0, lastCode = 0;
+    if (totalSeen) *totalSeen = 0;
+    if (stillAlive) *stillAlive = 0;
+    if (crashedCount) *crashedCount = 0;
+    if (lastCrashCode) *lastCrashCode = 0;
+    if (!rootPid) return FALSE;
+    p_lock();
+    root = p_root(rootPid);
+    if (!root) { p_unlock(); return FALSE; }
+    (void)p_refresh(root);
+    total = root->count;
+    for (i = 0; i < root->count; ++i) {
+        DWORD code = 0;
+        if (!root->seen[i].query) continue;
+        if (WaitForSingleObject(root->seen[i].query, 0) == WAIT_TIMEOUT) {
+            ++alive;
+        } else if (GetExitCodeProcess(root->seen[i].query, &code) && code != STILL_ACTIVE && code != 0) {
+            ++crashed;
+            lastCode = code;
+        }
+    }
+    p_unlock();
+    if (totalSeen) *totalSeen = total;
+    if (stillAlive) *stillAlive = alive;
+    if (crashedCount) *crashedCount = crashed;
+    if (lastCrashCode) *lastCrashCode = lastCode;
+    return TRUE;
+}
+
 static BOOL p_read(HANDLE file, void *buffer, DWORD size) {
     DWORD read = 0;
     return ReadFile(file, buffer, size, &read, NULL) && read == size;

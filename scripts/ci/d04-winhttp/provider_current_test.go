@@ -39,7 +39,7 @@ func TestHostedD04DefaultNotice(t *testing.T) {
 	cred := service.AgreementCredentials{Authorization: "Bearer " + d04Token, Secret: proof, IP: "127.0.0.1"}
 	epoch := int64(0)
 	accepted, err := target.store.ApplyDecision(cred, service.AgreementDecisionInput{
-		Version: release.Version, ContentHash: service.NativeBrowserAgreementHash, Epoch: &epoch,
+		Version: "v1.0", ContentHash: service.NativeBrowserAgreementHash, Epoch: &epoch,
 		RequestID: "355238ef-3ad8-4384-8b9c-2260538e3181", Action: "accept",
 	})
 	if err != nil || !accepted.Accepted || accepted.Epoch != 1 || accepted.DeviceID != device.ID {

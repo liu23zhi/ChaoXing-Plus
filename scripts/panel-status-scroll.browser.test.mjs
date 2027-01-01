@@ -445,14 +445,44 @@ test('Windows 端只显示考试答题助手四区，长答题结果仍可滚动
       assert.equal(layout.items, 24, '答题结果应直接渲染为题目列表，不依赖已移除的切换按钮');
 
       const scrolled = await page.evaluate((selector) => {
-        const list = document.querySelector(selector).querySelector('[data-work-results-list="true"]');
+        const root = document.querySelector(selector);
+        const rect = root.getBoundingClientRect();
+        const list = root.querySelector('[data-work-results-list="true"]');
+        const detail = root.querySelector('[data-cx-exam-detail="true"]');
         const maxScroll = list.scrollHeight - list.clientHeight;
         list.scrollTop = Math.min(120, maxScroll);
-        return { maxScroll, afterScroll: list.scrollTop, items: list.children.length };
+        return {
+          rootScrollOverflow: root.scrollHeight - root.clientHeight,
+          rootBottom: Math.round(rect.bottom),
+          viewportHeight: window.innerHeight,
+          detailVisible: Boolean(detail && detail.getBoundingClientRect().height > 0 && detail.getBoundingClientRect().bottom <= window.innerHeight),
+          maxScroll,
+          afterScroll: list.scrollTop,
+          items: list.children.length
+        };
       }, PANEL);
-      assert.ok(scrolled.maxScroll > 0, `答题结果列表必须可滚动，实际 maxScroll=${scrolled.maxScroll}`);
+      assert.ok(scrolled.rootScrollOverflow <= 1,
+        `Windows 考试面板外层不应需要滚动，实际 scrollOverflow=${scrolled.rootScrollOverflow}`);
+      assert.ok(scrolled.rootBottom <= scrolled.viewportHeight,
+        `Windows 考试面板底边不应超出视口，bottom=${scrolled.rootBottom} viewport=${scrolled.viewportHeight}`);
+      assert.equal(scrolled.detailVisible, true, '选中题目的答案详情区必须在视口内完整可见');
+      assert.ok(scrolled.maxScroll > 0, `24 题长列表时左栏题目列表必须可内部滚动，实际 maxScroll=${scrolled.maxScroll}`);
       assert.ok(scrolled.afterScroll > 0 && scrolled.items === 24,
         `答题结果列表必须真的滚起来，实际 ${JSON.stringify(scrolled)}`);
+
+      // 验证 1280×720（含 1080p@150% DPI）下外层零滚动且完整显示。
+      await page.setViewport({ width: 1280, height: 720 });
+      const hd = await page.evaluate((selector) => {
+        const root = document.querySelector(selector);
+        const rect = root.getBoundingClientRect();
+        return {
+          overflow: root.scrollHeight - root.clientHeight,
+          bottom: Math.round(rect.bottom),
+          viewportHeight: window.innerHeight
+        };
+      }, PANEL);
+      assert.ok(hd.overflow <= 1 && hd.bottom <= hd.viewportHeight,
+        `1280x720 下外层面板必须完整免滚显示，实际 ${JSON.stringify(hd)}`);
     } finally {
       await context.close();
     }
