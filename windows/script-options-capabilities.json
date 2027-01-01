@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "snapshotSchema": 1,
+  "features": [
+    "interaction.answerMode",
+    "interaction.answerKey",
+    "interaction.manualAnswerCount",
+    "interaction.panelMode",
+    "interaction.panelShortcut",
+    "interaction.deepThinking",
+    "interaction.debugMode",
+    "interaction.exitShortcut"
+  ]
+}

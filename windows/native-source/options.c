@@ -1295,7 +1295,9 @@ BOOL cx_options_finalize(CX_OPTIONS *o, WCHAR *error, DWORD errorCap) {
     if (o->selfDestructDelayMs > 0 && o->selfDestructKeyCount == 0 && !o->selfDestructFullscreenExit && !o->silentScenario) {
         cx_error(error, errorCap, L"--self-destruct-delay requires a trigger (key or fullscreen exit)"); return FALSE;
     }
-    if (o->selfDestructKeyCount > 0 && o->answerKey[0]) {
+    /* Auto mode never releases a manual permit, so the legacy default F8
+       answer key must not reserve a self-destruct key in that mode. */
+    if (!o->answerModeAuto && o->selfDestructKeyCount > 0 && o->answerKey[0]) {
         int k;
         for (k = 0; k < o->selfDestructKeyCount; ++k) {
             if (lstrcmpiW(o->selfDestructKeys[k], o->answerKey) == 0) {
@@ -1427,7 +1429,6 @@ BOOL cx_options_effective_settings_json_utf8(const CX_OPTIONS *o, char *out,
     if (!result.ok) { if (length) *length = 0; return FALSE; }
     result.out[result.n] = 0; if (length) *length = result.n; return TRUE;
 }
-
 
 
 
