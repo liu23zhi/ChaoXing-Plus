@@ -12,7 +12,7 @@ const { build } = _require('vite');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const watchMode = process.argv.includes('--watch');
-const version = '6.3.1';
+const version = '7.0.1';
 const d04ProviderOrigin = extensionStatusOrigin(process.env.D04_PROVIDER_ORIGIN);
 const outDir = 'dist';
 const output = path => resolve(__dirname, outDir, path);
@@ -38,6 +38,7 @@ function copyStaticFiles() {
       '512': 'icon_512X512.png'
     },
     permissions: ['storage', 'alarms', 'nativeMessaging'],
+    optional_permissions: ['activeTab'],
     background: { service_worker: 'extension-worker.js', type: 'module' },
     host_permissions: chaoxingHosts,
     action: {
@@ -71,8 +72,9 @@ function copyStaticFiles() {
     copyFileSync('src/extension-entry.js', output('extension-entry.js'));
   }
   for (const file of [
-    'extension-tab-pause.js', 'extension-worker.js', 'extension-agreement-core.js', 'extension-exam-preview.js',
+    'extension-tab-pause.js', 'extension-worker.js', 'extension-question-images.js', 'extension-agreement-core.js', 'extension-exam-preview.js',
     'extension-agreement-worker.js', 'extension-switch-state.js', 'ordinary-native-authority.js', 'ordinary-provider.js', 'ordinary-question-cache.js', 'extension-agreement-view.js', 'extension-agreement-content.js',
+    'extension-onboarding.js',
     'extension-agreement.html', 'extension-course-metadata.js',
     'extension-deep-thinking.js', 'extension-deep-thinking-worker.js',
     'extension-deep-thinking-settings.html', 'extension-deep-thinking-settings.js'
@@ -92,6 +94,7 @@ function copyStaticFiles() {
   ].join('\n'));
 
   copyFileSync('src/extension-diagnostic-receipt.js', output('extension-diagnostic-receipt.js'));
+  copyFileSync('src/extension-run-log.js', output('extension-run-log.js'));
   mkdirSync(output('runtime'), { recursive: true });
   copyFileSync('src/runtime/diagnostic-outbox.js', output('runtime/diagnostic-outbox.js'));
 

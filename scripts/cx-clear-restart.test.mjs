@@ -117,6 +117,7 @@ async function fixture({ preview = true, pageCount = 2, holdUpload = false, coun
     untrackTikuAdapterWorker() {}, isWindowsHostRuntime: () => false, confirmBeforeAutoAnswer: async () => true,
     isWindowsManualAnswerMode: () => false,
     isWindowsAutoSubmitEnabled: () => true, createSearchRequestDeduplicator: () => () => {},
+    createQuestionImageSession: () => ({ expire() {} }),
     getWorkOrExamTitleSelector: () => 'title', getWorkOrExamQuestionSelector: () => '.singleQuesId',
     transformWorkOrExamQuestionTitle: (titles) => titles.map((title) => title.textContent).join(''),
     queryWorkOrExamQuestionRoots: () => preview ? roots : [roots[currentPage]], questionTypeInputSelector: 'type',

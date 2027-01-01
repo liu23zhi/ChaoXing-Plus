@@ -54,6 +54,26 @@ test('native adapter keeps device consent separate from protected transport and 
       assert.equal(req.headers['x-script-identity'], undefined);
       assert.equal(req.headers['x-script-token'], undefined);
       assert.equal(req.headers['x-script-launcher'], undefined);
+      if (scenario === 'native-browser-log') {
+        assert.equal(req.method, 'POST');
+        assert.equal(req.url, '/api/extension-logs/native-browser-run-log');
+        assert.equal(req.headers.authorization, personal);
+        assert.equal(req.headers.cookie, undefined);
+        assert.equal(req.headers['x-client-mode'], 'native_browser');
+        assert.equal(req.headers['x-device-id'], undefined);
+        assert.equal(req.headers['x-agreement-device'], 'agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG');
+        const packet = JSON.parse(body);
+        assert.deepEqual(Object.keys(packet).sort(), ['browser_id', 'device_id', 'launch_id', 'started_at', 'text', 'truncated', 'version']);
+        assert.equal(packet.version, '6.3.1');
+        assert.equal(packet.device_id, 'host-device-id');
+        assert.equal(packet.browser_id, 'browser-fixture');
+        assert.equal(packet.launch_id, '11111111-1111-4111-8111-111111111111');
+        assert.equal(packet.started_at, '2026-12-25T01:02:03.000Z');
+        assert.equal(packet.truncated, false);
+        assert.match(packet.text, /\[start\] Native multi-browser host started\n.*\[stop\] Browser process exited on its own/);
+        res.writeHead(204);
+        return res.end();
+      }
       if (scenario === 'local-test') {
         assert.deepEqual([req.method, req.url, body], local[requests.length - 1]);
         assert.equal(req.headers.authorization, personal);
@@ -117,10 +137,10 @@ test('native adapter keeps device consent separate from protected transport and 
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   try {
-    for (scenario of ['script-address', 'bearer', 'unauthorized', 'agreement', 'ordinary-token', 'local-test', 'insecure', 'extension', 'hash', 'size', 'version', 'source', 'url', 'redirect']) {
+    for (scenario of ['script-address', 'bearer', 'unauthorized', 'agreement', 'ordinary-token', 'local-test', 'native-browser-log', 'insecure', 'extension', 'hash', 'size', 'version', 'source', 'url', 'redirect']) {
       requests = []; connections = 0; handlerError = undefined;
       const result = await run(process.env.CX_NATIVE_ADAPTER_EXE, {
-        CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}${['script-address', 'agreement', 'ordinary-token', 'local-test', 'insecure'].includes(scenario) ? '' : '/adapter-service'}`,
+        CX_ADAPTER_TEST_BASE: `http://127.0.0.1:${server.address().port}${['script-address', 'agreement', 'ordinary-token', 'local-test', 'native-browser-log', 'insecure'].includes(scenario) ? '' : '/adapter-service'}`,
         CX_ADAPTER_TEST_SCENARIO: scenario
       });
       if (handlerError) throw handlerError;
@@ -132,6 +152,7 @@ test('native adapter keeps device consent separate from protected transport and 
       if (scenario === 'agreement') assert.deepEqual(requests, agreement.map(([, url]) => url));
       if (scenario === 'ordinary-token') assert.deepEqual(requests, ordinary.map(([, url]) => url));
       if (scenario === 'local-test') assert.deepEqual(requests, local.map(([, url]) => url));
+      if (scenario === 'native-browser-log') assert.deepEqual(requests, ['/api/extension-logs/native-browser-run-log']);
       if (scenario === 'insecure') {
         assert.deepEqual(requests, [], 'invalid credentials, unsupported routes and diagnostics must not be sent');
         assert.equal(connections, 0, 'rejected requests must not open a connection');

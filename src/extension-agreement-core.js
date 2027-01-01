@@ -14,10 +14,22 @@ export const AGREEMENT_PENDING_CONSENT_KEY = 'agreement.pending-consent.v1';
 // Keep the old preference for earlier notices. Only a confirmed decision
 // for the new notice supersedes it, without rewriting the previous setting.
 export const DIAGNOSTICS_OPT_OUT = 'extension.diagnostics.enabled.v2';
+// 2027-01-01 修订：当前 v1.0 扩展协议补充撤回后仍可使用本地题库设置管理服务地址与本地访问令牌的说明。
+export const EXTENSION_STACK_HASH = 'a6036a4ee6e194bc2a085447417596a6f1f4cb585cb6fe4be3d257567aed2a54';
+// 2026-12-31 修订：保留已发布 v1.0 题图与脱敏自身脚本调用帧告知摘要，不覆盖已有发布或历史签收。
+export const EXTENSION_STACK_V1_HASH = '6870b60240f47a3db880ba7cde2cfcfa5ee19cbfccc48a98ddbfea0a2bbce887';
+export const EXTENSION_STACK_HASHES = new Set([EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH]);
+export const EXTENSION_IMAGE_HASH = EXTENSION_STACK_HASH;
+export const EXTENSION_IMAGE_V1_HASH = '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b';
+export const EXTENSION_IMAGE_HASHES = new Set([EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH, EXTENSION_IMAGE_V1_HASH]);
 const EXTENSION_V1_HASH = '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016';
 // These documents are signed in their own clients. They cannot replace
 // the browser notice even if a provider returns the same version string.
 const OTHER_CLIENT_NOTICES = new Set([
+  'e0bb36c7b810eaf011e86c0b5fb42da833bcc7ae618eddc034990416990542c7',
+  '87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1',
+  '3a13741efc8aeef0c0192394b463a64576d7893552e8ae65289a0b0ab890f79c',
+  '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746',
   'd92f689502726f75984f057de15bb130fcee4e1296543585dad853afca5bc799',
   'b09a5964931fc6b8086e8c3f67d5af778bdea668130782f4b74501e642b0bac0',
   '6a855f29b3c3fcbf05f517d721493baeff46d5251a840de76a1014ab382aa4d3'
@@ -25,34 +37,47 @@ const OTHER_CLIENT_NOTICES = new Set([
 const AUTOMATIC_DIAGNOSTICS_NOTICES = new Map([
   ['v1.3-extension', new Set(['2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94'])],
   ['v1.0', new Set([
-    EXTENSION_V1_HASH,
+    EXTENSION_STACK_HASH, EXTENSION_STACK_V1_HASH, EXTENSION_IMAGE_V1_HASH, EXTENSION_V1_HASH,
     '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
     '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
     '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
   ])]
 ]);
-// The original v1.0 still uses the local preference. Later v1.0 notices
+// The original v1.0 still uses the local preference. Later notices
 // each require proof bound to their exact body, even across restarts.
 const ORIGINAL_V1_HASH = 'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed';
-const isAutomaticV1 = (version, hash) => version === 'v1.0' && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version).has(hash);
-// The split from a shared site to the extension release is one way.
-// All other published version identifiers remain immutable.
-const splitNotice = (previous, version, hash) => previous?.version === 'v1.0' && version === 'v1.0'
-  && previous.hash !== hash && hash === EXTENSION_V1_HASH
-  && (isAutomaticV1('v1.0', previous.hash) || previous.hash === ORIGINAL_V1_HASH);
+const isDigestBoundNotice = (version, hash) => version === 'v1.0'
+  && AUTOMATIC_DIAGNOSTICS_NOTICES.get(version).has(hash);
+const EXTENSION_V1_NOTICE_ORDER = new Map([
+  [ORIGINAL_V1_HASH, 0],
+  ['93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2', 0],
+  ['30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305', 0],
+  ['3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0', 0],
+  [EXTENSION_V1_HASH, 1],
+  [EXTENSION_IMAGE_V1_HASH, 2],
+  [EXTENSION_STACK_V1_HASH, 3],
+  [EXTENSION_STACK_HASH, 4]
+]);
+// v1.0 body history: shared → scoped extension → image disclosure → image + sanitized own-script stack disclosure → local tiku settings after withdrawal note.
+// Permit the next reviewed body only while a new explicit decision is pending.
+// An earlier receipt, another client's digest or a downgrade can never cross it.
+function knownNoticeUpdate(previous, version, hash) {
+  if (previous?.version !== 'v1.0' || version !== 'v1.0' || previous.hash === hash) return false;
+  const previousRank = EXTENSION_V1_NOTICE_ORDER.get(previous.hash);
+  const nextRank = EXTENSION_V1_NOTICE_ORDER.get(hash);
+  return previousRank !== undefined && nextRank !== undefined && nextRank > previousRank && nextRank >= 1;
+}
+export function canReviewUpdatedNotice(previous, status) {
+  return status?.needsAcceptance === true && knownNoticeUpdate(previous, status.version, status.content_hash);
+}
 export const AGREEMENT_WITHDRAWAL_HOLD_KEY = 'agreement.withdrawal-hold.v1';
 // Explicit re-signing can resume receipt synchronization before the provider
-// confirms it. Keep settings closed across that interval and worker restarts.
+// confirms it. Keep protected operations closed across that interval and restarts.
 export const AGREEMENT_SETTINGS_LOCK_KEY = 'agreement.settings-locked.v1';
 export const SETTINGS_LOCK_KEYS = [AGREEMENT_WITHDRAWAL_HOLD_KEY, AGREEMENT_SETTINGS_LOCK_KEY];
 export const settingsLocked = values => !values || SETTINGS_LOCK_KEYS.some(key => values[key] !== undefined);
-const SOURCE_ACTIONS = new Set(['source-settings', 'configure-source', 'confirm-source', 'clear-source-key', 'diagnose']);
-function frozenSource(operation) {
-  if (operation === 'source-settings') return {locked:true, editable:false, serviceBase:'', hasToken:false, website:''};
-  if (operation === 'diagnose') return {state:'agreement-required'};
-  if (operation === 'clear-source-key') return {locked:true, cleared:false};
-  return {locked:true, sourceError:'题库设置已锁定，请重新签署用户协议。'};
-}
+const isAuthorization = op => op === 'authorize' || op === 'authorize-images';
+const SOURCE_EDITS = new Set(['configure-source', 'confirm-source', 'clear-source-key']);
 export const DIAGNOSTICS_WITHDRAWAL_FENCE = 'agreement.diagnostics-withdrawal-fence.v1';
 const BASE = 'common.settings.tiku-adapter.baseurl';
 const KEY = 'common.settings.tiku-adapter.key';
@@ -612,7 +637,7 @@ export function createAgreementController({
   }
   // Internal service-worker capability only. Unlike the agreement UI flow, a
   // diagnostic check never enrolls a device or trusts a persisted display phase.
-  async function diagnosticAuthority({ forSwitch = false } = {}) {
+  async function diagnosticAuthority({ forSwitch = false, forRunLog = false } = {}) {
     if (forSwitch && offline()) return null;
     const {hold} = await withdrawalState();
     if (hold) return { state: hold };
@@ -686,7 +711,29 @@ export function createAgreementController({
       void response.body?.cancel().catch(() => {});
       return response.status === 204;
     }} : {};
-    return {binding, deviceId: cfg.sharedDevice, ...switchCapability, ...statusCapability, async send(packet, signal, canDispatch = () => true) {
+    const runLogCapability = forRunLog ? {
+      stackDiagnosticsAllowed: EXTENSION_STACK_HASHES.has(saved.automaticHash),
+      async sendRunLog(packet, signal, canDispatch = () => true) {
+      const current = await readScope();
+      if (localWithdrawal || signal?.aborted || !sameDiagnosticProof(current, saved)) return {status: 403};
+      if (!canDispatch()) return {status: 410};
+      const timeout = AbortSignal.timeout(10000);
+      const response = await request(cfg.base + '/api/extension-logs/extension-run-log', {
+        method: 'POST',
+        headers: {...extensionMode, Authorization: 'Bearer ' + cfg.key, 'X-Agreement-Device': saved.deviceCredential,
+          'Content-Type': 'application/json'},
+        body: JSON.stringify(packet), credentials: 'omit', redirect: 'error',
+        cache: 'no-store', referrerPolicy: 'no-referrer',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+      });
+      if (response.status === 409) {
+        const body = await readAgreementJSON(response, 1024).catch(() => null);
+        return {status: 409, body};
+      }
+      void response.body?.cancel().catch(() => {});
+      return {status: response.status};
+    }} : {};
+    return {binding, deviceId: cfg.sharedDevice, ...switchCapability, ...statusCapability, ...runLogCapability, async send(packet, signal, canDispatch = () => true) {
       const generation = packet === null ? ++policyGeneration : undefined;
       if (packet === null) policyAt = undefined;
       const current = await readScope();
@@ -732,7 +779,7 @@ export function createAgreementController({
   }
   function offlineProof(cfg, secret, fence, version, hash) {
     const parts = [cfg.keyHash, secret, fence ?? null];
-    if (isAutomaticV1(version, hash)) parts.push(hash);
+    if (isDigestBoundNotice(version, hash)) parts.push(hash);
     return digest(JSON.stringify(parts));
   }
   async function retainsLocalPanel(cfg, data) {
@@ -745,7 +792,7 @@ export function createAgreementController({
     if (data.offlineProof === undefined) {
       // Old caches did not record the key proof. Only an already confirmed
       // ordinary admission can tie one to the current settings without the network.
-      return !isAutomaticV1(data.document.version, data.document.hash)
+      return !isDigestBoundNotice(data.document.version, data.document.hash)
         && fence === undefined && Boolean(recordedDevice(cfg, cfg.keyHash));
     }
     return data.offlineProof === await offlineProof(cfg, saved.deviceCredential, fence, data.document.version, data.document.hash);
@@ -783,7 +830,7 @@ export function createAgreementController({
     const doc = { version: value?.version, hash: value?.content_hash, summary: value?.summary,
       body: value?.body, publishedAt: value?.publishedAt };
     if (value?.type !== 'user_agreement' || !validDocument(doc) || await digest(doc.body) !== doc.hash
-      || (previous?.version === doc.version && previous.hash !== doc.hash && !splitNotice(previous, doc.version, doc.hash))) return null;
+      || (previous?.version === doc.version && previous.hash !== doc.hash && !knownNoticeUpdate(previous, doc.version, doc.hash))) return null;
     return doc;
   }
   async function readPendingConsent(cfg) {
@@ -892,7 +939,7 @@ export function createAgreementController({
       await ensureCurrent(cfg);
       const status = await readStatus(cfg, credential);
       let doc = local.document;
-      if (doc?.version !== status.version || splitNotice(doc, status.version, status.content_hash)) {
+      if (doc?.version !== status.version || canReviewUpdatedNotice(doc, status)) {
         doc = await currentDocument(cfg, credential, status);
       }
       if (doc.hash !== status.content_hash || await digest(doc.body) !== doc.hash) throw new Error('contract');
@@ -937,9 +984,8 @@ export function createAgreementController({
       let committed;
       if (pending) ({ status, pending, committed } = await syncPendingConsent(cfg, credential, status, pending, online));
       if (previous.document?.version === status.version && previous.document.hash !== status.content_hash) {
-        // The first extension-specific release follows the former shared
-        // notice. No cached consent, reader or queued batch crosses that split.
-        if (!splitNotice(previous.document, status.version, status.content_hash)) throw new Error('contract');
+        // No cached consent, reader or queued batch crosses a body change.
+        if (!canReviewUpdatedNotice(previous.document, status)) throw new Error('contract');
         readers.clear();
         previous = await invalidateOffline(cfg, previous);
       }
@@ -1029,7 +1075,7 @@ export function createAgreementController({
     try {
       state = await api(cfg, 'decisions', { headers: credential.headers });
     } catch (error) {
-      if (allowLegacy && error?.status === 404 && !isAutomaticV1(doc.version, doc.hash)) {
+      if (allowLegacy && error?.status === 404 && !isDigestBoundNotice(doc.version, doc.hash)) {
         return { deviceId: credential.deviceId, legacy: true };
       }
       throw error;
@@ -1110,13 +1156,25 @@ export function createAgreementController({
     } catch { /* The local stop remains in effect even if the provider is unreachable. */ }
     return { ...await withdrawnView(cfg, localWithdrawal), withdrawResult: localWithdrawal === 'withdrawn' ? 'withdrawn' : 'unconfirmed' };
   }
-  async function dispatch(operation, data, reader) {
+  async function saveSource(cfg, updates, { hold, locked }) {
+    // A pending re-sign belongs to the original service and identity. Stop
+    // automatic retries in the same write that changes either of them.
+    const changedIdentity = updates[KEY] !== cfg.key || (BASE in updates && updates[BASE] !== cfg.base);
+    if (locked && !hold && changedIdentity) updates[AGREEMENT_WITHDRAWAL_HOLD_KEY] = 'withdrawal-unconfirmed';
+    await write(updates);
+    changed();
+    if (locked && changedIdentity) await remove([AGREEMENT_PENDING_CONSENT_KEY]);
+  }
+  async function dispatch(operation, data, reader, received) {
     if (operation === 'abandon') { readers.delete(reader); return null; }
     const {hold, locked} = await withdrawalState();
-    if (locked && SOURCE_ACTIONS.has(operation)) return frozenSource(operation);
-    if (operation === 'admit-device' || operation === 'authorize') {
+    if (operation === 'diagnose' && (locked || received?.locked !== false)) return {state:'agreement-required'};
+    if (SOURCE_EDITS.has(operation) && (received?.locked !== locked || received.hold !== hold)) {
+      return operation === 'clear-source-key' ? {cleared:false} : {sourceError:'协议状态已变更，请核对设置后重试。'};
+    }
+    if (operation === 'admit-device' || isAuthorization(operation)) {
       if (locked || (await read([LEARNING_ENABLED_KEY]))[LEARNING_ENABLED_KEY] === false) {
-        return operation === 'authorize' ? { allowed: false } : null;
+        return isAuthorization(operation) ? { allowed: false } : null;
       }
       if (operation === 'admit-device') return admitDevice(data);
     }
@@ -1136,10 +1194,10 @@ export function createAgreementController({
         || (lanApproved(cfg, provider) && provider?.base === cfg.base && provider.rawBase === cfg.rawBase && provider.key === cfg.key);
       // Expose neither the credential nor any API path in the navigation target.
       return { serviceBase: cfg.base || cfg.rawBase.trim(), editable, hasToken: editable && !!cfg.key,
-        website: editable && cfg.base && trusted ? new URL(cfg.base).origin + '/' : '' };
+        website: editable && !locked && cfg.base && trusted ? new URL(cfg.base).origin + '/' : '' };
     }
     const cfg = await context();
-    if (hold) {
+    if (hold && !SOURCE_EDITS.has(operation)) {
       const local = await withdrawnView(cfg, hold);
       if (operation === 'review-withdrawn') return reviewWithdrawn(cfg, reader, local);
       const prior = readers.get(reader);
@@ -1179,13 +1237,13 @@ export function createAgreementController({
       return lastView;
     }
     if (operation === 'diagnose') return diagnose(cfg);
-    if (operation === 'clear-source-key' && cfg.mode !== 'host') {
+    if (operation === 'clear-source-key') {
+      if (cfg.mode !== 'extension') return { cleared: false };
       const latest = await configuration();
       if (latest.rawBase !== cfg.rawBase || latest.mode !== cfg.mode || latest.key !== cfg.key || latest.sharedDevice !== cfg.sharedDevice || latest.scopeDevice !== cfg.scopeDevice) return { cleared: false };
       const approved = latest.approved;
       const confirmedBase = latest.base && lanApproved(latest, approved) && approved?.base === latest.base && approved?.rawBase === latest.rawBase;
-      await write({ [KEY]: '', [APPROVED_SOURCE]: confirmedBase ? { base: latest.base, rawBase: latest.rawBase, key: '', ...(approved.allowLAN && {allowLAN:true}) } : null });
-      changed();
+      await saveSource(cfg, { [KEY]: '', [APPROVED_SOURCE]: confirmedBase ? { base: latest.base, rawBase: latest.rawBase, key: '', ...(approved.allowLAN && {allowLAN:true}) } : null }, {hold, locked});
       return { cleared: true }; // The worker storage listener refreshes without the removed key.
     }
     if (operation === 'configure-source' || operation === 'confirm-source') {
@@ -1209,9 +1267,9 @@ export function createAgreementController({
         || original.sharedDevice !== cfg.sharedDevice || original.scopeDevice !== cfg.scopeDevice) {
         return { ...lastView, sourceError: '题库配置已变更，请核对后重试。' };
       }
-      await write({ [BASE]: newBase, [KEY]: newKey, [APPROVED_SOURCE]: { base: newBase, rawBase: newBase, key: newKey, ...(lan && {allowLAN:true}) },
-        ...(boundKey ? { [boundKey]: newBase } : {}) });
-      changed();
+      await saveSource(cfg, { [BASE]: newBase, [KEY]: newKey, [APPROVED_SOURCE]: { base: newBase, rawBase: newBase, key: newKey, ...(lan && {allowLAN:true}) },
+        ...(boundKey ? { [boundKey]: newBase } : {}) }, {hold, locked});
+      if (locked) return { serviceBase: newBase, sourceSaved: true };
       const configured = await context();
       if (configured.scope) await remove([names(configured).retryKey]).catch(() => {});
       const view = await refresh(configured).catch(() => null);
@@ -1223,11 +1281,13 @@ export function createAgreementController({
       readers.clear();
       return refresh(cfg, true);
     }
-    if (operation === 'authorize') {
+    if (isAuthorization(operation)) {
       if (!cfg.scope || !cfg.key || normalizeAgreementBase(data.base) !== cfg.base || data.keyHash !== cfg.keyHash) return { allowed: false };
       const view = await refresh(cfg);
       const current = await ensureCurrent(cfg);
-      return { allowed: current.learningEnabled && view.phase === 'accepted' && !offline() };
+      const matched = operation !== 'authorize-images' || (view.acceptedVersion === 'v1.0'
+        && view.document?.version === 'v1.0' && EXTENSION_IMAGE_HASHES.has(view.document.hash));
+      return { allowed: matched && current.learningEnabled && view.phase === 'accepted' && !offline() };
     }
     if (operation === 'refresh') return refresh(cfg, data.online === true);
     const view = lastView && lastViewContext?.keyHash === cfg.keyHash && lastViewContext?.revision === cfg.revision
@@ -1284,12 +1344,11 @@ export function createAgreementController({
       for (const id of readers.keys()) if (id.startsWith(tab + ':')) readers.delete(id);
     },
     run(operation, data = {}, reader = '') {
-      // Check both at receipt and again inside dispatch. A command sent by
-      // an old open frame must not wait out a re-sign queued ahead of it.
-      const frozen = SOURCE_ACTIONS.has(operation) && withdrawalState().then(state => state.locked, () => true);
-      const task = queue.then(async () => frozen && await frozen
-        ? frozenSource(operation) : dispatch(operation, data, reader)).catch(() =>
-        operation === 'authorize' ? { allowed: false } : operation === 'admit-device' ? null
+      // Reject stale edits across withdrawal/re-signing while allowing a
+      // newly opened settings form to make local changes in either state.
+      const received = (SOURCE_EDITS.has(operation) || operation === 'diagnose') && withdrawalState().catch(() => null);
+      const task = queue.then(async () => dispatch(operation, data, reader, await received)).catch(() =>
+        isAuthorization(operation) ? { allowed: false } : operation === 'admit-device' ? null
           : { phase: 'configuration', canSign: false, document: null, pendingVersion: null });
       queue = task;
       return task;

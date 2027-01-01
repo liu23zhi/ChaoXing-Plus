@@ -156,7 +156,7 @@ test('compiled native answer shortcuts reject keys the exam client keyboard hook
 }, () => {
   // CXExam.exe 装了会话级 WH_KEYBOARD_LL 钩子（IG5: FUN_004774b0）：这些组合在按键到达任何窗口
   // 之前就被吞掉，配成答题键等于"按了没反应"。
-  for (const key of ['Escape', 'Ctrl+Escape', 'Alt+Escape', 'Ctrl+W', 'Ctrl+Shift+W', 'Alt+Tab', 'Ctrl+Alt+Tab', 'Alt+Space', 'Alt+F5', 'Alt+F24', 'Win+S']) {
+  for (const key of ['Escape', 'Ctrl+Escape', 'Alt+Escape', 'Ctrl+W', 'Ctrl+Shift+W', 'Ctrl+Shift+Q', 'Ctrl+Alt+Shift+Q', 'Alt+Tab', 'Ctrl+Alt+Tab', 'Alt+Space', 'Alt+F5', 'Alt+F24', 'Win+S']) {
     for (const args of [['--answer-key', key], ['--options-json', JSON.stringify({ answerKey: key })]]) {
       const result = invoke(...args);
       assert.equal(result.status, 2, `${JSON.stringify(args)} 必须被拒绝: ${result.stdout}${result.stderr}`);
@@ -173,6 +173,9 @@ test('compiled native answer shortcuts reject keys the exam client keyboard hook
   const destruct = invoke('--self-destruct-key', 'Ctrl+W');
   assert.equal(destruct.status, 2, '自毁键也不能用被吞掉的组合');
   assert.match(`${destruct.stdout}${destruct.stderr}`, /self-destruct-key is swallowed/u);
+  const exits = invoke('--self-destruct-key', 'Ctrl+Shift+Q');
+  assert.equal(exits.status, 2, '原始客户端会自行退出的组合也不能用于自毁键');
+  assert.match(`${exits.stdout}${exits.stderr}`, /self-destruct-key is swallowed by the exam client keyboard hook or reserved by CXExam:/u);
 });
 
 test('compiled native function shortcuts reject leading zeros without losing F1 through F24', {

@@ -8,14 +8,14 @@ const scriptsDir = dirname(fileURLToPath(import.meta.url));
 const commonPath = resolve(scriptsDir, '..', 'src', 'projects', 'common.ts');
 const panelPath = resolve(scriptsDir, '..', 'src', 'runtime', 'panel.ts');
 
-test('runtime panel root uses the pink shell theme', async () => {
+test('runtime panel root uses the neutral shell before settings load', async () => {
   const source = await readFile(panelPath, 'utf8');
 
-  assert.equal(source.includes("root.dataset.chaoxingPlusTheme = 'pink';"), true);
-  assert.equal(source.includes("root.style.background = 'linear-gradient(145deg, #fff0f7 0%, #fffafd 48%, #ffecf4 100%)';"), true);
-  assert.equal(source.includes("root.style.border = '1px solid rgba(244, 114, 182, 0.30)';"), true);
-  assert.equal(source.includes("root.style.boxShadow = '0 10px 28px rgba(190, 24, 93, 0.16), 0 2px 8px rgba(190, 24, 93, 0.10)';"), true);
-  assert.equal(source.includes("root.style.borderRadius = '24px';"), true);
+  assert.equal(source.includes("root.dataset.chaoxingPlusTheme = 'neutral';"), true);
+  assert.equal(source.includes("root.style.background = 'linear-gradient(180deg, #fafafa, #f6f6f6)';"), true);
+  assert.equal(source.includes("root.style.border = '1px solid #c6c6c6';"), true);
+  assert.equal(source.includes("root.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.10), 0 2px 5px rgba(0, 0, 0, 0.05)';"), true);
+  assert.equal(source.includes("root.style.borderRadius = '16px';"), true);
 });
 
 test('floating panel avoids backdrop blur and device-pixel blurry artifacts', async () => {
@@ -61,11 +61,11 @@ test('panel themes are palette-driven with a fixed fallback', async () => {
   const source = await readFile(commonPath, 'utf8');
   assert.equal(source.includes("const WINDOWS_PANEL_THEME_KEY = 'common.settings.windows-panel-theme';"), true);
   assert.equal(source.includes('const panelThemes: Record<PanelThemeName, PanelPalette> = {'), true);
-  for (const palette of ['  pink: {', '  blue: {', '  green: {']) {
+  for (const palette of ['  neutral: {', '  pink: {', '  blue: {', '  green: {']) {
     assert.equal(source.includes(palette), true, palette);
   }
   assert.equal(source.includes('function resolvePanelThemeName(): PanelThemeName'), true);
-  assert.equal(source.includes("raw = runtimeStore.get<unknown>(WINDOWS_PANEL_THEME_KEY, 'pink')"), true);
+  assert.equal(source.includes("raw = runtimeStore.get<unknown>(WINDOWS_PANEL_THEME_KEY, 'neutral')"), true);
   assert.equal(source.includes('panel.root.dataset.chaoxingPlusTheme = resolvePanelThemeName();'), true);
   assert.equal(source.includes('panelThemes[resolvePanelThemeName()][property as keyof PanelPalette]'), true);
   // 色板之外的硬编码粉色阴影已全部改为 shadowRgb 派生的 panelShadowColor，避免换主题后残留粉色阴影。
@@ -75,7 +75,7 @@ test('panel themes are palette-driven with a fixed fallback', async () => {
   }
 });
 
-test('work results panel hero, cards, toggles, and selected items use the pink theme', async () => {
+test('work results panel hero, cards, toggles, and selected items use the active theme', async () => {
   const source = await readFile(commonPath, 'utf8');
 
   assert.equal(source.includes("const title = createElement('div', { text: '超星学习助手' });"), true);
@@ -151,12 +151,12 @@ test('Windows 面板只保留考试/答题相关功能，扩展保持完整面�
   assert.equal(extensionBranch.includes('任务能力'), true);
 });
 
-test('settings, cache, and apps panels are restyled with pink cards and actions', async () => {
+test('settings, cache, and apps panels use the same theme for cards and actions', async () => {
   const source = await readFile(commonPath, 'utf8');
 
   assert.equal(source.includes("createSettingsGroup('考试与诊断', '控制考试自动交卷权限和页面日志窗口。', examAndDebugKeys)"), true);
-  assert.equal(source.includes('section.style.background = panelPinkTheme.sectionGradient;'), true);
-  assert.equal(source.includes('field.style.background = panelPinkTheme.surfaceStrong;'), true);
+  assert.equal(source.includes('section.style.borderTop = `1px solid ${panelPinkTheme.border}`;'), true);
+  assert.equal(source.includes('field.style.background = panelPinkTheme.surface;'), true);
   assert.equal(source.includes('panel.root.style.background = panelPinkTheme.shellGradient;'), true);
   assert.equal(source.includes('panel.root.style.border = `1px solid ${panelPinkTheme.borderStrong}`;'), true);
   assert.equal(source.includes('panel.root.style.boxShadow = panelPinkTheme.shellShadow;'), true);

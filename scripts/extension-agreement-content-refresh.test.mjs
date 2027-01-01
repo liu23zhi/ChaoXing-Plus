@@ -44,6 +44,37 @@ test('passive pages show only a verified online pending agreement, not a network
   assert.equal(passive.host.hidden, true, 'a stale pending view cannot reopen after disconnect');
 });
 
+test('only a matching signed view keeps local panel controls available during an outage', async () => {
+  const code = await readFile(new URL('../src/extension-agreement-content.js', import.meta.url), 'utf8');
+  const window = new EventTarget();
+  window.top = window;
+  let changed;
+  const context = {
+    window, document: { body: {}, addEventListener() {} }, location: { href: 'https://fixture.chaoxing.com/' },
+    EventTarget, Event, navigator: { onLine: true }, setInterval: () => 1,
+    mountCxAgreement: () => ({render() {}}),
+    chrome: { storage: {onChanged: {addListener(fn) {changed = fn;}}},
+      runtime: {getURL: () => 'chrome-extension://fixture/extension-agreement.html', sendMessage: async () => ({phase:'pending'})} }
+  };
+  vm.runInNewContext(code, context);
+  const panel = context.__CXPLUS_AGREEMENT_PRESENTATION__;
+  assert.equal(panel.needsConsent(), true, 'startup');
+  await next();
+  assert.equal(panel.needsConsent(), true, 'first signature');
+  const receipt = { phase:'accepted', acceptedVersion:'v1', document:{version:'v1',body:'测试正文'} };
+  const render = fields => changed({ 'agreement.view.v1': {newValue: {...receipt, ...fields}} }, 'local');
+  render({});
+  assert.equal(panel.needsConsent(), false);
+  render({phase:'accepted-offline'});
+  assert.equal(panel.needsConsent(), false);
+  assert.equal(panel.isAccepted(), false, 'the offline panel is not online authorization');
+  for (const fields of [{phase:'pending'}, {phase:'withdrawn'}, {phase:'sync-pending'}, {phase:'unavailable'},
+    {consentPending:true}, {publicReadOnly:true}, {document:{version:'v2'}}, {acceptedVersion:null}]) {
+    render(fields);
+    assert.equal(panel.needsConsent(), true, JSON.stringify(fields));
+  }
+});
+
 test('a saved source causes a fresh render without requiring a changed view value in storage', async () => {
   const code = await readFile(new URL('../src/extension-agreement-content.js',import.meta.url),'utf8');
   const path='chrome-extension://fixture/extension-agreement.html';

@@ -90,6 +90,33 @@ test('the ordinary native bridge validates the literal host input before exposin
   }
 });
 
+test('the ordinary native bridge unlocks a signed tokenless host profile with an empty credential', async () => {
+  const code = (await Promise.all(['ordinary-provider.js', 'extension-entry.js'].map(name =>
+    readFile(new URL('../src/' + name, import.meta.url), 'utf8')))).join('\n');
+  const base = 'http://127.0.0.1:8060';
+  const scope = {
+    window: new EventTarget(), mountCxAgreement() {}, btoa, Event, EventTarget, CustomEvent, URL,
+    location: { href: 'https://fixture.chaoxing.com/' },
+    document: { documentElement: { removeAttribute() {} }, readyState: 'loading',
+      addEventListener() {}, dispatchEvent() {}, querySelectorAll: () => [] },
+    chrome: {
+      runtime: { getManifest: () => ({ version_name: '普通 Windows 原生通道 v1', permissions: ['nativeMessaging'] }) },
+      storage: { local: { get(_keys, reply) { reply({
+        'common.settings.tiku-adapter.baseurl': base,
+        'common.settings.tiku-adapter.key': '',
+        'common.settings.device-id': 'fixture',
+        'common.settings.device-instance': '01234567-89ab-4cde-8f01-23456789abcd'
+      }); } } }
+    }
+  };
+  runInNewContext(code, scope);
+  const bridge = scope.__CXPLUS_PRIVATE_SETTINGS__;
+  bridge.nativeAuthorization(true);
+  assert.equal(bridge.get('common.settings.tiku-adapter.baseurl'), base);
+  assert.equal(bridge.get('common.settings.tiku-adapter.key'), '');
+  assert.equal(bridge.locked(), false);
+});
+
 test('ordinary packaged browser gate stops the real task, synchronous, AI and evidence entry points before fetch', async () => {
   const old = { window: globalThis.window, document: globalThis.document, chrome: globalThis.chrome, online: globalThis.navigator, fetch: globalThis.fetch };
   const events = new EventTarget();

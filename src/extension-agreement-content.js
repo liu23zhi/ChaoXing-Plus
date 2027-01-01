@@ -14,6 +14,11 @@
   const presentation = new EventTarget();
   presentation.isAccepted = () => active && current?.phase === 'accepted' && navigator.onLine
     && !globalThis.__CXPLUS_PRIVATE_SETTINGS__?.locked?.();
+  // An offline receipt keeps local controls available. A pending click or
+  // a public copy of the notice is never a receipt, even for the same version.
+  presentation.needsConsent = () => !active || !['accepted', 'accepted-offline'].includes(current?.phase)
+    || current.publicReadOnly || current.consentPending || !current.acceptedVersion
+    || current.document?.version !== current.acceptedVersion;
   if (top && !internal) globalThis.__CXPLUS_AGREEMENT_PRESENTATION__ = presentation;
 
   const send = (operation, data) => {

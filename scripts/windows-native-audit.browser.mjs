@@ -159,8 +159,8 @@ async function logText(dataDir) {
 }
 
 function assertPageException(text, capture = true) {
-  const exception = /(?:\[pageexception\]|\[page\][^\r\n]*exception)/iu;
-  const consoleError = /\[page\][^\r\n]*console[^\r\n]*error/iu;
+  const exception = /\[页面运行\][^\r\n]*页面脚本异常/u;
+  const consoleError = /\[页面运行\][^\r\n]*控制台错误/u;
   if (capture) {
     assert.match(text, exception, 'a deep page exception must emit a fixed event');
     assert.match(text, consoleError, 'a console error must emit a fixed event');
@@ -171,7 +171,7 @@ function assertPageException(text, capture = true) {
 }
 
 function assertBootstrapError(text) {
-  assert.match(text, /\[bootstrap\][^\r\n]*(?:reported[^\r\n]*error|error[^\r\n]*reported)/iu,
+  assert.match(text, /\[引导注入\][^\r\n]*引导脚本报告异常/u,
     'bootstrap control errors must remain observable with private detail omitted');
 }
 
@@ -179,10 +179,10 @@ function errorEvents(text) {
   const lines = text.split(/\r?\n/u);
   const count = (pattern) => lines.filter((line) => pattern.test(line)).length;
   const events = {
-    bootstrap: count(/\[warn\]\s+\[bootstrap\][^\r\n]*reported[^\r\n]*error/iu),
-    exceptions: count(/\[warn\]\s+(?:\[pageexception\]|\[page\][^\r\n]*exception)/iu),
-    connections: count(/\[warn\]\s+\[session\][^\r\n]*connection[^\r\n]*(?:closed|failed)/iu),
-    injections: count(/\[warn\]\s+\[(?:bootstrap|bundle)\][^\r\n]*injection[^\r\n]*failed/iu)
+    bootstrap: count(/\[警告\]\s+\[引导注入\][^\r\n]*引导脚本报告异常/u),
+    exceptions: count(/\[警告\]\s+\[页面运行\][^\r\n]*页面脚本异常/u),
+    connections: count(/\[警告\]\s+\[页面会话\][^\r\n]*CDP 页面连接(?:失败|已断开)/u),
+    injections: count(/\[警告\]\s+\[(?:引导注入|功能注入)\][^\r\n]*注入失败/u)
   };
   return { ...events, total: Object.values(events).reduce((total, value) => total + value, 0) };
 }
@@ -196,12 +196,12 @@ function assertErrorTotals(report, text, { capture = true, reconnect = false, in
     assert.equal(events.injections, 0, `normal duration cancellation must not count as failed injection: ${diagnostic}\n${text}`);
   } else {
     const lines = text.split(/\r?\n/u);
-    const restored = lines.find((line) => /\[info\]\s+\[session\]\s+CDP page reconnected/u.test(line));
+    const restored = lines.find((line) => /\[信息\]\s+\[页面会话\]\s+CDP 页面重新连接成功/u.test(line));
     const restoredAt = Date.parse(restored?.split(' ')[0]);
     assert.ok(Number.isFinite(restoredAt) && restoredAt >= interruptedAt, `the controlled disconnect must recover: ${diagnostic}\n${text}`);
     assert.ok(events.injections <= 1 && events.injections <= events.connections,
       `only the single serial task interrupted by the controlled disconnect may fail: ${diagnostic}\n${text}`);
-    for (const line of lines.filter((line) => /\[warn\]\s+\[(?:bootstrap|bundle)\]\s+Injection failed/u.test(line))) {
+    for (const line of lines.filter((line) => /\[警告\]\s+\[(?:引导注入|功能注入)\]\s+(?:引导脚本|业务脚本)注入失败/u.test(line))) {
       const failedAt = Date.parse(line.split(' ')[0]);
       // GetSystemTime in the native logger can trail Node's Date.now by one
       // Windows clock tick. Only the cross-clock lower bound needs this margin;
@@ -218,7 +218,7 @@ function assertErrorTotals(report, text, { capture = true, reconnect = false, in
 
 async function readLogs(dataDir, capture = true) {
   const text = await logText(dataDir);
-  for (const event of [/session/iu, /bundle/iu, /stop/iu]) assert.match(text, event);
+  for (const event of [/\[页面会话\]/u, /\[功能注入\]/u, /\[结束\]/u]) assert.match(text, event);
   assertPageException(text, capture);
   assertBootstrapError(text);
   return text;
@@ -230,8 +230,8 @@ async function acknowledged(dataDir, minimum) {
   do {
     const text = await logText(dataDir);
     counts = {
-      bootstraps: [...text.matchAll(/\[info\]\s+\[bootstrap\]/giu)].length,
-      bundles: [...text.matchAll(/\[info\]\s+\[bundle\]/giu)].length,
+      bootstraps: [...text.matchAll(/\[信息\]\s+\[引导注入\]/gu)].length,
+      bundles: [...text.matchAll(/\[信息\]\s+\[功能注入\]/gu)].length,
       errors: errorEvents(text).total
     };
     if (counts.bootstraps >= minimum.bootstraps && counts.bundles >= minimum.bundles) return counts;
@@ -615,7 +615,7 @@ for (const blockedBy of ['directory', 'file']) {
       return { blocker, previous, args: ['--report', blockedBy === 'directory' ? blocker : join(blocker, 'report.json')] };
     });
     const text = await readLogs(value.dataDir);
-    assert.match(value.stdout + value.stderr + text, /(?:report[^\r\n]*(?:error|fail)|(?:error|fail)[^\r\n]*report)/iu);
+    assert.match(value.stdout + value.stderr + text, /(?:写入运行报告文件失败|\[日志上报\][^\r\n]*失败|report[^\r\n]*(?:error|fail))/iu);
     const { blocker, previous } = value.prepared;
     assert.equal(await readFile(blockedBy === 'directory' ? join(blocker, 'keep.txt') : blocker, 'utf8'), previous);
     if (blockedBy === 'directory') assert.deepEqual(await readdir(blocker), ['keep.txt']);

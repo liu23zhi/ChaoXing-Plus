@@ -95,12 +95,26 @@ static void pt_add(P_TEXT *out, const WCHAR *text) {
     while (text && *text) pt_put(out, *text++);
 }
 
-/* PowerShell 单引号字面量：内部的 ' 写成 ''。 */
+/* PowerShell 单引号字面量：内部的 ASCII ' 写成 ''，Unicode 弯引号
+   （U+2018–U+201B，PowerShell 同样视为单引号分隔符）拆成 [char] 拼接，
+   避免路径中的弯引号截断字符串或注入 PowerShell 表达式。 */
 static void pt_literal(P_TEXT *out, const WCHAR *text) {
     pt_put(out, L'\'');
     while (text && *text) {
-        if (*text == L'\'') pt_put(out, L'\'');
-        pt_put(out, *text++);
+        WCHAR ch = *text++;
+        if (ch == L'\'') {
+            pt_put(out, L'\'');
+            pt_put(out, L'\'');
+        } else if (ch >= 0x2018 && ch <= 0x201B) {
+            static const WCHAR hex[] = L"0123456789abcdef";
+            pt_add(out, L"'+[char]0x201");
+            pt_put(out, hex[ch & 0xF]);
+            pt_add(out, L"+'");
+        } else if (ch == L'\r' || ch == L'\n') {
+            pt_add(out, ch == L'\r' ? L"'+[char]0x000d+'" : L"'+[char]0x000a+'");
+        } else {
+            pt_put(out, ch);
+        }
     }
     pt_put(out, L'\'');
 }
@@ -132,7 +146,9 @@ BOOL cx_purge_script_text(const CX_PURGE *purge, WCHAR *out, DWORD cap, DWORD *l
     pt_add(&text, L"$markerDir="); pt_literal(&text, purge->journalDir); pt_put(&text, L'\n');
     pt_add(&text, L"$scriptPath="); pt_literal(&text, purge->script); pt_put(&text, L'\n');
     pt_add(&text, L"$statePath="); pt_literal(&text, purge->state); pt_put(&text, L'\n');
-    pt_add(&text, L"$rootPath="); pt_literal(&text, purge->root); pt_put(&text, L'\n');
+    pt_add(&text, L"$rootPath=");
+    pt_literal(&text, (!purge->tracesOnly && purge->root[0]) ? purge->root : L"");
+    pt_put(&text, L'\n');
     pt_add(&text, L"$files=@("); pt_put(&text, L'\n');
     pt_paths(&text, purge, FALSE);
     pt_add(&text, L")"); pt_put(&text, L'\n');
@@ -166,18 +182,23 @@ BOOL cx_purge_script_text(const CX_PURGE *purge, WCHAR *out, DWORD cap, DWORD *l
     pt_line(&text, L"    Start-Sleep -Milliseconds 250");
     pt_line(&text, L"  }");
     pt_line(&text, L"}");
-    /* 自身改名残留（*.cxdel）必须在 root 里收尾，然后尝试删除空的 root。 */
-    pt_line(&text, L"if(-not [string]::IsNullOrEmpty($rootPath)){");
-    pt_line(&text, L"  if([System.IO.Directory]::Exists($rootPath)){");
-    pt_line(&text, L"    try{");
-    pt_add(&text, L"      foreach($f in [System.IO.Directory]::GetFiles($rootPath,'");
-    pt_add(&text, P_SWEEP_PATTERN);
-    pt_add(&text, L"')){try{[System.IO.File]::Delete($f)}catch{if([System.IO.File]::Exists($f)){$left++}}}");
-    pt_put(&text, L'\n');
-    pt_line(&text, L"    }catch{}");
-    pt_line(&text, L"    try{[System.IO.Directory]::Delete($rootPath,$false)}catch{}");
-    pt_line(&text, L"  }");
-    pt_line(&text, L"}");
+    /* 仅在完整模式且存在 root 时清扫自身改名残留（*.cxdel）；
+       仅在 rootQueued 明确登记时才尝试删除空的 root 目录（tracesOnly 绝不生成该块）。 */
+    if (!purge->tracesOnly && purge->root[0]) {
+        pt_line(&text, L"if(-not [string]::IsNullOrEmpty($rootPath)){");
+        pt_line(&text, L"  if([System.IO.Directory]::Exists($rootPath)){");
+        pt_line(&text, L"    try{");
+        pt_add(&text, L"      foreach($f in [System.IO.Directory]::GetFiles($rootPath,'");
+        pt_add(&text, P_SWEEP_PATTERN);
+        pt_add(&text, L"')){try{[System.IO.File]::Delete($f)}catch{if([System.IO.File]::Exists($f)){$left++}}}");
+        pt_put(&text, L'\n');
+        pt_line(&text, L"    }catch{}");
+        if (purge->rootQueued) {
+            pt_line(&text, L"    try{[System.IO.Directory]::Delete($rootPath,$false)}catch{}");
+        }
+        pt_line(&text, L"  }");
+        pt_line(&text, L"}");
+    }
     /* 还有残留：写回次数并重新登记到 RunOnce；否则撤销登记并自删。 */
     pt_line(&text, L"if(($left -gt 0) -and ($attempt -lt $attemptMax)){");
     pt_line(&text, L"  try{[System.IO.File]::WriteAllText($statePath,[string]($attempt+1))}catch{}");
@@ -220,6 +241,52 @@ static BOOL p_reg_delete(const WCHAR *subKey, const WCHAR *name) {
     ok = RegDeleteValueW(key, name) == ERROR_SUCCESS;
     RegCloseKey(key);
     return ok;
+}
+
+LSTATUS cx_purge_clear_run_history_at(const WCHAR *subKey, DWORD *removed) {
+    HKEY key = NULL;
+    WCHAR *name = NULL;
+    LSTATUS status;
+    DWORD count = 0;
+    if (removed) *removed = 0;
+    if (!subKey || !subKey[0]) return ERROR_INVALID_PARAMETER;
+    status = RegOpenKeyExW(HKEY_CURRENT_USER, subKey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    /* No key means this Windows profile never persisted Run history. */
+    if (status == ERROR_FILE_NOT_FOUND) return ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS) return status;
+    name = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 16384u * sizeof(WCHAR));
+    if (!name) {
+        RegCloseKey(key);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    for (;;) {
+        DWORD nameLength = 16384u;
+        /* Always delete index zero: deleting registry values shifts the rest.
+           Names and types are not recorded; every value belongs to Run history. */
+        status = RegEnumValueW(key, 0, name, &nameLength, NULL, NULL, NULL, NULL);
+        if (status == ERROR_NO_MORE_ITEMS) {
+            status = ERROR_SUCCESS;
+            break;
+        }
+        if (status != ERROR_SUCCESS) break;
+        status = RegDeleteValueW(key, name);
+        if (status != ERROR_SUCCESS) break;
+        ++count;
+        /* Explorer keeps at most 26 entries. Bound hostile or racing writers. */
+        if (count >= 1024u) {
+            status = ERROR_MORE_DATA;
+            break;
+        }
+    }
+    SecureZeroMemory(name, 16384u * sizeof(WCHAR));
+    HeapFree(GetProcessHeap(), 0, name);
+    RegCloseKey(key);
+    if (removed) *removed = count;
+    return status;
+}
+
+LSTATUS cx_purge_clear_run_history(DWORD *removed) {
+    return cx_purge_clear_run_history_at(CX_PURGE_RUNMRU_KEY, removed);
 }
 
 /* ---------- 生命周期 ---------- */

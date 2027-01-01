@@ -92,6 +92,39 @@ static void test_layer_priority(void) {
     }
 }
 
+static void test_panel_theme(void) {
+    static const char saved[] = "{\"common.settings.windows-panel-theme\":\"pink\"}";
+    WCHAR *arguments[] = { L"--panel-theme", L"pink" };
+    DWORD length = 0;
+    reset();
+    check(!baseOptions.panelThemeSet
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"neutral\""),
+        "complete panel uses neutral when no theme was supplied");
+    check(cx_options_merge_ordinary_browser_settings(&baseOptions, "{}", 2, "{}", 2,
+        settingsJson, sizeof(settingsJson), &length, errorText, 512)
+        && !text_contains(settingsJson, "common.settings.windows-panel-theme"),
+        "ordinary browser leaves an unspecified theme unset");
+    check(cx_options_merge_ordinary_browser_settings(&baseOptions, saved, sizeof(saved) - 1, "{}", 2,
+        settingsJson, sizeof(settingsJson), &length, errorText, 512)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"pink\""),
+        "ordinary browser preserves a saved pink theme");
+    check(apply("{\"panelTheme\":\"blue\"}") && baseOptions.panelThemeSet
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"blue\""),
+        "top-level theme survives panel serialization");
+    reset();
+    check(apply("{\"settings\":{\"common.settings.windows-panel-theme\":\"green\"}}") && baseOptions.panelThemeSet
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"green\""),
+        "nested settings theme survives panel serialization");
+    check(cx_options_parse_cli(&cliOptions, ARRAYSIZE(arguments), arguments, errorText, 512)
+        && cx_options_merge(&baseOptions, &cliOptions, errorText, 512) && baseOptions.panelThemeSet
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"pink\""),
+        "explicit CLI pink overrides saved settings and is distinct from the default");
+}
+
 static void test_strings_and_no_disk_write(void) {
     DWORD length = 0;
     WCHAR *arguments[] = {
@@ -334,7 +367,14 @@ static void test_shortcuts(void) {
     check(validFunctionKeys, "native F1 through F24 shortcuts remain accepted");
     check(rejectedFunctionKeys, "native function shortcuts reject leading zeroes and out-of-range keys");
     check(cx_options_shortcut_allowed(L"F8") && cx_options_shortcut_allowed(L"Ctrl+Shift+7")
+        && cx_options_shortcut_allowed(L"F9") && cx_options_shortcut_allowed(L"Alt+ArrowUp")
         && !cx_options_shortcut_allowed(L"Ctrl+W") && !cx_options_shortcut_allowed(L"Escape")
+        && !cx_options_shortcut_allowed(L"Ctrl+Q") && !cx_options_shortcut_allowed(L"Ctrl+Shift+Q")
+        && !cx_options_shortcut_allowed(L"Ctrl+F4") && !cx_options_shortcut_allowed(L"Ctrl+R")
+        && !cx_options_shortcut_allowed(L"F5") && !cx_options_shortcut_allowed(L"F11")
+        && !cx_options_shortcut_allowed(L"F12") && !cx_options_shortcut_allowed(L"Ctrl+Shift+I")
+        && !cx_options_shortcut_allowed(L"Ctrl+Shift+J") && !cx_options_shortcut_allowed(L"Alt+ArrowLeft")
+        && !cx_options_shortcut_allowed(L"Alt+ArrowRight")
         && !cx_options_shortcut_allowed(L"Alt+F4") && !cx_options_shortcut_allowed(L"Win+A")
         && !cx_options_shortcut_allowed(L"") && !cx_options_shortcut_allowed(L"Ctrl+Ctrl+A"),
         "direct-test shortcut validation shares the exam client's hook restrictions");
@@ -648,6 +688,7 @@ static void test_silent_script_settings_override_defaults(void) {
 
 void WINAPI WinMainCRTStartup(void) {
     test_home_data_directory();
+    test_panel_theme();
     test_layer_priority(); test_strings_and_no_disk_write(); test_shared_settings(); test_diagnostic_switches(); test_bounded_shared_merges(); test_shortcuts();
     test_startup_provider_layers();
     test_ordinary_answer_mode();

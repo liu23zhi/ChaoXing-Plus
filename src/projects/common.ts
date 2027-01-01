@@ -1,6 +1,6 @@
 import { createOrdinaryQuestionCache } from '../runtime/ordinary-question-cache.js';
 import {
-  browserExtensionRuntime, browserSettingsLocked, isBrowserAnswerSetting, onBrowserSettingsLockChanged, usesBrowserAgreementGate
+  browserExtensionRuntime, browserPanelSettingsLocked, isBrowserAnswerSetting, onBrowserSettingsLockChanged, usesBrowserAgreementGate
 } from '../runtime/agreement-gate.js';
 import {
   browserDeepThinkingEnabled, onBrowserDeepThinkingChanged, openBrowserDeepThinkingSettings
@@ -36,6 +36,7 @@ import { shouldCacheSearchInfos } from './cx-retry-cache.js';
 import { getTabAnswerPauseController } from './tab-answer-pause.js';
 import {
   createStatusPanelSection,
+  updateStatusPanelSection,
   invalidateServiceStatusSnapshot,
   readCachedServiceStatusSnapshot,
   refreshServiceStatusSnapshot,
@@ -140,6 +141,7 @@ interface QuestionCache {
   ai?: boolean;
   mode?: SearchCacheMode;
   identity?: NormalizedQuestionCacheIdentity;
+  providerScope?: string;
 }
 
 const WORK_RESULTS_PANEL_POSITION_KEY = 'common.work-results.panel-position';
@@ -148,6 +150,7 @@ const WINDOWS_PANEL_COLLAPSED_KEY = 'common.settings.windows-panel-collapsed';
 const WINDOWS_PANEL_TOP_KEY = 'common.settings.windows-panel-top';
 const WINDOWS_PANEL_RIGHT_KEY = 'common.settings.windows-panel-right';
 const WINDOWS_PANEL_WIDTH_KEY = 'common.settings.windows-panel-width';
+const BROWSER_INSTANCE_KEY = 'common.settings.device-instance';
 
 const WORK_OPTIONS_KEY = 'common.settings.work-options';
 const WORK_RESULTS_KEY = 'common.work-results.results';
@@ -208,7 +211,7 @@ function shouldRefreshPanelForSharedValues(values: Record<string, unknown>) {
 }
 
 const WINDOWS_PANEL_THEME_KEY = 'common.settings.windows-panel-theme';
-type PanelThemeName = 'pink' | 'blue' | 'green';
+type PanelThemeName = 'neutral' | 'pink' | 'blue' | 'green';
 
 interface PanelPalette {
   primary: string;
@@ -235,12 +238,18 @@ interface PanelPalette {
    * `#94a3b8` 或半透明文字（实测分别只有 2.56:1 与 3.5:1）。
    */
   subtle: string;
+  activeFg: string;
+  activeBg: string;
+  activeBorder: string;
   successFg: string;
   successBg: string;
+  successBorder: string;
   warningFg: string;
   warningBg: string;
+  warningBorder: string;
   dangerFg: string;
   dangerBg: string;
+  dangerBorder: string;
   infoFg: string;
   infoBg: string;
   shadow: string;
@@ -250,9 +259,43 @@ interface PanelPalette {
   shadowRgb: string;
 }
 
-// Windows 面板内置浅色主题。--panel-theme 只接受下列名称，未知/空值回退 pink，
-// 避免宿主收到任意长字符串后静默改变视觉。扩展端不设置该键，始终使用 pink。
+// 未配置时统一使用中性灰。原有 Windows 主题和无效值回退保持兼容。
 const panelThemes: Record<PanelThemeName, PanelPalette> = {
+  neutral: {
+    primary: '#1c1c1c',
+    primaryDeep: '#1c1c1c',
+    primarySoft: '#eeeeee',
+    primaryGradient: 'linear-gradient(180deg, #282828, #1c1c1c)',
+    shellGradient: 'linear-gradient(180deg, #fafafa, #f6f6f6)',
+    heroGradient: '#ffffff',
+    sectionGradient: '#ffffff',
+    surface: '#f6f6f6',
+    surfaceStrong: '#ffffff',
+    border: '#e3e3e3',
+    borderStrong: '#c6c6c6',
+    text: '#1c1c1c',
+    muted: '#525252',
+    link: '#242424',
+    subtle: '#646464',
+    activeFg: '#0c4a8a',
+    activeBg: '#e0f0ff',
+    activeBorder: '#2563eb',
+    successFg: '#165d45',
+    successBg: '#dcf3e6',
+    successBorder: '#2f9e69',
+    warningFg: '#80430c',
+    warningBg: '#fdeecd',
+    warningBorder: '#d97706',
+    dangerFg: '#9c2943',
+    dangerBg: '#fde2e7',
+    dangerBorder: '#d63653',
+    infoFg: '#424242',
+    infoBg: '#f2f2f2',
+    shadow: '0 1px 3px rgba(0, 0, 0, 0.04)',
+    heroShadow: '0 2px 5px rgba(0, 0, 0, 0.04)',
+    shellShadow: '0 8px 24px rgba(0, 0, 0, 0.10), 0 2px 5px rgba(0, 0, 0, 0.05)',
+    shadowRgb: '0, 0, 0'
+  },
   pink: {
     primary: '#db2777',
     primaryDeep: '#be185d',
@@ -271,12 +314,18 @@ const panelThemes: Record<PanelThemeName, PanelPalette> = {
     muted: '#8a1a4d',
     link: '#be185d',
     subtle: '#7d2f52',
+    activeFg: '#0c4a8a',
+    activeBg: '#e0f0ff',
+    activeBorder: '#2563eb',
     successFg: '#14663b',
-    successBg: 'rgba(34, 197, 94, 0.14)',
+    successBg: '#dcf4e6',
+    successBorder: '#2f9e69',
     warningFg: '#7a4c00',
-    warningBg: 'rgba(250, 204, 21, 0.18)',
+    warningBg: '#fef0cd',
+    warningBorder: '#d97706',
     dangerFg: '#a11818',
-    dangerBg: 'rgba(239, 68, 68, 0.12)',
+    dangerBg: '#fde4e4',
+    dangerBorder: '#dc2626',
     infoFg: '#8a1a4d',
     infoBg: 'rgba(244, 114, 182, 0.16)',
     shadow: '0 8px 20px rgba(190, 24, 93, 0.10)',
@@ -300,12 +349,18 @@ const panelThemes: Record<PanelThemeName, PanelPalette> = {
     muted: '#1a3fa0',
     link: '#1d4ed8',
     subtle: '#2b3f6b',
+    activeFg: '#075985',
+    activeBg: '#dff4ff',
+    activeBorder: '#0284c7',
     successFg: '#14663b',
-    successBg: 'rgba(34, 197, 94, 0.14)',
+    successBg: '#dcf4e6',
+    successBorder: '#2f9e69',
     warningFg: '#7a4c00',
-    warningBg: 'rgba(250, 204, 21, 0.18)',
+    warningBg: '#fef0cd',
+    warningBorder: '#d97706',
     dangerFg: '#a11818',
-    dangerBg: 'rgba(239, 68, 68, 0.12)',
+    dangerBg: '#fde4e4',
+    dangerBorder: '#dc2626',
     infoFg: '#1a3fa0',
     infoBg: 'rgba(96, 165, 250, 0.16)',
     shadow: '0 8px 20px rgba(30, 64, 175, 0.10)',
@@ -329,12 +384,18 @@ const panelThemes: Record<PanelThemeName, PanelPalette> = {
     muted: '#035743',
     link: '#035743',
     subtle: '#2b4a3f',
+    activeFg: '#0c4a8a',
+    activeBg: '#e0f0ff',
+    activeBorder: '#2563eb',
     successFg: '#12593a',
-    successBg: 'rgba(34, 197, 94, 0.16)',
+    successBg: '#d8f3e4',
+    successBorder: '#16a34a',
     warningFg: '#6d4300',
-    warningBg: 'rgba(250, 204, 21, 0.18)',
+    warningBg: '#fef0cd',
+    warningBorder: '#d97706',
     dangerFg: '#961616',
-    dangerBg: 'rgba(239, 68, 68, 0.12)',
+    dangerBg: '#fde4e4',
+    dangerBorder: '#dc2626',
     infoFg: '#035743',
     infoBg: 'rgba(52, 211, 153, 0.16)',
     shadow: '0 8px 20px rgba(6, 78, 59, 0.10)',
@@ -346,11 +407,11 @@ const panelThemes: Record<PanelThemeName, PanelPalette> = {
 
 function resolvePanelThemeName(): PanelThemeName {
   try {
-    const raw = runtimeStore.get<unknown>(WINDOWS_PANEL_THEME_KEY, 'pink');
+    const raw = runtimeStore.get<unknown>(WINDOWS_PANEL_THEME_KEY, 'neutral');
     const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
     return Object.prototype.hasOwnProperty.call(panelThemes, name) ? name as PanelThemeName : 'pink';
   } catch {
-    return 'pink';
+    return 'neutral';
   }
 }
 
@@ -390,7 +451,84 @@ function ensurePanelStyleSheet(ownerDocument: Document) {
   50% { opacity: 0.35; }
   100% { opacity: 1; }
 }
-[data-cx-panel-pulse="true"] { animation: cx-panel-status-pulse 1.6s ease-in-out infinite; }`;
+@keyframes cx-panel-active-ring {
+  0% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.38); }
+  70% { box-shadow: 0 0 0 4px rgba(37, 99, 235, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(37, 99, 235, 0); }
+}
+[data-cx-panel-pulse="true"] { animation: cx-panel-status-pulse 1.6s ease-in-out infinite; }
+[data-chaoxing-plus-theme] [data-cx-result-tile="true"] {
+  position: relative;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+[data-chaoxing-plus-theme] [data-cx-result-tile="true"]::after {
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 800;
+  pointer-events: none;
+}
+[data-chaoxing-plus-theme] [data-cx-result-tile="true"][data-cx-result-status="active"]::after {
+  content: '';
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: ${panelPinkTheme.activeBorder};
+  animation: cx-panel-status-pulse 1.2s ease-in-out infinite;
+}
+[data-chaoxing-plus-theme] [data-cx-result-tile="true"][data-cx-result-status="active"]:not([data-cx-result-selected="true"]) {
+  animation: cx-panel-active-ring 1.8s ease-out infinite;
+}
+[data-chaoxing-plus-theme] [data-cx-result-tile="true"][data-cx-result-status="success"]::after {
+  content: '✓';
+  color: ${panelPinkTheme.successFg};
+}
+[data-chaoxing-plus-theme] [data-cx-result-tile="true"][data-cx-result-status="manual"]::after {
+  content: '✎';
+  color: ${panelPinkTheme.warningFg};
+}
+[data-chaoxing-plus-theme] [data-cx-result-tile="true"][data-cx-result-status="danger"]::after {
+  content: '!';
+  top: 2px;
+  right: 4px;
+  font-size: 10px;
+  color: ${panelPinkTheme.dangerFg};
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-cx-panel-pulse="true"],
+  [data-chaoxing-plus-theme] [data-cx-result-tile="true"][data-cx-result-status="active"]::after,
+  [data-chaoxing-plus-theme] [data-cx-result-tile="true"][data-cx-result-status="active"]:not([data-cx-result-selected="true"]) {
+    animation: none;
+  }
+}
+[data-chaoxing-plus-theme] button,
+[data-chaoxing-plus-theme] input,
+[data-chaoxing-plus-theme] select { font-family: inherit; }
+[data-chaoxing-plus-theme] button:focus-visible,
+[data-chaoxing-plus-theme] input:focus-visible,
+[data-chaoxing-plus-theme] select:focus-visible,
+[data-chaoxing-plus-theme] a:focus-visible {
+  outline: 2px solid ${panelPinkTheme.primaryDeep}; outline-offset: 2px;
+}
+[data-chaoxing-plus-theme] [role="tab"]:focus-visible,
+[data-chaoxing-plus-theme] [role="button"]:focus-visible { outline: 2px solid ${panelPinkTheme.primaryDeep}; outline-offset: -3px; }
+@media (max-width: 454px) {
+  [data-chaoxing-plus-theme] [data-cx-panel-tab] { width: calc(25% - 5px); }
+}
+[data-chaoxing-plus-theme] a { text-decoration: underline; }
+[data-chaoxing-plus-theme] [data-cx-panel-action]:disabled {
+  cursor: not-allowed !important;
+  background: ${panelPinkTheme.surface} !important;
+  border-color: ${panelPinkTheme.border} !important;
+  color: ${panelPinkTheme.subtle} !important;
+  box-shadow: none !important;
+}
+[data-chaoxing-plus-theme] button:enabled:hover { filter: brightness(.95); }
+[data-chaoxing-plus-theme] button:enabled:active { filter: brightness(.90); }`;
     if (style.textContent !== nextText) {
       style.textContent = nextText;
     }
@@ -435,7 +573,7 @@ function applySectionTitleStyle(element: HTMLElement, level: 'hero' | 'section' 
   element.style.color = panelPinkTheme.text;
 }
 
-/** 说明性小字：使用三级文字色（subtle），三主题下均 ≥ 4.5:1。 */
+/** 说明性小字：使用三级文字色（subtle），各主题下均 ≥ 4.5:1。 */
 function applyHintTextStyle(element: HTMLElement) {
   element.style.fontSize = '12px';
   element.style.lineHeight = '1.6';
@@ -464,10 +602,10 @@ function applyControlChrome(element: HTMLElement) {
  * 约定：
  * - 用 `role="tablist"` + `role="tab"` + `aria-selected`，键盘可达（button 本身可 Tab 聚焦）；
  * - 选中态用「底部 3px 实色下划线 + 加粗 + 主色文字」三重编码，不只靠颜色；
- * - 触控目标沿用 PANEL_TOUCH_TARGET_MIN_HEIGHT（≥32px），窄屏下横向可滚动而不换行挤压。
+ * - 触控目标沿用 PANEL_TOUCH_TARGET_MIN_HEIGHT（≥32px），窄屏下页签换行，保留按钮文字与触控高度。
  */
 function createPanelTabBar(
-  tabs: Array<{ id: WorkResultsPanelTab; label: string; disabled?: boolean }>,
+  tabs: Array<{ id: WorkResultsPanelTab; label: string; disabled?: boolean; guideToAgreement?: boolean }>,
   active: WorkResultsPanelTab,
   onSelect: (tab: WorkResultsPanelTab) => void
 ) {
@@ -476,11 +614,11 @@ function createPanelTabBar(
   bar.setAttribute('role', 'tablist');
   bar.setAttribute('aria-label', '面板分区');
   bar.style.display = 'flex';
-  bar.style.gap = '4px';
-  bar.style.flexWrap = 'nowrap';
+  bar.style.gap = '3px 6px';
+  bar.style.flexWrap = 'wrap';
   bar.style.overflowX = 'auto';
   bar.style.paddingBottom = '2px';
-  // tab 栏横向滚动只需要细滚动条，不能套 applyThinScrollbar：
+  // 超窄宽度横向滚动兜底，只需要细滚动条，不能套 applyThinScrollbar：
   // 它会打上 data-cx-scroll-pane，而视觉回归把该标记当作「长列表容器」，
   // 断言其必须有 maxHeight —— tab 栏本来就不该限高，套上去会误报。
   bar.style.scrollbarWidth = 'thin';
@@ -495,20 +633,22 @@ function createPanelTabBar(
     button.setAttribute('role', 'tab');
     button.setAttribute('aria-selected', selected ? 'true' : 'false');
     if (tab.disabled) {
-      button.disabled = true;
+      // Keep the browser's explanation reachable via click, Enter and Space.
+      // The native host owns its own consent UI and keeps disabled buttons.
+      button.disabled = !tab.guideToAgreement;
       button.setAttribute('aria-disabled', 'true');
       button.style.opacity = '0.6';
-      button.title = '确认用户协议后可用';
+      button.title = tab.guideToAgreement ? '签署后可用，点击查看用户协议' : '确认用户协议后可用';
     }
     // Keep all seven tabs readable at the default panel width.
     button.style.flex = tabs.length === 7 ? '1 0 auto' : '0 0 auto';
     button.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
     button.style.padding = tabs.length === 7 ? '0 4px' : '0 10px';
     button.style.border = 'none';
-    button.style.borderRadius = '10px 10px 0 0';
-    button.style.cursor = tab.disabled ? 'not-allowed' : 'pointer';
-    button.style.fontSize = '13px';
-    button.style.fontWeight = selected ? '800' : '600';
+    button.style.borderRadius = '8px 8px 0 0';
+    button.style.cursor = tab.disabled && !tab.guideToAgreement ? 'not-allowed' : 'pointer';
+    button.style.fontSize = tabs.length === 7 ? '12px' : '13px';
+    button.style.fontWeight = selected ? '700' : '500';
     // 选中用 primaryDeep（不是 primary）：primary 在 green 主题下对白底只有 3.77:1，
     // 而 tab 选中态的背景是 surfaceStrong（近白），必须用达标的深色。
     button.style.color = selected ? panelPinkTheme.primaryDeep : panelPinkTheme.muted;
@@ -517,7 +657,7 @@ function createPanelTabBar(
     button.style.borderBottom = selected
       ? `3px solid ${panelPinkTheme.primary}`
       : `3px solid transparent`;
-    if (!tab.disabled) button.onclick = () => { if (button.isConnected !== false) onSelect(tab.id); };
+    if (!button.disabled) button.onclick = () => { if (button.isConnected !== false) onSelect(tab.id); };
     bar.append(button);
   }
 
@@ -546,8 +686,13 @@ function createPanelTabPanel(tab: WorkResultsPanelTab, active: WorkResultsPanelT
  * 「当前在做什么」状态条：七个状态互斥，颜色 + 文字双重表达（不只靠颜色），
  * 进行中的状态带脉冲，切换时用户能立刻看到变化。
  */
-function createPanelStatusStrip(input: { results: SimplifyWorkResult[]; paused: boolean; running: boolean }) {
+function createPanelStatusStrip(input: { results: SimplifyWorkResult[]; paused: boolean; running: boolean; displayOnly?: boolean }) {
   const snapshot = resolvePanelActivityState(input);
+  const displayOnlyDetail: Record<string, string> = {
+    paused: '当前标签页的自动答题已暂停。',
+    'waiting-manual': '有关键题需要人工处理，完成后会继续后续题目。',
+    error: '有题目搜题失败，请查看下方答题结果中的错误说明。'
+  };
   // 状态条底色必须是纯白不透明：彩色半透明底会把正文对比度拉到 4.04:1（pink 实测），
   // 状态差异改由 4px 左边框色 + 圆点 + 文字共同表达（三重编码，不只靠颜色）。
   const accentByTone: Record<string, string> = {
@@ -566,10 +711,9 @@ function createPanelStatusStrip(input: { results: SimplifyWorkResult[]; paused: 
   strip.setAttribute('aria-live', 'polite');
   strip.style.display = 'grid';
   strip.style.gap = '4px';
-  strip.style.padding = '10px 12px';
-  strip.style.borderRadius = '12px';
+  strip.style.padding = '2px 12px';
+  strip.style.borderRadius = '3px';
   strip.style.background = panelPinkTheme.surfaceStrong;
-  strip.style.border = `1px solid ${panelPinkTheme.border}`;
   strip.style.borderLeft = `4px solid ${accent}`;
 
   const labelRow = createElement('div');
@@ -600,7 +744,7 @@ function createPanelStatusStrip(input: { results: SimplifyWorkResult[]; paused: 
 
   labelRow.append(dot, label);
 
-  const detail = createElement('div', { text: snapshot.detail });
+  const detail = createElement('div', { text: input.displayOnly ? (displayOnlyDetail[snapshot.state] ?? snapshot.detail) : snapshot.detail });
   detail.style.fontSize = '12px';
   detail.style.lineHeight = '1.6';
   detail.style.color = panelPinkTheme.text;
@@ -689,6 +833,18 @@ function isWindowsHostRuntime() {
   }
 }
 
+/** Native multi-browser pages get one host-issued UUIDv4 per browser window. */
+function currentBrowserUuid() {
+  if (!nativeCacheMode) return '';
+  try {
+    const value = runtimeStore.get<unknown>(BROWSER_INSTANCE_KEY, '');
+    return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+      ? value : '';
+  } catch {
+    return '';
+  }
+}
+
 // 宿主 --no-disk-write 通过共享设置下发：Windows 端关闭题库缓存的读写与本地持久化。
 // 扩展端没有宿主注入，行为保持不变。
 function isWindowsNoDiskWrite() {
@@ -710,6 +866,8 @@ function resolveInitialWorkResultsPanelUiState() {
     ui.collapsed = !shellExpandRequested;
     if (!shellExpandRequested) {
       ui.collapsed = runtimeStore.get(WINDOWS_PANEL_COLLAPSED_KEY, true);
+      // 每个多浏览器临时页面都以折叠态打开；用户仍可点击标题展开当前页面。
+      if (nativeCacheMode) ui.collapsed = true;
     }
   }
   return ui;
@@ -908,6 +1066,12 @@ function hasUsableWorkResultAnswer(result: SimplifyWorkResult | undefined) {
 }
 
 function shouldPreserveExistingWorkResult(existing: SimplifyWorkResult | undefined, incoming: SimplifyWorkResult) {
+  if (!existing || (existing.question && incoming.question && existing.question !== incoming.question)) {
+    return false;
+  }
+  if (incoming.searching || incoming.retrying) {
+    return false;
+  }
   return Boolean(
     existing?.finish &&
       hasUsableWorkResultAnswer(existing) &&
@@ -946,11 +1110,13 @@ function patchWorkResult(index: number, patch: Partial<SimplifyWorkResult>) {
     ...next[index],
     ...patch
   };
-  setWorkResults(next);
+  setWorkResults(next, { preserveExisting: false });
 }
 
-function setWorkResults(results: SimplifyWorkResult[]) {
-  state.workResults.results = mergeIncomingWorkResults(results);
+function setWorkResults(results: SimplifyWorkResult[], options?: { preserveExisting?: boolean }) {
+  state.workResults.results = options?.preserveExisting === false
+    ? results
+    : mergeIncomingWorkResults(results);
   if (state.workResults.currentResultIndex >= state.workResults.results.length) {
     state.workResults.currentResultIndex = Math.max(state.workResults.results.length - 1, 0);
   }
@@ -989,17 +1155,23 @@ async function clearAndRetryWorkResults() {
       question, type, searchIdentity, searchInfos: [], requested: false, resolved: false,
       finish: false, manual: false, retrying: false, searching: false
     }));
-    setWorkResults([]); // Bypass preservation of successful results from the previous run.
-    setWorkResults(questions);
+    setWorkResults([], { preserveExisting: false }); // Bypass preservation of successful results from the previous run.
+    setWorkResults(questions, { preserveExisting: false });
     for (let index = 0; index < questions.length && isCurrent(); index++) {
       try {
         const retried = await controls.retryQuestion(index, true);
         if (!isCurrent()) return;
-        if (retried) patchWorkResult(index, { ...retried, manual: false, retrying: false });
-        else patchWorkResult(index, { retrying: false });
+        if (retried) patchWorkResult(index, { ...retried, searching: false, manual: false, retrying: false });
+        else patchWorkResult(index, { searching: false, retrying: false });
       } catch (error) {
         if (!isCurrent()) return;
-        patchWorkResult(index, { retrying: false, error: (error as Error).message || String(error) });
+        patchWorkResult(index, {
+          searching: false,
+          retrying: false,
+          finish: false,
+          resolved: true,
+          error: (error as Error).message || String(error)
+        });
       }
     }
   } catch (error) {
@@ -1061,20 +1233,22 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
 
   const root = panel.root;
   const handle = panel.lockWrapper;
+  const examCompact = isWindowsHostRuntime();
   handle.style.display = 'flex';
   handle.style.alignItems = 'center';
   handle.style.justifyContent = 'space-between';
-  handle.style.margin = '-14px -14px 12px';
+  handle.style.flexShrink = '0';
+  handle.style.margin = examCompact ? '-10px -10px 8px' : '-14px -14px 12px';
   handle.style.cursor = 'move';
   handle.style.userSelect = 'none';
   handle.style.touchAction = 'none';
-  handle.style.padding = '14px 14px 12px';
+  handle.style.padding = examCompact ? '8px 10px' : '14px 14px 12px';
   handle.style.borderBottom = `1px solid ${panelPinkTheme.border}`;
   handle.style.position = 'sticky';
-  handle.style.top = '-14px';
+  handle.style.top = examCompact ? '-10px' : '-14px';
   handle.style.zIndex = '3';
   handle.style.background = panelPinkTheme.surface;
-  handle.style.boxShadow = `0 6px 16px ${panelShadowColor(0.08)}`;
+  handle.style.boxShadow = panelPinkTheme.shadow;
 
   const rootWithHeaderState = root as HTMLElement & {
     __cxHeaderHandle?: HTMLElement;
@@ -1082,13 +1256,31 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
   };
 
   const title = createElement('div', { text: '超星学习助手' });
-  title.style.fontSize = '13px';
-  title.style.fontWeight = '800';
+  title.style.fontSize = '14px';
+  title.style.fontWeight = '700';
   title.style.color = panelPinkTheme.text;
   title.style.letterSpacing = '0.02em';
+  title.style.minWidth = '0';
+  title.style.display = 'grid';
+  title.style.gap = '2px';
+  title.dataset.cxPanelTitle = 'true';
+  const browserUuid = currentBrowserUuid();
+  if (browserUuid) {
+    const uuidLine = createElement('div', { text: `浏览器 UUID：${browserUuid}` });
+    uuidLine.dataset.cxPanelBrowserUuid = 'true';
+    uuidLine.style.fontSize = '11px';
+    uuidLine.style.fontWeight = '600';
+    uuidLine.style.letterSpacing = '0';
+    uuidLine.style.lineHeight = '1.35';
+    uuidLine.style.color = panelPinkTheme.muted;
+    uuidLine.style.fontFamily = 'ui-monospace, SFMono-Regular, Consolas, monospace';
+    uuidLine.style.wordBreak = 'break-all';
+    title.append(uuidLine);
+  }
 
   const hint = createElement('div', { text: '点击折叠 · 可拖动' });
   hint.style.fontSize = '12px';
+  hint.style.flexShrink = '0';
   hint.style.color = panelPinkTheme.muted;
 
   rootWithHeaderState.__cxHeaderHandle = handle;
@@ -1096,6 +1288,7 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
 
   handle.setAttribute('role', 'button');
   handle.tabIndex = 0;
+  handle.style.gap = '8px';
   handle.onkeydown = (event) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
@@ -1142,16 +1335,41 @@ function bindPanelDrag(panel: ScriptPanel, kind: 'workResults' | 'apps') {
       applyPanelVisual(root === state.panels.workResults?.root ? state.panels.workResults : undefined, 'workResults');
     };
 
-    const onUp = () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
+      try {
+        handle.releasePointerCapture?.(event.pointerId);
+      } catch {
+        // Pointer capture may not be active on synthetic or lost pointers.
+      }
+    };
+
+    const onUp = () => {
+      cleanup();
       if (!dragged) {
         toggleWorkResultsPanelVisibility();
       }
     };
 
+    const onCancel = () => {
+      cleanup();
+    };
+
+    try {
+      handle.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Synthetic PointerEvent without an active pointer id.
+    }
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
   });
 }
 
@@ -1317,8 +1535,17 @@ function syncWorkResultsPanelVisibility(panel = state.panels.workResults) {
   }
 
   const collapsed = state.workResults.ui.collapsed;
+  const examCompact = isWindowsHostRuntime();
   panel.configsContainer.style.display = collapsed ? 'none' : '';
-  panel.body.style.display = collapsed ? 'none' : '';
+  panel.body.style.display = collapsed ? 'none' : (examCompact ? 'flex' : '');
+  if (examCompact) {
+    panel.body.style.flexDirection = 'column';
+    panel.body.style.flex = '1 1 auto';
+    panel.body.style.minHeight = '0';
+    panel.body.style.overflow = 'hidden';
+    panel.root.style.width = resolvePanelOuterWidth('workResults');
+    snapPanelOuterWidth(panel.root);
+  }
 
   const root = panel.root as HTMLElement & {
     __cxHeaderHandle?: HTMLElement;
@@ -1326,6 +1553,8 @@ function syncWorkResultsPanelVisibility(panel = state.panels.workResults) {
   };
 
   if (root.__cxHeaderHandle) {
+    root.__cxHeaderHandle.style.marginBottom = collapsed ? (examCompact ? '-10px' : '-14px') : (examCompact ? '8px' : '12px');
+    root.style.scrollbarGutter = collapsed || examCompact ? 'auto' : 'stable';
     root.__cxHeaderHandle.title = collapsed ? '点击展开面板内容' : '点击折叠面板内容';
     root.__cxHeaderHandle.setAttribute('aria-expanded', String(collapsed === false));
   }
@@ -1395,17 +1624,21 @@ function normalizeQuestionCacheIdentity(
   const normalizeImages = (images: unknown) => Array.isArray(images) ? images.map((image, index) => ({
     url: String(image?.url ?? '').trim(),
     alt: String(image?.alt ?? '').normalize('NFC').replace(/\s+/gu, ' ').trim(),
-    index: Number.isInteger(image?.index) && image.index >= 0 ? image.index : index
-  })).filter((image) => image.url || image.alt) : [];
+    index: Number.isInteger(image?.index) && image.index >= 0 ? image.index : index,
+    ...(Number.isInteger(image?.optionIndex) ? { optionIndex: image.optionIndex } : {}),
+    ...(image?.sha256 ? { sha256: String(image.sha256) } : {})
+  })).filter((image) => image.url || image.alt || image.sha256) : [];
+  const questionScreenshot = normalizeImages([identity.questionEvidence?.questionScreenshot])[0];
   const questionEvidence = {
     stemImages: normalizeImages(identity.questionEvidence?.stemImages),
-    optionImages: normalizeImages(identity.questionEvidence?.optionImages)
+    optionImages: normalizeImages(identity.questionEvidence?.optionImages),
+    ...(questionScreenshot ? { questionScreenshot } : {})
   };
   return {
     title: normalizeCacheText(title),
     type: normalizeCacheText(identity.type).toLocaleLowerCase(),
     options: rawOptions.map((option) => normalizeCacheText(option)),
-    ...(questionEvidence.stemImages.length > 0 || questionEvidence.optionImages.length > 0 ? { questionEvidence } : {})
+    ...(questionEvidence.stemImages.length > 0 || questionEvidence.optionImages.length > 0 || questionEvidence.questionScreenshot ? { questionEvidence } : {})
   };
 }
 
@@ -1417,36 +1650,83 @@ function questionCacheIdentityKey(
   return normalized ? JSON.stringify([normalized.title, normalized.type, normalized.options, normalized.questionEvidence ?? null]) : undefined;
 }
 
+function hashQuestionCacheScope(input: string): string {
+  // Deterministic 64-bit FNV-1a (two independent 32-bit lanes) so raw tokens never enter storage.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `v1:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function getQuestionCacheProviderScope(): string | undefined {
+  if (typeof getStoredTikuAdapterConfig !== 'function' || typeof resolveTikuAdapterBaseUrl !== 'function') {
+    return undefined;
+  }
+  const config = getStoredTikuAdapterConfig();
+  const baseurl = resolveTikuAdapterBaseUrl(config.baseurl, DEFAULT_TIKU_BASE_URL);
+  const key = String(config.key ?? '').trim();
+  if (!baseurl && !key) {
+    return undefined;
+  }
+  return hashQuestionCacheScope(JSON.stringify([baseurl, key]));
+}
+
 function answerCacheKey(
   title: string,
   mode: SearchCacheMode,
   identity?: QuestionCacheIdentity
 ): string {
   const identityKey = questionCacheIdentityKey(title, identity);
+  const scope = typeof getQuestionCacheProviderScope === 'function' ? getQuestionCacheProviderScope() : undefined;
+  const providerRevision = typeof runtimeStore?.getProviderConfigRevision === 'function'
+    ? runtimeStore.getProviderConfigRevision()
+    : undefined;
+  const scopePrefix = scope !== undefined || providerRevision !== undefined
+    ? [scope ?? '', providerRevision ?? '']
+    : undefined;
+  if (scopePrefix) {
+    return identityKey === undefined
+      ? JSON.stringify([mode, 'scoped', scopePrefix, title])
+      : JSON.stringify([mode, 'scoped-identity', scopePrefix, identityKey]);
+  }
   return identityKey === undefined
     ? JSON.stringify([mode, title])
     : JSON.stringify([mode, 'identity', identityKey]);
 }
 
 function addQuestionCaches(...items: QuestionCache[]) {
+  if (!isLocalQuestionCacheEnabled()) {
+    return;
+  }
   if (typeof nativeQuestions !== 'undefined' && nativeQuestions) {
     nativeQuestions.append(items.filter(item => item.title.trim() && item.answer.trim()));
     return;
   }
+  const scope = typeof getQuestionCacheProviderScope === 'function' ? getQuestionCacheProviderScope() : undefined;
   for (const item of items) {
     if (!item.title.trim() || !item.answer.trim()) {
       continue;
     }
+    const scopedItem: QuestionCache = scope && item.providerScope === undefined
+      ? { ...item, providerScope: scope }
+      : item;
 
     if (
       state.apps.localQuestionCaches.find((cache) =>
-        cache.title === item.title &&
-        cache.answer === item.answer &&
-        questionCacheMode(cache) === questionCacheMode(item) &&
-        questionCacheIdentityKey(cache.title, cache.identity) === questionCacheIdentityKey(item.title, item.identity)
+        cache.title === scopedItem.title &&
+        cache.answer === scopedItem.answer &&
+        questionCacheMode(cache) === questionCacheMode(scopedItem) &&
+        (cache.providerScope ?? undefined) === (scopedItem.providerScope ?? undefined) &&
+        questionCacheIdentityKey(cache.title, cache.identity) === questionCacheIdentityKey(scopedItem.title, scopedItem.identity)
       ) === undefined
     ) {
-      state.apps.localQuestionCaches.unshift(item);
+      state.apps.localQuestionCaches.unshift(scopedItem);
     }
   }
 
@@ -1462,8 +1742,13 @@ function questionCachesToSearchInfos(
   identity?: QuestionCacheIdentity
 ): SearchInformation[] {
   const identityKey = questionCacheIdentityKey(title, identity);
+  const useNative = typeof nativeQuestions !== 'undefined' && Boolean(nativeQuestions);
+  const scope = !useNative && typeof getQuestionCacheProviderScope === 'function'
+    ? getQuestionCacheProviderScope()
+    : undefined;
   const matched = state.apps.localQuestionCaches.filter((cache) =>
     questionCacheMode(cache) === mode &&
+    (useNative || (scope === undefined ? cache.providerScope === undefined : cache.providerScope === scope)) &&
     (identityKey === undefined
       ? cache.identity === undefined && cache.title.trim() === title.trim()
       : questionCacheIdentityKey(cache.title, cache.identity) === identityKey)
@@ -1537,7 +1822,7 @@ function applyQuestionTextWrapStyle(element: HTMLElement) {
   element.style.wordBreak = 'break-word';
 }
 
-function createErrorSummaryBlock(errorText: string, extraDetails: string[] = []) {
+function createErrorSummaryBlock(errorText: string, extraDetails: string[] = [], displayOnly = false) {
   const summary = summarizeSearchInfoError(errorText);
   const container = createElement('div');
   container.style.display = 'grid';
@@ -1553,14 +1838,17 @@ function createErrorSummaryBlock(errorText: string, extraDetails: string[] = [])
   applyQuestionTextWrapStyle(title);
   container.append(title);
 
-  // 只给错误码是不够的：必须直接告诉用户下一步该做什么。
-  const nextStep = createElement('div', { text: describeSearchErrorNextStep(errorText) });
-  nextStep.style.fontSize = '12px';
-  nextStep.style.fontWeight = '700';
-  nextStep.style.lineHeight = '1.6';
-  nextStep.style.color = panelPinkTheme.dangerFg;
-  applyQuestionTextWrapStyle(nextStep);
-  container.append(nextStep);
+  // 只给错误码是不够的：完整面板直接告诉用户下一步该做什么。考试客户端是
+  // 只读显示器，没有「重答本题」「题库配置」入口，不能显示不存在的操作指引。
+  if (!displayOnly) {
+    const nextStep = createElement('div', { text: describeSearchErrorNextStep(errorText) });
+    nextStep.style.fontSize = '12px';
+    nextStep.style.fontWeight = '700';
+    nextStep.style.lineHeight = '1.6';
+    nextStep.style.color = panelPinkTheme.dangerFg;
+    applyQuestionTextWrapStyle(nextStep);
+    container.append(nextStep);
+  }
 
   const details = Array.from(new Set([...summary.details, ...extraDetails]));
   for (const text of details) {
@@ -1616,6 +1904,7 @@ function applySectionCardStyle(
 }
 
 function applyActionButtonStyle(button: HTMLButtonElement, tone: 'default' | 'primary' | 'danger' = 'default') {
+  button.dataset.cxPanelAction = tone;
   // 触控目标 ≥ 32px：小屏与触摸板下 7px 内边距只有 ~28px 高，容易点错。
   button.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
   button.style.padding = '7px 12px';
@@ -1625,7 +1914,7 @@ function applyActionButtonStyle(button: HTMLButtonElement, tone: 'default' | 'pr
   button.style.fontWeight = '600';
   button.style.lineHeight = '1.4';
   button.style.boxSizing = 'border-box';
-  button.style.transition = 'all 0.2s ease';
+  button.style.transition = 'background-color 0.15s ease, border-color 0.15s ease';
 
   if (tone === 'primary') {
     // 主操作：实心渐变 + 更重的字重 + 更大内边距，视觉权重明显高于次要操作。
@@ -1636,15 +1925,15 @@ function applyActionButtonStyle(button: HTMLButtonElement, tone: 'default' | 'pr
     button.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
     button.style.background = panelPinkTheme.primaryGradient;
     button.style.color = '#fff';
-    button.style.boxShadow = `0 10px 24px ${panelShadowColor(0.24)}`;
+    button.style.boxShadow = `0 2px 4px ${panelShadowColor(0.12)}`;
     return;
   }
 
   if (tone === 'danger') {
-    button.style.border = `1px solid ${panelPinkTheme.dangerFg}`;
-    button.style.background = 'rgba(255,255,255,0.96)';
+    button.style.border = `1px solid ${panelPinkTheme.border}`;
+    button.style.background = panelPinkTheme.surfaceStrong;
     button.style.color = panelPinkTheme.dangerFg;
-    button.style.boxShadow = '0 6px 18px rgba(15, 23, 42, 0.06)';
+    button.style.boxShadow = panelPinkTheme.shadow;
     return;
   }
 
@@ -1652,26 +1941,26 @@ function applyActionButtonStyle(button: HTMLButtonElement, tone: 'default' | 'pr
   button.style.border = `1px solid ${panelPinkTheme.border}`;
   button.style.background = panelPinkTheme.surfaceStrong;
   button.style.color = panelPinkTheme.text;
-  button.style.boxShadow = `0 6px 18px ${panelShadowColor(0.08)}`;
+  button.style.boxShadow = `0 1px 3px ${panelShadowColor(0.08)}`;
 }
 
 function createMetricChip(label: string, value: string) {
   const chip = createElement('div');
   chip.style.display = 'grid';
-  chip.style.gap = '4px';
-  chip.style.minWidth = '112px';
-  chip.style.padding = '10px 12px';
-  chip.style.borderRadius = '14px';
-  chip.style.background = panelPinkTheme.surfaceStrong;
-  chip.style.border = `1px solid ${panelPinkTheme.border}`;
-  chip.style.boxShadow = `0 8px 22px ${panelShadowColor(0.08)}`;
+  chip.style.gap = '1px';
+  chip.style.minWidth = '0';
+  chip.style.padding = '8px 4px';
+  chip.style.textAlign = 'center';
+  chip.style.background = panelPinkTheme.surface;
+  chip.style.overflowWrap = 'break-word';
 
   const title = createElement('div', { text: label });
-  title.style.fontSize = '11px';
+  title.style.fontSize = '12px';
   title.style.color = panelPinkTheme.muted;
 
   const number = createElement('div', { text: value });
-  number.style.fontSize = '15px';
+  number.style.fontSize = '17px';
+  number.style.fontVariantNumeric = 'tabular-nums';
   number.style.fontWeight = '700';
   number.style.color = panelPinkTheme.text;
 
@@ -1681,44 +1970,68 @@ function createMetricChip(label: string, value: string) {
 
 function createStatusBadge(result: SimplifyWorkResult) {
   const tone = resolveWorkResultTone(result, false);
-  const badge = createElement('div', { text: formatWorkResultStatus(result) });
+  const badge = createElement('div');
+  badge.dataset.cxResultStatus = tone;
   badge.style.display = 'inline-flex';
   badge.style.alignItems = 'center';
+  badge.style.gap = '5px';
   badge.style.width = 'fit-content';
-  badge.style.padding = '5px 10px';
+  badge.style.padding = '4px 10px';
   badge.style.borderRadius = '999px';
   badge.style.fontSize = '12px';
   badge.style.fontWeight = '700';
   badge.style.lineHeight = '1.4';
 
-  // 状态色一律取自色板：三主题下前景/背景对比度均 ≥ 4.5:1（见 scripts/panel-ui-contrast.test.mjs）。
-  if (tone === 'manual') {
+  const icon = createElement('span');
+  icon.setAttribute('aria-hidden', 'true');
+  icon.style.fontSize = '11px';
+  icon.style.lineHeight = '1';
+  icon.style.flex = '0 0 auto';
+
+  const label = createElement('span', { text: formatWorkResultStatus(result) });
+
+  // 状态色一律取自色板：各主题下前景/背景对比度均 ≥ 4.5:1（见 scripts/panel-ui-contrast.test.mjs）。
+  if (tone === 'active') {
+    icon.textContent = '●';
+    icon.dataset.cxPanelPulse = 'true';
+    badge.style.background = panelPinkTheme.activeBg;
+    badge.style.color = panelPinkTheme.activeFg;
+    badge.style.border = `1px solid ${panelPinkTheme.activeBorder}`;
+  } else if (tone === 'manual') {
+    icon.textContent = '✎';
     badge.style.background = panelPinkTheme.warningBg;
     badge.style.color = panelPinkTheme.warningFg;
-    return badge;
-  }
-
-  if (tone === 'success') {
+    badge.style.border = `1px solid ${panelPinkTheme.warningBorder}`;
+  } else if (tone === 'success') {
+    icon.textContent = '✓';
     badge.style.background = panelPinkTheme.successBg;
     badge.style.color = panelPinkTheme.successFg;
-    return badge;
-  }
-
-  if (tone === 'danger') {
+    badge.style.border = `1px solid ${panelPinkTheme.successBorder}`;
+  } else if (tone === 'danger') {
+    icon.textContent = '!';
     badge.style.background = panelPinkTheme.dangerBg;
     badge.style.color = panelPinkTheme.dangerFg;
-    return badge;
+    badge.style.border = `1px solid ${panelPinkTheme.dangerBorder}`;
+  } else {
+    icon.textContent = '○';
+    badge.style.background = panelPinkTheme.surface;
+    badge.style.color = panelPinkTheme.muted;
+    badge.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
   }
 
-  badge.style.background = panelPinkTheme.primarySoft;
-  badge.style.color = panelPinkTheme.muted;
+  badge.append(icon, label);
   return badge;
 }
 
 function getWorkResultStats() {
   const totalQuestionCount = state.workResults.results.length;
-  const requestedCount = state.workResults.results.filter((result) => result.requested).length;
-  const resolvedCount = state.workResults.results.filter((result) => result.resolved || result.finish).length;
+  const requestedCount = state.workResults.results.filter(
+    (result) => result.requested && !result.searching && !result.retrying
+  ).length;
+  const resolvedCount = state.workResults.results.filter((result) => {
+    const tone = resolveWorkResultTone(result, false);
+    return tone === 'success' || tone === 'manual';
+  }).length;
 
   return {
     totalQuestionCount,
@@ -1727,13 +2040,10 @@ function getWorkResultStats() {
   };
 }
 
-function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
+function createWorkResultsDetail(result: SimplifyWorkResult | undefined, displayOnly = false) {
   const container = createElement('div');
-  applySectionCardStyle(container, {
-    padding: '14px',
-    background: panelPinkTheme.surface,
-    border: `1px solid ${panelPinkTheme.border}`
-  });
+  container.style.paddingTop = '14px';
+  container.style.borderTop = `1px solid ${panelPinkTheme.border}`;
   container.style.display = 'grid';
   container.style.gap = '10px';
 
@@ -1771,56 +2081,62 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
   titleWrap.append(title, metaRow);
   container.append(titleWrap);
 
-  const runtimeControls = state.workResults.runtimeControls;
-  const selectedIndex = state.workResults.currentResultIndex;
-  const canRetry = Boolean(
-    !state.workResults.resetOperation && runtimeControls?.retryQuestion && (runtimeControls.canRetryQuestion?.(selectedIndex) ?? true)
-  );
+  if (!displayOnly) {
+    const runtimeControls = state.workResults.runtimeControls;
+    const selectedIndex = state.workResults.currentResultIndex;
+    const canRetry = Boolean(
+      !state.workResults.resetOperation && runtimeControls?.retryQuestion && (runtimeControls.canRetryQuestion?.(selectedIndex) ?? true)
+    );
 
-  const detailActions = createElement('div');
-  detailActions.style.display = 'flex';
-  detailActions.style.gap = '8px';
-  detailActions.style.flexWrap = 'wrap';
+    const detailActions = createElement('div');
+    detailActions.style.display = 'flex';
+    detailActions.style.gap = '8px';
+    detailActions.style.flexWrap = 'wrap';
 
-  const retryButton = createElement('button', { text: result.retrying ? '正在重答...' : '重答本题' });
-  retryButton.disabled = !canRetry || Boolean(result.retrying);
-  retryButton.onclick = async () => {
-    if (!runtimeControls || !canRetry || result.retrying) {
-      return;
-    }
-
-    const previousResult = { ...result };
-    const retryGeneration = state.workResults.resetGeneration;
-    const isCurrentRetry = () => state.workResults.runtimeControls === runtimeControls
-      && state.workResults.resetGeneration === retryGeneration && !state.workResults.resetOperation;
-    patchWorkResult(selectedIndex, { retrying: true, error: undefined, manual: false });
-    try {
-      const retried = await runtimeControls.retryQuestion(selectedIndex);
-      if (!isCurrentRetry()) return;
-      if (retried) {
-        patchWorkResult(selectedIndex, {
-          ...retried,
-          retrying: false,
-          manual: false
-        });
-      } else {
-        patchWorkResult(selectedIndex, { ...previousResult, retrying: false });
+    const retryButton = createElement('button', { text: result.retrying ? '正在重答...' : '重答本题' });
+    retryButton.disabled = !canRetry || Boolean(result.retrying);
+    retryButton.onclick = async () => {
+      if (!runtimeControls || !canRetry || result.retrying) {
+        return;
       }
-    } catch (err) {
-      if (!isCurrentRetry()) return;
-      patchWorkResult(selectedIndex, {
-        retrying: false,
-        error: (err as Error).message || String(err)
-      });
-    }
-  };
 
-  applyActionButtonStyle(retryButton, 'primary');
-  detailActions.append(retryButton);
-  container.append(detailActions);
+      const previousResult = { ...result };
+      const retryGeneration = state.workResults.resetGeneration;
+      const isCurrentRetry = () => state.workResults.runtimeControls === runtimeControls
+        && state.workResults.resetGeneration === retryGeneration && !state.workResults.resetOperation;
+      patchWorkResult(selectedIndex, { retrying: true, searching: false, error: undefined, manual: false });
+      try {
+        const retried = await runtimeControls.retryQuestion(selectedIndex);
+        if (!isCurrentRetry()) return;
+        if (retried) {
+          patchWorkResult(selectedIndex, {
+            ...retried,
+            searching: false,
+            retrying: false,
+            manual: false
+          });
+        } else {
+          patchWorkResult(selectedIndex, { ...previousResult, retrying: false });
+        }
+      } catch (err) {
+        if (!isCurrentRetry()) return;
+        patchWorkResult(selectedIndex, {
+          searching: false,
+          retrying: false,
+          finish: false,
+          resolved: true,
+          error: (err as Error).message || String(err)
+        });
+      }
+    };
+
+    applyActionButtonStyle(retryButton, 'primary');
+    detailActions.append(retryButton);
+    container.append(detailActions);
+  }
 
   if (result.error) {
-    container.append(createErrorSummaryBlock(result.error));
+    container.append(createErrorSummaryBlock(result.error, [], displayOnly));
   }
 
   if (result.searchInfos.length === 0) {
@@ -1833,11 +2149,9 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
 
   for (const info of result.searchInfos) {
     const block = createElement('div');
-    applySectionCardStyle(block, {
-      padding: '12px',
-      background: panelPinkTheme.sectionGradient,
-      border: `1px solid ${panelPinkTheme.border}`
-    });
+    block.style.padding = '12px';
+    block.style.borderRadius = '10px';
+    block.style.background = panelPinkTheme.surface;
     block.style.display = 'grid';
     block.style.gap = '8px';
 
@@ -1863,20 +2177,37 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
     block.append(headerRow);
 
     if (info.error) {
-      block.append(createErrorSummaryBlock(info.error));
+      block.append(createErrorSummaryBlock(info.error, [], displayOnly));
     }
 
     if (info.homepage) {
-      const link = document.createElement('a');
-      link.href = info.homepage;
-      link.target = '_blank';
-      link.rel = 'noreferrer';
-      link.textContent = info.homepage;
-      link.style.display = 'block';
-      link.style.fontSize = '12px';
-      link.style.color = panelPinkTheme.link;
-      link.style.wordBreak = 'break-all';
-      block.append(link);
+      let safeHomepage: string | undefined;
+      try {
+        const parsed = new URL(info.homepage);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          safeHomepage = parsed.href;
+        }
+      } catch {
+        // Ignore malformed or non-HTTP(S) URLs.
+      }
+      if (safeHomepage) {
+        const link = document.createElement('a');
+        link.href = safeHomepage;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = info.homepage;
+        link.style.display = 'block';
+        link.style.fontSize = '12px';
+        link.style.color = panelPinkTheme.link;
+        link.style.wordBreak = 'break-all';
+        block.append(link);
+      } else {
+        const label = createElement('div', { text: info.homepage });
+        label.style.fontSize = '12px';
+        label.style.color = panelPinkTheme.muted;
+        label.style.wordBreak = 'break-all';
+        block.append(label);
+      }
     }
 
     if (info.results.length) {
@@ -1889,9 +2220,8 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
       for (const entry of info.results) {
         const item = createElement('div');
         item.style.background = panelPinkTheme.surfaceStrong;
-        item.style.borderRadius = '12px';
+        item.style.borderRadius = '8px';
         item.style.padding = '10px 12px';
-        item.style.border = `1px solid ${panelPinkTheme.border}`;
 
         const answer = createElement('div', { text: entry[1] || '空答案' });
         answer.style.fontWeight = '700';
@@ -1916,6 +2246,460 @@ function createWorkResultsDetail(result: SimplifyWorkResult | undefined) {
   return container;
 }
 
+function createExamDisplayChip(title: string, metric: string, value: string) {
+  const chip = createElement('div');
+  chip.dataset.cxExamDisplay = title;
+  chip.style.display = 'inline-flex';
+  chip.style.alignItems = 'baseline';
+  chip.style.justifyContent = 'space-between';
+  chip.style.gap = '6px';
+  chip.style.minWidth = '0';
+  chip.style.padding = '4px 8px';
+  chip.style.borderRadius = '8px';
+  chip.style.background = panelPinkTheme.surface;
+  chip.style.border = `1px solid ${panelPinkTheme.border}`;
+  chip.style.whiteSpace = 'nowrap';
+
+  const heading = createElement('span', { text: title });
+  heading.style.fontSize = '11px';
+  heading.style.fontWeight = '700';
+  heading.style.color = panelPinkTheme.muted;
+
+  const number = createElement('span', { text: value });
+  number.style.fontSize = '14px';
+  number.style.fontWeight = '800';
+  number.style.lineHeight = '1.2';
+  number.style.color = panelPinkTheme.text;
+  number.style.fontVariantNumeric = 'tabular-nums';
+
+  const caption = createElement('span', { text: metric });
+  caption.style.fontSize = '10px';
+  caption.style.color = panelPinkTheme.subtle;
+  chip.dataset.cxExamMetric = metric;
+  chip.setAttribute('role', 'group');
+  chip.setAttribute('aria-label', `${title}：${metric} ${value}`);
+  chip.append(heading, number, caption);
+  return chip;
+}
+
+/**
+ * Windows 考试客户端的紧凑 HUD 界面：只显示考试答题助手的当前状态、答题进度、
+ * 搜题进度与答案优先的双栏答题结果。外层面板免滚动即可在常见分辨率（含 720p /
+ * 1080p@150% 缩放）下完整呈现，便于“按住快捷键显示 UI”时一眼读取当前题答案。
+ */
+function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultStats>) {
+  const viewportWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+    ? window.innerWidth
+    : 1280;
+  const twoColumn = viewportWidth >= 600;
+
+  const container = createElement('div');
+  container.dataset.cxExamAssistant = 'true';
+  container.style.display = 'flex';
+  container.style.flexDirection = 'column';
+  container.style.gap = '8px';
+  container.style.flex = '1 1 auto';
+  container.style.minHeight = '0';
+  container.style.overflow = 'hidden';
+
+  const hero = createElement('div');
+  hero.style.padding = '8px 10px';
+  hero.style.borderRadius = '10px';
+  hero.style.background = panelPinkTheme.heroGradient;
+  hero.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
+  hero.style.boxShadow = panelPinkTheme.heroShadow;
+  hero.style.display = 'flex';
+  hero.style.flexWrap = 'wrap';
+  hero.style.alignItems = 'center';
+  hero.style.justifyContent = 'space-between';
+  hero.style.gap = '6px 10px';
+  hero.style.flexShrink = '0';
+
+  const title = createElement('div', { text: '考试答题助手' });
+  title.style.fontSize = '13px';
+  title.style.fontWeight = '800';
+  title.style.lineHeight = '1.25';
+  title.style.color = panelPinkTheme.text;
+  title.style.whiteSpace = 'nowrap';
+
+  const statusSection = createElement('div');
+  statusSection.dataset.cxExamSection = 'status';
+  statusSection.style.display = 'inline-flex';
+  statusSection.style.alignItems = 'center';
+  statusSection.style.minWidth = '0';
+  statusSection.style.flex = '1 1 160px';
+
+  syncWorkResultsControlDocument();
+  const runtimeControls = state.workResults.runtimeControls;
+  const isRunning = runtimeControls?.isRunning() ?? false;
+  if (isRunning && tabAnswerPause.isPaused() && !runtimeControls!.isStopped()) runtimeControls!.stop();
+  const isPaused = tabAnswerPause.isPaused() || (isRunning && runtimeControls!.isStopped());
+  const statusStrip = createPanelStatusStrip({
+    results: state.workResults.results,
+    paused: isPaused,
+    running: isRunning,
+    displayOnly: true
+  });
+  statusStrip.style.padding = '3px 8px';
+  statusStrip.style.gap = '4px';
+  statusStrip.style.flex = '1 1 auto';
+  statusStrip.style.minWidth = '0';
+  statusSection.append(statusStrip);
+
+  const displays = createElement('div');
+  displays.dataset.cxExamSection = 'displays';
+  displays.style.display = 'flex';
+  displays.style.alignItems = 'center';
+  displays.style.flexWrap = 'wrap';
+  displays.style.gap = '6px';
+  displays.style.flexShrink = '0';
+  displays.append(
+    createExamDisplayChip('答题显示', '已答题', `${stats.resolvedCount}/${stats.totalQuestionCount}`),
+    createExamDisplayChip('搜题显示', '已搜题', `${stats.requestedCount}/${stats.totalQuestionCount}`)
+  );
+
+  hero.append(title, statusSection, displays);
+  container.append(hero);
+
+  const resultsSection = createElement('div');
+  resultsSection.dataset.cxExamSection = 'results';
+  applySectionCardStyle(resultsSection, {
+    padding: '8px 10px',
+    background: panelPinkTheme.sectionGradient,
+    border: `1px solid ${panelPinkTheme.border}`
+  });
+  resultsSection.style.borderRadius = '10px';
+  resultsSection.style.display = 'flex';
+  resultsSection.style.flexDirection = 'column';
+  resultsSection.style.gap = '6px';
+  resultsSection.style.flex = '1 1 auto';
+  resultsSection.style.minHeight = '0';
+  resultsSection.style.overflow = 'hidden';
+
+  const resultsHeader = createElement('div');
+  resultsHeader.style.display = 'flex';
+  resultsHeader.style.alignItems = 'center';
+  resultsHeader.style.justifyContent = 'space-between';
+  resultsHeader.style.gap = '6px';
+  resultsHeader.style.flexWrap = 'wrap';
+  resultsHeader.style.flexShrink = '0';
+  const resultsTitle = createElement('div', { text: '答题结果' });
+  resultsTitle.style.fontSize = '13px';
+  resultsTitle.style.fontWeight = '800';
+  resultsTitle.style.lineHeight = '1.25';
+  resultsTitle.style.color = panelPinkTheme.text;
+  const summary = createElement('div', {
+    text: `共 ${stats.totalQuestionCount} 题 · 已完成 ${stats.resolvedCount} 题`
+  });
+  applyHintTextStyle(summary);
+  summary.style.fontSize = '11px';
+  resultsHeader.append(resultsTitle, summary);
+  resultsSection.append(resultsHeader);
+
+  if (state.workResults.results.length === 0) {
+    const empty = createElement('div', { text: '暂无搜索结果。开始答题后，结果会实时显示在这里。' });
+    empty.style.color = panelPinkTheme.subtle;
+    empty.style.textAlign = 'center';
+    empty.style.fontSize = '12px';
+    empty.style.padding = '14px 10px';
+    empty.style.borderRadius = '8px';
+    empty.style.background = panelPinkTheme.surface;
+    empty.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
+    resultsSection.append(empty);
+  } else {
+    const statusCounts = { active: 0, success: 0, manual: 0, danger: 0, idle: 0 };
+    for (const itemResult of state.workResults.results) {
+      const itemTone = resolveWorkResultTone(itemResult, false);
+      if (itemTone === 'active' || itemTone === 'success' || itemTone === 'manual' || itemTone === 'danger') {
+        statusCounts[itemTone] += 1;
+      } else {
+        statusCounts.idle += 1;
+      }
+    }
+
+    const legend = createElement('div');
+    legend.dataset.cxResultLegend = 'true';
+    legend.setAttribute('role', 'list');
+    legend.setAttribute('aria-label', '答题状态图例');
+    legend.style.display = 'flex';
+    legend.style.flexWrap = 'wrap';
+    legend.style.gap = '4px';
+    legend.style.flexShrink = '0';
+    const legendSpecs: Array<{
+      key: 'active' | 'success' | 'manual' | 'danger' | 'idle';
+      label: string;
+      icon: string;
+      bg: string;
+      fg: string;
+      border: string;
+      dashed?: boolean;
+    }> = [
+      { key: 'active', label: '答题中', icon: '●', bg: panelPinkTheme.activeBg, fg: panelPinkTheme.activeFg, border: panelPinkTheme.activeBorder },
+      { key: 'success', label: '已完成', icon: '✓', bg: panelPinkTheme.successBg, fg: panelPinkTheme.successFg, border: panelPinkTheme.successBorder },
+      { key: 'manual', label: '已人工答题', icon: '✎', bg: panelPinkTheme.warningBg, fg: panelPinkTheme.warningFg, border: panelPinkTheme.warningBorder },
+      { key: 'danger', label: '搜题失败', icon: '!', bg: panelPinkTheme.dangerBg, fg: panelPinkTheme.dangerFg, border: panelPinkTheme.dangerBorder },
+      { key: 'idle', label: '未答题', icon: '○', bg: panelPinkTheme.surface, fg: panelPinkTheme.muted, border: panelPinkTheme.borderStrong, dashed: true }
+    ];
+    for (const spec of legendSpecs) {
+      const count = statusCounts[spec.key];
+      const chip = createElement('span');
+      chip.setAttribute('role', 'listitem');
+      chip.dataset.cxResultLegendStatus = spec.key;
+      chip.dataset.cxResultLegendCount = String(count);
+      chip.style.display = 'inline-flex';
+      chip.style.alignItems = 'center';
+      chip.style.gap = '3px';
+      chip.style.padding = '1px 6px';
+      chip.style.borderRadius = '999px';
+      chip.style.fontSize = '10px';
+      chip.style.fontWeight = '700';
+      chip.style.lineHeight = '1.4';
+      chip.style.fontVariantNumeric = 'tabular-nums';
+      if (count > 0) {
+        chip.style.background = spec.bg;
+        chip.style.color = spec.fg;
+        chip.style.border = `1px ${spec.dashed ? 'dashed' : 'solid'} ${spec.border}`;
+      } else {
+        chip.style.background = panelPinkTheme.surfaceStrong;
+        chip.style.color = panelPinkTheme.subtle;
+        chip.style.border = `1px ${spec.dashed ? 'dashed' : 'solid'} ${panelPinkTheme.border}`;
+      }
+      const marker = createElement('span', { text: spec.icon });
+      marker.setAttribute('aria-hidden', 'true');
+      marker.style.color = count > 0 ? spec.fg : spec.border;
+      marker.style.fontSize = '9px';
+      marker.style.lineHeight = '1';
+      if (spec.key === 'active' && count > 0) {
+        marker.dataset.cxPanelPulse = 'true';
+      }
+      const text = createElement('span', { text: `${spec.label} ${count}` });
+      chip.append(marker, text);
+      legend.append(chip);
+    }
+
+    const split = createElement('div');
+    split.dataset.cxExamSplit = twoColumn ? 'columns' : 'stack';
+    split.style.display = 'grid';
+    split.style.gridTemplateColumns = twoColumn ? 'minmax(175px, 38%) minmax(0, 62%)' : 'minmax(0, 1fr)';
+    split.style.gap = '8px';
+    split.style.alignItems = 'stretch';
+    split.style.flex = '1 1 auto';
+    split.style.minHeight = '0';
+    split.style.overflow = 'hidden';
+
+    const list = createElement('div');
+    list.dataset.workResultsList = 'true';
+    list.style.display = 'flex';
+    list.style.flexDirection = 'column';
+    list.style.gap = '4px';
+    applyScrollPaneStyle(list, twoColumn ? 360 : 168);
+    list.style.maxHeight = twoColumn ? 'min(420px, calc(100vh - 210px))' : '168px';
+    list.style.minHeight = '0';
+    list.style.padding = '2px 4px 2px 2px';
+
+    const selectResult = (index: number) => {
+      state.workResults.currentResultIndex = index;
+      renderWorkResultsPanel();
+      const handlerType = state.workResults.questionPositionSyncHandlerType;
+      if (handlerType) questionPositionSyncHandlers[handlerType]?.(index);
+    };
+
+    state.workResults.results.forEach((result, index) => {
+      const item = createElement('button');
+      item.type = 'button';
+      const isSelected = index === state.workResults.currentResultIndex;
+      const tone = resolveWorkResultTone(result, false);
+      const statusText = formatWorkResultStatus(result);
+      item.dataset.cxResultRow = 'true';
+      item.dataset.cxResultStatus = tone;
+      item.dataset.cxResultSelected = isSelected ? 'true' : 'false';
+      item.setAttribute('aria-current', isSelected ? 'true' : 'false');
+      item.title = `${index + 1}. ${result.question || '未识别题目'}（${statusText}）`;
+      item.style.display = 'flex';
+      item.style.alignItems = 'center';
+      item.style.justifyContent = 'space-between';
+      item.style.gap = '6px';
+      item.style.textAlign = 'left';
+      item.style.padding = '5px 8px';
+      item.style.minHeight = '30px';
+      item.style.flexShrink = '0';
+      item.style.borderRadius = '8px';
+      item.style.cursor = 'pointer';
+      item.style.boxShadow = isSelected
+        ? `0 0 0 1px ${panelPinkTheme.primary}, 0 1px 4px ${panelShadowColor(0.10)}`
+        : 'none';
+      let statusIcon = '○';
+      let statusFg = panelPinkTheme.muted;
+      if (tone === 'active') {
+        item.style.border = `1px solid ${panelPinkTheme.activeBorder}`;
+        item.style.background = panelPinkTheme.activeBg;
+        statusIcon = '●';
+        statusFg = panelPinkTheme.activeFg;
+      } else if (tone === 'manual') {
+        item.style.border = `1px solid ${panelPinkTheme.warningBorder}`;
+        item.style.background = panelPinkTheme.warningBg;
+        statusIcon = '✎';
+        statusFg = panelPinkTheme.warningFg;
+      } else if (tone === 'success') {
+        item.style.border = `1px solid ${panelPinkTheme.successBorder}`;
+        item.style.background = panelPinkTheme.successBg;
+        statusIcon = '✓';
+        statusFg = panelPinkTheme.successFg;
+      } else if (tone === 'danger') {
+        item.style.border = `1px solid ${panelPinkTheme.dangerBorder}`;
+        item.style.background = panelPinkTheme.dangerBg;
+        statusIcon = '!';
+        statusFg = panelPinkTheme.dangerFg;
+      } else {
+        item.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
+        item.style.background = panelPinkTheme.surfaceStrong;
+      }
+      item.style.borderLeft = isSelected ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
+
+      const question = createElement('span', { text: `${index + 1}. ${result.question || '未识别题目'}` });
+      question.style.fontSize = '12px';
+      question.style.fontWeight = isSelected ? '700' : '600';
+      question.style.color = panelPinkTheme.text;
+      question.style.overflow = 'hidden';
+      question.style.textOverflow = 'ellipsis';
+      question.style.whiteSpace = 'nowrap';
+      question.style.minWidth = '0';
+      question.style.flex = '1 1 auto';
+
+      const badge = createElement('span', { text: statusIcon });
+      badge.setAttribute('aria-label', statusText);
+      badge.style.fontSize = '11px';
+      badge.style.fontWeight = '800';
+      badge.style.color = statusFg;
+      badge.style.flexShrink = '0';
+      if (tone === 'active') badge.dataset.cxPanelPulse = 'true';
+
+      item.append(question, badge);
+      item.onclick = () => selectResult(index);
+      list.append(item);
+    });
+
+    const selectedIndex = Math.max(0, Math.min(state.workResults.currentResultIndex, state.workResults.results.length - 1));
+    const selected = state.workResults.results[selectedIndex];
+    const detailCard = createElement('div');
+    detailCard.dataset.cxExamDetail = 'true';
+    detailCard.style.display = 'flex';
+    detailCard.style.flexDirection = 'column';
+    detailCard.style.gap = '6px';
+    detailCard.style.padding = '8px 10px';
+    detailCard.style.borderRadius = '8px';
+    detailCard.style.background = panelPinkTheme.surface;
+    detailCard.style.border = `1px solid ${panelPinkTheme.border}`;
+    detailCard.style.minWidth = '0';
+    detailCard.style.minHeight = '0';
+    applyScrollPaneStyle(detailCard, twoColumn ? 360 : 210);
+    detailCard.style.maxHeight = twoColumn ? 'min(420px, calc(100vh - 210px))' : '210px';
+
+    if (selected) {
+      const detailMeta = createElement('div');
+      detailMeta.style.display = 'flex';
+      detailMeta.style.alignItems = 'center';
+      detailMeta.style.justifyContent = 'space-between';
+      detailMeta.style.gap = '6px';
+      detailMeta.style.flexShrink = '0';
+
+      const qLabel = createElement('div', {
+        text: `第 ${selectedIndex + 1} 题${selected.type ? ` · ${typeof formatQuestionTypeLabel === 'function' ? formatQuestionTypeLabel(selected.type) : selected.type}` : ''}`
+      });
+      qLabel.style.fontSize = '11px';
+      qLabel.style.fontWeight = '700';
+      qLabel.style.color = panelPinkTheme.muted;
+
+      const statusChip = typeof createStatusBadge === 'function'
+        ? createStatusBadge(selected)
+        : createElement('span', { text: formatWorkResultStatus(selected) });
+      detailMeta.append(qLabel, statusChip);
+
+      const stem = createElement('div', { text: selected.question || '未识别题目' });
+      stem.title = selected.question || '未识别题目';
+      stem.style.fontSize = '12px';
+      stem.style.fontWeight = '600';
+      stem.style.lineHeight = '1.4';
+      stem.style.color = panelPinkTheme.text;
+      stem.style.display = '-webkit-box';
+      stem.style.setProperty('-webkit-line-clamp', '2');
+      stem.style.setProperty('-webkit-box-orient', 'vertical');
+      stem.style.overflow = 'hidden';
+      stem.style.flexShrink = '0';
+      applyQuestionTextWrapStyle(stem);
+
+      detailCard.append(detailMeta, stem);
+
+      if (selected.error) {
+        const errBlock = typeof createErrorSummaryBlock === 'function'
+          ? createErrorSummaryBlock(selected.error, [], true)
+          : createElement('div', { text: selected.error });
+        detailCard.append(errBlock);
+      }
+
+      const answerItems: Array<{ provider: string; answer: string }> = [];
+      const infoErrors: string[] = [];
+      for (const info of selected.searchInfos || []) {
+        const provider = String(info.name || '题库').replace(/tiku(?:adapter|helper)/gi, '题库服务');
+        if (info.error) infoErrors.push(info.error);
+        for (const entry of info.results || []) {
+          const text = String(entry[1] || '').trim();
+          if (text) answerItems.push({ provider, answer: text });
+        }
+      }
+
+      if (answerItems.length > 0) {
+        const answersWrap = createElement('div');
+        answersWrap.style.display = 'grid';
+        answersWrap.style.gap = '6px';
+        for (const entry of answerItems) {
+          const answerBox = createElement('div');
+          answerBox.style.padding = '8px 10px';
+          answerBox.style.borderRadius = '8px';
+          answerBox.style.background = panelPinkTheme.surfaceStrong;
+          answerBox.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
+
+          const answerHead = createElement('div', { text: `参考答案 · ${entry.provider}` });
+          answerHead.style.fontSize = '10px';
+          answerHead.style.fontWeight = '700';
+          answerHead.style.color = panelPinkTheme.muted;
+          answerHead.style.marginBottom = '3px';
+
+          const answerText = createElement('div', { text: entry.answer });
+          answerText.style.fontSize = '14px';
+          answerText.style.fontWeight = '800';
+          answerText.style.lineHeight = '1.45';
+          answerText.style.color = panelPinkTheme.text;
+          answerText.style.wordBreak = 'break-word';
+          applyQuestionTextWrapStyle(answerText);
+
+          answerBox.append(answerHead, answerText);
+          answersWrap.append(answerBox);
+        }
+        detailCard.append(answersWrap);
+      } else if (infoErrors.length > 0) {
+        for (const errText of infoErrors) {
+          const errBlock = typeof createErrorSummaryBlock === 'function'
+            ? createErrorSummaryBlock(errText, [], true)
+            : createElement('div', { text: errText });
+          detailCard.append(errBlock);
+        }
+      } else {
+        const noAnswer = createElement('div', { text: selected.searching ? '正在搜题中…' : '题库没有返回答案。' });
+        noAnswer.style.fontSize = '12px';
+        noAnswer.style.color = panelPinkTheme.subtle;
+        noAnswer.style.padding = '6px 0';
+        detailCard.append(noAnswer);
+      }
+    }
+
+    split.append(list, detailCard);
+    resultsSection.append(legend, split);
+  }
+  container.append(resultsSection);
+  return container;
+}
+
 function createConfigField(
   script: { cfg: Record<string, unknown>; namespace?: string },
   key: string,
@@ -1933,8 +2717,8 @@ function createConfigField(
   const governed = typeof isBrowserAnswerSetting === 'function' && isBrowserAnswerSetting(key);
   const nativeThinking = key === 'deepThinking' && typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
   const revision = governed ? runtimeStore.getProviderConfigRevision() : undefined;
-  const readOnly = nativeThinking || (governed && browserSettingsLocked());
-  const editable = () => !readOnly && (!governed || (wrap.isConnected && !browserSettingsLocked() &&
+  const readOnly = nativeThinking || (governed && browserPanelSettingsLocked());
+  const editable = () => !readOnly && (!governed || (wrap.isConnected && !browserPanelSettingsLocked() &&
     revision === runtimeStore.getProviderConfigRevision()));
 
   if (definition.label) {
@@ -1995,7 +2779,7 @@ function createConfigField(
       option.setAttribute('aria-pressed', String(selected));
       option.style.padding = '10px 12px';
       option.style.minHeight = '48px';
-      option.style.borderRadius = '12px';
+      option.style.borderRadius = '9px';
       option.style.border = selected ? `1px solid ${panelPinkTheme.borderStrong}` : `1px solid ${panelPinkTheme.border}`;
       option.style.background = selected
         ? panelPinkTheme.primarySoft
@@ -2033,13 +2817,13 @@ function createConfigField(
     toggle.style.width = '100%';
     toggle.style.padding = '12px';
     toggle.style.minHeight = '72px';
-    toggle.style.borderRadius = '14px';
+    toggle.style.borderRadius = '10px';
     toggle.style.cursor = 'pointer';
     toggle.style.textAlign = 'left';
     toggle.style.transition = 'all 0.2s ease';
     toggle.style.border = checked ? `1px solid ${panelPinkTheme.borderStrong}` : `1px solid ${panelPinkTheme.border}`;
     toggle.style.background = checked ? panelPinkTheme.primarySoft : panelPinkTheme.surfaceStrong;
-    toggle.style.boxShadow = checked ? `0 10px 24px ${panelShadowColor(0.12)}` : `0 6px 18px ${panelShadowColor(0.05)}`;
+    toggle.style.boxShadow = checked ? `0 2px 4px ${panelShadowColor(0.12)}` : `0 1px 3px ${panelShadowColor(0.05)}`;
 
     const stateText = createElement('div', { text: checked ? '已开启' : '已关闭' });
     stateText.style.fontSize = '13px';
@@ -2106,10 +2890,10 @@ function createConfigField(
     inputWrap.style.alignItems = 'center';
     inputWrap.style.gap = '8px';
     inputWrap.style.padding = '10px 12px';
-    inputWrap.style.borderRadius = '12px';
+    inputWrap.style.borderRadius = '9px';
     inputWrap.style.border = `1px solid ${panelPinkTheme.border}`;
     inputWrap.style.background = panelPinkTheme.surfaceStrong;
-    inputWrap.style.boxShadow = `0 6px 18px ${panelShadowColor(0.05)}`;
+    inputWrap.style.boxShadow = `0 1px 3px ${panelShadowColor(0.05)}`;
 
     const input = document.createElement('input');
     input.type = isVolumeField ? 'number' : inputType === 'range' ? 'range' : 'text';
@@ -2118,7 +2902,6 @@ function createConfigField(
     // 输入控件本体也必须是 ≥ 32px 的触控目标：外层容器有 padding 不代表控件可点。
     input.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
     input.style.border = 'none';
-    input.style.outline = 'none';
     input.style.background = 'transparent';
     input.style.fontSize = '13px';
     input.style.fontWeight = '700';
@@ -2206,7 +2989,7 @@ function createConfigField(
           : panelPinkTheme.surfaceStrong;
         button.style.color = selected ? panelPinkTheme.primaryDeep : panelPinkTheme.text;
         button.style.fontWeight = selected ? '700' : '600';
-        button.style.boxShadow = selected ? `0 10px 22px ${panelShadowColor(0.12)}` : `0 6px 18px ${panelShadowColor(0.05)}`;
+        button.style.boxShadow = selected ? `0 2px 4px ${panelShadowColor(0.12)}` : `0 1px 3px ${panelShadowColor(0.05)}`;
       };
 
       [0, 25, 50, 75, 100].forEach((percent) => {
@@ -2442,17 +3225,12 @@ function createStudySettingsPanel() {
     const section = createElement('div');
     section.style.display = 'grid';
     section.style.gap = '10px';
-    section.style.padding = '12px';
-    section.style.borderRadius = '16px';
-    section.style.background = panelPinkTheme.sectionGradient;
-    section.style.border = `1px solid ${panelPinkTheme.border}`;
-    section.style.boxShadow = 'inset 0 1px 0 rgba(255,255,255,0.7)';
+    section.style.padding = '12px 0 0';
+    section.style.borderTop = `1px solid ${panelPinkTheme.border}`;
 
     const sectionHeader = createElement('div');
     sectionHeader.style.display = 'grid';
     sectionHeader.style.gap = '6px';
-    sectionHeader.style.paddingBottom = '8px';
-    sectionHeader.style.borderBottom = `1px solid ${panelPinkTheme.border}`;
 
     const titleRow = createElement('div');
     titleRow.style.display = 'flex';
@@ -2487,11 +3265,9 @@ function createStudySettingsPanel() {
       const definition = studyConfigDefs[key];
       if (!definition) continue;
       const field = createConfigField(script, key, definition);
-      field.style.padding = '10px 12px';
-      field.style.borderRadius = '14px';
-      field.style.background = panelPinkTheme.surfaceStrong;
-      field.style.border = `1px solid ${panelPinkTheme.border}`;
-      field.style.boxShadow = `0 8px 20px ${panelShadowColor(0.05)}`;
+      field.style.padding = '10px';
+      field.style.borderRadius = '10px';
+      field.style.background = panelPinkTheme.surface;
       // 密集表单控件之间留足点击间距：同一网格里控件最小高度 32px、行距 10px。
       field.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
       field.style.boxSizing = 'border-box';
@@ -2644,6 +3420,9 @@ function createTikuAdapterConfigSection() {
       if (!enteredBaseurl && config.baseurl) baseurlInput.value = config.baseurl;
       setRuntimeStoreValueFromPanel(TIKU_ADAPTER_BASEURL_KEY, config.baseurl);
       setRuntimeStoreValueFromPanel(TIKU_ADAPTER_KEY_KEY, config.key);
+      if (typeof answerCache !== 'undefined') {
+        answerCache.clear();
+      }
       // 两项配置落盘后再重建状态页 fetcher，避免继续请求旧地址。
       try {
         mountServiceStatusHttpFetcher();
@@ -2885,19 +3664,22 @@ function createWorkResultsPanel() {
   // disclosure in both native builds (including the injected Windows bundle).
   const ordinaryBrowserTabs = !windowsExamOnly
     && typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && !__CXPLUS_ORDINARY_NATIVE__;
-  const locked = typeof browserSettingsLocked === 'function' && browserSettingsLocked();
-  const restrictedTab = (tab: WorkResultsPanelTab) => tab === 'tiku' || tab === 'status' || tab === 'answer';
+  const panelLocked = () => typeof browserPanelSettingsLocked === 'function' && browserPanelSettingsLocked();
+  const locked = panelLocked();
+  const restrictedTab = (tab: WorkResultsPanelTab) => (!ordinaryBrowserTabs && tab === 'tiku') || tab === 'status' || tab === 'answer';
 
   const stats = getWorkResultStats();
 
+  if (windowsExamOnly) return createExamAnswerAssistantPanel(stats);
+
   const hero = createElement('div');
-  hero.style.padding = '16px';
-  hero.style.borderRadius = '18px';
+  hero.style.padding = '14px';
+  hero.style.borderRadius = '14px';
   hero.style.background = panelPinkTheme.heroGradient;
   hero.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
   hero.style.boxShadow = panelPinkTheme.heroShadow;
   hero.style.display = 'grid';
-  hero.style.gap = '12px';
+  hero.style.gap = '14px';
 
   const heroTop = createElement('div');
   heroTop.style.display = 'flex';
@@ -2921,8 +3703,11 @@ function createWorkResultsPanel() {
 
   const metricRow = createElement('div');
   metricRow.style.display = 'grid';
-  metricRow.style.gridTemplateColumns = 'repeat(auto-fit, minmax(112px, 1fr))';
-  metricRow.style.gap = '10px';
+  metricRow.style.gridTemplateColumns = 'repeat(3, minmax(0, 1fr))';
+  metricRow.style.gap = '1px';
+  metricRow.style.background = panelPinkTheme.border;
+  metricRow.style.borderRadius = '9px';
+  metricRow.style.overflow = 'hidden';
   metricRow.append(
     createMetricChip('已搜题', `${stats.requestedCount}/${stats.totalQuestionCount}`),
     createMetricChip('已答题', `${stats.resolvedCount}/${stats.totalQuestionCount}`),
@@ -3050,7 +3835,7 @@ function createWorkResultsPanel() {
 
   const heroActions = createElement('div');
   heroActions.style.display = 'flex';
-  heroActions.style.gap = '8px';
+  heroActions.style.gap = '6px';
   heroActions.style.flexWrap = 'wrap';
   heroActions.style.alignItems = 'center';
 
@@ -3097,6 +3882,11 @@ function createWorkResultsPanel() {
   // 视觉权重明确分开，但入口一个都不少（只重排，不删功能）。
   applyActionButtonStyle(typeButton, 'default');
   applyActionButtonStyle(clearButton, 'danger');
+  for (const action of [pauseButton, typeButton, clearButton]) {
+    action.style.flex = '1 0 auto';
+    action.style.padding = '7px 3px';
+    action.style.minHeight = '36px';
+  }
   heroActions.append(typeButton, clearButton);
 
   const statusStrip = createPanelStatusStrip({
@@ -3159,7 +3949,7 @@ function createWorkResultsPanel() {
 
   if (state.workResults.results.length === 0) {
     const empty = createElement('div', { text: '暂无搜索结果。开始答题后，结果会实时显示在这里。' });
-    // 三级文字色：三主题下 ≥ 4.5:1；旧值 #94a3b8 只有 2.56:1。
+    // 三级文字色：各主题下 ≥ 4.5:1；旧值 #94a3b8 只有 2.56:1。
     empty.style.color = panelPinkTheme.subtle;
     empty.style.textAlign = 'center';
     empty.style.padding = '20px 12px';
@@ -3168,12 +3958,82 @@ function createWorkResultsPanel() {
     empty.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
     resultsSection.append(empty);
   } else {
+    const statusCounts = { active: 0, success: 0, manual: 0, danger: 0, idle: 0 };
+    for (const itemResult of state.workResults.results) {
+      const itemTone = resolveWorkResultTone(itemResult, false);
+      if (itemTone === 'active' || itemTone === 'success' || itemTone === 'manual' || itemTone === 'danger') {
+        statusCounts[itemTone] += 1;
+      } else {
+        statusCounts.idle += 1;
+      }
+    }
+
+    const legend = createElement('div');
+    legend.dataset.cxResultLegend = 'true';
+    legend.setAttribute('role', 'list');
+    legend.setAttribute('aria-label', '答题状态图例');
+    legend.style.display = 'flex';
+    legend.style.flexWrap = 'wrap';
+    legend.style.gap = '6px';
+    const legendSpecs: Array<{
+      key: 'active' | 'success' | 'manual' | 'danger' | 'idle';
+      label: string;
+      icon: string;
+      bg: string;
+      fg: string;
+      border: string;
+      dashed?: boolean;
+    }> = [
+      { key: 'active', label: '答题中', icon: '●', bg: panelPinkTheme.activeBg, fg: panelPinkTheme.activeFg, border: panelPinkTheme.activeBorder },
+      { key: 'success', label: '已完成', icon: '✓', bg: panelPinkTheme.successBg, fg: panelPinkTheme.successFg, border: panelPinkTheme.successBorder },
+      { key: 'manual', label: '已人工答题', icon: '✎', bg: panelPinkTheme.warningBg, fg: panelPinkTheme.warningFg, border: panelPinkTheme.warningBorder },
+      { key: 'danger', label: '搜题失败', icon: '!', bg: panelPinkTheme.dangerBg, fg: panelPinkTheme.dangerFg, border: panelPinkTheme.dangerBorder },
+      { key: 'idle', label: '未答题', icon: '○', bg: panelPinkTheme.surface, fg: panelPinkTheme.muted, border: panelPinkTheme.borderStrong, dashed: true }
+    ];
+    for (const spec of legendSpecs) {
+      const count = statusCounts[spec.key];
+      const chip = createElement('span');
+      chip.setAttribute('role', 'listitem');
+      chip.dataset.cxResultLegendStatus = spec.key;
+      chip.dataset.cxResultLegendCount = String(count);
+      chip.style.display = 'inline-flex';
+      chip.style.alignItems = 'center';
+      chip.style.gap = '4px';
+      chip.style.padding = '3px 8px';
+      chip.style.borderRadius = '999px';
+      chip.style.fontSize = '11px';
+      chip.style.fontWeight = '700';
+      chip.style.lineHeight = '1.35';
+      chip.style.fontVariantNumeric = 'tabular-nums';
+      if (count > 0) {
+        chip.style.background = spec.bg;
+        chip.style.color = spec.fg;
+        chip.style.border = `1px ${spec.dashed ? 'dashed' : 'solid'} ${spec.border}`;
+      } else {
+        chip.style.background = panelPinkTheme.surfaceStrong;
+        chip.style.color = panelPinkTheme.subtle;
+        chip.style.border = `1px ${spec.dashed ? 'dashed' : 'solid'} ${panelPinkTheme.border}`;
+      }
+      const marker = createElement('span', { text: spec.icon });
+      marker.setAttribute('aria-hidden', 'true');
+      marker.style.color = count > 0 ? spec.fg : spec.border;
+      marker.style.fontSize = '10px';
+      marker.style.lineHeight = '1';
+      if (spec.key === 'active' && count > 0) {
+        marker.dataset.cxPanelPulse = 'true';
+      }
+      const text = createElement('span', { text: `${spec.label} ${count}` });
+      chip.append(marker, text);
+      legend.append(chip);
+    }
+
     const list = createElement('div');
     list.dataset.workResultsList = 'true';
     list.style.display = 'grid';
     list.style.gap = '10px';
     // 长题目列表不撑爆面板：限制高度、内部滚动、滚动条收窄。
     applyScrollPaneStyle(list, 260);
+    list.style.padding = '2px 4px 2px 2px';
 
     const selectResult = (index: number) => {
       state.workResults.currentResultIndex = index;
@@ -3189,37 +4049,55 @@ function createWorkResultsPanel() {
       row.style.display = 'flex';
       row.style.flexWrap = 'wrap';
       row.style.gap = '8px';
+      row.style.padding = '4px';
 
       state.workResults.results.forEach((result, index) => {
-        const button = createElement('button', { text: String(index + 1), title: formatWorkResultStatus(result) });
-        const tone = resolveWorkResultTone(result, index === state.workResults.currentResultIndex);
-        button.style.minWidth = '38px';
+        const isSelected = index === state.workResults.currentResultIndex;
+        const tone = resolveWorkResultTone(result, false);
+        const statusText = formatWorkResultStatus(result);
+        const tileLabel = `第 ${index + 1} 题 · ${statusText}${isSelected ? '（当前选中）' : ''}`;
+        const button = createElement('button', { text: String(index + 1), title: tileLabel });
+        button.type = 'button';
+        button.dataset.cxResultTile = 'true';
+        button.dataset.cxResultStatus = tone;
+        button.dataset.cxResultSelected = isSelected ? 'true' : 'false';
+        button.setAttribute('aria-label', tileLabel);
+        button.setAttribute('aria-current', isSelected ? 'true' : 'false');
+        button.style.minWidth = '44px';
         button.style.height = '38px';
-        button.style.borderRadius = '12px';
-        button.style.border = `1px solid ${panelPinkTheme.border}`;
+        button.style.padding = '4px 10px 0 5px';
+        button.style.borderRadius = '9px';
         button.style.cursor = 'pointer';
         button.style.fontWeight = '700';
-        button.style.boxShadow = `0 6px 18px ${panelShadowColor(0.06)}`;
+        button.style.fontVariantNumeric = 'tabular-nums';
+        button.style.boxSizing = 'border-box';
 
-        if (tone === 'selected') {
-          button.style.background = panelPinkTheme.primaryGradient;
-          button.style.borderColor = panelPinkTheme.primary;
-          button.style.color = '#fff';
+        if (tone === 'active') {
+          button.style.background = panelPinkTheme.activeBg;
+          button.style.border = `1.5px solid ${panelPinkTheme.activeBorder}`;
+          button.style.color = panelPinkTheme.activeFg;
         } else if (tone === 'manual') {
           button.style.background = panelPinkTheme.warningBg;
-          button.style.borderColor = panelPinkTheme.warningFg;
+          button.style.border = `1.5px solid ${panelPinkTheme.warningBorder}`;
           button.style.color = panelPinkTheme.warningFg;
         } else if (tone === 'success') {
           button.style.background = panelPinkTheme.successBg;
-          button.style.borderColor = panelPinkTheme.successFg;
+          button.style.border = `1.5px solid ${panelPinkTheme.successBorder}`;
           button.style.color = panelPinkTheme.successFg;
         } else if (tone === 'danger') {
           button.style.background = panelPinkTheme.dangerBg;
-          button.style.borderColor = panelPinkTheme.dangerFg;
+          button.style.border = `1.5px solid ${panelPinkTheme.dangerBorder}`;
           button.style.color = panelPinkTheme.dangerFg;
         } else {
-          button.style.background = panelPinkTheme.surfaceStrong;
-          button.style.color = panelPinkTheme.text;
+          button.style.background = panelPinkTheme.surface;
+          button.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
+          button.style.color = panelPinkTheme.muted;
+        }
+
+        if (isSelected) {
+          button.style.boxShadow = `0 0 0 2px ${panelPinkTheme.surfaceStrong}, 0 0 0 4px ${panelPinkTheme.primary}`;
+          button.style.position = 'relative';
+          button.style.zIndex = '1';
         }
 
         button.onclick = () => selectResult(index);
@@ -3230,31 +4108,59 @@ function createWorkResultsPanel() {
     } else {
       state.workResults.results.forEach((result, index) => {
         const item = createElement('button');
-        const tone = resolveWorkResultTone(result, index === state.workResults.currentResultIndex);
+        item.type = 'button';
+        const isSelected = index === state.workResults.currentResultIndex;
+        const tone = resolveWorkResultTone(result, false);
+        const statusText = formatWorkResultStatus(result);
+        item.dataset.cxResultRow = 'true';
+        item.dataset.cxResultStatus = tone;
+        item.dataset.cxResultSelected = isSelected ? 'true' : 'false';
+        item.setAttribute('aria-current', isSelected ? 'true' : 'false');
         item.style.textAlign = 'left';
         item.style.padding = '12px';
         item.style.minHeight = PANEL_TOUCH_TARGET_MIN_HEIGHT;
-        item.style.borderRadius = '14px';
+        item.style.borderRadius = '10px';
         item.style.cursor = 'pointer';
-        item.style.boxShadow = `0 8px 22px ${panelShadowColor(0.06)}`;
-        item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
-
-        if (tone === 'selected') {
-          item.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
-          item.style.background = panelPinkTheme.primarySoft;
+        item.style.boxShadow = isSelected
+          ? `0 0 0 1px ${panelPinkTheme.primary}, 0 2px 6px ${panelShadowColor(0.10)}`
+          : `0 1px 3px ${panelShadowColor(0.06)}`;
+        let statusIcon = '○';
+        let statusBg = panelPinkTheme.surface;
+        let statusFg = panelPinkTheme.muted;
+        let statusBorder = `1px dashed ${panelPinkTheme.borderStrong}`;
+        if (tone === 'active') {
+          item.style.border = `1px solid ${panelPinkTheme.activeBorder}`;
+          item.style.background = panelPinkTheme.activeBg;
+          statusIcon = '●';
+          statusBg = panelPinkTheme.surfaceStrong;
+          statusFg = panelPinkTheme.activeFg;
+          statusBorder = `1px solid ${panelPinkTheme.activeBorder}`;
         } else if (tone === 'manual') {
-          item.style.border = `1px solid ${panelPinkTheme.warningFg}`;
+          item.style.border = `1px solid ${panelPinkTheme.warningBorder}`;
           item.style.background = panelPinkTheme.warningBg;
+          statusIcon = '✎';
+          statusBg = panelPinkTheme.surfaceStrong;
+          statusFg = panelPinkTheme.warningFg;
+          statusBorder = `1px solid ${panelPinkTheme.warningBorder}`;
         } else if (tone === 'success') {
-          item.style.border = `1px solid ${panelPinkTheme.successFg}`;
+          item.style.border = `1px solid ${panelPinkTheme.successBorder}`;
           item.style.background = panelPinkTheme.successBg;
+          statusIcon = '✓';
+          statusBg = panelPinkTheme.surfaceStrong;
+          statusFg = panelPinkTheme.successFg;
+          statusBorder = `1px solid ${panelPinkTheme.successBorder}`;
         } else if (tone === 'danger') {
-          item.style.border = `1px solid ${panelPinkTheme.dangerFg}`;
+          item.style.border = `1px solid ${panelPinkTheme.dangerBorder}`;
           item.style.background = panelPinkTheme.dangerBg;
+          statusIcon = '!';
+          statusBg = panelPinkTheme.surfaceStrong;
+          statusFg = panelPinkTheme.dangerFg;
+          statusBorder = `1px solid ${panelPinkTheme.dangerBorder}`;
         } else {
-          item.style.border = `1px solid ${panelPinkTheme.border}`;
+          item.style.border = `1px dashed ${panelPinkTheme.borderStrong}`;
           item.style.background = panelPinkTheme.surfaceStrong;
         }
+        item.style.borderLeft = index === state.workResults.currentResultIndex ? `4px solid ${panelPinkTheme.primary}` : '4px solid transparent';
 
         const title = createElement('div', { text: `${index + 1}. ${result.question || '未识别题目'}` });
         title.style.fontWeight = '700';
@@ -3262,23 +4168,50 @@ function createWorkResultsPanel() {
         title.style.color = panelPinkTheme.text;
         title.style.lineHeight = '1.6';
 
-        const status = createElement('div', { text: formatWorkResultStatus(result) });
-        status.style.fontSize = '12px';
-        status.style.color = panelPinkTheme.muted;
-        status.style.marginTop = '6px';
+        const statusRow = createElement('div');
+        statusRow.style.display = 'flex';
+        statusRow.style.alignItems = 'center';
+        statusRow.style.justifyContent = 'space-between';
+        statusRow.style.gap = '6px';
+        statusRow.style.flexWrap = 'wrap';
+        statusRow.style.marginTop = '6px';
 
-        item.append(title, status);
+        const status = createElement('span');
+        status.style.display = 'inline-flex';
+        status.style.alignItems = 'center';
+        status.style.gap = '4px';
+        status.style.padding = '2px 8px';
+        status.style.borderRadius = '999px';
+        status.style.fontSize = '11px';
+        status.style.fontWeight = '700';
+        status.style.background = statusBg;
+        status.style.color = statusFg;
+        status.style.border = statusBorder;
+        const iconSpan = createElement('span', { text: statusIcon });
+        iconSpan.setAttribute('aria-hidden', 'true');
+        if (tone === 'active') iconSpan.dataset.cxPanelPulse = 'true';
+        status.append(iconSpan, createElement('span', { text: statusText }));
+        statusRow.append(status);
+
+        if (isSelected) {
+          const currentTag = createElement('span', { text: '当前选中' });
+          currentTag.style.fontSize = '11px';
+          currentTag.style.fontWeight = '700';
+          currentTag.style.color = panelPinkTheme.primaryDeep;
+          statusRow.append(currentTag);
+        }
+
+        item.append(title, statusRow);
         item.onclick = () => selectResult(index);
         list.append(item);
       });
     }
 
-    resultsSection.append(list, createWorkResultsDetail(state.workResults.results[state.workResults.currentResultIndex]));
+    resultsSection.append(legend, list, createWorkResultsDetail(state.workResults.results[state.workResults.currentResultIndex]));
   }
 
   container.append(resultsSection);
-  const tikuSettings = locked ? null : createTikuAdapterConfigSection();
-  if (tikuSettings && tikuSettings.dataset.cxBrowserTikuSettings !== 'true') container.append(createTikuAdapterConfigSection());
+  const tikuSettings = locked && !ordinaryBrowserTabs ? null : createTikuAdapterConfigSection();
 
   const cacheSection = createElement('div');
   applySectionCardStyle(cacheSection, {
@@ -3350,7 +4283,7 @@ function createWorkResultsPanel() {
       item.style.borderRadius = '12px';
       item.style.padding = '10px 12px';
       item.style.background = panelPinkTheme.surfaceStrong;
-      item.style.boxShadow = `0 6px 18px ${panelShadowColor(0.05)}`;
+      item.style.boxShadow = `0 1px 3px ${panelShadowColor(0.05)}`;
 
       const title = createElement('div', { text: cache.title || '未识别题目' });
       title.style.fontSize = '13px';
@@ -3432,7 +4365,15 @@ function createWorkResultsPanel() {
   // 回归里不存在（与下面 allTabs 用字面量同一个原因），裸调用会 ReferenceError
   // 让整块面板渲染失败。失败时退化成一句文字说明，不能让状态页签变成空白。
   const statusPanel = createPanelTabPanel('status', activeTab);
-  const controlsAvailable = () => !locked && !(typeof browserSettingsLocked === 'function' && browserSettingsLocked());
+  const controlsAvailable = () => !locked && !panelLocked();
+  const refreshStatus = () => {
+    if (!controlsAvailable() || state.workResults.ui.activeTab !== 'status') return;
+    void refreshServiceStatusSnapshot().then(() => {
+      if (!controlsAvailable() || state.workResults.ui.activeTab !== 'status') return;
+      const section = state.panels.workResults?.body.querySelector<HTMLElement>('[data-cx-status-panel="true"]');
+      if (section?.isConnected) updateStatusPanelSection(section, readCachedServiceStatusSnapshot());
+    });
+  };
   if (!locked) try {
     statusPanel.append(createStatusPanelSection({
       theme: panelPinkTheme,
@@ -3441,7 +4382,7 @@ function createWorkResultsPanel() {
       onRequestRefresh: () => {
         if (!controlsAvailable() || statusPanel.isConnected === false) return;
         try {
-          void refreshServiceStatusSnapshot().then(() => { if (controlsAvailable()) renderWorkResultsPanel(); });
+          refreshStatus();
         } catch {
           // 刷新链路不可用时按钮仍可点，只是不会改变数据。
         }
@@ -3461,7 +4402,7 @@ function createWorkResultsPanel() {
 
   if (locked) {
     const notice = createElement('div', { text: ordinaryBrowserTabs
-      ? '请在「用户协议」中重新签收，恢复题库配置、题库状态和答题设置。'
+      ? '可先修改题库配置。使用题库状态和答题设置前，请在「用户协议」中点击「打开协议页」，完成签署并等待确认。'
       : '当前未获得 Windows 客户端授权。请在客户端确认协议和连接状态。' });
     notice.setAttribute('role', 'status');
     applyHintTextStyle(notice);
@@ -3471,25 +4412,29 @@ function createWorkResultsPanel() {
   container.append(
     hero,
     createPanelTabBar(
-      availableTabs.map((id) => ({ id, label: tabLabels[id], disabled: locked && restrictedTab(id) })),
+      availableTabs.map((id) => ({ id, label: tabLabels[id], disabled: locked && restrictedTab(id), guideToAgreement: ordinaryBrowserTabs })),
       activeTab,
       (tab) => {
-        if (restrictedTab(tab) && !controlsAvailable()) return;
+        const guide = restrictedTab(tab) && !controlsAvailable();
+        if (guide) {
+          if (!ordinaryBrowserTabs) return;
+          tab = 'agreement';
+        }
         if (tab === 'cache' && isShared) void nativeQuestions?.refresh();
-        if (tab === state.workResults.ui.activeTab) return;
+        if (!guide && tab === state.workResults.ui.activeTab) return;
         state.workResults.ui.activeTab = tab;
         // 切页签等于换了一屏内容：沿用旧 scrollTop 会让新页签停在中间，
         // 所以先标记「这是一次切页签」，让 renderWorkResultsPanel 放弃恢复滚动位置。
         state.workResults.ui.pendingTabScrollReset = true;
         renderWorkResultsPanel();
-        // 进入状态页时异步拉一次：先渲染缓存/样例，拉到后重渲染，不阻塞首屏。
-        // 失败不清缓存（见 status-panel.ts 的 refreshServiceStatusSnapshot）。
-        if (tab === 'status') {
-          void refreshServiceStatusSnapshot().then(() => {
-            if (state.workResults.ui.activeTab === 'status' &&
-              !(typeof browserSettingsLocked === 'function' && browserSettingsLocked())) renderWorkResultsPanel();
-          });
+        if (guide) {
+          const selected = state.panels.workResults?.body.querySelector<HTMLButtonElement>('[data-cx-panel-tab="agreement"]');
+          selected?.focus({ preventScroll: true });
+          selected?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          return;
         }
+        // 先显示缓存，异步返回时只更新状态数据，保留正在操作的控件。
+        if (tab === 'status') refreshStatus();
       }
     ),
     resultsPanel,
@@ -3590,18 +4535,22 @@ function renderWorkResultsPanel() {
   if (rendered) {
     const current = panel.body.firstElementChild;
     const retained = new Map<HTMLElement, HTMLElement>();
-    for (const tab of ['tiku', 'agreement']) {
+    for (const tab of ['tiku', 'agreement', 'status']) {
       const selector = `[data-cx-panel-tab-panel="${tab}"]`;
       const oldTab = current?.querySelector<HTMLElement>(selector);
       if (!oldTab || oldTab.parentElement !== current) continue;
       const newTab: HTMLElement | null = rendered.querySelector<HTMLElement>(selector);
       if (!newTab || newTab.parentElement !== rendered) continue;
-      const frame = tab === 'tiku' ? '[data-cx-tiku-settings-frame]' : '[data-cx-agreement-frame]';
-      if (oldTab.querySelector(frame) && (tab === 'agreement' || newTab.querySelector(frame))) retained.set(newTab, oldTab);
+      const marker = tab === 'tiku'
+        ? '[data-cx-tiku-settings-frame]'
+        : tab === 'agreement'
+          ? '[data-cx-agreement-frame]'
+          : '[data-cx-status-panel="true"]';
+      if (oldTab.querySelector(marker) && (tab === 'agreement' || newTab.querySelector(marker))) retained.set(newTab, oldTab);
     }
     if (current && retained.size) {
-      // Keep extension frames connected to preserve inputs, scroll and the
-      // reader lifetime. Move only the newly rendered siblings around them.
+      // Keep mounted extension frames and status panel connected to preserve inputs,
+      // scroll, search-history period selection, keyboard focus and reader lifetime.
       const keep = new Set(retained.values());
       for (const child of Array.from(current.children)) if (!keep.has(child as HTMLElement)) child.remove();
       const insert: Element[] = [];
@@ -3611,6 +4560,12 @@ function renderWorkResultsPanel() {
         else {
           saved.before(...insert.splice(0));
           saved.style.display = (child as HTMLElement).style.display;
+          if (saved.dataset.cxPanelTabPanel === 'status'
+            && typeof updateStatusPanelSection === 'function'
+            && typeof readCachedServiceStatusSnapshot === 'function') {
+            const section = saved.querySelector<HTMLElement>('[data-cx-status-panel="true"]');
+            if (section) updateStatusPanelSection(section, readCachedServiceStatusSnapshot());
+          }
         }
       }
       current.append(...insert);
@@ -3720,7 +4675,7 @@ function createAppsPanel() {
     item.style.borderRadius = '8px';
     item.style.padding = '10px';
     item.style.background = panelPinkTheme.surfaceStrong;
-    item.style.boxShadow = `0 6px 18px ${panelShadowColor(0.05)}`;
+    item.style.boxShadow = `0 1px 3px ${panelShadowColor(0.05)}`;
 
     const title = createElement('div', { text: cache.title || '未识别题目' });
     title.style.fontSize = '13px';
@@ -3737,17 +4692,35 @@ function createAppsPanel() {
     item.append(title, answer);
 
     if (cache.homepage) {
-      const link = document.createElement('a');
-      link.href = cache.homepage;
-      link.target = '_blank';
-      link.rel = 'noreferrer';
-      link.textContent = cache.homepage;
-      link.style.display = 'block';
-      link.style.fontSize = '12px';
-      link.style.marginTop = '4px';
-      link.style.color = panelPinkTheme.link;
-      applyQuestionTextWrapStyle(link);
-      item.append(link);
+      let safeHomepage: string | undefined;
+      try {
+        const parsed = new URL(cache.homepage);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          safeHomepage = parsed.href;
+        }
+      } catch {
+        // Ignore malformed or non-HTTP(S) URLs.
+      }
+      if (safeHomepage) {
+        const link = document.createElement('a');
+        link.href = safeHomepage;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = cache.homepage;
+        link.style.display = 'block';
+        link.style.fontSize = '12px';
+        link.style.marginTop = '4px';
+        link.style.color = panelPinkTheme.link;
+        applyQuestionTextWrapStyle(link);
+        item.append(link);
+      } else {
+        const label = createElement('div', { text: cache.homepage });
+        label.style.fontSize = '12px';
+        label.style.marginTop = '4px';
+        label.style.color = panelPinkTheme.muted;
+        applyQuestionTextWrapStyle(label);
+        item.append(label);
+      }
     }
 
     list.append(item);
@@ -3768,10 +4741,16 @@ function renderAppsPanel() {
  * 返回本次可用的外宽（含左右各一份安全边距）。
  */
 function resolvePanelOuterWidth(kind: 'workResults' | 'apps') {
-  const desired = kind === 'workResults' ? state.workResultsPanelWidth : 360;
-  const viewport = window.innerWidth || 0;
+  const baseDesired = kind === 'workResults' ? state.workResultsPanelWidth : 360;
+  const examExpanded = kind === 'workResults' && isWindowsHostRuntime() && !state.workResults?.ui?.collapsed;
+  const desired = examExpanded && baseDesired === 460 ? 640 : baseDesired;
+  const viewport = typeof window !== 'undefined' ? (window.innerWidth || 0) : 0;
   if (!Number.isFinite(viewport) || viewport <= 0) {
     return `${desired}px`;
+  }
+  if (examExpanded) {
+    const available = Math.max(240, viewport - PANEL_MIN_VIEWPORT_MARGIN * 2);
+    return `${Math.min(desired, available)}px`;
   }
   if (viewport >= PANEL_NARROW_VIEWPORT_PX) {
     return `${desired}px`;
@@ -3783,6 +4762,7 @@ function resolvePanelOuterWidth(kind: 'workResults' | 'apps') {
 
 function applyPanelVisual(panel: ScriptPanel | undefined, kind: 'workResults' | 'apps') {
   if (!panel) return;
+  const examCompact = kind === 'workResults' && isWindowsHostRuntime();
 
   panel.root.style.position = 'fixed';
   if (kind === 'workResults') {
@@ -3797,18 +4777,33 @@ function applyPanelVisual(panel: ScriptPanel | undefined, kind: 'workResults' | 
   panel.root.style.width = resolvePanelOuterWidth(kind);
   panel.root.style.boxSizing = 'border-box';
   panel.root.style.maxWidth = 'calc(100vw - 24px)';
-  panel.root.style.maxHeight = kind === 'workResults' ? '76vh' : '50vh';
-  panel.root.style.overflow = 'auto';
+  if (examCompact) {
+    const topPx = Number.parseFloat(panel.root.style.top) || 16;
+    panel.root.style.display = 'flex';
+    panel.root.style.flexDirection = 'column';
+    panel.root.style.maxHeight = `calc(100vh - ${Math.min(Math.max(topPx + 12, 24), 120)}px)`;
+    panel.root.style.overflow = 'hidden';
+  } else {
+    panel.root.style.display = '';
+    panel.root.style.flexDirection = '';
+    panel.root.style.maxHeight = kind === 'workResults' ? '76vh' : '50vh';
+    panel.root.style.overflow = 'auto';
+  }
   panel.root.style.overscrollBehavior = 'contain';
-  panel.root.style.scrollbarGutter = 'stable';
+  panel.root.style.scrollbarGutter = examCompact ? 'auto' : 'stable';
+  panel.root.style.scrollbarWidth = 'thin';
   panel.root.dataset.chaoxingPlusTheme = resolvePanelThemeName();
   panel.root.style.background = panelPinkTheme.shellGradient;
   // 不使用 backdrop-filter：它会把面板背后的页面内容整体模糊，在 CEF75 上体验尤差。
   panel.root.style.backdropFilter = 'none';
   panel.root.style.border = `1px solid ${panelPinkTheme.borderStrong}`;
   panel.root.style.boxShadow = panelPinkTheme.shellShadow;
-  panel.root.style.borderRadius = kind === 'workResults' ? '24px' : '18px';
-  panel.root.style.padding = kind === 'workResults' ? '14px' : '12px';
+  panel.root.style.borderRadius = examCompact ? '12px' : (kind === 'workResults' ? '16px' : '14px');
+  panel.root.style.fontFamily = 'system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif';
+  panel.root.style.fontSize = examCompact ? '13px' : '14px';
+  panel.root.style.lineHeight = examCompact ? '1.45' : '1.55';
+  panel.root.style.color = panelPinkTheme.text;
+  panel.root.style.padding = examCompact ? '10px' : (kind === 'workResults' ? '14px' : '12px');
   // 干玻璃表面层（78-*.md §6.2，用户裁决 Q78-2）：只保留半透明底 + 高光描边，
   // 默认不含任何模糊。做成独立层而不是改 root 的 background/border —— 那三行与
   // root 的 borderTopColor 已被 pink-panel-ui.test.mjs:160-162 与
@@ -3822,7 +4817,7 @@ function applyPanelVisual(panel: ScriptPanel | undefined, kind: 'workResults' | 
 
 function highlightPanel(panel: ScriptPanel | undefined) {
   if (!panel) return;
-  panel.root.style.outline = '2px solid #1677ff';
+  panel.root.style.outline = `2px solid ${panelPinkTheme.primaryDeep}`;
   panel.root.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   window.setTimeout(() => {
     panel.root.style.outline = '';
@@ -3845,6 +4840,11 @@ window.addEventListener('storage', (event) => {
     return;
   }
 
+  if (event.key === TIKU_ADAPTER_BASEURL_KEY || event.key === TIKU_ADAPTER_KEY_KEY) {
+    answerCache.clear();
+    return;
+  }
+
   if (!nativeCacheMode && event.key === QUESTION_CACHE_KEY) {
     if (applyQuestionCaches(parseStoredValue(event.newValue, [] as QuestionCache[]))) {
       renderWorkResultsPanel();
@@ -3856,11 +4856,12 @@ if (usesBrowserAgreementGate()) {
   onBrowserDeepThinkingChanged(renderWorkResultsPanel);
   onBrowserSettingsLockChanged(() => {
     invalidateServiceStatusSnapshot();
+    answerCache.clear();
     if (nativeQuestions) {
       nativeQuestions.reset();
-      if (!browserSettingsLocked()) void nativeQuestions.refresh();
+      if (!browserPanelSettingsLocked()) void nativeQuestions.refresh();
     }
-    if (browserSettingsLocked()) state.workResults.ui.pendingTabScrollReset = true;
+    if (browserPanelSettingsLocked()) state.workResults.ui.pendingTabScrollReset = true;
     renderWorkResultsPanel();
   });
 }
@@ -3893,6 +4894,7 @@ document.addEventListener('chaoxing-plus:shared-store-hydrate', (event) => {
   const statusProviderRevision = runtimeStore.getProviderConfigRevision();
   if (statusProviderRevision !== lastStatusProviderRevision) {
     lastStatusProviderRevision = statusProviderRevision;
+    answerCache.clear();
     shouldRefreshWorkResultsPanel = true;
   }
 
@@ -4067,17 +5069,20 @@ export const CommonProject = Project.create({
             setWorkResults(
               state.workResults.results.map((item) => ({
                 ...item,
+                searching: false,
                 retrying: false
-              }))
+              })),
+              { preserveExisting: false }
             );
           },
           patchResult(index: number, patch: Partial<SimplifyWorkResult>) {
             patchWorkResult(index, patch);
           },
-          updateWorkStateByResults(results: { requested: boolean; resolved: boolean }[]) {
+          updateWorkStateByResults(results: { requested: boolean; searching?: boolean; resolved: boolean }[]) {
             const merged = state.workResults.results.map((item, index) => ({
               ...item,
               requested: results[index]?.requested ?? item.requested,
+              searching: results[index]?.searching ?? item.searching,
               resolved: results[index]?.resolved ?? item.resolved
             }));
             setWorkResults(merged);
@@ -4133,17 +5138,11 @@ export const CommonProject = Project.create({
             mode: SearchCacheMode = 'normal',
             identity?: QuestionCacheIdentity
           ) {
-            const cacheKey = answerCacheKey(title, mode, identity);
             if (!isLocalQuestionCacheEnabled()) {
-              return provider().then((result) => {
-                if (Array.isArray(result)) {
-                  if (shouldCacheSearchInfos(result)) {
-                    answerCache.set(cacheKey, result as SearchInformation[]);
-                  }
-                }
-                return result;
-              });
+              return provider();
             }
+            const cacheKey = answerCacheKey(title, mode, identity);
+            const initialEvidence = identity?.questionEvidence ? { ...identity.questionEvidence } : undefined;
 
             if (typeof nativeQuestions !== 'undefined' && nativeQuestions) await nativeQuestions.refresh();
             if (answerCache.has(cacheKey)) {
@@ -4163,7 +5162,15 @@ export const CommonProject = Project.create({
             return provider().then((result) => {
               if (Array.isArray(result)) {
                 if (shouldCacheSearchInfos(result)) {
-                  answerCache.set(cacheKey, result as SearchInformation[]);
+                  // A fallback can add a screenshot digest while awaiting the provider.
+                  // Do not publish its answer under the initial text-only key.
+                  if (identity?.questionEvidence?.questionScreenshot && initialEvidence) {
+                    if (answerCacheKey(title, mode, { ...identity, questionEvidence: initialEvidence }) === cacheKey) {
+                      answerCache.set(answerCacheKey(title, mode, identity), result as SearchInformation[]);
+                    }
+                  } else {
+                    answerCache.set(cacheKey, result as SearchInformation[]);
+                  }
                 }
               }
               return result;
@@ -4197,4 +5204,3 @@ export const CommonProject = Project.create({
     }
   }
 });
-

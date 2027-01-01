@@ -42,6 +42,16 @@ test('native browser startup allows a cold first response beyond the normal comm
   assert.match(result.stdout, /PASS delayed-startup cleaned/);
 });
 
+test('native browser handshake keeps reading while a spawned pipe worker survives the initial process', { skip: !nativeAvailable, timeout: 50_000 }, async () => {
+  const directory = createTestDirectory('browser-relaunch'), source = signer(), packageFile = path.join(directory, 'fixture.crx');
+  await writeFile(packageFile, source.package(entries()));
+  const result = await run([nativeExe, packageFile, '--expected-id', source.id, '--startup-probe'], 45_000, {
+    CX_BROWSER_SESSION_FIXTURE_ID: source.id, CX_BROWSER_SESSION_FIXTURE_RELAUNCH: '1'
+  });
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /PASS delayed-startup cleaned/);
+});
+
 test('native browser startup keeps a total deadline and names the failed command', { skip: !nativeAvailable, timeout: 50_000 }, async () => {
   const directory = createTestDirectory('browser-start-deadline'), source = signer(), packageFile = path.join(directory, 'fixture.crx');
   await writeFile(packageFile, source.package(entries()));
@@ -154,7 +164,10 @@ for (const [name, ...candidates] of browserCandidates) {
     try {
       await writeFile(packageFile, source.package(entries()));
       const result = await run([browser, packageFile, '--expected-id', source.id, '--window-close'], 90_000);
-      assert.equal(result.code, 0, result.stdout + result.stderr);
+      const stage = result.stdout.match(/^(?:WINDOW_[A-Z_]+|[A-Z_]+_MISMATCH|(?:SECOND_)?PROFILE_REMAINS)$/gm)?.at(-1) ||
+        (result.stdout.includes('SECOND profile=') ? 'SECOND' : result.stdout.includes('STARTED id=') ? 'FIRST' : 'START');
+      assert.equal(result.code, 0, 'OWNED_SESSION_' + stage);
+      assert.match(result.stdout, /^WINDOW_CLOSE_POSTED$/m);
       assert.match(result.stdout, /PASS last-window-close cleaned/);
       assert.match(result.stdout, /PASS loaded-extension settings-injected two-isolated-profiles both-cleaned/);
       const profiles = [...result.stdout.matchAll(/(?:STARTED id=\w+|SECOND) profile=([^\r\n]+)/g)].map(match => match[1]);

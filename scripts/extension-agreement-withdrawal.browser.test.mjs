@@ -139,36 +139,57 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   const statusPage=await browser.newPage();
   await statusPage.goto('https://fixture.chaoxing.com:'+listener.address().port+'/owned-status');
   const checkLockedTabs = async page => {
-    await page.waitForFunction(() => ['tiku','status','answer'].every(name => {
+    await page.waitForFunction(() => ['status','answer'].every(name => {
       const tab = document.querySelector('[data-cx-panel-tab="'+name+'"]');
-      return tab?.disabled && tab.getAttribute('aria-disabled') === 'true';
+      return tab && !tab.disabled && tab.getAttribute('aria-disabled') === 'true';
     }), {timeout:10000, polling:100});
-    assert.equal(await page.$('iframe[data-cx-tiku-settings-frame]'), null);
-    assert.equal(await page.$('[data-cx-status-kind]'), null, 'the signed status snapshot was removed');
-    assert.ok(await page.$('[data-cx-panel-tab="agreement"][aria-selected="true"]'));
-    assert.ok(await page.$eval('[data-cx-panel-tab="agreement"]', tab => {
-      const visible = tab.parentElement.getBoundingClientRect(), rect = tab.getBoundingClientRect();
-      return rect.left >= visible.left - 1 && rect.right <= visible.right + 1;
-    }), 'the agreement tab scrolls into view after withdrawal');
+    assert.ok(await page.$('[data-cx-panel-tab="tiku"]:enabled:not([aria-disabled="true"])'));
+    assert.ok(await page.$('iframe[data-cx-tiku-settings-frame]'));
+    assert.equal(await page.$('[data-cx-status-kind], [data-cx-panel-tab-panel="answer"] button'), null,
+      'protected controls and any stale status snapshot are removed');
   };
-  const checkLockedForm = async page => {
-    await page.waitForFunction(() => !document.querySelector('.source-agreement').hidden
-      && Array.from(document.querySelectorAll('input,button')).every(el=>el.disabled),
-    {timeout:10000,polling:100});
-    assert.deepEqual(await page.$$eval('input', inputs=>inputs.map(el=>el.value)),['','']);
-    assert.equal(await page.$eval('.source-agreement',link=>link.href), readerURL);
-    assert.match(await page.$eval('.source-status',el=>el.textContent), /锁定.*重新签署/);
+  const expectGuide = async (page, name, keyboard = false) => {
+    await page.bringToFront();
+    await checkLockedTabs(page);
+    const tab = '[data-cx-panel-tab="'+name+'"]';
+    if (keyboard) {
+      await page.focus(tab);
+      await page.keyboard.press('Enter');
+    } else await page.click(tab);
+    const selected = '[data-cx-panel-tab="agreement"][aria-selected="true"]';
+    await page.waitForSelector(selected, {visible:true,timeout:6000});
+    assert.ok(await page.$eval(selected, tab => {
+      const visible = tab.parentElement.getBoundingClientRect(), rect = tab.getBoundingClientRect();
+      return rect.left >= visible.left - 1 && rect.right <= visible.right + 1 && document.activeElement === tab;
+    }), 'the selected agreement tab is in view and receives focus');
+    const frame = await (await page.waitForSelector('iframe[data-cx-agreement-frame]', {visible:true})).contentFrame();
+    await frame.waitForSelector('a[href$="extension-agreement.html"]',{visible:true});
+    assert.equal(await frame.$eval('a',link=>link.href),readerURL);
+    assert.ok(await frame.$eval('a',link=>link.getBoundingClientRect().bottom <= innerHeight),
+      'the signing link is visible before scrolling through a long notice');
+    assert.equal(await frame.$('.accept'),null,'guidance is read-only and cannot sign on behalf of the user');
+  };
+  const checkLocalForm = async page => {
+    await page.waitForFunction(base => document.querySelector('.source-base')?.value === base
+      && document.querySelector('.source-key')?.value === '' && document.querySelector('.source-website')?.disabled
+      && ['source-base','source-key','source-save','source-cancel','source-clear','source-probe']
+        .every(name=>document.querySelector('.'+name+':enabled')), {timeout:10000,polling:100}, base);
   };
   const inspectStatus=async kind=>{
     await statusPage.bringToFront();
-    await statusPage.waitForSelector('[data-cx-panel-tab="status"]');
+    await statusPage.waitForSelector('[data-cx-panel-tab="status"]:not([aria-disabled="true"])');
     await statusPage.evaluate(() => {
       document.querySelector('[data-cx-panel-tab="overview"]').click();
       document.querySelector('[data-cx-panel-tab="status"]').click();
     });
     await statusPage.waitForSelector('[data-cx-status-kind="'+kind+'"]',{timeout:10000});
   };
-  await inspectStatus('agreement-required');
+  await ui(statusPage,'完整阅读并同意');
+  await click(statusPage,'dismiss');
+  await expectGuide(statusPage,'status');
+  await statusPage.click('[data-cx-panel-tab="overview"]');
+  await expectGuide(statusPage,'answer',true);
+  assert.equal(observed.length,0,'using either restricted tab never consents');
   assert.deepEqual(statusReads, []);
   const tabA=await openDiagnosticPage(browser),tabB=await openDiagnosticPage(browser);
   assert.equal(await tabA.$('pierce/.withdraw-start'),null,'withdrawal has no website control');
@@ -220,31 +241,36 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   assert.equal(accepted,false);
   await checkLockedTabs(statusPage);
   await checkLockedTabs(configPage);
-  await checkLockedForm(settings);
-  await popup.waitForSelector('#open-settings[aria-disabled="true"]:not([href])');
+  await checkLocalForm(settings);
+  assert.ok(await statusPage.$('[data-cx-panel-tab="agreement"][aria-selected="true"]'));
+  assert.ok(await configPage.$('[data-cx-panel-tab="tiku"][aria-selected="true"]'));
+  await checkLocalForm(panel);
   await checkPopup('withdrawn', '已停止联网');
   assert.equal(await popup.$eval('#open-agreement',el=>el.href),readerURL);
-  assert.equal(await popup.$eval('#open-chaoxing',el=>el.disabled),false);
-  const openPages=(await browser.pages()).length;
+  assert.equal(await popup.$eval('#open-settings',el=>el.href),settingsURL);
+  const beforeOpen=new Set(browser.targets());
   await popup.bringToFront();
   await popup.click('#open-settings');
+  const opened=await (await browser.waitForTarget(target=>target.type()==='page'&&target.url()===settingsURL&&
+    !beforeOpen.has(target),{timeout:10000})).page();
+  await checkLocalForm(opened);
+  await opened.close();
   await settings.bringToFront();
-  await settings.click('.source-website');
-  const blocked=await settings.evaluate(async ({wrongBase})=>{
-    const request=(operation,extra)=>chrome.runtime.sendMessage({kind:'chaoxing-plus:agreement',operation,...extra});
-    return [await request('source-settings'),await request('configure-source',{base:wrongBase,key:'untrusted-change'}),
-      await request('clear-source-key'),await request('diagnose')];
-  },{wrongBase:'https://draft.invalid/unsaved'});
-  assert.deepEqual(blocked[0],{locked:true,editable:false,serviceBase:'',website:'',hasToken:false});
-  assert.equal(blocked[1].locked,true);
-  assert.deepEqual(blocked[2],{locked:true,cleared:false});
-  assert.deepEqual(blocked[3],{state:'agreement-required'});
+  await settings.click('.source-probe');
+  await settings.waitForSelector('.source-agreement:not([hidden])',{visible:true});
+  assert.equal(await settings.$eval('.source-agreement',link=>link.href),readerURL);
+  assert.match(await settings.$eval('.source-status',el=>el.textContent), /协议/);
+  await settings.click('.source-clear');
+  await settings.click('.source-clear');
+  await settings.waitForFunction(()=>document.querySelector('.source-status').textContent.includes('已移除本地令牌'));
+  await settings.type('.source-key',token);
+  await settings.click('.source-save');
+  await settings.waitForFunction(()=>document.querySelector('.source-status').textContent.includes('题库地址已确认'));
   await settings.reload();
-  await checkLockedForm(settings);
-  await popup.bringToFront();
+  await checkLocalForm(settings);
   await popup.reload();
   await popup.waitForSelector('#settings-lock-hint:not([hidden])');
-  assert.equal((await browser.pages()).length,openPages,'no disabled navigation created a new tab');
+  await expectGuide(statusPage,'answer',true);
   assert.deepEqual(statusReads, [], 'withdrawn profiles do not fetch summary or series');
   const tabC = await openDiagnosticPage(browser);
   await ui(tabC, '已撤回本设备');
@@ -261,7 +287,7 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   const previewReads = apiRequests.length;
   assert.ok(previewReads > afterWithdrawal, 'only the explicit internal review may check the provider again');
   await checkLockedTabs(statusPage);
-  await checkLockedForm(settings);
+  await checkLocalForm(settings);
   assert.deepEqual(apiRequests.slice(previewReads), [], 'preview alone never restarts the status consumer');
   cutNextAccept = true;
   await clickAccept(reader);
@@ -275,8 +301,8 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   });
   assert.equal(accepted, false, 'a lost connection before commit is not a consent receipt');
   await checkLockedTabs(configPage);
-  await checkLockedForm(settings);
-  assert.equal(await popup.$('#open-settings[href]'),null,'an unsynchronized click does not unlock settings');
+  await checkLocalForm(settings);
+  assert.ok(await popup.$('#open-settings[href]'),'local configuration remains available until confirmation');
   await checkPopup('sync-pending', '等待签收记录同步');
   const alarm = 'agreement.offline-recheck', intentKey = 'agreement.pending-consent.v1';
   await reader.waitForFunction(async name => (await chrome.alarms.get(name))?.periodInMinutes === 5,

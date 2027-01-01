@@ -29,6 +29,7 @@ void *__cdecl memcpy(void *dst, const void *src, size_t count) {
 extern FARPROC g_winmm_table[];
 extern const char *g_winmm_names[];
 extern int g_winmm_count;
+extern int __cdecl winmm_missing(void);
 
 typedef struct MY_LIST_ENTRY { struct MY_LIST_ENTRY *Flink; struct MY_LIST_ENTRY *Blink; } MY_LIST_ENTRY;
 typedef struct MY_LDR_ENTRY {
@@ -68,6 +69,8 @@ static BOOL proxy_inline_hook_getcmdline(void) {
     BYTE *target;
     DWORD oldProtect = 0;
     BYTE *trampoline;
+    INT32 origRel;
+    BYTE *origDest;
     k32 = GetModuleHandleW(L"kernel32.dll");
     if (!k32) return FALSE;
     target = (BYTE *)GetProcAddress(k32, "GetCommandLineW");
@@ -76,15 +79,24 @@ static BOOL proxy_inline_hook_getcmdline(void) {
     if (target[0] != 0xE9) return FALSE; /* 只处理转发跳转（jmp rel32）形式 */
     trampoline = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!trampoline) return FALSE;
-    CopyMemory(trampoline, target, 5);
-    trampoline[5] = 0xE9;
-    *(DWORD *)(trampoline + 6) = (DWORD)((target + 5) - (trampoline + 10));
+    /* 重定位相对跳转偏移：按 trampoline 地址重新计算到原始目标的 rel32。 */
+    origRel = *(INT32 *)(target + 1);
+    origDest = target + 5 + origRel;
+    trampoline[0] = 0xE9;
+    *(INT32 *)(trampoline + 1) = (INT32)(origDest - (trampoline + 5));
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
     g_trampoline = trampoline;
     g_originalGetCommandLineW = (GETCMDLINE)trampoline;
-    if (!VirtualProtect(target, 8, PAGE_EXECUTE_READWRITE, &oldProtect)) return FALSE;
+    if (!VirtualProtect(target, 8, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        g_trampoline = NULL;
+        g_originalGetCommandLineW = NULL;
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return FALSE;
+    }
     target[0] = 0xE9;
-    *(DWORD *)(target + 1) = (DWORD)((BYTE *)proxy_GetCommandLineW - (target + 5));
+    *(INT32 *)(target + 1) = (INT32)((BYTE *)proxy_GetCommandLineW - (target + 5));
     VirtualProtect(target, 8, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), target, 8);
     return TRUE;
 }
 /* ---- 日志：%TEMP%\cxhook-<pid>.log ---- */
@@ -215,9 +227,13 @@ static void proxy_patch_module_iat(HMODULE module) {
     if (!nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress) return;
     descriptor = (IMAGE_IMPORT_DESCRIPTOR *)((BYTE *)module + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
     while (descriptor && descriptor->Name) {
-        IMAGE_THUNK_DATA *lookup = (IMAGE_THUNK_DATA *)((BYTE *)module + descriptor->OriginalFirstThunk);
-        IMAGE_THUNK_DATA *address = (IMAGE_THUNK_DATA *)((BYTE *)module + descriptor->FirstThunk);
-        if (!lookup) lookup = address;
+        IMAGE_THUNK_DATA *address;
+        IMAGE_THUNK_DATA *lookup;
+        if (!descriptor->FirstThunk) { ++descriptor; continue; }
+        address = (IMAGE_THUNK_DATA *)((BYTE *)module + descriptor->FirstThunk);
+        lookup = descriptor->OriginalFirstThunk
+            ? (IMAGE_THUNK_DATA *)((BYTE *)module + descriptor->OriginalFirstThunk)
+            : address;
         while (lookup && lookup->u1.AddressOfData) {
             if (!IMAGE_SNAP_BY_ORDINAL(lookup->u1.Ordinal)) {
                 IMAGE_IMPORT_BY_NAME *name = (IMAGE_IMPORT_BY_NAME *)((BYTE *)module + lookup->u1.AddressOfData);
@@ -307,7 +323,7 @@ static void proxy_rewrite_peb_command_line(void) {
 /* ---- 通过 cef_initialize 强制端口 ----
    超星 4.3.0.4 忽略命令行开关，但 CEF 仍会读 CefSettings。
    在 cef_initialize 调用前把 settings->remote_debugging_port 设为固定端口。 */
-typedef int (__cdecl *CEF_INITIALIZE)(const void *args, void *settings, void *application, void *sandbox);
+typedef int (__cdecl *CEF_INITIALIZE)(const void *args, const void *settings, void *application, void *sandbox);
 static CEF_INITIALIZE g_realCefInit;
 static int g_forcedPort;
 
@@ -494,7 +510,6 @@ static void proxy_hook_command_line(void) {
 /* ---- CEF 入口补丁 ----
    libcef 的导入序号早于 winmm，命令行可能在我们的 DllMain 之前就被读取。
    因此在工作线程里替换主程序 IAT 中的 cef_initialize：调用真实函数前再改写一次 PEB 命令行。 */
-typedef int (__cdecl *CEF_INITIALIZE)(const void *args, const void *settings, void *application, void *sandbox);
 static CEF_INITIALIZE g_realCefInitialize;
 
 static int __cdecl proxy_cef_initialize_hook(const void *args, const void *settings, void *application, void *sandbox) {
@@ -517,9 +532,13 @@ static BOOL proxy_patch_module_iat_named(HMODULE module, const char *importName,
     if (!nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress) return FALSE;
     descriptor = (IMAGE_IMPORT_DESCRIPTOR *)((BYTE *)module + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
     while (descriptor && descriptor->Name) {
-        IMAGE_THUNK_DATA *lookup = (IMAGE_THUNK_DATA *)((BYTE *)module + descriptor->OriginalFirstThunk);
-        IMAGE_THUNK_DATA *address = (IMAGE_THUNK_DATA *)((BYTE *)module + descriptor->FirstThunk);
-        if (!lookup) lookup = address;
+        IMAGE_THUNK_DATA *address;
+        IMAGE_THUNK_DATA *lookup;
+        if (!descriptor->FirstThunk) { ++descriptor; continue; }
+        address = (IMAGE_THUNK_DATA *)((BYTE *)module + descriptor->FirstThunk);
+        lookup = descriptor->OriginalFirstThunk
+            ? (IMAGE_THUNK_DATA *)((BYTE *)module + descriptor->OriginalFirstThunk)
+            : address;
         while (lookup && lookup->u1.AddressOfData) {
             if (!IMAGE_SNAP_BY_ORDINAL(lookup->u1.Ordinal)) {
                 IMAGE_IMPORT_BY_NAME *name = (IMAGE_IMPORT_BY_NAME *)((BYTE *)module + lookup->u1.AddressOfData);
@@ -547,8 +566,7 @@ static GPA_FN g_realGetProcAddress;
 static void *g_realCefInitAddr;
 
 static int __cdecl proxy_cef_init_wrapper(const void *args, void *settings, void *application, void *sandbox) {
-    typedef int (__cdecl *CEF_INIT_FN)(const void *, void *, void *, void *);
-    CEF_INIT_FN real = (CEF_INIT_FN)g_realCefInitAddr;
+    CEF_INITIALIZE real = (CEF_INITIALIZE)g_realCefInitAddr;
     if (settings) {
         DWORD reportedSize = *(DWORD *)settings;
         char line[64];
@@ -605,22 +623,44 @@ static BOOL proxy_inline_hook(void *targetAddr, void *hookAddr, void **trampolin
     else return FALSE;
     trampoline = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!trampoline) return FALSE;
-    CopyMemory(trampoline, target, patchLength);
-    trampoline[patchLength] = 0xE9;
-    *(DWORD *)(trampoline + patchLength + 1) = (DWORD)((target + patchLength) - (trampoline + patchLength + 5));
-    if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) return FALSE;
     if (patchLength == 5) {
+        /* 重定位 jmp rel32 目标，避免复制到 trampoline 后跳偏。 */
+        INT32 origRel = *(INT32 *)(target + 1);
+        BYTE *origDest = target + 5 + origRel;
+        trampoline[0] = 0xE9;
+        *(INT32 *)(trampoline + 1) = (INT32)(origDest - (trampoline + 5));
+    } else {
+        /* x86 32 位 FF 25 imm32 是绝对间接跳转，直接复制 6 字节即可保持目标不变。 */
+        CopyMemory(trampoline, target, 6);
+        trampoline[6] = 0xE9;
+        *(INT32 *)(trampoline + 7) = (INT32)((target + 6) - (trampoline + 11));
+    }
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
+    if (patchLength == 5) {
+        if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            VirtualFree(trampoline, 0, MEM_RELEASE);
+            return FALSE;
+        }
         target[0] = 0xE9;
-        *(DWORD *)(target + 1) = (DWORD)((BYTE *)hookAddr - (target + 5));
+        *(INT32 *)(target + 1) = (INT32)((BYTE *)hookAddr - (target + 5));
     } else {
         void **slot = (void **)VirtualAlloc(NULL, sizeof(void *), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (!slot) return FALSE;
+        if (!slot) {
+            VirtualFree(trampoline, 0, MEM_RELEASE);
+            return FALSE;
+        }
         *slot = hookAddr;
+        if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            VirtualFree(slot, 0, MEM_RELEASE);
+            VirtualFree(trampoline, 0, MEM_RELEASE);
+            return FALSE;
+        }
         target[0] = 0xFF;
         target[1] = 0x25;
         *(DWORD *)(target + 2) = (DWORD)slot;
     }
     VirtualProtect(target, 16, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), target, 16);
     if (trampolineOut) *trampolineOut = trampoline;
     return TRUE;
 }
@@ -661,19 +701,46 @@ static BOOL proxy_patch_pushret(void *targetAddr, void *hookAddr, void **trampol
     BYTE *trampoline;
     DWORD oldProtect = 0;
     if (!target || !hookAddr) return FALSE;
-    /* 支持两种 32 位序言：
-       55 8B EC 83 EC xx        → 6 字节 push/ret 补丁
-       8B FF 55 8B EC           → 热补丁序言，5 字节边界，patch 在 +2 */
+    /* 支持三种 32 位序言：
+       8B FF 55 8B EC           → 热补丁序言（5 字节边界），使用 target[-5..-1] 热补丁槽或在 +0 写 5 字节 E9
+       55 89 E5 53 57 56        → GCC/MinGW 序言（6 字节边界）
+       55 8B EC 83 EC xx        → MSVC 序言（6 字节边界） */
     if (target[0] == 0x8B && target[1] == 0xFF && target[2] == 0x55 && target[3] == 0x8B && target[4] == 0xEC) {
         BYTE *tramp2 = (BYTE *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        BOOL hotpatchable = FALSE;
         if (!tramp2) return FALSE;
         CopyMemory(tramp2, target, 5);
         tramp2[5] = 0xE9;
-        *(DWORD *)(tramp2 + 6) = (DWORD)((target + 5) - (tramp2 + 10));
-        if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) return FALSE;
-        target[2] = 0xE9;
-        *(DWORD *)(target + 3) = (DWORD)((BYTE *)hookAddr - (target + 7));
-        VirtualProtect(target, 16, oldProtect, &oldProtect);
+        *(INT32 *)(tramp2 + 6) = (INT32)((target + 5) - (tramp2 + 10));
+        FlushInstructionCache(GetCurrentProcess(), tramp2, 64);
+        if (((ULONG_PTR)target & 0xFFF) >= 5) {
+            int p;
+            hotpatchable = TRUE;
+            for (p = -5; p < 0; ++p) {
+                if (target[p] != 0x90 && target[p] != 0xCC) { hotpatchable = FALSE; break; }
+            }
+        }
+        if (hotpatchable) {
+            if (!VirtualProtect(target - 5, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+                VirtualFree(tramp2, 0, MEM_RELEASE);
+                return FALSE;
+            }
+            target[-5] = 0xE9;
+            *(INT32 *)(target - 4) = (INT32)((BYTE *)hookAddr - target);
+            target[0] = 0xEB;
+            target[1] = 0xF9;
+            VirtualProtect(target - 5, 16, oldProtect, &oldProtect);
+            FlushInstructionCache(GetCurrentProcess(), target - 5, 16);
+        } else {
+            if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+                VirtualFree(tramp2, 0, MEM_RELEASE);
+                return FALSE;
+            }
+            target[0] = 0xE9;
+            *(INT32 *)(target + 1) = (INT32)((BYTE *)hookAddr - (target + 5));
+            VirtualProtect(target, 16, oldProtect, &oldProtect);
+            FlushInstructionCache(GetCurrentProcess(), target, 16);
+        }
         if (trampolineOut) *trampolineOut = tramp2;
         return TRUE;
     }
@@ -683,12 +750,17 @@ static BOOL proxy_patch_pushret(void *targetAddr, void *hookAddr, void **trampol
         if (!tramp3) return FALSE;
         CopyMemory(tramp3, target, 6);
         tramp3[6] = 0xE9;
-        *(DWORD *)(tramp3 + 7) = (DWORD)((target + 6) - (tramp3 + 11));
-        if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) return FALSE;
+        *(INT32 *)(tramp3 + 7) = (INT32)((target + 6) - (tramp3 + 11));
+        FlushInstructionCache(GetCurrentProcess(), tramp3, 64);
+        if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            VirtualFree(tramp3, 0, MEM_RELEASE);
+            return FALSE;
+        }
         target[0] = 0x68;
         *(DWORD *)(target + 1) = (DWORD)hookAddr;
         target[5] = 0xC3;
         VirtualProtect(target, 16, oldProtect, &oldProtect);
+        FlushInstructionCache(GetCurrentProcess(), target, 16);
         if (trampolineOut) *trampolineOut = tramp3;
         return TRUE;
     }
@@ -707,12 +779,17 @@ static BOOL proxy_patch_pushret(void *targetAddr, void *hookAddr, void **trampol
     if (!trampoline) return FALSE;
     CopyMemory(trampoline, target, 6);
     trampoline[6] = 0xE9;
-    *(DWORD *)(trampoline + 7) = (DWORD)((target + 6) - (trampoline + 11));
-    if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) return FALSE;
+    *(INT32 *)(trampoline + 7) = (INT32)((target + 6) - (trampoline + 11));
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 64);
+    if (!VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return FALSE;
+    }
     target[0] = 0x68;                 /* push imm32 */
     *(DWORD *)(target + 1) = (DWORD)hookAddr;
     target[5] = 0xC3;                 /* ret */
     VirtualProtect(target, 16, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), target, 16);
     if (trampolineOut) *trampolineOut = trampoline;
     return TRUE;
 }
@@ -750,10 +827,14 @@ static void proxy_init_table(void) {
     }
     path[at] = 0;
     g_realWinmm = LoadLibraryW(path);
-    if (!g_realWinmm) { proxy_append("winmm proxy: real winmm not found"); return; }
+    if (!g_realWinmm) {
+        for (i = 0; i < (DWORD)g_winmm_count; ++i) g_winmm_table[i] = (FARPROC)winmm_missing;
+        proxy_append("winmm proxy: real winmm not found");
+        return;
+    }
     for (i = 0; i < (DWORD)g_winmm_count; ++i) {
         FARPROC proc = GetProcAddress(g_realWinmm, g_winmm_names[i]);
-        g_winmm_table[i] = proc ? proc : (FARPROC)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetLastError");
+        g_winmm_table[i] = proc ? proc : (FARPROC)winmm_missing;
     }
     proxy_append("winmm proxy loaded");
 }
@@ -794,6 +875,8 @@ static void proxy_diag(void) {
 static DWORD WINAPI proxy_warmup(LPVOID unused) {
     int attempt;
     (void)unused;
+    proxy_ensure();
+    proxy_append(g_trampoline ? "winmm proxy: inline hook installed" : "winmm proxy: inline hook skipped");
     proxy_prepare_command_line();
     proxy_hook_getprocaddress();
     {
@@ -904,20 +987,19 @@ static DWORD WINAPI proxy_warmup(LPVOID unused) {
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
-    (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        HANDLE thread;
         DisableThreadLibraryCalls(instance);
         g_proxyInstance = instance;
-        /* 只做 LoadLibrary + GetProcAddress 填表；Toolhelp/日志交给工作线程，
-           避免在加载器锁内枚举模块导致宿主 0xc0000142。 */
-        proxy_init_table();
+        /* 绝不在加载器锁内调用 LoadLibraryW 或写文件；跳转表由导出桩与工作线程调用
+           proxy_ensure() 在锁外惰性初始化，避免宿主 DLL 初始化 0xc0000142 / 死锁。 */
         proxy_prepare_command_line();
         proxy_inline_hook_getcmdline();
-        proxy_append(g_trampoline ? "winmm proxy: inline hook installed" : "winmm proxy: inline hook skipped");
-        /* IAT 补丁必须等所有导入模块加载完，放到工作线程里用 Toolhelp 枚举（加载器锁外，安全）。 */
-        CreateThread(NULL, 0, proxy_warmup, NULL, 0, NULL);
+        thread = CreateThread(NULL, 0, proxy_warmup, NULL, 0, NULL);
+        if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH) {
-        if (g_realWinmm) { FreeLibrary(g_realWinmm); g_realWinmm = NULL; }
+        /* 进程终止（reserved != NULL）时不得调用 FreeLibrary。 */
+        if (!reserved && g_realWinmm) { FreeLibrary(g_realWinmm); g_realWinmm = NULL; }
     }
     return TRUE;
 }

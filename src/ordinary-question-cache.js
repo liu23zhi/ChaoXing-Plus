@@ -44,9 +44,13 @@ function sanitize(item) {
     const { title, type, options, questionEvidence } = item.identity;
     output.identity = { title, type, options };
     if (questionEvidence) {
-      const clean = entries => entries.map(({ url, alt, index }) => ({ url, alt, index }));
+      const clean = entries => entries.map(({ url, alt, index, optionIndex, sha256 }) => ({
+        url, alt, index, ...(Number.isInteger(optionIndex) ? { optionIndex } : {}),
+        ...(/^[a-f0-9]{64}$/.test(sha256) ? { sha256 } : {})
+      }));
       output.identity.questionEvidence = {
-        stemImages: clean(questionEvidence.stemImages), optionImages: clean(questionEvidence.optionImages)
+        stemImages: clean(questionEvidence.stemImages), optionImages: clean(questionEvidence.optionImages),
+        ...(questionEvidence.questionScreenshot?.sha256 ? { questionScreenshot: clean([questionEvidence.questionScreenshot])[0] } : {})
       };
     }
   }

@@ -4,12 +4,14 @@
 #define SESSION_ID_CAP 128
 #define SESSION_TOKEN_CAP 4096
 #define SESSION_MESSAGE_CAP 16384
+#define SESSION_MAX_TASK_RETRIES 5UL
 
 typedef struct SESSION_CONTEXT {
     BOOL used, bootstrapped, ready, disabled, bundled;
     BOOL bootstrapQueued, bundleQueued, configQueued, ensure;
     int id;
     DWORD generation, bootstrapToken, bundleToken, configToken;
+    DWORD bootstrapFailures, bundleFailures, retryAfterTick;
     char frameId[SESSION_ID_CAP];
     char origin[CX_SESSION_URL_CAP];
 } SESSION_CONTEXT;
@@ -121,6 +123,7 @@ static void session_reset_context(CX_SESSION *session, SESSION_CONTEXT *context)
     context->bootstrapped = FALSE; context->bundled = FALSE; context->ready = FALSE; context->disabled = FALSE;
     context->bootstrapQueued = TRUE; context->bundleQueued = FALSE; context->configQueued = FALSE; context->ensure = FALSE;
     context->bootstrapToken = 0; context->bundleToken = 0; context->configToken = 0;
+    context->bootstrapFailures = 0; context->bundleFailures = 0; context->retryAfterTick = 0;
 }
 static BOOL session_set_frame(CX_SESSION *session, const char *id, const char *parent, const char *url) {
     DWORD i;
@@ -237,7 +240,7 @@ static void session_page_message(CX_SESSION *session, const char *json, const JT
             context->ready = TRUE;
             if (!context->bundled && !context->bundleToken) context->bundleQueued = TRUE;
         } else if (jeq(session->pageMessage + i, pageTokens, kind, "boot-request")) {
-            if (!context->bootstrapped) context->bootstrapQueued = TRUE;
+            if (!context->bootstrapped) { context->bootstrapQueued = TRUE; context->retryAfterTick = 0; }
         } else if (jeq(session->pageMessage + i, pageTokens, kind, "disabled")) {
             context->disabled = TRUE; context->bundleQueued = FALSE;
         }
@@ -350,17 +353,21 @@ void cx_session_request_top_ensure(CX_SESSION *session) {
     top->bundleQueued = TRUE;
     top->ensure = TRUE;
     top->ready = TRUE;
+    top->retryAfterTick = 0;
 }
 BOOL cx_session_next(CX_SESSION *session, CX_SESSION_TASK *task) {
-    DWORD i;
+    DWORD i, now;
     SESSION_CONTEXT *context;
     if (!session || !task || session->stats.closed) return FALSE;
+    now = GetTickCount();
     for (i = 0; i <= CX_SESSION_MAX_CONTEXTS; ++i) {
         context = i < CX_SESSION_MAX_CONTEXTS ? &session->contexts[i] : &session->fallback;
         if (!context->used) continue;
+        if (context->retryAfterTick && (LONG)(now - context->retryAfterTick) < 0) continue;
         if (context->bootstrapQueued && !context->bootstrapToken && !context->bundleToken && !context->configToken) {
             task->type = CX_SESSION_TASK_BOOTSTRAP;
             context->bootstrapQueued = FALSE;
+            context->retryAfterTick = 0;
             context->bootstrapToken = session_serial(&session->token);
             task->token = context->bootstrapToken;
         } else if (context->configQueued && context->bootstrapped && !context->bootstrapToken && !context->bundleToken && !context->configToken) {
@@ -370,6 +377,7 @@ BOOL cx_session_next(CX_SESSION *session, CX_SESSION_TASK *task) {
             task->token = context->configToken;
         } else if (context->bundleQueued && context->bootstrapped && context->ready && !context->bootstrapToken && !context->bundleToken && !context->configToken && !context->configQueued) {
             context->bundleQueued = FALSE;
+            context->retryAfterTick = 0;
             if (!session_bundle_allowed(session, context)) continue;
             task->type = CX_SESSION_TASK_BUNDLE;
             context->bundleToken = session_serial(&session->token);
@@ -395,16 +403,45 @@ BOOL cx_session_task_active(const CX_SESSION *session, const CX_SESSION_TASK *ta
         : task->type == CX_SESSION_TASK_BUNDLE ? context->bundleToken == task->token
         : task->type == CX_SESSION_TASK_CONFIG && context->configToken == task->token;
 }
+static DWORD session_retry_delay_ms(DWORD failures) {
+    if (failures <= 1) return 500UL;
+    if (failures == 2) return 1500UL;
+    if (failures == 3) return 3000UL;
+    return 5000UL;
+}
 BOOL cx_session_complete(CX_SESSION *session, const CX_SESSION_TASK *task, BOOL success) {
     SESSION_CONTEXT *context;
     if (!cx_session_task_active(session, task)) return FALSE;
     context = session_context(session, task->contextId);
     if (task->type == CX_SESSION_TASK_BOOTSTRAP) {
         context->bootstrapToken = 0;
-        if (success) { context->bootstrapped = TRUE; ++session->stats.bootstraps; }
+        if (success) {
+            context->bootstrapped = TRUE;
+            context->bootstrapFailures = 0;
+            context->retryAfterTick = 0;
+            ++session->stats.bootstraps;
+        } else if (context->bootstrapFailures < SESSION_MAX_TASK_RETRIES) {
+            /* 弱网/慢导航下首次注入失败时按退避自动重试，避免页面永久无面板。 */
+            ++context->bootstrapFailures;
+            context->bootstrapQueued = TRUE;
+            context->retryAfterTick = GetTickCount() + session_retry_delay_ms(context->bootstrapFailures);
+            if (!context->retryAfterTick) context->retryAfterTick = 1;
+        }
     } else if (task->type == CX_SESSION_TASK_BUNDLE) {
         context->bundleToken = 0;
-        if (success) { context->bundled = TRUE; context->bundleQueued = FALSE; context->ensure = FALSE; ++session->stats.bundles; }
+        if (success) {
+            context->bundled = TRUE;
+            context->bundleQueued = FALSE;
+            context->ensure = FALSE;
+            context->bundleFailures = 0;
+            context->retryAfterTick = 0;
+            ++session->stats.bundles;
+        } else if (context->bundleFailures < SESSION_MAX_TASK_RETRIES) {
+            ++context->bundleFailures;
+            context->bundleQueued = TRUE;
+            context->retryAfterTick = GetTickCount() + session_retry_delay_ms(context->bundleFailures);
+            if (!context->retryAfterTick) context->retryAfterTick = 1;
+        }
     } else {
         context->configToken = 0;
     }

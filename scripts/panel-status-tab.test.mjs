@@ -22,7 +22,8 @@ function normalize(source) {
 function buildExtractedRuntime(source) {
   const parsed = ts.createSourceFile('common.ts', source, ts.ScriptTarget.Latest, true);
   const wanted = new Set([
-    'createElement', 'createPanelTabBar', 'createPanelTabPanel', 'createWorkResultsPanel'
+    'createElement', 'createPanelTabBar', 'createPanelTabPanel', 'createWorkResultsPanel',
+    'createExamAnswerAssistantPanel', 'createExamDisplayChip'
   ]);
   const declarations = parsed.statements.filter(
     (node) => ts.isFunctionDeclaration(node) && wanted.has(node.name?.text)
@@ -220,18 +221,27 @@ test('普通原生扩展保留折叠入口，遇到普通浏览器的答题页�
   assert.ok(root.children[0].children.some((node) => node.dataset.cxPanelSettings));
 });
 
-test('Windows 端保留 status，裁掉 cache / study', async () => {
+test('Windows 考试客户端只保留状态显示、答题显示、搜题显示和答题结果', async () => {
   const source = normalize(await readFile(commonPath, 'utf8'));
   const declarations = buildExtractedRuntime(source);
 
   const { root } = runExtractedPanel(declarations, { windowsExamOnly: true });
-  const tabs = collectTabs(root);
-
-  assert.deepEqual(tabs.tabIds, ['overview', 'tiku', 'status'],
-    `Windows 端必须保留 status，实际 ${JSON.stringify(tabs.tabIds)}`);
-  assert.equal(tabs.tabIds.includes('cache'), false);
-  assert.equal(tabs.tabIds.includes('study'), false);
-  assert.deepEqual(tabs.labels, ['结果', '题库配置', '题库状态']);
+  assert.equal(root.dataset.cxExamAssistant, 'true');
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
+  const nodes = flatten(root);
+  assert.equal(nodes.some((node) => node.dataset.cxPanelTabBar), false, '考试客户端不再渲染页签栏');
+  assert.equal(nodes.some((node) => node.dataset.cxPanelTabPanel), false, '考试客户端不再渲染配置/状态分页');
+  const hero = root.children[0];
+  const sections = hero.children.filter((node) => node.dataset.cxExamSection).map((node) => node.dataset.cxExamSection);
+  assert.deepEqual(sections, ['status', 'displays']);
+  assert.deepEqual(hero.children[0].textContent, '考试答题助手');
+  const displays = hero.children[2];
+  assert.deepEqual(displays.children.map((node) => node.dataset.cxExamDisplay), ['答题显示', '搜题显示']);
+  assert.deepEqual(displays.children.map((node) => node.dataset.cxExamMetric), ['已答题', '已搜题']);
+  assert.equal(root.children[1].dataset.cxExamSection, 'results');
+  assert.equal(flatten(root.children[1]).some((node) => node.textContent === '答题结果'), true);
+  assert.equal(nodes.some((node) => node.tagName === 'BUTTON'), false, '考试展示界面不保留暂停/切列表/清空/重答按钮');
+  assert.equal(nodes.some((node) => node.dataset.cxPanelSettings), false, '考试展示界面不保留答题设置折叠区');
 });
 
 test('页签互斥：同一时刻只有一个 panel 可见，且切走后仍保留其余 panel（滚动位置靠它）', async () => {
@@ -253,11 +263,11 @@ test('页签互斥：同一时刻只有一个 panel 可见，且切走后仍保�
   }
 });
 
-test('状态页签在两端都挂上了内容容器（不能是空页签）', async () => {
+test('扩展端状态页签仍挂上内容容器（不能是空页签）', async () => {
   const source = normalize(await readFile(commonPath, 'utf8'));
   const declarations = buildExtractedRuntime(source);
 
-  for (const windowsExamOnly of [false, true]) {
+  for (const windowsExamOnly of [false]) {
     const { root } = runExtractedPanel(declarations, { windowsExamOnly });
     const statusPanel = collectTabs(root).panels.find((panel) => panel.id === 'status');
     assert.ok(statusPanel, `windowsExamOnly=${windowsExamOnly} 时必须有 status 页签`);

@@ -43,20 +43,27 @@ import { needsLANConfirmation, normalizeAgreementBase, SETTINGS_LOCK_KEYS } from
       : sameBase ? '留空则继续使用原令牌。如需更新，请输入新令牌。'
       : '原令牌不适用于此服务。留空保存将清除原令牌。';
   }
-  function freeze() {
-    // A former request can finish after the user has already re-signed.
-    // Do not let it restore an old draft, confirmation or navigation target.
+  function resetForm(text, tone, showAgreement) {
+    // A previous request must not restore a draft, confirmation or link
+    // from before a change in consent or host ownership.
     ++version;
     ++actionRevision;
     awaitingLAN = '';
     loaded = editable = busy = confirmClear = hasToken = false;
     sourceKey.value = sourceBase.value = configuredBase = website = '';
-    report('题库设置已锁定。重新签署用户协议并经服务器确认后即可使用。', 'warning', true);
+    report(text, tone, showAgreement);
     paint();
+  }
+  function reloadForm(reviewSource = false) {
+    resetForm('正在读取题库配置…');
+    void refresh(reviewSource);
+  }
+  function legacyLock() {
+    resetForm('当前扩展后台暂不支持在签署前修改题库设置。请重新加载扩展，或查看用户协议并确认签收状态。', 'warning', true);
   }
   function stale(revision, result) {
     if (revision !== actionRevision) return true;
-    if (result?.locked) { freeze(); return true; }
+    if (result?.locked) { legacyLock(); return true; }
     return false;
   }
   function finish(revision) {
@@ -64,25 +71,29 @@ import { needsLANConfirmation, normalizeAgreementBase, SETTINGS_LOCK_KEYS } from
     busy = false;
     paint();
   }
-  async function refresh() {
+  async function refresh(reviewSource = false) {
     const request = ++version;
     const result = await send('source-settings');
     if (request !== version) return;
-    if (result?.locked) { freeze(); return; }
+    if (result?.locked) { legacyLock(); return; }
     if (!result || typeof result.editable !== 'boolean' || typeof result.serviceBase !== 'string') {
       editable = false;
       report('暂时无法读取题库配置，请重新打开或刷新页面。', 'warning');
     } else if (typeof result.hasToken !== 'boolean' || typeof result.website !== 'string') {
       editable = false;
       report('扩展后台仍是旧版。请在浏览器的扩展管理页重新加载本扩展，再打开题库设置。', 'warning');
+    } else if (!result.editable) {
+      resetForm('当前模式不能在此修改题库配置。');
+      return;
     } else {
       if (!loaded) sourceKey.value = '';
       if (!loaded || sourceBase.value.trim() === configuredBase) sourceBase.value = result.serviceBase;
       configuredBase = result.serviceBase;
       hasToken = result.hasToken === true;
       website = result.website || '';
-      editable = result.editable;
-      if (!loaded || !editable) report(editable ? '' : '当前模式不能在此修改题库配置。');
+      editable = true;
+      if (reviewSource) report('本机题库设置已更新。请核对当前用户协议。', 'warning', true);
+      else if (!loaded) report('');
       loaded = true;
     }
     paint();
@@ -204,6 +215,10 @@ import { needsLANConfirmation, normalizeAgreementBase, SETTINGS_LOCK_KEYS } from
         state === 'ok' ? 'success' : 'warning', state === 'agreement-required');
     } finally { finish(revision); }
   }
+  if (chrome.runtime.getManifest?.()?.version_name === '普通 Windows 原生通道 v1') {
+    resetForm('题库设置由 Windows 客户端管理。');
+    return;
+  }
   form.addEventListener('submit', save);
   sourceCancel.addEventListener('click', cancel);
   form.addEventListener('keydown', event => {
@@ -223,8 +238,14 @@ import { needsLANConfirmation, normalizeAgreementBase, SETTINGS_LOCK_KEYS } from
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) { freeze(); return; }
-    if ([...sourceKeys, ...SETTINGS_LOCK_KEYS].some(key => Object.hasOwn(changes, key))) {
+    const sourceChanged = sourceKeys.some(key => Object.hasOwn(changes, key));
+    if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.oldValue !== changes[key]?.newValue)) {
+      // Editing during a pending re-sign can also stop the old consent retry
+      // in the same write. Acknowledge the fresh settings, not the old reply.
+      reloadForm(sourceChanged);
+      return;
+    }
+    if (sourceChanged) {
       awaitingLAN = '';
       confirmClear = false;
       if (!busy && editable) report('');
@@ -233,7 +254,7 @@ import { needsLANConfirmation, normalizeAgreementBase, SETTINGS_LOCK_KEYS } from
     }
   });
   window.addEventListener('pageshow', event => {
-    if (event.persisted) { freeze(); void refresh(); }
+    if (event.persisted) reloadForm();
   });
   void refresh();
 })();

@@ -87,6 +87,60 @@ void OwnedLeaseEndMain(void) {
     check(start_fixture(endOrigin,endPath,endToken,&a) && cx_script_lease_end(&a) &&
         !cx_script_lease_active() && endRequests==before+1,"exact no-content acknowledgement confirms the release");
     check(wrongWire==0,"fixed same-origin bodyless HTTPS request with bounded timeout and matching session proof");
+    {
+        /* 弱网/闪退实测夹具：真实回环 UDP 监听 + 模拟 HTTPS 失败，验证 cx_script_lease_end 与
+           cx_script_lease_end_emergency 均能无明文凭据地送达 CXEND1 数据报。 */
+        WSADATA wsa;
+        SOCKET rx = INVALID_SOCKET;
+        struct sockaddr_in bindAddr, boundAddr;
+        int boundLen = (int)sizeof(boundAddr), got;
+        DWORD rcvTimeout = 1500;
+        char buf[300];
+        BOOL wsaOk = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        if (wsaOk) {
+            rx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            ZeroMemory(&bindAddr, sizeof(bindAddr));
+            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            bindAddr.sin_port = 0;
+            if (rx != INVALID_SOCKET && bind(rx, (struct sockaddr *)&bindAddr, sizeof(bindAddr)) == 0
+                && getsockname(rx, (struct sockaddr *)&boundAddr, &boundLen) == 0) {
+                USHORT udpPort = ntohs(boundAddr.sin_port);
+                (void)setsockopt(rx, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcvTimeout, sizeof(rcvTimeout));
+                transport = FALSE;
+                check(start_fixture(L"https://127.0.0.1", endPath, endToken, &a),
+                    "weak-network UDP lease fixture activated");
+                cx_script_lease_set_udp_end_port(udpPort);
+                check(!cx_script_lease_end(&a) && !cx_script_lease_active(),
+                    "weak-network HTTPS failure still clears local lease after UDP beacon");
+                ZeroMemory(buf, sizeof(buf));
+                got = recvfrom(rx, buf, (int)sizeof(buf) - 1, 0, NULL, NULL);
+                check(got > 140 && got < 200
+                    && CompareStringA(LOCALE_INVARIANT, 0, buf, 10, "CXEND1 a1 ", 10) == CSTR_EQUAL,
+                    "real loopback UDP receives CXEND1 fast-release datagram even when weak-network HTTPS fails");
+                /* 排空第二份冗余包 */
+                (void)recvfrom(rx, buf, (int)sizeof(buf) - 1, 0, NULL, NULL);
+                /* 再测崩溃兜底入口 cx_script_lease_end_emergency() */
+                check(start_fixture(L"https://127.0.0.1", endPath, endToken, &a),
+                    "emergency crash UDP lease fixture activated");
+                cx_script_lease_set_udp_end_port(udpPort);
+                cx_script_lease_end_emergency();
+                ZeroMemory(buf, sizeof(buf));
+                got = recvfrom(rx, buf, (int)sizeof(buf) - 1, 0, NULL, NULL);
+                check(got > 140 && got < 200
+                    && CompareStringA(LOCALE_INVARIANT, 0, buf, 10, "CXEND1 a1 ", 10) == CSTR_EQUAL,
+                    "emergency crash handler delivers real loopback UDP CXEND1 datagram without blocking");
+                cx_script_lease_stop();
+                transport = TRUE;
+            } else {
+                check(FALSE, "loopback UDP receiver bound for weak-network release fixture");
+            }
+            if (rx != INVALID_SOCKET) closesocket(rx);
+            WSACleanup();
+        } else {
+            check(FALSE, "WSAStartup succeeded for loopback UDP fixture");
+        }
+    }
     SecureZeroMemory(&a,sizeof(a)); SecureZeroMemory(&b,sizeof(b));
     output(failures ? "OWNED LEASE END FAIL\n" : "OWNED LEASE END PASS\n");
     ExitProcess(failures ? 1 : 0);

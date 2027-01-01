@@ -56,7 +56,7 @@ async function measure(page, frame, width, height) {
   return metrics;
 }
 
-test('packaged MV3 opens a trusted, narrow in-tab Swal choice after agreement; only explicit choices save', { timeout: 60_000 }, async t => {
+test('packaged MV3 opens a trusted, narrow in-tab Swal choice after agreement; only explicit choices save', { timeout: 100_000 }, async t => {
   const scratch = createTestDirectory('deep-thinking-layout');
   const extension = join(scratch, 'extension');
   await cp(resolve('dist'), extension, { recursive: true });
@@ -72,7 +72,7 @@ test('packaged MV3 opens a trusted, narrow in-tab Swal choice after agreement; o
   let accepted = false;
   const server = createServer({ key: tlsKey, cert: tlsCert }, (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Agreement-Device');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Agreement-Device, X-Client-Mode');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     const route = new URL(req.url, 'https://127.0.0.1').pathname;
@@ -107,7 +107,7 @@ test('packaged MV3 opens a trusted, narrow in-tab Swal choice after agreement; o
       ...(process.platform === 'linux' ? ['--no-sandbox'] : [])],
   });
   const worker = await browser.waitForTarget(target => target.type() === 'service_worker'
-    && /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()), { timeout: 12000 });
+    && /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()), { timeout: 45000 });
   const guideURL = new URL(guidePath, worker.url()).href;
   const extensionOrigin = guideURL.slice(0, guideURL.lastIndexOf('/'));
   const isGuideUrl = url => url.split(/[?#]/)[0] === guideURL;

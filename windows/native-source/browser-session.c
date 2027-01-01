@@ -95,6 +95,14 @@ static BOOL bs_prefix(const char *s, const char *prefix) {
     return TRUE;
 }
 
+static BOOL bs_allowed_setting_key(const char *key) {
+    if (lstrcmpA(key, "common.work-results.results") == 0) return FALSE;
+    return bs_prefix(key, "common.settings.") || bs_prefix(key, "cx.new.")
+        || lstrcmpA(key, "common.apps.question-caches") == 0
+        || lstrcmpA(key, "script.ui.panelMode") == 0
+        || lstrcmpA(key, "script.ui.panelShortcut") == 0;
+}
+
 static BOOL bs_settings(const char *json) {
     JT *tokens; int count, i; char key[512]; BOOL ok = FALSE;
     if (!json || !*json) return TRUE;
@@ -104,7 +112,7 @@ static BOOL bs_settings(const char *json) {
     if (count > 0 && tokens[0].type == '{') {
         ok = TRUE;
         for (i = 1; i < tokens[0].next;) {
-            if (!jstr(json, tokens, i, key, sizeof(key)) || tokens[i].end - tokens[i].start != lstrlenA(key) || (!bs_prefix(key, "common.settings.") && !bs_prefix(key, "cx.new."))) { ok = FALSE; break; }
+            if (!jstr(json, tokens, i, key, sizeof(key)) || tokens[i].end - tokens[i].start != lstrlenA(key) || !bs_allowed_setting_key(key)) { ok = FALSE; break; }
             i = tokens[i + 1].next;
         }
     }
@@ -155,6 +163,17 @@ static BOOL bs_wait_job_empty(CX_BROWSER_SESSION *s, DWORD timeout) {
     }
 }
 
+static BOOL bs_job_running(CX_BROWSER_SESSION *s) {
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+    if (!s) return FALSE;
+    if (s->job) {
+        ZeroMemory(&info, sizeof(info));
+        if (QueryInformationJobObject(s->job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL))
+            return info.ActiveProcesses != 0;
+    }
+    return s->process && WaitForSingleObject(s->process, 0) == WAIT_TIMEOUT;
+}
+
 static BOOL bs_read(CX_BROWSER_SESSION *s, DWORD wanted, DWORD timeout, char **reply, WCHAR *error, DWORD cap) {
     DWORD started = GetTickCount(), available, got, i;
     JT *tokens = (JT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, BS_TOKEN_CAP * sizeof(JT));
@@ -178,8 +197,21 @@ static BOOL bs_read(CX_BROWSER_SESSION *s, DWORD wanted, DWORD timeout, char **r
             if (matching) { HeapFree(GetProcessHeap(), 0, tokens); return TRUE; }
             i = (DWORD)-1;
         }
-        if (WaitForSingleObject(s->process, 0) == WAIT_OBJECT_0) { bs_error(error, cap, L"浏览器在扩展加载完成前退出。"); break; }
-        if (!PeekNamedPipe(s->readPipe, NULL, 0, NULL, &available, NULL)) { bs_error(error, cap, L"浏览器调试管道已关闭。"); break; }
+        /* The process returned by CreateProcess can be a short-lived launcher:
+           Chromium may hand the pipe to a child process in the same job. A
+           signaled startup handle therefore says nothing about the browser's
+           remaining processes. The pipe (closed only after every inheriting
+           writer is gone) is the protocol liveness signal here; the job object
+           is the process-tree liveness signal used by poll and close. */
+        if (!PeekNamedPipe(s->readPipe, NULL, 0, NULL, &available, NULL)) {
+            if (s->process && WaitForSingleObject(s->process, 0) == WAIT_OBJECT_0) {
+                DWORD exitCode = 0; WCHAR detail[160];
+                (void)GetExitCodeProcess(s->process, &exitCode);
+                wsprintfW(detail, L"浏览器在扩展加载完成前退出（退出代码 0x%08lX）。", exitCode);
+                bs_error(error, cap, detail);
+            } else bs_error(error, cap, L"浏览器调试管道已关闭。");
+            break;
+        }
         if (available) {
             if (available > BS_REPLY_CAP - s->received - 1) { bs_error(error, cap, L"浏览器调试响应超过限制。"); break; }
             if (!ReadFile(s->readPipe, s->receive + s->received, available, &got, NULL)) break;
@@ -394,6 +426,7 @@ BOOL cx_browser_start(const CX_BROWSER_OPTIONS *options, CX_BROWSER_SESSION **se
             || !bs_wquote(params, BS_COMMAND_CAP * 2, &at, options->ordinary->hostName)
             || !bs_text_add(params, BS_COMMAND_CAP * 2, &at, ",\"instance\":")
             || !bs_wquote(params, BS_COMMAND_CAP * 2, &at, options->ordinary->instance)
+            || (options->ordinary->imageAgreement && !bs_text_add(params, BS_COMMAND_CAP * 2, &at, ",\"imageAgreement\":true"))
             || !bs_text_add(params, BS_COMMAND_CAP * 2, &at, "}}}")) goto done;
         if (!bs_command(s, "Extensions.setStorageItems", params, sessionId, &reply, error, errorCapacity)) goto done;
         HeapFree(GetProcessHeap(), 0, reply); reply = NULL;
@@ -423,7 +456,7 @@ BOOL cx_browser_poll(CX_BROWSER_SESSION *s, BOOL *running, WCHAR *error, DWORD e
 BOOL cx_browser_close(CX_BROWSER_SESSION *s, WCHAR *error, DWORD errorCapacity) {
     char *reply = NULL;
     if (!s) return TRUE;
-    if (s->handshakeReady && s->process && WaitForSingleObject(s->process, 0) == WAIT_TIMEOUT && s->writePipe && s->readPipe) { (void)bs_command(s, "Browser.close", NULL, NULL, &reply, NULL, 0); if (reply) HeapFree(GetProcessHeap(), 0, reply); }
+    if (s->handshakeReady && s->writePipe && s->readPipe && bs_job_running(s)) { (void)bs_command(s, "Browser.close", NULL, NULL, &reply, NULL, 0); if (reply) HeapFree(GetProcessHeap(), 0, reply); }
     if (!bs_wait_job_empty(s, 3000)) {
         if (s->job) TerminateJobObject(s->job, 0);
         if (!bs_wait_job_empty(s, 5000)) { bs_error(error, errorCapacity, L"无法等待临时浏览器进程组退出。"); return FALSE; }
@@ -442,6 +475,14 @@ void cx_browser_destroy(CX_BROWSER_SESSION *s) {
 }
 
 DWORD cx_browser_pid(const CX_BROWSER_SESSION *s) { return s ? s->pid : 0; }
+BOOL cx_browser_exit_code(const CX_BROWSER_SESSION *s, DWORD *exitCode) {
+    DWORD code = 0;
+    if (exitCode) *exitCode = 0;
+    if (!s || !s->process || !exitCode) return FALSE;
+    if (!GetExitCodeProcess(s->process, &code) || code == STILL_ACTIVE) return FALSE;
+    *exitCode = code;
+    return TRUE;
+}
 const WCHAR *cx_browser_profile(const CX_BROWSER_SESSION *s) { return s ? s->profile : L""; }
 const WCHAR *cx_browser_extension_id(const CX_BROWSER_SESSION *s) { return s ? s->extensionId : L""; }
 const WCHAR *cx_browser_extension_version(const CX_BROWSER_SESSION *s) { return s ? s->version : NULL; }

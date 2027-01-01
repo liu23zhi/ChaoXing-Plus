@@ -94,8 +94,8 @@ test('native lease wiring: heartbeat flag reaches the host tick and keeps its ow
   assert.match(leaseSource, /InterlockedExchange\(&lease_destroy, TRUE\)/, 'literal true must set the directive flag');
   assert.match(leaseSource, /InterlockedExchange\(&lease_destroy, FALSE\)/, 'forgetting the lease must clear the flag');
   const hostSource = await readFile(new URL('../windows/native-source/host.c', import.meta.url), 'utf8');
-  assert.match(hostSource, /cx_script_lease_destroyed\(\)[\s\S]{0,400}h_silent_begin_destruct\(FALSE\)/,
-    'the host tick must turn the flag into the full self-destruct chain');
+  assert.match(hostSource, /cx_script_lease_destroyed\(\)[\s\S]{0,900}h_silent_begin_destruct_ex\(FALSE, TRUE\)/,
+    'the validated remote directive must enter the full self-destruct chain');
   assert.match(hostSource, /"remote-destruct"/, 'remote destruction keeps its own stop reason');
 });
 
@@ -126,4 +126,21 @@ test('远程自毁的消费端不依赖 CDP：独立等待事件覆盖所有等�
     'an already-destroyed run must not be re-judged as endpoint-unavailable');
   // 4. 窗口模式（home）由自己的定时轮询判断，同样不经过 CDP。
   assert.match(home, /if \(cx_script_lease_destroyed\(\) && !state->closing\) \{/);
+});
+
+test('远程自毁先隐藏助手面板再清理，且不要求本地自毁场景已启用', async () => {
+  const fs = await import('node:fs/promises');
+  const read = (p) => fs.readFile(new URL(`../windows/native-source/${p}`, import.meta.url), 'utf8');
+  const [host, session, panel] = await Promise.all([
+    read('host.c'), read('host-session.inc'), read('../../src/runtime/panel.ts')
+  ]);
+  assert.match(panel, /chaoxingPlusPanelRoot\s*=\s*'true'/, 'in-page panels carry one stable root marker');
+  assert.match(host, /static void h_hide_injected_panels\(/, 'the host owns one immediate panel-hide operation');
+  assert.match(host, /__CX_REMOTE_DESTRUCT_HIDE__/, 'the hide operation is sticky against panel keep-alive remounts');
+  assert.match(host, /chaoxing-plus-remote-destruct-hide/, 'hiding uses an idempotent top-level style rule');
+  assert.match(host, /if \(!h_silent_active\) \{[\s\S]{0,320}cx_silent_configure\(&h_silent, NULL, 0, FALSE\);[\s\S]{0,160}h_silent_active = TRUE;/,
+    'a validated remote directive initializes cleanup on demand for ordinary visible exam mode');
+  assert.match(host, /h_silent_begin_destruct_ex\(FALSE, TRUE\)/, 'remote destruction keeps its dedicated entry');
+  assert.match(session, /h_hide_injected_panels\(pages\)[\s\S]{0,260}h_remote_destruct_requested\(\)/,
+    'page UI is hidden before the cleanup path is entered');
 });

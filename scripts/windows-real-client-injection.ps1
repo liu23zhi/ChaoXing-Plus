@@ -260,8 +260,10 @@ try {
   Write-Host "[real-client] database file matched=$($database.Path) bytes=$($database.Bytes) sqlite=$($database.Sqlite)"
 
   $arguments = @(
+    '--elevated',
+    '--elevated-client', $client.FullName,
+    '--options-json', '{}',
     '--inject-mode', $InjectMode,
-    '--client', $client.FullName,
     '--report', $reportPath,
     '--duration', '180000',
     '--no-log',

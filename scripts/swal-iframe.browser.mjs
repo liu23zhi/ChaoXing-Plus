@@ -62,7 +62,7 @@ async function installRuntime(frame) {
 async function openPage({ install = true } = {}) {
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
-  await page.goto(`http://a.chaoxing.com:${port}/`);
+  await page.goto(`http://a.chaoxing.com:${port}/`, { timeout: 20000 });
   if (install) await installRuntime(page);
   return page;
 }

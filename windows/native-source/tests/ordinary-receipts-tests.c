@@ -492,6 +492,10 @@ static void test_required_notice(const WCHAR *dir) {
     CHECK(!test_generation(dir, testRequired, TRUE, TRUE, FALSE, NULL));
     CHECK(RemoveDirectoryW(marker));
     CHECK(cx_ordinary_receipts_set_local_enabled(dir, FALSE));
+    wsprintfW(generation, L"%S:4", CX_BROWSER_IMAGE_HASH);
+    CHECK(cx_ordinary_receipts_enabled_for_generation(dir, generation));
+    wsprintfW(generation, L"%S:4", CX_EXAM_IMAGE_HASH);
+    CHECK(!cx_ordinary_receipts_enabled_for_generation(dir, generation));
     wsprintfW(generation, L"%S:4", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH);
     CHECK(cx_ordinary_receipts_enabled_for_generation(dir, generation));
     /* Keep this exact empty legacy marker locked against writes, replacement and deletion. */

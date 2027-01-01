@@ -147,10 +147,6 @@ function renderDiagnostics() {
   } else status.textContent = diagnosticsStatus[phase];
 }
 let overviewRevision = 0;
-function disableSettings() {
-  settings.removeAttribute('href');
-  settings.setAttribute('aria-disabled', 'true');
-}
 function renderOverview(values) {
   const locked = settingsLocked(values);
   const phase = agreementPhase(values, locked);
@@ -160,16 +156,13 @@ function renderOverview(values) {
   const choice = readDeepThinkingState(values);
   thinking.textContent = !values ? '暂不可用' : choice.prompted
     ? (choice.enabled ? '已开启' : '已关闭') : (choice.enabled ? '已开启（旧设置）' : '未选择');
-  guide.textContent = locked ? '答题设置暂不可用。请先查看用户协议，确认签收状态。' : thinkingHelp;
-  lockHint.hidden = !locked;
-  if (locked) {
-    lockHint.textContent = !values ? '暂时无法读取本机设置，请重新打开扩展面板。'
-      : phase === 'sync-pending' ? '题库设置已锁定，服务器确认签收后即可恢复。'
-      : '题库设置已锁定。请打开“查看用户协议”重新签署，确认后即可恢复。';
-    disableSettings();
-  } else {
-    settings.href = './extension-tiku-settings.html';
-    settings.removeAttribute('aria-disabled');
+  const signed = phase === 'accepted' || phase === 'accepted-offline';
+  guide.textContent = signed ? thinkingHelp : '答题设置暂不可用。请先查看用户协议，确认签收状态。';
+  lockHint.hidden = signed;
+  if (!signed) {
+    lockHint.textContent = !values ? '暂时无法读取本机记录，请重新打开扩展面板。'
+      : phase === 'sync-pending' ? '本机题库设置可用。服务器确认签收后，才可联网使用题库。'
+      : '本机题库设置可用。联网使用题库前，请打开“查看用户协议”确认当前协议。';
   }
 }
 async function refreshOverview() {
@@ -178,7 +171,7 @@ async function refreshOverview() {
   try {
     const stored = await chrome.storage.local.get(overviewKeys);
     if (stored && typeof stored === 'object' && !Array.isArray(stored)) values = stored;
-  } catch { /* Keep navigation disabled if the local state is unavailable. */ }
+  } catch { /* Unavailable presentation data does not authorize learning actions. */ }
   if (revision === overviewRevision) renderOverview(values);
 }
 if (ordinaryNative) {
@@ -186,6 +179,7 @@ if (ordinaryNative) {
   thinking.textContent = '由 Windows 客户端管理';
   guide.textContent = '请在 Windows 客户端中选择深度思考，再新建浏览器会话。';
 } else {
+  settings.href = './extension-tiku-settings.html';
   void refreshOverview();
   document.getElementById('extension-enabled-retry').addEventListener('click', refreshOverview);
   window.addEventListener('offline', refreshOverview);
@@ -216,14 +210,33 @@ if (ordinaryNative) {
 chrome.storage.onChanged?.addListener((changes, area) => {
   if (area !== 'local') return;
   if (has(changes, extensionEnabledKey)) void refreshExtension();
-  if (!ordinaryNative && overviewKeys.some(key => has(changes, key))) {
-    // Do not leave navigation active while a withdrawal is being read.
-    if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) {
-      disableSettings();
-    }
-    void refreshOverview();
-  }
+  if (!ordinaryNative && overviewKeys.some(key => has(changes, key))) void refreshOverview();
   if (!ordinaryNative && [AGREEMENT_VIEW_KEY, DIAGNOSTICS_WITHDRAWAL_FENCE, AGREEMENT_WITHDRAWAL_HOLD_KEY,
     'common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', 'common.settings.device-id']
     .some(key => has(changes, key))) void refreshDiagnostics();
 });
+
+// This optional grant does not itself authorize collection or a particular tab.
+if (chrome.permissions?.contains) {
+  const grant = { permissions: ['activeTab'] };
+  const button = document.getElementById('capture-permission');
+  const hint = document.getElementById('capture-state');
+  let enabled = false;
+  const refreshCapture = async () => {
+    enabled = await chrome.permissions.contains(grant);
+    button.textContent = enabled ? '关闭前台截图补救' : '允许前台截图补救';
+    hint.textContent = enabled ? '已允许' : '未允许';
+    document.getElementById('capture-guide').hidden = false;
+  };
+  button.addEventListener('click', async event => {
+    if (!event.isTrusted || button.disabled) return;
+    button.disabled = true;
+    try {
+      if (enabled) await chrome.permissions.remove(grant);
+      else await chrome.permissions.request(grant);
+      await refreshCapture();
+    } catch { hint.textContent = '设置失败，请重试'; }
+    finally { button.disabled = false; }
+  });
+  void refreshCapture().catch(() => {});
+}
