@@ -13,6 +13,8 @@ const plan = JSON.parse(readFileSync(new URL('./test-manifest.json', import.meta
 // Do not include assertion values, arbitrary error bodies, URLs or request logs.
 export function failureContext(line) {
   const text = line.trim();
+  const fixture = text.match(/^# (Fixture summary exit=(?:null|-?\d{1,10}) cases=\d{1,4} failed=(?:none|\d{1,4}(?:,\d{1,4}){0,39}))$/);
+  if (fixture) return fixture[1];
   const frame = text.match(/(?:^location: |\bfile:|\bat ).*?[/\\]scripts[/\\]([a-zA-Z0-9_./\\-]+\.mjs:\d+:\d+)/);
   if (frame) return 'scripts/' + frame[1].replaceAll('\\', '/');
   if (/^(failureType: '[A-Za-z]+'|code: 'ERR_[A-Z_]+')$/.test(text)) return text;

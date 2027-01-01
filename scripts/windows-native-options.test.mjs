@@ -175,7 +175,7 @@ test('compiled native answer shortcuts reject keys the exam client keyboard hook
   assert.match(`${destruct.stdout}${destruct.stderr}`, /self-destruct-key is swallowed/u);
   const exits = invoke('--self-destruct-key', 'Ctrl+Shift+Q');
   assert.equal(exits.status, 2, '原始客户端会自行退出的组合也不能用于自毁键');
-  assert.match(`${exits.stdout}${exits.stderr}`, /reserved to exit CXExam/u);
+  assert.match(`${exits.stdout}${exits.stderr}`, /self-destruct-key is swallowed by the exam client keyboard hook or reserved by CXExam:/u);
 });
 
 test('compiled native function shortcuts reject leading zeros without losing F1 through F24', {
