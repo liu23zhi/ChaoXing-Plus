@@ -59,8 +59,17 @@ async function runScan(mode, commonRoot, fixedRoot, extra = []) {
   };
 }
 
-async function copyFixture(source, target) {
-  await fs.copyFile(source, target);
+// The discovery module only reads the PE headers. Keep the x64 input inert
+// and independent of the package manager's optional TypeScript executable.
+async function writeX64Fixture(target) {
+  const bytes = Buffer.alloc(512);
+  bytes.writeUInt16LE(0x5a4d);
+  bytes.writeUInt32LE(128, 60);
+  bytes.writeUInt32LE(0x4550, 128);
+  bytes.writeUInt16LE(0x8664, 132);
+  bytes.writeUInt16LE(240, 148);
+  bytes.writeUInt16LE(0x20b, 152);
+  await fs.writeFile(target, bytes);
 }
 
 test('native discovery common scan stops at one direct child and prefers x86', { skip: !nativeTest }, async (t) => {
@@ -70,10 +79,9 @@ test('native discovery common scan stops at one direct child and prefers x86', {
   const child = path.join(common, 'Release');
   const deep = path.join(child, 'Nested');
   await fs.mkdir(deep, { recursive: true });
-  const x64 = path.join(process.cwd(), 'node_modules', '@typescript', 'typescript-win32-x64', 'lib', 'tsc.exe');
-  await copyFixture(x64, path.join(common, 'CXExam.exe'));
-  await copyFixture(driver, path.join(child, 'CXExam.exe'));
-  await copyFixture(driver, path.join(deep, 'CXExam.exe'));
+  await writeX64Fixture(path.join(common, 'CXExam.exe'));
+  await fs.copyFile(driver, path.join(child, 'CXExam.exe'));
+  await fs.copyFile(driver, path.join(deep, 'CXExam.exe'));
   try {
     const result = await runScan('fallback-all', common, fixed);
     assert.equal(result.commonScanned, true);
@@ -97,9 +105,8 @@ test('native discovery fallback stops when first x86 is encountered and keeps fi
   await fs.mkdir(common, { recursive: true });
   await fs.mkdir(x64Dir, { recursive: true });
   await fs.mkdir(x86Dir, { recursive: true });
-  const x64 = path.join(process.cwd(), 'node_modules', '@typescript', 'typescript-win32-x64', 'lib', 'tsc.exe');
-  await copyFixture(x64, path.join(x64Dir, 'CXExam.exe'));
-  await copyFixture(driver, path.join(x86Dir, 'CXExam.exe'));
+  await writeX64Fixture(path.join(x64Dir, 'CXExam.exe'));
+  await fs.copyFile(driver, path.join(x86Dir, 'CXExam.exe'));
   try {
     const result = await runScan('fallback-all', common, fixed);
     assert.equal(result.commonScanned, true);
@@ -118,9 +125,8 @@ test('native discovery all mode ignores common candidates and recursively scans 
   const fixed = path.join(root, 'fixed', 'OnlyHere');
   await fs.mkdir(common, { recursive: true });
   await fs.mkdir(fixed, { recursive: true });
-  const x64 = path.join(process.cwd(), 'node_modules', '@typescript', 'typescript-win32-x64', 'lib', 'tsc.exe');
-  await copyFixture(driver, path.join(common, 'CXExam.exe'));
-  await copyFixture(x64, path.join(fixed, 'CXExam.exe'));
+  await fs.copyFile(driver, path.join(common, 'CXExam.exe'));
+  await writeX64Fixture(path.join(fixed, 'CXExam.exe'));
   try {
     const result = await runScan('all', common, path.dirname(fixed));
     assert.equal(result.commonScanned, false);
@@ -135,9 +141,8 @@ test('native discovery all mode ignores common candidates and recursively scans 
 
 test('native discovery rejects x64 explicit client only when the OS is forced to x86', { skip: !nativeTest }, async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cxplus-native-arch-'));
-  const x64 = path.join(process.cwd(), 'node_modules', '@typescript', 'typescript-win32-x64', 'lib', 'tsc.exe');
   const target = path.join(root, 'CXExam.exe');
-  await copyFixture(x64, target);
+  await writeX64Fixture(target);
   try {
     const wow64Result = await runScan('common', root, root, ['--client', target]);
     assert.equal(wow64Result.count, 1, 'an x86 host process on x64 Windows must accept an x64 CXExam');
@@ -154,8 +159,8 @@ test('native discovery common x64 candidate prevents recursive fallback', { skip
   const fixed = path.join(root, 'fixed');
   await fs.mkdir(common, { recursive: true });
   await fs.mkdir(path.join(fixed, 'deep', 'nested'), { recursive: true });
-  await copyFixture(path.join(repositoryRoot, 'node_modules', '@typescript', 'typescript-win32-x64', 'lib', 'tsc.exe'), path.join(common, 'CXExam.exe'));
-  await copyFixture(driver, path.join(fixed, 'deep', 'nested', 'CXExam.exe'));
+  await writeX64Fixture(path.join(common, 'CXExam.exe'));
+  await fs.copyFile(driver, path.join(fixed, 'deep', 'nested', 'CXExam.exe'));
   try {
     const result = await runScan('fallback-all', common, fixed);
     assert.equal(result.fallbackScanned, false);
@@ -174,7 +179,7 @@ test('native discovery complete fallback enumeration retains clients after the f
   for (const name of ['a', 'b', 'c']) {
     const directory = path.join(fixed, name, 'nested');
     await fs.mkdir(directory, { recursive: true });
-    await copyFixture(driver, path.join(directory, 'CXExam.exe'));
+    await fs.copyFile(driver, path.join(directory, 'CXExam.exe'));
   }
   try {
     const result = await runScan('fallback-all', common, fixed, ['--enumerate-all']);
@@ -193,11 +198,10 @@ test('native discovery fallback uses the first encountered x64 when no x86 exist
   const common = path.join(root, 'common');
   const fixed = path.join(root, 'fixed');
   await fs.mkdir(common, { recursive: true });
-  const source = path.join(repositoryRoot, 'node_modules', '@typescript', 'typescript-win32-x64', 'lib', 'tsc.exe');
   for (const name of ['b', 'a']) {
     const directory = path.join(fixed, name, 'nested');
     await fs.mkdir(directory, { recursive: true });
-    await copyFixture(source, path.join(directory, 'CXExam.exe'));
+    await writeX64Fixture(path.join(directory, 'CXExam.exe'));
   }
   try {
     const result = await runScan('fallback-all', common, fixed);
@@ -230,8 +234,8 @@ test('native discovery skips directory junctions and excluded system directories
   await fs.mkdir(common, { recursive: true });
   await fs.mkdir(external, { recursive: true });
   await fs.mkdir(path.join(common, 'Windows'), { recursive: true });
-  await copyFixture(driver, path.join(external, 'CXExam.exe'));
-  await copyFixture(driver, path.join(common, 'Windows', 'CXExam.exe'));
+  await fs.copyFile(driver, path.join(external, 'CXExam.exe'));
+  await fs.copyFile(driver, path.join(common, 'Windows', 'CXExam.exe'));
   await fs.symlink(external, path.join(common, 'Linked'), 'junction');
   try {
     const result = await runScan('all', common, common);

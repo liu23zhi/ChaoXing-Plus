@@ -118,9 +118,10 @@ test('rollback restores a copied test package to stock files and bytes without c
   const root = createTestDirectory('owned-t04-rollback');
   const candidate = join(root, 'candidate'), original = join(root, 'original'), restored = join(root, 'restored');
   const stock = {
-    manifest: { version: '1.0.0', permissions: ['storage'] },
+    manifest: { version: '1.0.0', permissions: ['storage', 'alarms', 'nativeMessaging'] },
     worker: await readFile(resolveTestPath('src/extension-agreement-worker.js'), 'utf8'),
     core: await readFile(resolveTestPath('src/extension-agreement-core.js'), 'utf8'),
+    provider: await readFile(resolveTestPath('src/ordinary-provider.js'), 'utf8'),
     ordinaryNativeAuthority: await readFile(resolveTestPath('src/ordinary-native-authority.js'), 'utf8')
   };
   const owned = { origin: 'http://127.0.0.1:12345', url: 'http://127.0.0.1:12345/owned-t04/active',
@@ -129,10 +130,13 @@ test('rollback restores a copied test package to stock files and bytes without c
   await makeExtension(candidate, stock, identity, owned, 'org.cxplus.t04_unit');
   await makeExtension(original, stock, identity, owned);
   const before = await readFile(join(candidate, 'manifest.json'));
+  assert.deepEqual(JSON.parse(before).permissions, ['storage', 'nativeMessaging']);
+  assert.deepEqual(JSON.parse(await readFile(join(original, 'manifest.json'), 'utf8')).permissions, ['storage', 'alarms']);
   await restoreExtension(candidate, original, restored);
   assert.deepEqual(await readFile(join(candidate, 'manifest.json')), before);
   await access(join(candidate, 'host-result.js'));
   for (const edition of [original, candidate, restored]) {
+    assert.equal(await readFile(join(edition, 'ordinary-provider.js'), 'utf8'), stock.provider);
     assert.equal(await readFile(join(edition, 'ordinary-native-authority.js'), 'utf8'), stock.ordinaryNativeAuthority);
   }
 });

@@ -164,10 +164,16 @@ int cx_wipe_collect(CX_WIPE *wipe, const WCHAR *dataDir, const WCHAR *externalCo
 }
 
 BOOL cx_wipe_has_pending(const CX_WIPE *wipe) {
+    CX_WIPE *mutableWipe = (CX_WIPE *)wipe;
+    BOOL pending = FALSE;
     int i;
     if (!wipe) return FALSE;
-    for (i = 0; i < wipe->count; ++i) if (wipe->pending[i]) return TRUE;
-    return FALSE;
+    if (wipe->lockReady) EnterCriticalSection(&mutableWipe->lock);
+    for (i = 0; i < wipe->count; ++i) {
+        if (wipe->pending[i]) { pending = TRUE; break; }
+    }
+    if (wipe->lockReady) LeaveCriticalSection(&mutableWipe->lock);
+    return pending;
 }
 
 /* 对单个文件按策略尝试；返回 TRUE 表示已删除，FALSE 表示仍待处理。 */
@@ -190,7 +196,11 @@ static DWORD WINAPI wipe_thread(LPVOID parameter) {
     CX_WIPE *wipe = (CX_WIPE *)parameter;
     for (;;) {
         int i, remaining = 0;
-        Sleep(wipe->runtimeIntervalMs);
+        if (wipe->stopEvent) {
+            if (WaitForSingleObject(wipe->stopEvent, wipe->runtimeIntervalMs) == WAIT_OBJECT_0) break;
+        } else {
+            Sleep(wipe->runtimeIntervalMs);
+        }
         if (InterlockedCompareExchange(&wipe->stop, 1, 1) == 1) break;
         EnterCriticalSection(&wipe->lock);
         for (i = 0; i < wipe->count; ++i) {
@@ -219,7 +229,16 @@ BOOL cx_wipe_start(CX_WIPE *wipe) {
         for (; i < wipe->count; ++i) if (wipe->pending[i]) ++remaining;
     }
     if (remaining && wipe->runtimeRetry && wipe->policy != CX_WIPE_IGNORE) {
-        wipe->thread = CreateThread(NULL, 0, wipe_thread, wipe, 0, NULL);
+        InterlockedExchange(&wipe->stop, 0);
+        if (!wipe->stopEvent) wipe->stopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        else ResetEvent(wipe->stopEvent);
+        if (wipe->stopEvent) {
+            wipe->thread = CreateThread(NULL, 0, wipe_thread, wipe, 0, NULL);
+            if (!wipe->thread) {
+                CloseHandle(wipe->stopEvent);
+                wipe->stopEvent = NULL;
+            }
+        }
     }
     return !(wipe->policy == CX_WIPE_ABORT && cx_wipe_has_pending(wipe));
 }
@@ -227,9 +246,14 @@ BOOL cx_wipe_start(CX_WIPE *wipe) {
 void cx_wipe_stop(CX_WIPE *wipe) {
     if (!wipe) return;
     InterlockedExchange(&wipe->stop, 1);
+    if (wipe->stopEvent) SetEvent(wipe->stopEvent);
     if (wipe->thread) {
         WaitForSingleObject(wipe->thread, 10000);
         CloseHandle(wipe->thread);
         wipe->thread = NULL;
+    }
+    if (wipe->stopEvent) {
+        CloseHandle(wipe->stopEvent);
+        wipe->stopEvent = NULL;
     }
 }

@@ -27,6 +27,7 @@ typedef struct {
     BOOL runtimeRetry;
     DWORD runtimeIntervalMs;
     HANDLE thread;
+    HANDLE stopEvent;
     volatile LONG stop;
     CRITICAL_SECTION lock;
     BOOL lockReady;

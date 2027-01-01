@@ -101,7 +101,9 @@ static BOOL asset_embedded(WORD id, char **data, DWORD *length, WCHAR *error, DW
 #else
 static const WCHAR *multiAssetFiles[] = {
     L"assets\\windows-bootstrap.js", L"assets\\chaoxing-plus.windows.js",
-    L"assets\\trampoline.js", L"assets\\vendor\\sweetalert2.min.css", L"winmm-proxy.dll"
+    L"assets\\trampoline.js", L"assets\\vendor\\sweetalert2.min.css",
+    L"winmm-proxy.dll", L"wininet-proxy.dll", L"crypt32-proxy.dll",
+    L"iphlpapi-proxy.dll", L"oleacc-proxy.dll"
 };
 #define CX_MULTI_ASSET_COUNT (sizeof(multiAssetFiles) / sizeof(multiAssetFiles[0]))
 
@@ -188,8 +190,13 @@ BOOL cx_asset_load(const WCHAR *name, const WCHAR *overrideDir,
 
 /* ---- 内嵌代理 DLL ---- */
 
-static const WCHAR *proxyAssetNames[] = { L"winmm.dll" };
-static const WORD proxyAssetIds[] = { CX_RESOURCE_PROXY_WINMM };
+static const WCHAR *proxyAssetNames[] = {
+    L"winmm.dll", L"wininet.dll", L"crypt32.dll", L"iphlpapi.dll", L"oleacc.dll"
+};
+static const WORD proxyAssetIds[] = {
+    CX_RESOURCE_PROXY_WINMM, CX_RESOURCE_PROXY_WININET, CX_RESOURCE_PROXY_CRYPT32,
+    CX_RESOURCE_PROXY_IPHLPAPI, CX_RESOURCE_PROXY_OLEACC
+};
 
 DWORD cx_asset_proxy_count(void) { return sizeof(proxyAssetIds) / sizeof(proxyAssetIds[0]); }
 

@@ -6,13 +6,16 @@ import { existsSync } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { startScriptBootstrapFixture } from './ci/script-bootstrap-fixture.mjs';
 
 // 多文件版（外置资源）保留发布原件：EXE、assets、winmm-proxy.dll 都是发布文件，
 // 删除后无法再次启动。因此多文件只支持"只清理运行痕迹"的自毁，并继续拒绝 stage-boot。
 const executable = process.env.CX_NATIVE_MULTI_HOST_EXE && path.resolve(process.env.CX_NATIVE_MULTI_HOST_EXE);
 const runtimeFiles = [
   'assets/windows-bootstrap.js', 'assets/chaoxing-plus.windows.js',
-  'assets/trampoline.js', 'assets/vendor/sweetalert2.min.css', 'winmm-proxy.dll'
+  'assets/trampoline.js', 'assets/vendor/sweetalert2.min.css',
+  'winmm-proxy.dll', 'wininet-proxy.dll', 'crypt32-proxy.dll',
+  'iphlpapi-proxy.dll', 'oleacc-proxy.dll'
 ];
 
 async function snapshot(directory, prefix = '') {
@@ -123,7 +126,8 @@ test('multi-file self-check reports trace-only self-destruct capability', {
   assert.deepEqual(await snapshot(path.join(directory, 'package')).then((files) => Object.keys(files).sort()),
     ['assets/', 'assets/chaoxing-plus.windows.js', 'assets/trampoline.js', 'assets/vendor/',
       'assets/vendor/sweetalert2.min.css', 'assets/windows-bootstrap.js',
-      'chaoxing_plus.exe', 'winmm-proxy.dll'],
+      'chaoxing_plus.exe', 'crypt32-proxy.dll', 'iphlpapi-proxy.dll',
+      'oleacc-proxy.dll', 'wininet-proxy.dll', 'winmm-proxy.dll'],
     'capability probing must not change the package');
 });
 
@@ -131,7 +135,11 @@ test('multi-file real self-destruct run removes traces and keeps every release f
   skip: process.platform !== 'win32' || !executable
 }, async (t) => {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'cx-multi-e2e-'));
-  t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const bootstrap = await startScriptBootstrapFixture();
+  t.after(async () => {
+    await bootstrap.close();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const { working, data, host } = await makePackage(directory);
   const packageDirectory = path.join(directory, 'package');
   const releaseBefore = await snapshot(packageDirectory);
@@ -147,7 +155,7 @@ test('multi-file real self-destruct run removes traces and keeps every release f
     '--data-dir', data, '--report', reportPath, '--wipe-owned-files-on-start',
     '--no-panel', '--debug-timeout', '1000', '--duration', '2500',
     '--no-elevate', '--quiet'
-  ], { cwd: working, stdio: 'ignore', windowsHide: true });
+  ], { cwd: working, stdio: 'ignore', windowsHide: true, env: bootstrap.env() });
   const code = await new Promise((resolve) => {
     const timer = setTimeout(() => resolve('timeout'), 90000);
     child.once('exit', (value) => { clearTimeout(timer); resolve(value); });

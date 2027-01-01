@@ -42,6 +42,11 @@ before(async () => {
     const findWorkOrExamRuntimeWindow = () => ({ window, source: 'fixture' });
     const workExamCorrelationId = 'fixture';
     const logDebug = () => {};
+    const usesBrowserAgreementGate = () => true;
+    const requireTikuWorkAgreement = async () => {
+      window.agreementChecks++;
+      if (!window.fixtureConsent) throw new Error('fixture consent withdrawn');
+    };
     const assertInitialAnswerRun = () => {
       if (window.answerRunCancelled) throw new Error('本轮答题已清空。');
     };
@@ -92,6 +97,8 @@ async function scenario(kind) {
     const beforePosts = posts;
     const outcome = await page.evaluate(async (kind) => {
       const events = [];
+      window.agreementChecks = 0;
+      window.fixtureConsent = true;
       let prechecks = 0, submissions = 0, saves = 0, cancellations = 0;
       let finishPrecheck;
       let onPrecheckStarted;
@@ -125,7 +132,8 @@ async function scenario(kind) {
         if (kind === 'cancel-precheck') {
           return new Promise((done) => {
             finishPrecheck = () => {
-              events.push('ready');
+              if (kind === 'withdraw') window.fixtureConsent = false;
+            events.push('ready');
               document.querySelector('#workpop').style.display = 'block';
               done({ status: true, msg: '预检查成功' });
             };
@@ -141,6 +149,7 @@ async function scenario(kind) {
             });
         } else {
           setTimeout(() => {
+            if (kind === 'withdraw') window.fixtureConsent = false;
             events.push('ready');
             document.querySelector('#workpop').style.display = 'block';
           }, 35);
@@ -193,7 +202,7 @@ async function scenario(kind) {
         } else await submitActualWork();
       } catch (caught) { error = caught.message; }
       await new Promise((done) => setTimeout(done, 65));
-      return { events, prechecks, submissions, saves, cancellations, error,
+      return { events, prechecks, submissions, saves, cancellations, error, agreementChecks: window.agreementChecks,
         restored: kind === 'save' || (alert === originalAlert && confirm === originalConfirm && fetch === originalFetch) };
     }, kind);
     assert.deepEqual(pageErrors, [], 'the production submit fixture must not raise page errors');
@@ -214,8 +223,18 @@ test('ordinary work waits for its actual confirmation before the final submit fu
   const result = await scenario('success');
   assert.equal(result.error, '');
   assert.deepEqual(result.events, ['precheck', 'ready', 'submit']);
+  assert.equal(result.agreementChecks, 1);
   assert.equal(result.submissions, 1);
   assert.deepEqual(result.dialogs, []);
+  assert.equal(result.restored, true);
+});
+
+test('withdrawing consent during precheck prevents the final POST', async () => {
+  const result = await scenario('withdraw');
+  assert.match(result.error, /fixture consent withdrawn/);
+  assert.equal(result.agreementChecks, 1);
+  assert.equal(result.submissions, 0);
+  assert.equal(result.posts, 0);
   assert.equal(result.restored, true);
 });
 

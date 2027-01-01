@@ -95,11 +95,11 @@ static BOOL cx_ordinary_credential_encrypt(const WCHAR *base, const WCHAR *token
     if (!plain) goto done;
     CopyMemory(plain, header, sizeof(header) - 1);
     at = (DWORD)(sizeof(header) - 1);
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, base, baseBytes - 1,
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, base, lstrlenW(base),
             plain + at, (int)(total - at), NULL, NULL) != baseBytes - 1) goto done;
     at += (DWORD)(baseBytes - 1);
     plain[at++] = '\n';
-    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, token, tokenBytes - 1,
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, token, lstrlenW(token),
             plain + at, (int)(total - at), NULL, NULL) != tokenBytes - 1) goto done;
     at += (DWORD)(tokenBytes - 1);
     plain[at++] = '\n';

@@ -46,28 +46,59 @@ async function measurePopup(page, scenario) {
   return layout;
 }
 
-test('ordinary packaged popup rendering distinguishes pending, saved, unavailable and permission states', { timeout: 55_000 }, async t => {
+test('short viewports keep the agreement heading and actions reachable', async t => {
+  const browser = await puppeteer.launch({ headless: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
+    args: chromeArgs, defaultViewport: { width: 320, height: 360 } });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addScriptTag({ path: join(dist, 'extension-agreement-view.js') });
+  const bounds = await page.evaluate(() => {
+    const view = mountCxAgreement({ internal: false, send: async () => null });
+    view.render({ phase: 'pending', pendingVersion: '1', canSign: true, document: {
+      version: '1', summary: '本次更新涉及权限范围、附加说明、日志回传、隐私处理和协议撤回流程的变更。',
+      hash: 'sample', body: '本机测试协议。\n'.repeat(50)
+    } });
+    const shadow = document.querySelector('#cx-plus-agreement').shadowRoot;
+    const card = shadow.querySelector('.card');
+    const headingTop = shadow.querySelector('h2').getBoundingClientRect().top;
+    card.scrollTop = card.scrollHeight;
+    const button = shadow.querySelector('.accept');
+    const rect = button.getBoundingClientRect();
+    const content = shadow.querySelector('.body');
+    return { headingTop, top: rect.top, bottom: rect.bottom, disabled: button.disabled,
+      scrollable: content.scrollHeight > content.clientHeight, read: content.scrollTop };
+  });
+  assert.ok(bounds.headingTop >= 0 && bounds.top >= 0 && bounds.bottom <= 360, JSON.stringify(bounds));
+  assert.ok(bounds.scrollable && bounds.disabled && bounds.read === 0, '滚动卡片不能计为已读完正文');
+});
+
+async function serveAssets(t, filenames) {
   const assets = {};
-  for (const name of ['popup.html', 'popup.js', 'extension-agreement-core.js', 'extension-deep-thinking.js', 'ordinary-provider.js']) {
+  for (const name of [...filenames, 'extension-agreement-core.js', 'ordinary-provider.js']) {
     assets['/' + name] = await readFile(join(dist, name));
   }
-  // The compiled popup is served verbatim; only its browser APIs are simulated.
+  // Packaged pages are served verbatim; only their browser APIs are simulated.
   // No outgoing requests or real settings, models, course pages or credentials.
   const server = createServer((req, res) => {
     const found = assets[req.url];
     if (!found) return res.writeHead(404).end();
-    res.writeHead(200, { 'Content-Type': req.url.endsWith('.html') ? 'text/html;charset=utf-8' : 'text/javascript;charset=utf-8' }).end(found);
+    const type = req.url.endsWith('.html') ? 'text/html' : req.url.endsWith('.css') ? 'text/css' : 'text/javascript';
+    res.writeHead(200, { 'Content-Type': type + ';charset=utf-8' }).end(found);
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  const root = createTestDirectory('t15-owned-popup');
-  let browser;
   t.after(async () => {
-    await browser?.close();
     server.closeAllConnections();
     await new Promise(done => server.close(done));
   });
-  browser = await puppeteer.launch({ headless: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
+  return 'http://127.0.0.1:' + server.address().port;
+}
+
+test('ordinary packaged popup rendering distinguishes pending, saved, unavailable and permission states', { timeout: 55_000 }, async t => {
+  const origin = await serveAssets(t, ['popup.html', 'popup.js', 'extension-deep-thinking.js']);
+  const root = createTestDirectory('t15-owned-popup');
+  const browser = await puppeteer.launch({ headless: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
     userDataDir: join(root, 'profile'), args: chromeArgs, defaultViewport: viewport });
+  t.after(() => browser.close());
   const page = await browser.newPage();
   page.on('pageerror', error => t.diagnostic('fixture popup page error: ' + error.message));
   page.on('response', response => { if (!response.ok() && !response.url().endsWith('/favicon.ico')) t.diagnostic('fixture response ' + response.status() + ': ' + new URL(response.url()).pathname); });
@@ -111,7 +142,7 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
       tabs: { create: (...args) => owned.tabs.push(args) }
     });
   }, { ...preferences, [diagnosticsKey]: true });
-  await page.goto('http://127.0.0.1:' + server.address().port + '/popup.html', { waitUntil:'load' });
+  await page.goto(origin + '/popup.html', { waitUntil:'load' });
   assert.deepEqual(await detail(page, 'extension-enabled'), { checked: false, disabled: true },
     'before local storage returns, do not show or allow an unconfirmed enable');
   assert.equal((await status(page,'extension-enabled-state')).role, 'status');
@@ -195,6 +226,18 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
     else ownedT15.values[key] = value;
     for (const listener of ownedT15.observers) listener({[key]:{newValue:value}},'local');
   }, {key,value});
+  const view = 'agreement.view.v1', hold = 'agreement.withdrawal-hold.v1', lock = 'agreement.settings-locked.v1';
+  const signed = { phase: 'accepted', acceptedVersion: 'v1', document: { version: 'v1', body: 'fixture-internal' } };
+  async function checkLocalSettings(phase) {
+    await waitPhase(page, 'agreement-state', phase);
+    assert.equal(await page.$eval('#open-settings:not([aria-disabled])', link => link.href), origin + '/extension-tiku-settings.html');
+    assert.match(await page.$eval('#settings-lock-hint:not([hidden])', e => e.innerText), /本机题库设置可用.*联网使用题库/u);
+    assert.match(await page.$eval('#thinking-help', e => e.textContent), /答题设置暂不可用.*用户协议/u);
+  }
+  await changeLocal(view, { phase: 'pending' });
+  await checkLocalSettings('pending');
+  await changeLocal(view, signed);
+  await waitPhase(page, 'agreement-state', 'accepted');
   const summary = '#thinking-guide summary';
   const snapshot = () => page.evaluate(() => [ownedT15.writes, ownedT15.inspectorCalls, ownedT15.tabs]);
   const beforeGuide = await snapshot();
@@ -214,8 +257,6 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   }
   assert.deepEqual(await snapshot(), beforeGuide, 'the guide never prompts, writes, starts inspection or opens a tab');
 
-  const view = 'agreement.view.v1', hold = 'agreement.withdrawal-hold.v1', lock = 'agreement.settings-locked.v1';
-  const signed = { phase: 'accepted', acceptedVersion: 'v1', document: { version: 'v1', body: 'fixture-internal' } };
   for (const [value, phase] of [
     [{ phase: 'pending' }, 'pending'], [{ phase: 'fixture-internal' }, 'unavailable'],
     [{ ...signed, acceptedVersion: 'older' }, 'unavailable'],
@@ -231,27 +272,22 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   await page.setOfflineMode(false);
   await waitPhase(page, 'agreement-state', 'accepted');
   await changeLocal(hold,'withdrawal-unconfirmed');
-  await page.waitForSelector('#open-settings[aria-disabled="true"]:not([href])');
-  await waitPhase(page, 'agreement-state', 'withdrawal-unconfirmed');
-  assert.match(await page.$eval('#thinking-help', e => e.textContent), /答题设置暂不可用/u);
+  await checkLocalSettings('withdrawal-unconfirmed');
   assert.equal((await detail(page,'open-chaoxing')).disabled,false);
   assert.equal((await detail(page,'extension-enabled')).disabled,false);
   assert.ok(await page.$('#open-agreement[href]'));
-  await page.click('#open-settings');
-  assert.deepEqual(await page.evaluate(() => ownedT15.tabs),[]);
   await changeLocal(hold,'withdrawn');
-  await waitPhase(page, 'agreement-state', 'withdrawn');
+  await checkLocalSettings('withdrawn');
   await changeLocal(lock,true);
   await changeLocal(view,{phase:'sync-pending'});
   await changeLocal(hold,undefined);
-  await waitPhase(page, 'agreement-state', 'sync-pending');
-  assert.ok(await page.$('#open-settings:not([href])'),'the re-sign is still pending');
+  await checkLocalSettings('sync-pending');
+  assert.match(await page.$eval('#settings-lock-hint', e => e.innerText), /服务器确认签收/u);
   await changeLocal(view,signed);
-  await waitPhase(page, 'agreement-state', 'unavailable');
-  assert.ok(await page.$('#open-settings:not([href])'),'a stale accepted view cannot clear the lock');
+  await checkLocalSettings('unavailable');
   await changeLocal(lock,undefined);
   await waitPhase(page, 'agreement-state', 'accepted');
-  await page.waitForSelector('#open-settings[href]');
+  assert.ok(await page.$('#settings-lock-hint[hidden]'));
   assert.equal((await detail(page,'open-chaoxing')).disabled,false);
   assert.ok(await page.evaluate(key => ownedT15.writes.every(write => !Object.hasOwn(write,key)), diagnosticsKey));
 
@@ -291,9 +327,109 @@ test('ordinary packaged popup rendering distinguishes pending, saved, unavailabl
   await page.reload();
   await waitPhase(page, 'diagnostics-state', 'host-managed');
   assert.equal(await page.$eval('.local-links', el => el.hidden), true);
+  assert.equal(await page.$('#open-settings[href]'), null);
   assert.match((await status(page, 'agreement-state')).text, /Windows 客户端/u);
   assert.match(await page.$eval('#thinking-state', el => el.textContent), /Windows 客户端/u);
   assert.deepEqual(await snapshot(), [[], 0, []]);
+});
+
+test('local source editing survives unsigned views and retires old actions across withdrawal', { timeout: 35_000 }, async t => {
+  const origin = await serveAssets(t, ['extension-tiku-settings.html', 'extension-tiku-settings.css', 'extension-tiku-settings.js']);
+  const browser = await puppeteer.launch({ headless: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
+    args: chromeArgs, defaultViewport: { width: 320, height: 370 } });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.evaluateOnNewDocument(() => {
+    const fixture = window.settingsFixture = { calls: [], settings: {
+      editable: true, serviceBase: 'https://fixture.invalid', hasToken: true, website: 'https://fixture.invalid/'
+    } };
+    Object.assign(window.chrome || (window.chrome = {}), {
+      storage: { onChanged: { addListener: listener => { fixture.change = changes => listener(changes, 'local'); } } },
+      runtime: {
+        getManifest: () => ({ version_name: location.hash === '#native-fixture' ? '普通 Windows 原生通道 v1' : '' }),
+        async sendMessage(message) {
+          fixture.calls.push(message.operation);
+          if (message.operation === 'source-settings') return { ...fixture.settings };
+          if (message.operation === 'diagnose') {
+            if (fixture.settings.website) return new Promise(resolve => { fixture.release = resolve; });
+            return { state: 'agreement-required' };
+          }
+          if (message.operation === 'configure-source' && message.allowLAN && message.key === 'new-fixture-key') {
+            fixture.settings.serviceBase = message.base;
+            return { serviceBase: message.base, sourceSaved: true };
+          }
+          if (message.operation === 'clear-source-key') {
+            fixture.settings.hasToken = false;
+            fixture.change({
+              'common.settings.tiku-adapter.key': { newValue: '' },
+              'agreement.withdrawal-hold.v1': { newValue: 'withdrawal-unconfirmed' }
+            });
+            return { cleared: true };
+          }
+          throw new Error('unexpected operation');
+        }
+      }
+    });
+  });
+  await page.goto(origin + '/extension-tiku-settings.html');
+  const inputs = () => page.$$eval('input', fields => fields.map(input => input.value));
+  const rendered = () => page.waitForSelector('.source-save:enabled');
+  const guide = () => page.$eval('.source-agreement:not([hidden])', link => link.href);
+  await rendered();
+  assert.deepEqual(await inputs(), ['https://fixture.invalid', '']);
+  await page.click('.source-probe');
+  await page.waitForFunction(() => !!settingsFixture.release);
+  await page.evaluate(() => {
+    settingsFixture.settings.website = '';
+    settingsFixture.change({ 'agreement.withdrawal-hold.v1': { newValue: 'withdrawn' } });
+  });
+  await rendered();
+  await page.evaluate(() => settingsFixture.release({ state: 'ok' }));
+  assert.equal(await page.$eval('.source-status', el => el.textContent), '', 'old success cannot override the new state');
+  assert.equal(await page.$eval('.source-website', el => el.disabled), true);
+  await page.click('.source-probe');
+  await rendered();
+  assert.equal(await guide(), origin + '/extension-agreement.html');
+  assert.match(await page.$eval('.source-status', el => el.innerText), /同意当前用户协议/);
+  await page.type('.source-key', 'draft');
+  await page.evaluate(() => settingsFixture.change({ 'agreement.view.v1': { newValue: { phase: 'pending' } } }));
+  assert.equal((await inputs())[1], 'draft');
+  await page.click('.source-cancel');
+  assert.equal((await inputs())[1], '');
+  await page.$eval('.source-base', field => { field.value = 'http://192.168.1.2:8060'; });
+  await page.type('.source-key', 'new-fixture-key');
+  await page.click('.source-save');
+  assert.equal(await page.$eval('.source-save', button => button.innerText), '确认风险并保存');
+  assert.equal(await page.evaluate(() => settingsFixture.calls.includes('configure-source')), false);
+  await page.click('.source-save');
+  await rendered();
+  assert.deepEqual(await inputs(), ['http://192.168.1.2:8060', '']);
+  assert.match(await page.$eval('.source-status', el => el.innerText), /已确认/);
+  await page.evaluate(() => settingsFixture.change({
+    'agreement.withdrawal-hold.v1': { oldValue: 'withdrawn' },
+    'agreement.settings-locked.v1': { newValue: true }
+  }));
+  await rendered();
+  await page.click('.source-clear');
+  await page.click('.source-clear');
+  await page.waitForSelector('.source-clear:disabled');
+  await rendered();
+  assert.match(await page.$eval('.source-status', el => el.innerText), /本机题库设置已更新.*用户协议/);
+  assert.equal(await guide(), origin + '/extension-agreement.html');
+  await page.type('.source-key', 'stale-draft');
+  await page.evaluate(() => {
+    settingsFixture.settings = { locked: true };
+    settingsFixture.change({ 'agreement.settings-locked.v1': { oldValue: true } });
+  });
+  await page.waitForSelector('.source-agreement:not([hidden])');
+  assert.equal(await guide(), origin + '/extension-agreement.html');
+  assert.deepEqual(await inputs(), ['', '']);
+  assert.equal(await page.$('input:enabled,button:enabled'), null, 'an older worker can still refuse editing');
+  await page.evaluate(() => { location.hash = 'native-fixture'; });
+  await page.reload();
+  assert.equal(await page.$('input:enabled,button:enabled'), null);
+  assert.match(await page.$eval('.source-status', el => el.innerText), /Windows 客户端管理/);
+  assert.deepEqual(await page.evaluate(() => settingsFixture.calls), []);
 });
 
 test('real ordinary extension reload keeps older stored preferences and never rewrites them', { timeout: 110_000 }, async t => {

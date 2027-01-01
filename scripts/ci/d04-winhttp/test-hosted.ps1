@@ -1,7 +1,7 @@
-#requires -Version 7.2
+#requires -Version 7.4
 # Package first; no test credential, live database or private key is an input.
 [CmdletBinding()]
-param()
+param([Parameter(Mandatory)][ValidateSet('legacy','current')][string]$ProviderProfile)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
@@ -11,10 +11,15 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).ProviderPath
 if ($repo -ine (Resolve-Path $env:GITHUB_WORKSPACE).ProviderPath) { throw 'Expected first-party workspace.' }
 $provider = (Resolve-Path (Join-Path $repo '.d04-owned-provider')).ProviderPath
+$pins = @{
+    legacy = '82a8017e48d9051a13f878691bd188b70ab254d8'
+    current = 'a04db1d49b72ecc1c8c53ffe8162c28a99fd395c'
+}
 $revision = & git -C $provider rev-parse HEAD
-if ($LASTEXITCODE -ne 0 -or "$revision".Trim() -cne '82a8017e48d9051a13f878691bd188b70ab254d8') {
+if ($LASTEXITCODE -ne 0 -or "$revision".Trim() -cne $pins[$ProviderProfile]) {
     throw 'Unexpected D04 provider checkout.'
 }
+Write-Host "D04_PROFILE=$ProviderProfile"
 $review = Join-Path $provider 'internal/service/testdata/d04-v1.1-review.txt'
 if ((Get-FileHash -LiteralPath $review).Hash -ine 'e9c967cd8432aa719b6f3055548dbd7ec16055b54180ce7198813ba98dfd35d9') {
     throw 'D04 draft fixture bytes differ from the reviewed notice.'
@@ -26,6 +31,7 @@ try {
     $overlay = Join-Path $scratch 'overlay.json'
     $mapping = @{}
     $mapping[(Join-Path $provider 'internal/api/zz_d04_hosted_test.go')] = Join-Path $PSScriptRoot 'provider_test.go'
+    $mapping[(Join-Path $provider 'internal/api/zz_d04_profile_test.go')] = Join-Path $PSScriptRoot "provider_${ProviderProfile}_test.go"
     [IO.File]::WriteAllText($overlay, (@{Replace=$mapping} | ConvertTo-Json))
     $oldOS,$oldArch,$oldCgo = $env:GOOS,$env:GOARCH,$env:CGO_ENABLED
     try {
@@ -47,7 +53,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot export the pinned official MariaDB Linux image.' }
     & python (Join-Path $PSScriptRoot 'append-rootfs.py') $rootfs $binary (Join-Path $PSScriptRoot 'linux-entry.sh') $review
     if ($LASTEXITCODE -ne 0) { throw 'Cannot stage the public synthetic fixture.' }
-    & (Join-Path $PSScriptRoot 'run-hosted.ps1') -Rootfs $rootfs
+    & (Join-Path $PSScriptRoot 'run-hosted.ps1') -Rootfs $rootfs -ProviderProfile $ProviderProfile
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
+Write-Host "D04_RESULT=${ProviderProfile}:PASS"

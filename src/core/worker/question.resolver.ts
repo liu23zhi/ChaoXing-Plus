@@ -1,6 +1,6 @@
 import { QuestionResolver, QuestionTypes, WorkContext } from './interface';
 import { resolvePlainAnswer } from './utils';
-import { answerSimilar, removeRedundant, answerExactMatch, Rating } from '../utils/string';
+import { answerSimilar, removeRedundant, answerExactMatch, normalizeCanonicalOptionText, Rating } from '../utils/string';
 import { runtimeLog } from '../../runtime/logger.js';
 
 function nowrap(value: string, replacement = ''): string {
@@ -175,12 +175,25 @@ export function createDefaultQuestionResolver<E>(
       }
       const allAnswer = [...authoritative, ...looseAnswers];
       const optionStrings = options.map(o => removeRedundant(o.innerText));
+      const canonicalOptionStrings = options.map(o => normalizeCanonicalOptionText(o.innerText));
       let ratings: Rating[] = [];
       const unmatched = (reason: UnresolvedReason = 'NO_MATCH') => ({
         ...unresolved(reason), allAnswer, ratings: ratings.map(r => r.rating), options: optionStrings
       });
       const exact = ctx.answerMatchMode === 'similar' || ctx.answerMatchMode === 'exact'
-        ? options.filter(option => answerExactMatch(allAnswer, [option.innerText]).length === 1) : [];
+        ? options.filter((option, index) => {
+            // Legacy answers keep their existing exact comparison. Authoritative
+            // AI parts already passed through the backend option formatter and
+            // may differ from the page only by that formatter's punctuation or
+            // full-width normalization. Compare both in that same representation.
+            const matchesLegacy = answerExactMatch(looseAnswers, [option.innerText]).length === 1;
+            const canonicalOption = canonicalOptionStrings[index];
+            const matchesCanonical = canonicalOption !== '' && authoritative.some(answer => {
+              const canonicalAnswer = normalizeCanonicalOptionText(answer);
+              return canonicalAnswer !== '' && canonicalAnswer === canonicalOption;
+            });
+            return matchesLegacy || matchesCanonical;
+          }) : [];
       const candidates = new Set(exact);
       let duplicateLabel = false;
       for (const row of rawAnswers) {
@@ -294,12 +307,24 @@ export function createDefaultQuestionResolver<E>(
           invalidGroup = true;
           continue;
         }
+        // AI answerParts use the backend's normalized option text. Compare them
+        // against the same projection of page options; displayed option text and
+        // legacy-answer matching remain untouched.
+        const comparableOptions = canonical === undefined
+          ? optionTexts : options.map(option => normalizeCanonicalOptionText(option.innerText));
+        const comparableAnswers = canonical === undefined
+          ? answers : answers.map(answer => normalizeCanonicalOptionText(answer));
+        if (canonical !== undefined && comparableAnswers.some(answer => answer === '')) {
+          invalidGroup = true;
+          continue;
+        }
 
         if (ctx.answerMatchMode === 'similar') {
           const ratingResult: SimilarResult = { options: [], answers: [], ratings: [], similarSum: 0, similarCount: 0 };
           let complete = answers.length > 0;
-          for (const answer of answers) {
-            const ranked = guardedRatings([answer], optionTexts)
+          for (let answerIndex = 0; answerIndex < answers.length; answerIndex++) {
+            const answer = answers[answerIndex];
+            const ranked = guardedRatings([comparableAnswers[answerIndex]], comparableOptions)
               .map((rating, index) => ({ ...rating, index }))
               .sort((a, b) => b.rating - a.rating || a.index - b.index);
             const best = ranked[0];
@@ -327,9 +352,12 @@ export function createDefaultQuestionResolver<E>(
         } else if (ctx.answerMatchMode === 'exact') {
           const matched: HTMLElement[] = [];
           let complete = answers.length > 0;
-          for (const answer of answers) {
-            const candidates = options.filter((option) =>
-              answerExactMatch([answer], [removeRedundant(option.innerText)]).length === 1);
+          for (let answerIndex = 0; answerIndex < answers.length; answerIndex++) {
+            const answer = answers[answerIndex];
+            const candidates = options.filter((option, index) =>
+              canonical !== undefined
+                ? comparableOptions[index] === comparableAnswers[answerIndex]
+                : answerExactMatch([answer], [removeRedundant(option.innerText)]).length === 1);
             if (candidates.length !== 1 || matched.includes(candidates[0])) {
               ambiguous ||= candidates.length > 1;
               invalidGroup ||= candidates.length === 1;

@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, rm, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { startScriptBootstrapFixture } from './ci/script-bootstrap-fixture.mjs';
 
 const host = process.env.CX_NATIVE_HOST_EXE;
 
@@ -54,7 +55,10 @@ test('native wipe tuning without the main switch exits 2', { skip: !host }, () =
 });
 
 test('delete-suspend requires the trusted release layout', { skip: !host }, () => {
-  const result = spawnSync(host, ['--delete-suspend', '--client-index', '1', '--no-disk-write'], {
+  const result = spawnSync(host, [
+    '--elevated', '--elevated-client', path.resolve(host), '--options-json', '{}',
+    '--delete-suspend', '--no-disk-write'
+  ], {
     encoding: 'utf8', timeout: 20000, windowsHide: true
   });
   assert.equal(result.status, 2, result.stdout);
@@ -68,7 +72,8 @@ test('native wipe also removes the selected client debug.log without touching CX
   await copyFile(host, client);
   await writeFile(path.join(root, 'debug.log'), 'log');
   const result = spawnSync(host, [
-    '--client', client, '--wipe-owned-files-on-start', '--attach', '1',
+    '--elevated', '--elevated-client', client, '--options-json', '{}',
+    '--inject-mode', 'input', '--wipe-owned-files-on-start',
     '--debug-timeout', '1000', '--no-disk-write', '--quiet'
   ], { encoding: 'utf8', timeout: 30000, windowsHide: true });
   assert.equal(await exists(path.join(root, 'debug.log')), false, 'client debug.log must be removed');
@@ -78,11 +83,15 @@ test('native wipe also removes the selected client debug.log without touching CX
 
 test('silent staged launch removes its own build-layout EXE', { skip: !host }, async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'cx-silent-selfdel-'));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const bootstrap = await startScriptBootstrapFixture();
+  t.after(async () => {
+    await bootstrap.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
   const copy = path.join(root, 'chaoxing_plus.exe');
   await copyFile(host, copy);
   const result = spawnSync(copy, ['--silent-scenario', '--stage-boot', '--duration', '100', '--no-disk-write', '--quiet'], {
-    encoding: 'utf8', timeout: 30000, windowsHide: true
+    encoding: 'utf8', timeout: 30000, windowsHide: true, env: bootstrap.env()
   });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   for (let attempt = 0; attempt < 40 && await exists(copy); ++attempt) {

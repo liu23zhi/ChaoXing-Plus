@@ -87,7 +87,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
         return reply({deviceId: agreementDevice, deviceCredential: proof}, 201);
       }
       if (!['/api/agreements/status','/api/agreements/current','/api/agreements/consents',
-        '/api/extension-logs/receipt-policy','/api/extension-logs/batches'].includes(at.pathname)) {
+        '/api/extension-logs/receipt-policy','/api/extension-logs/batches','/api/extension-logs/extension-run-log'].includes(at.pathname)) {
         if (at.pathname.startsWith('/api/extension-logs')) forbiddenCalls++;
         return reply({}, 404);
       }
@@ -116,6 +116,15 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
       }
       assert.equal(req.method,'POST');
       if (!consent || !adminEnabled) { forbiddenCalls++; return reply({},403); }
+      if (at.pathname === '/api/extension-logs/extension-run-log') {
+        const segment = await data();
+        assert.deepEqual(Object.keys(segment).sort(), ['chunk_index','device_id','in_progress','launch_id','offset','started_at','text','truncated','version']);
+        assert.equal(segment.device_id, device);
+        assert.match(segment.launch_id, /^[a-f0-9-]{36}$/);
+        if (segment.text) assert.match(segment.text, /\[(?:信息|警告|错误)\]/u);
+        if (hold) return reply({}, 503);
+        return res.writeHead(204).end();
+      }
       const packet = await data();
       const {batch_id, entries, ...scope} = packet;
       assert.deepEqual(Object.keys(scope).sort(), ['device_id','launch_id','mode','version']);

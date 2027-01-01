@@ -91,6 +91,11 @@ BOOL cx_adapter_agreement_base(const WCHAR *base, WCHAR *origin, DWORD cap) {
     (void)base; (void)origin; (void)cap;
     return FALSE;
 }
+BOOL cx_adapter_agreement_sha256(const BYTE *data, DWORD length, char out[65]) {
+    (void)data; (void)length;
+    if (out) out[0] = 0;
+    return FALSE;
+}
 void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply) {
     if (reply->body) HeapFree(GetProcessHeap(), 0, reply->body);
 }
@@ -114,8 +119,31 @@ void ScriptLeaseTestMain(void) {
     check(!lease_parse_deadline(L"2030-02-30T03:04:05Z", &equivalent)
         && !lease_parse_deadline(L"2030-01-02T03:04:05", &equivalent), "invalid calendar dates and missing time zones are rejected");
     check(lease_configure(&lease, L"https://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
-        L"2030-01-02T03:05:05.123+08:00", now, error, 256), "relative heartbeat URL is bound to the activation origin");
-    check(lease_poll(&lease, now + 599999999ULL) && requests == 0, "heartbeats wait one minute");
+        L"2030-01-02T03:07:05.123+08:00", now, error, 256), "relative heartbeat URL is bound to the activation origin");
+    check(lease_poll(&lease, now + LEASE_HEARTBEAT_INTERVAL - 1ULL) && requests == 0, "heartbeats wait 15 seconds");
+    {
+        DWORD httpCode = 0;
+        transportOK = FALSE;
+        check(lease_poll(&lease, now + LEASE_HEARTBEAT_INTERVAL) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_HEARTBEAT_NETWORK && httpCode == 0,
+            "single transient network failure inside 1-minute grace stays alive and records network reason");
+        check(!lease_poll(&lease, now + LEASE_DISCONNECT_LIMIT) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_HEARTBEAT_NETWORK && httpCode == 0,
+            "continuous 1-minute network outage triggers disconnect expiry");
+        lease.lastHeartbeatOkAt = now; lease.heartbeatAt = now + LEASE_HEARTBEAT_INTERVAL;
+        transportOK = TRUE; responseStatus = 403;
+        check(!lease_poll(&lease, now + LEASE_HEARTBEAT_INTERVAL) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_HEARTBEAT_HTTP && httpCode == 403,
+            "HTTP 403 stops immediately and records exact heartbeat HTTP status");
+        responseStatus = 200; malformed = TRUE;
+        check(!lease_poll(&lease, now + LEASE_HEARTBEAT_INTERVAL) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_HEARTBEAT_INVALID && httpCode == 200,
+            "malformed heartbeat stops immediately and records invalid response reason");
+        malformed = FALSE;
+        check(!lease_poll(&lease, lease.deadline) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_DEADLINE_EXPIRED && httpCode == 0,
+            "deadline expiry records exact expiration reason");
+        check(lease_poll(&lease, now + LEASE_HEARTBEAT_INTERVAL) && cx_script_lease_last_failure(&httpCode) == CX_LEASE_FAIL_NONE,
+            "successful heartbeat clears prior failure reason");
+        requests = 0;
+    }
+    check(lease_configure(&lease, L"https://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
+        L"2030-01-02T03:05:05.123+08:00", now, error, 256), "one-minute hard deadline fixture configured");
     check(lease_effective_now(&lease, now - LEASE_MINUTE, lease.startedTick + 60000) == now + LEASE_MINUTE,
         "rolling the wall clock backward cannot extend the lease");
     check(!lease_poll(&lease, now + 600000000ULL) && requests == 0,
@@ -124,8 +152,8 @@ void ScriptLeaseTestMain(void) {
     check(lease_configure(&lease, L"https://example.test", L"https://example.test/api/script-command/a/heartbeat", L"sr_fixture", identity,
         L"2030-01-02T03:07:05.123+08:00", now, error, 256), "an absolute heartbeat URL may use the same origin");
     requests = 0;
-    check(lease_poll(&lease, now + 600000000ULL) && requests == 1 && requestMatches,
-        "minute heartbeat carries the bearer session and matching identity");
+    check(lease_poll(&lease, now + LEASE_HEARTBEAT_INTERVAL) && requests == 1 && requestMatches,
+        "15-second heartbeat carries the bearer session and matching identity");
     check(!lease_poll(&lease, now + 1800000000ULL), "heartbeat responses never extend the activation deadline");
     check(!lease_configure(&lease, L"https://example.test", L"https://other.test/api/script-command/a/heartbeat", L"sr_fixture", identity,
         L"2030-01-02T03:07:05.123+08:00", now, error, 256)
@@ -134,9 +162,10 @@ void ScriptLeaseTestMain(void) {
     lease_configure(&lease, L"https://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
         L"2030-01-02T03:07:05.123+08:00", now, error, 256);
     responseStatus = 403;
-    check(!lease_poll(&lease, now + 600000000ULL), "revocation stops the lease immediately");
+    check(!lease_poll(&lease, now + LEASE_HEARTBEAT_INTERVAL), "revocation stops the lease immediately");
     responseStatus = 200; transportOK = FALSE;
-    check(!lease_poll(&lease, now + 1200000000ULL), "network failure cannot keep a lease running");
+    check(lease_poll(&lease, now + LEASE_HEARTBEAT_INTERVAL), "brief network drop stays within 1-minute disconnect budget");
+    check(!lease_poll(&lease, now + LEASE_DISCONNECT_LIMIT), "network outage reaching 1 minute cannot keep a lease running");
     transportOK = TRUE; malformed = TRUE;
     check(!lease_poll(&lease, now + 1200000000ULL), "a malformed heartbeat response fails closed");
     {
@@ -176,9 +205,9 @@ void ScriptLeaseTestMain(void) {
     lease_stop_locked();
     destroyBody = FALSE;
 
-    /* 明文 HTTP 通道上的销毁指令：整条忽略 —— 不置 destroy（不删文件），也
+    /* 公网明文 HTTP 通道上的销毁指令：整条忽略 —— 不置 destroy（不删文件），也
        不判心跳失败（本产品「停止」本身就走清理链，判失败等于照样删光），只留
-       一个诊断标记，心跳继续。远程自毁要求 HTTPS。 */
+       一个诊断标记，心跳继续。公网明文不是合法的测试激活源。 */
     malformed = FALSE; destroyBody = TRUE; destroyLiteralTrue = TRUE; requests = 0;
     lease_forget();
     check(lease_configure(&lease, L"http://example.test", L"/api/script-command/a/heartbeat", L"sr_fixture", identity,
@@ -189,6 +218,30 @@ void ScriptLeaseTestMain(void) {
     check(cx_script_lease_destroy_ignored(), "a plaintext destroy directive is recorded as ignored");
     lease_forget();
     check(!cx_script_lease_destroy_ignored(), "forgetting the lease clears the ignored flag");
+
+    /* 私网明文只用于测试，但一旦就是这样激活的，就只认本次精确绑定的源。
+       同一套租约里的其他地址、其他端口都不能替代它。 */
+    malformed = FALSE; destroyBody = TRUE; destroyLiteralTrue = TRUE; requests = 0;
+    lease_forget();
+    check(lease_configure(&lease, L"http://192.168.1.8:8680", L"/api/script-command/a/heartbeat",
+        L"sr_fixture", identity, L"2030-01-02T03:07:05.123+08:00", now, error, 256),
+        "private LAN plaintext test lease is configured with its exact origin");
+    check(lease_poll(&lease, now + 600000000ULL) && requests == 1,
+        "private LAN plaintext test heartbeat is answered");
+    check(cx_script_lease_destroyed(), "a destroy directive on the activated LAN plaintext source is accepted for testing");
+    check(!cx_script_lease_destroy_ignored(), "an accepted LAN plaintext test directive is not recorded as ignored");
+    lease_forget();
+    check(!cx_script_lease_destroyed(),
+        "a LAN plaintext directive cannot survive into the next activation");
+    requests = 0;
+    check(lease_configure(&lease, L"http://127.0.0.1:8680", L"/api/script-command/a/heartbeat",
+        L"sr_fixture", identity, L"2030-01-02T03:07:05.123+08:00", now, error, 256),
+        "loopback plaintext test lease keeps its own exact origin");
+    check(!lease_configure(&lease, L"http://127.0.0.1:8680", L"http://127.0.0.1:8681/api/script-command/a/heartbeat",
+        L"sr_fixture", identity, L"2030-01-02T03:07:05.123+08:00", now, error, 256),
+        "a test activation on one loopback origin rejects another loopback port");
+    lease_forget();
+    destroyBody = TRUE; destroyLiteralTrue = TRUE;
 
     /* 销毁指令的独立唤醒事件（TiKuHelper 2026-12-07）：消费端不得依赖 CDP 循环 ——
        宿主在 CDP 就绪之前、端点等待、窗口轮询里都要能被这个事件唤醒。 */
@@ -204,6 +257,28 @@ void ScriptLeaseTestMain(void) {
     cx_script_lease_stop();
     check(cx_script_lease_destroy_event() == NULL, "stopping the lease closes the wake event");
     destroyBody = FALSE;
+
+    {
+        /* 验证零明文凭据的 CXEND1 UDP 快速释放数据报格式（与 TiKuHelper 服务端逐字节对齐）。 */
+        SYSTEMTIME utc;
+        char packet[256];
+        DWORD pktLen;
+        ZeroMemory(&utc, sizeof(utc));
+        utc.wYear = 2026; utc.wMonth = 12; utc.wDay = 31;
+        utc.wHour = 13; utc.wMinute = 45; utc.wSecond = 12;
+        check(lease_configure(&lease, L"https://example.test", L"/api/script-command/a1/heartbeat",
+            L"sr_fixture_udp_secret_token_0123456789", identity,
+            L"2030-01-02T03:07:05.123+08:00", now, error, 256),
+            "UDP fast-release fixture configures shortcode and SHA-256 hashes");
+        check(!lstrcmpA(lease.shortCode, "a1") && !lstrcmpW(lease.udpHost, L"example.test")
+            && lstrlenA(lease.tokenHashHex) == 64 && lstrlenA(lease.identityHashHex) == 64,
+            "lease extracts canonical shortcode, host, and 64-hex hashes without plaintext secrets");
+        pktLen = lease_build_udp_end_packet(lease.shortCode, lease.tokenHashHex, lease.identityHashHex, &utc, packet);
+        check(pktLen > 140 && pktLen < 200
+            && CompareStringA(LOCALE_INVARIANT, 0, packet, 27, "CXEND1 a1 20261231T134512Z ", 27) == CSTR_EQUAL,
+            "CXEND1 UDP datagram matches server protocol header and UTC timestamp");
+        lease_forget();
+    }
 
     test_control_rejection();
     output(failures ? "NATIVE SCRIPT LEASE TESTS FAIL\n" : "NATIVE SCRIPT LEASE TESTS PASS\n");

@@ -1,15 +1,70 @@
 /* Ordinary local practice only. This picker has no launch, network, account
-   or persistence interface. Its only output is one explicitly chosen path. */
+   or persistence interface. Its outputs are one explicitly chosen path, the
+   injection mode and, for dll-proxy, the proxy carrier; cancelling leaves
+   every output unchanged. */
 #ifndef CX_PRACTICE_PICKER_INC
 #define CX_PRACTICE_PICKER_INC
 #include <commdlg.h>
 #include <shlobj.h>
 #include "ordinary-ui.h"
 #include "resource.h"
+#include "practice-interaction.h"
+#include "selection.h"
 
 #define PP_CLASS L"CXPlusPracticePicker"
 #define CX_PRACTICE_NAME L"CXExam.exe"
-enum { PP_TITLE = 4101, PP_DESCRIPTION, PP_RESULTS, PP_PROGRESS, PP_BROWSE, PP_SCAN };
+enum {
+    PP_TITLE = 4101, PP_DESCRIPTION, PP_RESULTS, PP_PROGRESS, PP_BROWSE, PP_SCAN,
+    PP_INJECT_LABEL, PP_INJECT, PP_CARRIER_LABEL, PP_CARRIER, PP_REASON
+};
+
+static const WCHAR *const pp_inject_modes[] = {
+    CX_PRACTICE_INJECT_MODE_AUTO, CX_PRACTICE_INJECT_MODE_PORT, CX_PRACTICE_INJECT_MODE_PROXY
+};
+static const WCHAR *const pp_inject_labels[] = {
+    L"自动（推荐）", L"端口命令行（cdp-port）", L"DLL 代理（dll-proxy）"
+};
+
+static BOOL pp_inject_mode_valid(const WCHAR *mode) {
+    int i;
+    if (!mode) return FALSE;
+    for (i = 0; i < (int)ARRAYSIZE(pp_inject_modes); ++i)
+        if (!lstrcmpiW(mode, pp_inject_modes[i])) return TRUE;
+    return FALSE;
+}
+
+static int pp_inject_mode_index(const WCHAR *mode) {
+    int i;
+    if (mode) for (i = 0; i < (int)ARRAYSIZE(pp_inject_modes); ++i)
+        if (!lstrcmpiW(mode, pp_inject_modes[i])) return i;
+    return 0;
+}
+
+static const WCHAR *pp_inject_label(const WCHAR *mode) {
+    return pp_inject_labels[pp_inject_mode_index(mode)];
+}
+
+static BOOL pp_proxy_carrier_valid(const WCHAR *carrier) {
+    DWORD i, count;
+    if (!carrier || !carrier[0]) return FALSE;
+    if (!lstrcmpiW(carrier, CX_PRACTICE_PROXY_CARRIER_AUTO)) return TRUE;
+    count = cx_selection_carrier_count();
+    for (i = 0; i < count; ++i) {
+        const WCHAR *name = cx_selection_carrier_name(i);
+        if (name && !lstrcmpiW(carrier, name)) return TRUE;
+    }
+    return FALSE;
+}
+
+static void pp_proxy_carrier_text(const WCHAR *carrier, WCHAR *out, DWORD cap) {
+    if (!out || !cap) return;
+    if (!carrier || !carrier[0] || !lstrcmpiW(carrier, CX_PRACTICE_PROXY_CARRIER_AUTO)) {
+        lstrcpynW(out, L"自动（按导入表）", (int)cap);
+        return;
+    }
+    lstrcpynW(out, carrier, (int)cap);
+    if ((DWORD)lstrlenW(out) + 4 < cap) lstrcatW(out, L".dll");
+}
 
 typedef struct PP_MATCH {
     struct PP_MATCH *next;
@@ -25,7 +80,7 @@ typedef struct PP_SEARCH {
 typedef void (*PP_ROOTS)(PP_SEARCH *);
 
 typedef struct PP_WINDOW {
-    HWND window, list;
+    HWND window, list, inject, carrier, reason;
     HFONT heading, normal;
     HANDLE worker;
     PP_SEARCH search;
@@ -35,6 +90,14 @@ typedef struct PP_WINDOW {
     BOOL accepted, warning;
     WCHAR *out;
     DWORD cap;
+    WCHAR *modeOut;
+    DWORD modeCap;
+    WCHAR *carrierOut;
+    DWORD carrierCap;
+    WCHAR injectMode[CX_PRACTICE_INJECT_MODE_CAP];
+    WCHAR proxyCarrier[CX_PRACTICE_PROXY_CARRIER_CAP];
+    DWORD injectDisabledMask, carrierDisabledMask, statusReasons;
+    int lastInjectIndex, lastCarrierIndex;
 } PP_WINDOW;
 
 static BOOL pp_usable(DWORD attributes) {
@@ -192,6 +255,8 @@ static void pp_notice(PP_WINDOW *p, const WCHAR *text, BOOL warning) {
     SetDlgItemTextW(p->window, PP_PROGRESS, text);
 }
 
+static void pp_apply_caps(PP_WINDOW *p);
+
 static BOOL pp_row(PP_WINDOW *p, const WCHAR *path, BOOL select) {
     LRESULT row = SendMessageW(p->list, LB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)path);
     if (row == LB_ERR) {
@@ -212,6 +277,7 @@ static BOOL pp_row(PP_WINDOW *p, const WCHAR *path, BOOL select) {
     if (select) {
         if (SendMessageW(p->list, LB_SETCURSEL, row, 0) == LB_ERR) return FALSE;
         EnableWindow(GetDlgItem(p->window, IDOK), TRUE);
+        pp_apply_caps(p);
     }
     return TRUE;
 }
@@ -294,6 +360,7 @@ static void pp_browse(PP_WINDOW *p) {
     }
     SendMessageW(p->list, LB_SETCURSEL, (WPARAM)-1, 0);
     EnableWindow(GetDlgItem(p->window, IDOK), FALSE);
+    pp_apply_caps(p);
     if (!home_practice_client_path(chosen)) {
         pp_notice(p, L"请选择本机固定盘安装目录中的 CXExam.exe，不能使用链接。", TRUE);
         return;
@@ -302,8 +369,85 @@ static void pp_browse(PP_WINDOW *p) {
     else pp_notice(p, L"无法选中该文件，请重新浏览安装目录。", TRUE);
 }
 
+/* Rebuild the mode list with unavailable entries marked, then keep only an
+   allowed selection (auto is always available). */
+static void pp_fill_inject_modes(PP_WINDOW *p, int selected) {
+    WCHAR text[96];
+    int i;
+    if (selected < 0 || selected >= (int)ARRAYSIZE(pp_inject_modes)) selected = 0;
+    if (selected > 0 && (p->injectDisabledMask & (1u << selected))) selected = 0;
+    SendMessageW(p->inject, CB_RESETCONTENT, 0, 0);
+    for (i = 0; i < (int)ARRAYSIZE(pp_inject_labels); ++i) {
+        BOOL disabled = i > 0 && (p->injectDisabledMask & (1u << i)) != 0;
+        wsprintfW(text, disabled ? L"%s（不可用）" : L"%s", pp_inject_labels[i]);
+        SendMessageW(p->inject, CB_ADDSTRING, 0, (LPARAM)text);
+    }
+    SendMessageW(p->inject, CB_SETCURSEL, (WPARAM)selected, 0);
+    p->lastInjectIndex = selected;
+    lstrcpynW(p->injectMode, pp_inject_modes[selected], CX_PRACTICE_INJECT_MODE_CAP);
+    InvalidateRect(p->inject, NULL, TRUE);
+}
+
+static void pp_store_carrier(PP_WINDOW *p, LRESULT option) {
+    const WCHAR *name = option > 0 ? cx_selection_carrier_name((DWORD)option - 1) : NULL;
+    lstrcpynW(p->proxyCarrier, name && name[0] ? name : CX_PRACTICE_PROXY_CARRIER_AUTO,
+        CX_PRACTICE_PROXY_CARRIER_CAP);
+}
+
+/* 代理载体只对 dll-proxy 有意义。preferred 为 NULL 时回到自动；
+   首次打开传入当前选择，以便重新打开时保留已确认且仍可用的载体。 */
+static void pp_fill_carriers(PP_WINDOW *p, BOOL includeCarriers, const WCHAR *preferred) {
+    WCHAR text[96];
+    LRESULT selected = 0, option = 1;
+    DWORD i, count = includeCarriers ? cx_selection_carrier_count() : 0;
+    SendMessageW(p->carrier, CB_RESETCONTENT, 0, 0);
+    SendMessageW(p->carrier, CB_ADDSTRING, 0, (LPARAM)L"自动（按导入表）");
+    for (i = 0; i < count; ++i) {
+        const WCHAR *name = cx_selection_carrier_name(i);
+        BOOL disabled;
+        if (!name || !name[0]) continue;
+        disabled = (p->carrierDisabledMask & (1u << option)) != 0;
+        lstrcpynW(text, name, ARRAYSIZE(text));
+        lstrcatW(text, disabled ? L".dll（不可用）" : L".dll");
+        SendMessageW(p->carrier, CB_ADDSTRING, 0, (LPARAM)text);
+        if (preferred && !disabled && !lstrcmpiW(preferred, name)) selected = option;
+        ++option;
+    }
+    SendMessageW(p->carrier, CB_SETCURSEL, (WPARAM)selected, 0);
+    p->lastCarrierIndex = (int)selected;
+    pp_store_carrier(p, selected);
+    EnableWindow(p->carrier, includeCarriers);
+    InvalidateRect(p->carrier, NULL, TRUE);
+}
+
+/* Ask the shared selection module which choices this client supports. The
+   probe only reads PE headers, workload imports and directory permissions. */
+static void pp_apply_caps(PP_WINDOW *p) {
+    WCHAR path[MAX_PATH], reason[384];
+    LRESULT row = SendMessageW(p->list, LB_GETCURSEL, 0, 0);
+    LRESULT size = SendMessageW(p->list, LB_GETTEXTLEN, row, 0);
+    int selected = (int)SendMessageW(p->inject, CB_GETCURSEL, 0, 0);
+    p->injectDisabledMask = 0;
+    p->carrierDisabledMask = 0;
+    p->statusReasons = 0;
+    if (row != LB_ERR && size > 0 && size < MAX_PATH
+        && SendMessageW(p->list, LB_GETTEXT, row, (LPARAM)path) == size) {
+        cx_selection_client_caps(path, &p->injectDisabledMask, &p->carrierDisabledMask, &p->statusReasons);
+    }
+    if (selected < 0) selected = p->lastInjectIndex;
+    pp_fill_inject_modes(p, selected);
+    pp_fill_carriers(p, p->lastInjectIndex == 2, p->lastInjectIndex == 2 ? p->proxyCarrier : NULL);
+    if (p->reason) {
+        reason[0] = 0;
+        if (p->statusReasons) cx_selection_reason_text(p->statusReasons, reason, ARRAYSIZE(reason));
+        SetWindowTextW(p->reason, reason);
+    }
+}
+
 static void pp_confirm(PP_WINDOW *p) {
     WCHAR chosen[MAX_PATH];
+    const WCHAR *mode, *carrier = CX_PRACTICE_PROXY_CARRIER_AUTO;
+    LRESULT modeIndex, carrierIndex = 0;
     LRESULT row = SendMessageW(p->list, LB_GETCURSEL, 0, 0);
     LRESULT size = SendMessageW(p->list, LB_GETTEXTLEN, row, 0);
     if (row < 0 || size <= 0 || size >= MAX_PATH || (DWORD)size >= p->cap ||
@@ -311,15 +455,54 @@ static void pp_confirm(PP_WINDOW *p) {
         pp_notice(p, L"请选择有效且长度合适的程序路径。", TRUE);
         return;
     }
+    modeIndex = SendMessageW(p->inject, CB_GETCURSEL, 0, 0);
+    if (modeIndex < 0 || modeIndex >= (LRESULT)ARRAYSIZE(pp_inject_modes)) {
+        pp_notice(p, L"请选择注入方式。", TRUE);
+        return;
+    }
+    if (modeIndex > 0 && (p->injectDisabledMask & (1u << modeIndex))) {
+        pp_notice(p, L"该注入方式对当前客户端不可用，请选择其它方式。", TRUE);
+        return;
+    }
+    mode = pp_inject_modes[modeIndex];
+    if (!p->modeOut || (DWORD)lstrlenW(mode) >= p->modeCap) {
+        pp_notice(p, L"注入方式结果缓冲区长度不足。", TRUE);
+        return;
+    }
+    if (modeIndex == 2) {
+        carrierIndex = SendMessageW(p->carrier, CB_GETCURSEL, 0, 0);
+        if (carrierIndex < 0 || carrierIndex > (LRESULT)cx_selection_carrier_count()) {
+            pp_notice(p, L"请选择可用的代理载体。", TRUE);
+            return;
+        }
+        if (carrierIndex > 0 && (p->carrierDisabledMask & (1u << carrierIndex))) {
+            pp_notice(p, L"该代理载体对当前客户端不可用，请选择其它载体。", TRUE);
+            return;
+        }
+        if (carrierIndex > 0) {
+            carrier = cx_selection_carrier_name((DWORD)carrierIndex - 1);
+            if (!carrier) {
+                pp_notice(p, L"代理载体不可用，请重新选择。", TRUE);
+                return;
+            }
+        }
+    }
+    if (!p->carrierOut || (DWORD)lstrlenW(carrier) >= p->carrierCap) {
+        pp_notice(p, L"代理载体结果缓冲区长度不足。", TRUE);
+        return;
+    }
     pp_stop(p);
     if (!home_practice_client_path(chosen)) {
         SendMessageW(p->list, LB_DELETESTRING, row, 0);
         EnableWindow(GetDlgItem(p->window, IDOK), FALSE);
+        pp_apply_caps(p);
         pp_progress(p);
         pp_notice(p, L"所选程序已移动或路径无效，请重新选择。", TRUE);
         return;
     }
     lstrcpyW(p->out, chosen);
+    lstrcpyW(p->modeOut, mode);
+    lstrcpyW(p->carrierOut, carrier);
     p->accepted = TRUE;
     DestroyWindow(p->window);
 }
@@ -341,18 +524,30 @@ static BOOL pp_controls(PP_WINDOW *p, BOOL forLaunch) {
     p->normal = cx_ui_font(p->dpi, 15, FALSE);
     if (!p->heading || !p->normal) return FALSE;
     p->list = pp_control(p, L"LISTBOX", L"", WS_BORDER | WS_HSCROLL | WS_VSCROLL | WS_TABSTOP |
-        LBS_NOINTEGRALHEIGHT | LBS_NOTIFY, 24, 86, 632, 170, PP_RESULTS, 0);
-    return p->list &&
+        LBS_NOINTEGRALHEIGHT | LBS_NOTIFY, 24, 86, 632, 144, PP_RESULTS, 0);
+    p->reason = pp_control(p, L"STATIC", L"", SS_NOPREFIX | SS_EDITCONTROL,
+        24, 236, 632, 38, PP_REASON, 0);
+    p->inject = pp_control(p, L"COMBOBOX", L"",
+        WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+        104, 278, 180, 200, PP_INJECT, 0);
+    p->carrier = pp_control(p, L"COMBOBOX", L"",
+        WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+        396, 278, 230, 200, PP_CARRIER, 0);
+    if (p->inject) SendMessageW(p->inject, CB_SETDROPPEDWIDTH, (WPARAM)pp_px(p, 300), 0);
+    if (p->carrier) SendMessageW(p->carrier, CB_SETDROPPEDWIDTH, (WPARAM)pp_px(p, 300), 0);
+    return p->list && p->reason && p->inject && p->carrier &&
         pp_control(p, L"STATIC", L"选择已安装的客户端", SS_CENTERIMAGE, 24, 16, 632, 32, PP_TITLE, 0) &&
         pp_control(p, L"STATIC", forLaunch
-            ? L"请核对 CXExam.exe 的安装目录。确认后将按本地测试页的交互设置启动。"
+            ? L"请核对 CXExam.exe 的安装目录。确认后将按本地测试页的设置和所选注入方式启动。"
             : L"请核对 CXExam.exe 的安装目录。确认后返回本地测试页，不会立即启动。",
             SS_NOPREFIX, 24, 52, 632, 26, PP_DESCRIPTION, 0) &&
-        pp_control(p, L"STATIC", L"", SS_NOPREFIX, 24, 270, 632, 42, PP_PROGRESS, 0) &&
-        pp_control(p, L"BUTTON", L"手动浏览…", WS_TABSTOP, 24, 320, 118, 38, PP_BROWSE, CX_UI_SECONDARY) &&
-        pp_control(p, L"BUTTON", L"全盘扫描", WS_TABSTOP, 154, 320, 118, 38, PP_SCAN, CX_UI_SECONDARY) &&
-        pp_control(p, L"BUTTON", L"取消", WS_TABSTOP, 430, 320, 88, 38, IDCANCEL, CX_UI_QUIET) &&
-        pp_control(p, L"BUTTON", forLaunch ? L"确认并启动" : L"确认选择", WS_TABSTOP | WS_DISABLED, 530, 320, 126, 38, IDOK, CX_UI_PRIMARY);
+        pp_control(p, L"STATIC", L"注入方式：", SS_CENTERIMAGE, 24, 278, 80, 28, PP_INJECT_LABEL, 0) &&
+        pp_control(p, L"STATIC", L"代理载体：", SS_CENTERIMAGE, 300, 278, 94, 28, PP_CARRIER_LABEL, 0) &&
+        pp_control(p, L"STATIC", L"", SS_NOPREFIX, 24, 318, 632, 42, PP_PROGRESS, 0) &&
+        pp_control(p, L"BUTTON", L"手动浏览…", WS_TABSTOP, 24, 372, 118, 38, PP_BROWSE, CX_UI_SECONDARY) &&
+        pp_control(p, L"BUTTON", L"全盘扫描", WS_TABSTOP, 154, 372, 118, 38, PP_SCAN, CX_UI_SECONDARY) &&
+        pp_control(p, L"BUTTON", L"取消", WS_TABSTOP, 430, 372, 88, 38, IDCANCEL, CX_UI_QUIET) &&
+        pp_control(p, L"BUTTON", forLaunch ? L"确认并启动" : L"确认选择", WS_TABSTOP | WS_DISABLED, 530, 372, 126, 38, IDOK, CX_UI_PRIMARY);
 }
 
 static LRESULT CALLBACK pp_window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
@@ -365,8 +560,42 @@ static LRESULT CALLBACK pp_window_proc(HWND hwnd, UINT message, WPARAM wp, LPARA
     if (!p) return DefWindowProcW(hwnd, message, wp, lp);
     if (message == WM_CTLCOLORSTATIC) {
         int id = GetDlgCtrlID((HWND)lp);
-        return (LRESULT)cx_ui_static((HDC)wp, id == PP_TITLE ? CX_UI_TEXT :
+        return (LRESULT)cx_ui_static((HDC)wp, id == PP_TITLE || id == PP_REASON ? CX_UI_TEXT :
             id == PP_PROGRESS && p->warning ? CX_UI_ERROR : CX_UI_MUTED);
+    }
+    if (message == WM_MEASUREITEM) {
+        MEASUREITEMSTRUCT *measure = (MEASUREITEMSTRUCT *)lp;
+        if (measure && (measure->CtlID == PP_INJECT || measure->CtlID == PP_CARRIER)) {
+            measure->itemHeight = (UINT)pp_px(p, 22);
+            return TRUE;
+        }
+    }
+    if (message == WM_DRAWITEM) {
+        DRAWITEMSTRUCT *draw = (DRAWITEMSTRUCT *)lp;
+        if (draw && (draw->CtlID == PP_INJECT || draw->CtlID == PP_CARRIER)) {
+            WCHAR text[128];
+            DWORD mask = draw->CtlID == PP_INJECT ? p->injectDisabledMask : p->carrierDisabledMask;
+            BOOL disabled = (draw->itemState & ODS_DISABLED) != 0
+                || (draw->itemID != (UINT)-1 && draw->itemID < 32 && (mask & (1u << draw->itemID)) != 0);
+            HGDIOBJ previous;
+            RECT textRect;
+            text[0] = 0;
+            if (draw->itemID != (UINT)-1)
+                SendMessageW(draw->hwndItem, CB_GETLBTEXT, draw->itemID, (LPARAM)text);
+            FillRect(draw->hDC, &draw->rcItem, (HBRUSH)(COLOR_WINDOW + 1));
+            if ((draw->itemState & ODS_SELECTED) && !disabled)
+                FillRect(draw->hDC, &draw->rcItem, (HBRUSH)(COLOR_HIGHLIGHT + 1));
+            SetBkMode(draw->hDC, TRANSPARENT);
+            SetTextColor(draw->hDC, disabled ? GetSysColor(COLOR_GRAYTEXT)
+                : (draw->itemState & ODS_SELECTED) ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_WINDOWTEXT));
+            previous = p->normal ? SelectObject(draw->hDC, p->normal) : NULL;
+            textRect = draw->rcItem;
+            textRect.left += pp_px(p, 6);
+            DrawTextW(draw->hDC, text, -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (draw->itemState & ODS_FOCUS) DrawFocusRect(draw->hDC, &draw->rcItem);
+            if (previous) SelectObject(draw->hDC, previous);
+            return TRUE;
+        }
     }
     if (message == WM_TIMER && wp == 1) {
         if (p->worker) pp_progress(p);
@@ -379,8 +608,32 @@ static LRESULT CALLBACK pp_window_proc(HWND hwnd, UINT message, WPARAM wp, LPARA
     if (message == WM_COMMAND) {
         WORD id = LOWORD(wp);
         if (!lp || (HWND)lp != GetDlgItem(hwnd, id) || !IsWindowEnabled((HWND)lp)) return 0;
-        if (id == PP_RESULTS && HIWORD(wp) == LBN_SELCHANGE) {
+        if (id == PP_INJECT && HIWORD(wp) == CBN_SELCHANGE) {
+            LRESULT pick = SendMessageW(p->inject, CB_GETCURSEL, 0, 0);
+            if (pick < 0 || pick >= (LRESULT)ARRAYSIZE(pp_inject_modes)
+                || (pick > 0 && (p->injectDisabledMask & (1u << pick)))) {
+                MessageBeep(MB_ICONWARNING);
+                SendMessageW(p->inject, CB_SETCURSEL, (WPARAM)p->lastInjectIndex, 0);
+                return 0;
+            }
+            p->lastInjectIndex = (int)pick;
+            lstrcpynW(p->injectMode, pp_inject_modes[pick], CX_PRACTICE_INJECT_MODE_CAP);
+            InvalidateRect(p->inject, NULL, TRUE);
+            pp_fill_carriers(p, pick == 2, NULL);
+        } else if (id == PP_CARRIER && HIWORD(wp) == CBN_SELCHANGE) {
+            LRESULT pick = SendMessageW(p->carrier, CB_GETCURSEL, 0, 0);
+            if (pick < 0 || pick > (LRESULT)cx_selection_carrier_count()
+                || (pick > 0 && (p->carrierDisabledMask & (1u << pick)))) {
+                MessageBeep(MB_ICONWARNING);
+                SendMessageW(p->carrier, CB_SETCURSEL, (WPARAM)p->lastCarrierIndex, 0);
+                return 0;
+            }
+            p->lastCarrierIndex = (int)pick;
+            pp_store_carrier(p, pick);
+            InvalidateRect(p->carrier, NULL, TRUE);
+        } else if (id == PP_RESULTS && HIWORD(wp) == LBN_SELCHANGE) {
             EnableWindow(GetDlgItem(hwnd, IDOK), SendMessageW(p->list, LB_GETCURSEL, 0, 0) >= 0);
+            pp_apply_caps(p);
         } else if (HIWORD(wp) == BN_CLICKED) {
             if (id == PP_SCAN) {
                 if (p->worker && p->search.full) { pp_stop(p); pp_progress(p); }
@@ -399,7 +652,8 @@ static LRESULT CALLBACK pp_window_proc(HWND hwnd, UINT message, WPARAM wp, LPARA
     return DefWindowProcW(hwnd, message, wp, lp);
 }
 
-static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots, BOOL forLaunch) {
+static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, WCHAR *injectModeOut, DWORD injectModeCap,
+                      WCHAR *proxyCarrierOut, DWORD proxyCarrierCap, PP_ROOTS roots, BOOL forLaunch) {
     PP_WINDOW p = {0};
     WNDCLASSW wc = {0};
     MONITORINFO monitor = {0};
@@ -408,12 +662,17 @@ static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots, BOOL fo
     HDC dc;
     int width, height, left, top, result = 1;
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    if (!out || !cap) return FALSE;
+    if (!out || !cap || !injectModeOut || injectModeCap < CX_PRACTICE_INJECT_MODE_CAP
+        || !proxyCarrierOut || proxyCarrierCap < CX_PRACTICE_PROXY_CARRIER_CAP) return FALSE;
     out[0] = 0;
     if (!IsWindow(owner) || !IsWindowEnabled(owner) || !GetWindowRect(owner, &anchor)) return FALSE;
     monitor.cbSize = sizeof(monitor);
     if (!GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) return FALSE;
     p.out = out; p.cap = cap; p.roots = roots;
+    p.modeOut = injectModeOut; p.modeCap = injectModeCap;
+    p.carrierOut = proxyCarrierOut; p.carrierCap = proxyCarrierCap;
+    lstrcpynW(p.injectMode, pp_inject_mode_valid(injectModeOut)
+        ? injectModeOut : CX_PRACTICE_INJECT_MODE_AUTO, CX_PRACTICE_INJECT_MODE_CAP);
     InitializeSRWLock(&p.search.lock);
     dc = GetDC(owner);
     p.dpi = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSY) : 96;
@@ -426,7 +685,7 @@ static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots, BOOL fo
     wc.lpszClassName = PP_CLASS;
     if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return FALSE;
     do {
-        SetRect(&frame, 0, 0, pp_px(&p, 680), pp_px(&p, 380));
+        SetRect(&frame, 0, 0, pp_px(&p, 680), pp_px(&p, 438));
         if (!AdjustWindowRect(&frame, style, FALSE)) return FALSE;
         width = frame.right - frame.left;
         height = frame.bottom - frame.top;
@@ -439,6 +698,10 @@ static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots, BOOL fo
     if (!CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"选择本机客户端", style,
         left, top, width, height, owner, NULL, wc.hInstance, &p)) return FALSE;
     if (pp_controls(&p, forLaunch)) {
+        int injectIndex;
+        injectIndex = pp_inject_mode_index(p.injectMode);
+        pp_fill_inject_modes(&p, injectIndex);
+        pp_fill_carriers(&p, p.lastInjectIndex == 2, proxyCarrierOut);
         EnableWindow(owner, FALSE);
         ShowWindow(p.window, SW_SHOW);
         SetFocus(p.list);
@@ -459,7 +722,8 @@ static BOOL pp_choose(HWND owner, WCHAR *out, DWORD cap, PP_ROOTS roots, BOOL fo
     return p.accepted;
 }
 
-static BOOL home_practice_picker(HWND owner, WCHAR *path, DWORD cap, BOOL forLaunch) {
-    return pp_choose(owner, path, cap, pp_local_roots, forLaunch);
+static BOOL home_practice_picker(HWND owner, WCHAR *path, DWORD cap, WCHAR *injectMode, DWORD injectModeCap,
+                                 WCHAR *proxyCarrier, DWORD proxyCarrierCap, BOOL forLaunch) {
+    return pp_choose(owner, path, cap, injectMode, injectModeCap, proxyCarrier, proxyCarrierCap, pp_local_roots, forLaunch);
 }
 #endif

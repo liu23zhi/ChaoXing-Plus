@@ -113,7 +113,9 @@ async function scenario(kind, actionOwner = 'frame') {
       window.cacheWrites = 0;
       const nativeSetTimeout = window.setTimeout;
       // Exercise deadline behavior locally without spending 30 seconds on an intentional zero-POST case.
-      window.setTimeout = (callback, ms, ...args) => nativeSetTimeout(callback, ms >= 10000 ? 500 : ms, ...args);
+      if (kind === 'no-post' || kind === 'split-no-post') {
+        window.setTimeout = (callback, ms, ...args) => nativeSetTimeout(callback, ms >= 10000 ? 500 : ms, ...args);
+      }
       if (kind === 'no-confirmation' || kind.startsWith('split-')) {
         const nativeNow = Date.now;
         const startedAt = nativeNow();

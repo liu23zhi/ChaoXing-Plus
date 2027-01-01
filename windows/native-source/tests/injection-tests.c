@@ -953,6 +953,123 @@ static void test_probe_targets_bundle_context(void) {
     ZeroMemory(&h_report, sizeof(h_report));
 }
 
+static BOOL text_contains(const char *haystack, const char *needle) {
+    DWORD i, k;
+    if (!haystack || !needle || !needle[0]) return FALSE;
+    for (i = 0; haystack[i]; ++i) {
+        for (k = 0; needle[k] && haystack[i + k] == needle[k]; ++k) { }
+        if (!needle[k]) return TRUE;
+    }
+    return FALSE;
+}
+
+static void test_debug_mode_logging(void) {
+    static const char consoleLogEvt[] =
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"executionContextId\":3,"
+        "\"args\":[{\"type\":\"string\",\"value\":\"debug-console-payload\"},{\"type\":\"number\",\"value\":42}]}}";
+    static const char consoleErrEvt[] =
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"executionContextId\":3,"
+        "\"args\":[{\"type\":\"string\",\"value\":\"raw-console-error-detail\"}]}}";
+    static const char exceptionEvt[] =
+        "{\"method\":\"Runtime.exceptionThrown\",\"params\":{\"exceptionDetails\":{\"executionContextId\":3,"
+        "\"text\":\"Uncaught CustomBoom\",\"lineNumber\":11,\"columnNumber\":4,\"url\":\"https://third.party.example/app.js\","
+        "\"exception\":{\"className\":\"CustomBoom\",\"description\":\"CustomBoom: raw-exc-msg\"},"
+        "\"stackTrace\":{\"callFrames\":[{\"functionName\":\"vendorFn\",\"url\":\"https://third.party.example/app.js\",\"lineNumber\":11,\"columnNumber\":4}]}}}}";
+    static const char bridgeLogEvt[] =
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"executionContextId\":3,"
+        "\"args\":[{\"type\":\"string\",\"value\":\"__CX_WIN_MSG__{\\\"source\\\":\\\"chaoxing-plus-windows\\\",\\\"instance\\\":\\\"native\\\",\\\"kind\\\":\\\"log\\\",\\\"detail\\\":{\\\"message\\\":\\\"bridge-log-text\\\"}}\"}]}}";
+    static const char pageRuntimeEvt[] =
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"executionContextId\":3,"
+        "\"args\":[{\"type\":\"string\",\"value\":\"__CX_WIN_MSG__{\\\"source\\\":\\\"chaoxing-plus-windows\\\",\\\"instance\\\":\\\"native\\\",\\\"kind\\\":\\\"page-runtime\\\",\\\"detail\\\":{\\\"stage\\\":\\\"window-error\\\",\\\"top\\\":true,\\\"errorType\\\":\\\"CustomErr\\\",\\\"message\\\":\\\"raw-page-err\\\",\\\"stack\\\":\\\"at vendor (https://third.party.example/v.js:9:1)\\\"}}\"}]}}";
+    static const char searchStatusEvt[] =
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"executionContextId\":3,"
+        "\"args\":[{\"type\":\"string\",\"value\":\"__CX_WIN_MSG__{\\\"source\\\":\\\"chaoxing-plus-windows\\\",\\\"instance\\\":\\\"native\\\",\\\"kind\\\":\\\"search-status\\\",\\\"detail\\\":{\\\"kind\\\":\\\"search\\\",\\\"status\\\":\\\"error\\\",\\\"reason\\\":\\\"http-error\\\",\\\"durationMs\\\":88,\\\"count\\\":0,\\\"rawDetail\\\":\\\"raw-search-upstream-502\\\"}}\"}]}}";
+    static const char browserLogEvt[] =
+        "{\"method\":\"Log.entryAdded\",\"params\":{\"entry\":{\"source\":\"network\",\"level\":\"error\",\"text\":\"Failed to load resource: 500\",\"url\":\"https://api.example/x\",\"lineNumber\":0}}}";
+    WCHAR error[HOST_ERROR_CAP];
+    char *expr = NULL;
+    DWORD exprLen = 0, snapLen = 0, snapLines = 0;
+    const char *snapText = NULL;
+    BOOL snapTrunc = FALSE;
+    CX_OPTIONS opts;
+    H_NATIVE_PAGE page;
+
+    cx_options_init(&opts);
+    opts.quiet = TRUE;
+    opts.noDiskWrite = TRUE;
+    opts.debugMode = FALSE;
+    check("normal page config omits __CX_WIN_DEBUG_MODE__",
+        h_build_page_config(&opts, "body{}", 6, &expr, &exprLen, error, HOST_ERROR_CAP)
+        && expr && !text_contains(expr, "__CX_WIN_DEBUG_MODE__"));
+    if (expr) { HeapFree(GetProcessHeap(), 0, expr); expr = NULL; }
+
+    opts.debugMode = TRUE;
+    check("debug page config injects __CX_WIN_DEBUG_MODE__=true",
+        h_build_page_config(&opts, "body{}", 6, &expr, &exprLen, error, HOST_ERROR_CAP)
+        && expr && text_contains(expr, ";window.__CX_WIN_DEBUG_MODE__=true"));
+    if (expr) { HeapFree(GetProcessHeap(), 0, expr); expr = NULL; }
+
+    h_zero(&page, sizeof(page));
+    page.state = cx_session_create("https://exam.example/test", TRUE, TRUE);
+    h_current_page = &page;
+    lstrcpynA(h_instance, "native", sizeof(h_instance));
+
+    /* 1. Normal mode preserves strict redaction and whitelist filtering. */
+    h_audit = cx_audit_create(&opts, error, HOST_ERROR_CAP);
+    h_debug_mode = FALSE;
+    h_capture_console = TRUE;
+    cx_adapter_reset_script_stack_diagnostics();
+    h_dispatch_event(consoleLogEvt, (DWORD)(sizeof(consoleLogEvt) - 1));
+    h_dispatch_event(consoleErrEvt, (DWORD)(sizeof(consoleErrEvt) - 1));
+    h_dispatch_event(exceptionEvt, (DWORD)(sizeof(exceptionEvt) - 1));
+    h_dispatch_event(bridgeLogEvt, (DWORD)(sizeof(bridgeLogEvt) - 1));
+    h_dispatch_event(pageRuntimeEvt, (DWORD)(sizeof(pageRuntimeEvt) - 1));
+    h_dispatch_event(searchStatusEvt, (DWORD)(sizeof(searchStatusEvt) - 1));
+    h_dispatch_event(browserLogEvt, (DWORD)(sizeof(browserLogEvt) - 1));
+    check("normal mode omits raw console, raw exception, third-party stack, search rawDetail and browser Log",
+        h_audit && cx_audit_snapshot(h_audit, &snapText, &snapLen, &snapLines, &snapTrunc)
+        && !text_contains(snapText, "debug-console-payload")
+        && !text_contains(snapText, "raw-console-error-detail")
+        && !text_contains(snapText, "raw-exc-msg")
+        && !text_contains(snapText, "third.party.example")
+        && !text_contains(snapText, "bridge-log-text")
+        && !text_contains(snapText, "raw-page-err")
+        && !text_contains(snapText, "raw-search-upstream-502")
+        && !text_contains(snapText, "Failed to load resource: 500"));
+    if (h_audit) { cx_audit_close(h_audit); h_audit = NULL; }
+
+    /* 2. Debug mode bypasses all whitelists and records full raw logs. */
+    h_audit = cx_audit_create(&opts, error, HOST_ERROR_CAP);
+    h_debug_mode = TRUE;
+    h_capture_console = TRUE;
+    cx_adapter_reset_script_stack_diagnostics();
+    cx_adapter_set_script_debug_mode(TRUE);
+    h_dispatch_event(consoleLogEvt, (DWORD)(sizeof(consoleLogEvt) - 1));
+    h_dispatch_event(consoleErrEvt, (DWORD)(sizeof(consoleErrEvt) - 1));
+    h_dispatch_event(exceptionEvt, (DWORD)(sizeof(exceptionEvt) - 1));
+    h_dispatch_event(bridgeLogEvt, (DWORD)(sizeof(bridgeLogEvt) - 1));
+    h_dispatch_event(pageRuntimeEvt, (DWORD)(sizeof(pageRuntimeEvt) - 1));
+    h_dispatch_event(searchStatusEvt, (DWORD)(sizeof(searchStatusEvt) - 1));
+    h_dispatch_event(browserLogEvt, (DWORD)(sizeof(browserLogEvt) - 1));
+    check("debug mode captures full console, raw exception, third-party stack, bridge log, search rawDetail and Log.entryAdded",
+        h_audit && cx_audit_snapshot(h_audit, &snapText, &snapLen, &snapLines, &snapTrunc)
+        && text_contains(snapText, "debug-console-payload 42")
+        && text_contains(snapText, "raw-console-error-detail")
+        && text_contains(snapText, "CustomBoom: raw-exc-msg")
+        && text_contains(snapText, "vendorFn (https://third.party.example/app.js:12:5)")
+        && text_contains(snapText, "bridge-log-text")
+        && text_contains(snapText, "raw-page-err")
+        && text_contains(snapText, "https://third.party.example/v.js:9:1")
+        && text_contains(snapText, "raw-search-upstream-502")
+        && text_contains(snapText, "Failed to load resource: 500"));
+    if (h_audit) { cx_audit_close(h_audit); h_audit = NULL; }
+
+    h_debug_mode = FALSE;
+    cx_adapter_reset_script_stack_diagnostics();
+    h_current_page = NULL;
+    if (page.state) cx_session_free(page.state);
+}
+
 void __stdcall InjectionTestMain(void) {
     DWORD id = 2;
     int argc;
@@ -990,6 +1107,7 @@ void __stdcall InjectionTestMain(void) {
     test_upgrade_deadline_budget();
     test_normal_stop_cancellation();
     test_config_write_conflict();
+    test_debug_mode_logging();
     {
         WCHAR error[HOST_ERROR_CAP];
         DWORD before = calls, i;

@@ -538,8 +538,11 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       assert.equal(await first.$eval(bar, element => {
         const selected = element.querySelector('[aria-selected="true"]').getBoundingClientRect();
         const bounds = element.getBoundingClientRect();
-        return element.scrollWidth > element.clientWidth && selected.left >= bounds.left - 1 && selected.right <= bounds.right + 1;
-      }), true, 'the last tab remains visible after selecting it on a narrow panel');
+        const wraps = element.lastElementChild.offsetTop > element.firstElementChild.offsetTop;
+        return (wraps || element.scrollWidth > element.clientWidth)
+          && selected.left >= bounds.left - 1 && selected.right <= bounds.right + 1
+          && selected.top >= bounds.top - 1 && selected.bottom <= bounds.bottom + 1;
+      }), true, 'the selected answer tab remains fully visible when the narrow strip wraps or scrolls');
     } finally {
       await first.setViewport(viewport);
     }
@@ -576,16 +579,18 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     const choose = async (page, name) => {
       await page.bringToFront();
       const tab = '[data-cx-panel-tab="' + name + '"]';
-      await page.waitForSelector(tab + ':enabled', { timeout: 6000 });
+      await page.waitForSelector(tab + ':enabled:not([aria-disabled="true"])', { timeout: 6000 });
       // A background agreement refresh can rebuild the tab strip between
       // Puppeteer's scroll and click. Resolve and dispatch in one turn.
       await page.evaluate(selector => document.querySelector(selector).click(), tab);
     };
     const frozen = page => page.waitForFunction(() =>
-      ['tiku', 'status', 'answer'].every(name => {
+      document.querySelector('[data-cx-panel-tab="tiku"]:enabled:not([aria-disabled="true"])') &&
+      document.querySelector('iframe[data-cx-tiku-settings-frame]') &&
+      ['status', 'answer'].every(name => {
         const tab = document.querySelector('[data-cx-panel-tab="' + name + '"]');
-        return tab?.disabled && tab.getAttribute('aria-disabled') === 'true';
-      }) && !document.querySelector('iframe[data-cx-tiku-settings-frame], [data-cx-status-kind], [data-cx-panel-tab-panel="answer"] button'),
+        return tab && !tab.disabled && tab.getAttribute('aria-disabled') === 'true';
+      }) && !document.querySelector('[data-cx-status-kind], [data-cx-panel-tab-panel="answer"] button'),
     { timeout: 6000, polling: 75 });
     const requests = statusHits.length;
     let started, resume;
@@ -625,7 +630,12 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       assert.equal(statusHits.length, requests + 1, 'no follow-up series or stale status refresh');
       assert.deepEqual(await setup.evaluate(key => chrome.storage.local.get(key), preference), before);
       await setup.evaluate(keys => chrome.storage.local.remove(keys), markers);
-      await answer.waitForSelector('[data-cx-panel-tab="answer"]:enabled');
+      // Removing the synthetic markers alone is not a receipt. Re-read
+      // the unchanged server consent just as a real re-sign does.
+      const confirmed = await openPrivateReader();
+      try { await waitUi(confirmed, '服务端已确认同意当前版本'); }
+      finally { await confirmed.close(); }
+      await answer.waitForSelector('[data-cx-panel-tab="answer"]:enabled:not([aria-disabled="true"])');
       await answer.evaluate(button => button.click(), oldAction);
       assert.deepEqual(await setup.evaluate(key => chrome.storage.local.get(key), preference), before);
       await oldAction.dispose();
@@ -855,7 +865,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const beforeStatus = statusHits.length;
   await first.bringToFront();
   await byText(first, '题库状态');
-  await first.waitForSelector('[data-cx-status-kind="agreement-required"]', { timeout: 8000 });
+  await first.waitForSelector('[data-cx-panel-tab="agreement"][aria-selected="true"]', { timeout: 8000 });
+  assert.equal(await first.$('[data-cx-status-kind]'), null);
   assert.equal(statusHits.length, beforeStatus, 'the updated agreement must be signed before either status read');
   await click(first, 'dismiss');
   await byText(first, '题库配置');

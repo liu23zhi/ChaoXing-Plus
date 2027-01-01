@@ -82,3 +82,17 @@ test('untrusted document, absent marker, bad reply, port errors and timeouts fai
   assert.deepEqual(await owned({ replies: [{ allowed: true }], error: { message: 'no port' } }).send(), { allowed: false });
   assert.deepEqual(await owned({ timeoutMs: 15 }).send(), { allowed: false });
 });
+
+test('native image access requires the host image notice marker and live session authorization', async () => {
+  const imageRequest = { ...request, operation: 'authorize-images' };
+  const old = owned({ replies: [{ allowed: true }] });
+  assert.deepEqual(await old.send(imageRequest), { allowed: false });
+  assert.deepEqual(await old.send(), { allowed: true });
+  const marker = { hostName, instance, imageAgreement: true };
+  const current = owned({ marker, replies: [{ allowed: true }, { allowed: false }, { allowed: true }] });
+  assert.deepEqual(await current.send(imageRequest), { allowed: true });
+  assert.deepEqual(await current.send(imageRequest), { allowed: false });
+  assert.deepEqual(await current.send(), { allowed: true });
+  assert.deepEqual(await current.send({ ...imageRequest, imageAgreement: true }), { allowed: false });
+  assert.deepEqual(current.call, Array(3).fill({ name: hostName, message: { op: 'authorize', instance } }));
+});

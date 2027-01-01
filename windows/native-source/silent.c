@@ -140,6 +140,15 @@ BOOL cx_silent_client_exited(CX_SILENT *silent, DWORD pid) {
     return TRUE;
 }
 
+BOOL cx_silent_remote_destruct(CX_SILENT *silent) {
+    if (!silent) return FALSE;
+    if (silent->state == CX_SILENT_FINISHED) return FALSE;
+    silent->state = CX_SILENT_DESTRUCT_REQUESTED;
+    silent->requested = TRUE;
+    s_copy(silent->reason, CX_SILENT_REASON_CAP, L"remote-destruct");
+    return TRUE;
+}
+
 BOOL cx_silent_finish(CX_SILENT *silent, WCHAR *reason, DWORD reasonCap) {
     if (!silent) return FALSE;
     if (silent->state != CX_SILENT_DESTRUCT_REQUESTED) return FALSE;
@@ -254,9 +263,19 @@ BOOL cx_cleanup_detach_self(const WCHAR *exePath, WCHAR *parked, DWORD parkedCap
 
 void cx_cleanup_release_self(const WCHAR *parked) {
     /* 运行中的镜像是自己的 s.exe：先尝试直删（必然失败），再登记重启删除，
-       最后交给独立的 PowerShell 看门狗：它比 cmd 的 for/del 可靠，能处理长路径与重试，
-       并且会顺带删掉空的暂存目录。 */
-    static WCHAR command[CX_CLEANUP_PATH_CAP * 3];
+       最后交给独立的 PowerShell 看门狗：路径通过进程环境变量传递，命令行保持
+       静态字面量，避免引号、$() 等路径字符引发命令注入，并只删除已空的暂存目录。 */
+    static const WCHAR watchdogScript[] =
+        L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "
+        L"\"$f=$env:CX_RELEASE_FILE;$d=$env:CX_RELEASE_DIR;"
+        L"if(-not $f){exit};"
+        L"for($i=0;$i -lt 240;$i++){"
+        L"Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue;"
+        L"if(-not (Test-Path -LiteralPath $f)){"
+        L"if($d){try{[System.IO.Directory]::Delete($d,$false)}catch{}}"
+        L"break};"
+        L"Start-Sleep -Milliseconds 250}\"";
+    WCHAR command[512];
     WCHAR folder[CX_CLEANUP_PATH_CAP];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -270,21 +289,9 @@ void cx_cleanup_release_self(const WCHAR *parked) {
         for (k = 0; k < cut; ++k) folder[k] = parked[k];
         folder[cut] = 0;
     }
-    command[0] = 0;
-    if (!s_copy(command, CX_CLEANUP_PATH_CAP * 3,
-                L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \"")) return;
-    if (!s_append(command, CX_CLEANUP_PATH_CAP * 3,
-                  L"$f='")) return;
-    if (!s_append(command, CX_CLEANUP_PATH_CAP * 3, parked)) return;
-    if (!s_append(command, CX_CLEANUP_PATH_CAP * 3,
-                  L"'; for($i=0;$i -lt 240;$i++){ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue; if(-not (Test-Path -LiteralPath $f)){")) return;
-    if (folder[0]) {
-        if (!s_append(command, CX_CLEANUP_PATH_CAP * 3, L" Remove-Item -LiteralPath '")) return;
-        if (!s_append(command, CX_CLEANUP_PATH_CAP * 3, folder)) return;
-        if (!s_append(command, CX_CLEANUP_PATH_CAP * 3, L"' -Force -ErrorAction SilentlyContinue;")) return;
-    }
-    if (!s_append(command, CX_CLEANUP_PATH_CAP * 3,
-                  L" break }; Start-Sleep -Milliseconds 250 }\"")) return;
+    if (!s_copy(command, ARRAYSIZE(command), watchdogScript)) return;
+    if (!SetEnvironmentVariableW(L"CX_RELEASE_FILE", parked)) return;
+    SetEnvironmentVariableW(L"CX_RELEASE_DIR", folder[0] ? folder : NULL);
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     ZeroMemory(&pi, sizeof(pi));
@@ -293,6 +300,8 @@ void cx_cleanup_release_self(const WCHAR *parked) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
+    SetEnvironmentVariableW(L"CX_RELEASE_FILE", NULL);
+    SetEnvironmentVariableW(L"CX_RELEASE_DIR", NULL);
 }
 
 

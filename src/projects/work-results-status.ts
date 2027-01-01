@@ -1,8 +1,8 @@
 import type { SimplifyWorkResult } from '../core/index.js';
 import type { QuestionTypes } from '../core/index.js';
 
-export type WorkResultStatusSource = 'idle' | 'answered' | 'unresolved' | 'manual';
-export type WorkResultTone = 'selected' | 'manual' | 'success' | 'danger' | 'idle';
+export type WorkResultStatusSource = 'active' | 'manual' | 'answered' | 'unresolved' | 'idle';
+export type WorkResultTone = 'selected' | 'active' | 'manual' | 'success' | 'danger' | 'idle';
 export type SearchInfoErrorSummary = {
   title: string;
   details: string[];
@@ -16,7 +16,19 @@ const QUESTION_TYPE_LABELS: Record<Exclude<QuestionTypes, undefined>, string> = 
 };
 
 function hasAnswerResults(result: SimplifyWorkResult) {
-  return result.searchInfos.some((info) => info.results.length > 0);
+  return Array.isArray(result.searchInfos) && result.searchInfos.some((info) =>
+    Array.isArray(info?.results) && info.results.some((entry) => String(entry?.[1] ?? '').trim().length > 0)
+  );
+}
+
+function getSearchInfoError(result: SimplifyWorkResult): string | undefined {
+  if (result.error) {
+    return result.error;
+  }
+  if (!Array.isArray(result.searchInfos)) {
+    return undefined;
+  }
+  return result.searchInfos.find((info) => Boolean(info?.error))?.error;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -94,19 +106,29 @@ export function formatQuestionTypeLabel(type: QuestionTypes | undefined): string
 }
 
 export function resolveWorkResultStatusSource(result: SimplifyWorkResult): WorkResultStatusSource {
+  if (result.retrying || result.searching) {
+    return 'active';
+  }
+
   if (result.manual) {
     return 'manual';
   }
 
-  if (result.error) {
+  if (getSearchInfoError(result)) {
     return 'unresolved';
   }
 
-  if (hasAnswerResults(result)) {
+  if (result.finish) {
     return 'answered';
   }
 
-  if (result.requested && result.searchInfos.length === 0) {
+  if (result.requested) {
+    if (!hasAnswerResults(result)) {
+      return 'unresolved';
+    }
+    if (!result.resolved) {
+      return 'active';
+    }
     return 'unresolved';
   }
 
@@ -119,6 +141,9 @@ export function resolveWorkResultTone(result: SimplifyWorkResult, selected: bool
   }
 
   const source = resolveWorkResultStatusSource(result);
+  if (source === 'active') {
+    return 'active';
+  }
   if (source === 'manual') {
     return 'manual';
   }
@@ -215,7 +240,11 @@ export function resolvePanelActivityState(input: {
   const paused = input.paused === true;
   const hasSearching = results.some((result) => result.searching || result.retrying);
   const hasManualPending = results.some((result) => result.manual && !result.finish);
-  const hasError = results.some((result) => Boolean(result.error));
+  const hasError = results.some((result) =>
+    !result.manual && !result.searching && !result.retrying && (
+      Boolean(getSearchInfoError(result)) || (result.resolved && !result.finish)
+    )
+  );
   const allFinished = results.length > 0 && results.every((result) => result.finish);
 
   let state: PanelActivityState;
@@ -295,25 +324,33 @@ export function formatWorkResultStatus(result: SimplifyWorkResult): string {
     return '正在重答...';
   }
 
-  if (result.manual) {
-    return '已人工答题';
-  }
-
   if (result.searching) {
     return '搜题中';
+  }
+
+  if (result.manual) {
+    return '已人工答题';
   }
 
   if (!result.requested && !result.resolved) {
     return '等待搜索中';
   }
 
-  if (result.error) {
+  const searchInfoError = !result.error && Array.isArray(result.searchInfos)
+    ? result.searchInfos.find((info) => Boolean(info?.error))?.error
+    : undefined;
+  const effectiveError = result.error || searchInfoError;
+  if (effectiveError) {
     // 错误可能是整段 JSON：状态行只放可读摘要，原文在详情区折叠展示。
     // 旧实现直接把 JSON 塞进徽标，面板上会出现「失败：{"errCode":402,…」。
-    return `失败：${summarizeSearchInfoError(result.error).title}`;
+    return `失败：${summarizeSearchInfoError(effectiveError).title}`;
   }
 
-  if (result.requested && result.searchInfos.length === 0) {
+  const hasUsableAnswer = Array.isArray(result.searchInfos) && result.searchInfos.some((info) =>
+    Array.isArray(info?.results) && info.results.some((entry) => String(entry?.[1] ?? '').trim().length > 0)
+  );
+
+  if (result.requested && !hasUsableAnswer && !result.finish) {
     return '未搜索到答案';
   }
 

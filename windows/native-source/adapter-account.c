@@ -4,6 +4,7 @@
 #include "diagnostic-notice.h"
 #include "native-d04.h"
 #include "json.h"
+#include "audit.h"
 #include <winhttp.h>
 #include <bcrypt.h>
 
@@ -263,8 +264,7 @@ BOOL cx_adapter_script_address_parts(const WCHAR *address, WCHAR *url, DWORD url
         || parts.dwUserNameLength || parts.dwPasswordLength) goto invalid;
     host[parts.dwHostNameLength] = 0;
     if (parts.nScheme != INTERNET_SCHEME_HTTPS && (parts.nScheme != INTERNET_SCHEME_HTTP
-        || (lstrcmpiW(host, L"localhost") && lstrcmpW(host, L"127.0.0.1")
-            && lstrcmpW(host, L"[::1]") && lstrcmpW(host, L"::1")))) goto invalid;
+        || cx_script_host_network(host, parts.dwHostNameLength) == CX_PUBLIC)) goto invalid;
     n = parts.nScheme == INTERNET_SCHEME_HTTPS ? 8 : 7;
     while (url[n] && url[n] != L'/') ++n;
     if (n >= originCap) goto invalid;
@@ -392,22 +392,80 @@ done:
 static SRWLOCK cx_lan_lock = SRWLOCK_INIT;
 static WCHAR cx_approved_lan[256];
 
+/* Canonicalize a private LAN HTTP origin (lowercase scheme/host, omit default
+   :80, strip trailing slashes and optional historical API suffix) so approval
+   and lookup never diverge on http://192.168.1.8:8680/ vs http://192.168.1.8:8680. */
+static BOOL cx_lan_http_origin(const WCHAR *base, WCHAR *out, DWORD cap) {
+    const WCHAR *host, *p, *hostEnd;
+    DWORD port = 0, used = 0, i;
+    if (!base || !out || cap < 16) return FALSE;
+    if (CompareStringOrdinal(base, 7, L"http://", 7, TRUE) != CSTR_EQUAL) return FALSE;
+    if (cx_script_http_network(base) != CX_LAN) return FALSE;
+    host = base + 7;
+    if (*host == L'[') {
+        for (p = host + 1; *p && *p != L']' && *p != L'/'; ++p) { }
+        if (*p != L']') return FALSE;
+        hostEnd = p + 1;
+        p = hostEnd;
+    } else {
+        for (p = host; *p && *p != L':' && *p != L'/'; ++p) { }
+        hostEnd = p;
+    }
+    if (*p == L':') {
+        if (*++p < L'1' || *p > L'9') return FALSE;
+        while (*p >= L'0' && *p <= L'9') {
+            port = port * 10 + (DWORD)(*p++ - L'0');
+            if (port > 65535) return FALSE;
+        }
+    }
+    if (*p && *p != L'/') return FALSE;
+    if (!cx_append_w(out, cap, &used, L"http://")) return FALSE;
+    if ((DWORD)(hostEnd - host) >= cap - used) return FALSE;
+    for (i = 0; i < (DWORD)(hostEnd - host); ++i) {
+        WCHAR ch = host[i];
+        out[used++] = (ch >= L'A' && ch <= L'Z') ? (WCHAR)(ch - L'A' + L'a') : ch;
+    }
+    out[used] = 0;
+    if (port && port != 80) {
+        WCHAR portBuf[12];
+        wsprintfW(portBuf, L":%u", (UINT)port);
+        if (!cx_append_w(out, cap, &used, portBuf)) return FALSE;
+    }
+    return TRUE;
+}
+
 void cx_adapter_approve_lan(const WCHAR *base) {
+    WCHAR canonical[256];
     AcquireSRWLockExclusive(&cx_lan_lock);
     cx_approved_lan[0] = 0;
-    if (cx_test_network(base) == CX_LAN && lstrlenW(base) < (int)ARRAYSIZE(cx_approved_lan)
-        && CompareStringOrdinal(base,7,L"http://",7,TRUE) == CSTR_EQUAL)
-        lstrcpyW(cx_approved_lan, base);
+    if (cx_lan_http_origin(base, canonical, ARRAYSIZE(canonical)))
+        lstrcpyW(cx_approved_lan, canonical);
     ReleaseSRWLockExclusive(&cx_lan_lock);
 }
 
 BOOL cx_adapter_private_http(const WCHAR *base) {
     CX_NETWORK network = cx_test_network(base);
+    WCHAR canonical[256];
     BOOL approved;
-    if (network == CX_PUBLIC || CompareStringOrdinal(base,7,L"http://",7,TRUE) != CSTR_EQUAL) return FALSE;
+    if (network == CX_PUBLIC || CompareStringOrdinal(base, 7, L"http://", 7, TRUE) != CSTR_EQUAL) return FALSE;
     if (network == CX_LOOPBACK) return TRUE;
+    if (!cx_lan_http_origin(base, canonical, ARRAYSIZE(canonical))) return FALSE;
     AcquireSRWLockShared(&cx_lan_lock);
-    approved = CompareStringOrdinal(cx_approved_lan,-1,base,-1,TRUE) == CSTR_EQUAL;
+    approved = cx_approved_lan[0] && CompareStringOrdinal(cx_approved_lan, -1, canonical, -1, FALSE) == CSTR_EQUAL;
+    ReleaseSRWLockShared(&cx_lan_lock);
+    return approved;
+}
+
+BOOL cx_adapter_script_http_allowed(const WCHAR *base) {
+    CX_NETWORK network;
+    WCHAR canonical[256];
+    BOOL approved;
+    if (!base || CompareStringOrdinal(base, 7, L"http://", 7, TRUE) != CSTR_EQUAL) return FALSE;
+    network = cx_script_http_network(base);
+    if (network == CX_LOOPBACK) return TRUE;
+    if (network != CX_LAN || !cx_lan_http_origin(base, canonical, ARRAYSIZE(canonical))) return FALSE;
+    AcquireSRWLockShared(&cx_lan_lock);
+    approved = cx_approved_lan[0] && CompareStringOrdinal(cx_approved_lan, -1, canonical, -1, FALSE) == CSTR_EQUAL;
     ReleaseSRWLockShared(&cx_lan_lock);
     return approved;
 }
@@ -495,15 +553,21 @@ static BOOL cx_http_url_internal(const WCHAR *base, const WCHAR *path, const WCH
     if (scriptAddressProbe && !parts.dwUrlPathLength) { lstrcpyW(object, L"/"); parts.dwUrlPathLength = 1; }
     used = parts.dwUrlPathLength; if (parts.dwExtraInfoLength && !cx_append_w(object, 8192, &used, extra)) { cx_error(error, errorCap, L"扩展服务查询参数过长。"); goto done; }
     if (parts.nScheme == INTERNET_SCHEME_HTTPS) flags = WINHTTP_FLAG_SECURE; else if (parts.nScheme != INTERNET_SCHEME_HTTP) { cx_error(error, errorCap, L"只支持 HTTP 或 HTTPS 扩展服务。"); goto done; }
-    if (scriptAddressProbe && parts.nScheme == INTERNET_SCHEME_HTTP && lstrcmpiW(host, L"localhost")
-        && lstrcmpW(host, L"127.0.0.1") && lstrcmpW(host, L"[::1]") && lstrcmpW(host, L"::1")) {
+    if (scriptAddressProbe && parts.nScheme == INTERNET_SCHEME_HTTP
+        && cx_script_host_network(host, parts.dwHostNameLength) == CX_PUBLIC) {
         cx_error(error, errorCap, L"请使用 HTTPS。"); goto done;
     }
-    if (policy == CX_HTTP_HTTPS_ONLY && parts.nScheme != INTERNET_SCHEME_HTTPS) goto done;
+    if (policy == CX_HTTP_HTTPS_ONLY && parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        cx_error(error, errorCap, L"请使用 HTTPS。"); goto done;
+    }
     if (parts.nScheme == INTERNET_SCHEME_HTTP && !scriptAddressProbe) {
         /* Shared transport must never forward credentials to a public HTTP
            origin, even through a less specific wrapper. */
-        if (!cx_adapter_private_http(base)) goto done;
+        if (policy == CX_HTTP_SERVICE || policy == CX_HTTP_SCRIPT_RECEIPT) {
+            if (!cx_adapter_script_http_allowed(base)) { cx_error(error, errorCap, L"请使用 HTTPS。"); goto done; }
+        } else {
+            if (!cx_adapter_private_http(base)) { cx_error(error, errorCap, L"请使用 HTTPS。"); goto done; }
+        }
         if (policy == CX_HTTP_ORDINARY && (runIdentity || diagnosticStop || !cx_ordinary_local_bearer(auth)
             || !cx_ordinary_target(base, path, &parts))) goto done;
         if (policy == CX_HTTP_DIAGNOSTIC && (runIdentity || !cx_ordinary_local_bearer(auth)
@@ -1287,7 +1351,7 @@ static const char cx_exam_version[] = "6.3.0";
    which normal service URL handling would otherwise silently strip). */
 static BOOL cx_script_ready_origin(const WCHAR *service, WCHAR *origin, DWORD cap) {
     DWORD end, i = 8, port = 0;
-    if (cx_adapter_private_http(service)) {
+    if (cx_adapter_script_http_allowed(service)) {
         end = cx_wlen(service);
         if (end && service[end-1] == L'/') --end;
         for (i = 7; i < end; ++i) if (service[i] == L'/') return FALSE;
@@ -1331,6 +1395,27 @@ static DWORD cx_script_ready_timeout(const CX_OWNED_RUN_GRANT *grant, const CX_O
     return remaining < 1200 ? remaining : 1200;
 }
 
+static volatile LONG cx_script_stack_diag_allowed = 0;
+static volatile LONG cx_script_debug_mode = 0;
+
+void cx_adapter_set_script_debug_mode(BOOL enabled) {
+    InterlockedExchange(&cx_script_debug_mode, enabled ? 1 : 0);
+}
+
+BOOL cx_adapter_script_debug_mode(void) {
+    return InterlockedCompareExchange(&cx_script_debug_mode, 0, 0) != 0;
+}
+
+BOOL cx_adapter_script_stack_diagnostics_allowed(void) {
+    if (cx_adapter_script_debug_mode()) return TRUE;
+    return InterlockedCompareExchange(&cx_script_stack_diag_allowed, 0, 0) != 0;
+}
+
+void cx_adapter_reset_script_stack_diagnostics(void) {
+    InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+    InterlockedExchange(&cx_script_debug_mode, 0);
+}
+
 BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
     BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context) {
     static const WCHAR path[] = L"/api/extension-logs/script-ready";
@@ -1355,12 +1440,22 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
             &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
         policyHash = NULL;
         if (received) {
-            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH))
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
+                policyHash = CX_EXAM_STACK_HASH;
+                InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)) {
+                policyHash = CX_EXAM_IMAGE_HASH;
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)) {
                 policyHash = CX_EXAM_NOTICE_HASH;
-            else if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH))
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)) {
                 policyHash = CX_AUTO_DIAGNOSTIC_HASH;
-            else if (cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH)) {
                 policyHash = CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH;
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            }
         }
         if (policyHash) {
             /* A retry cannot borrow another publication's authorization. */
@@ -1387,6 +1482,297 @@ done:
     SecureZeroMemory(auth, sizeof(auth));
     SecureZeroMemory(snapshot, sizeof(*snapshot));
     HeapFree(GetProcessHeap(), 0, snapshot);
+    return confirmed;
+}
+
+static DWORD cx_script_run_log_timeout(const CX_OWNED_RUN_GRANT *grant, const CX_OWNED_RUN_GRANT *snapshot,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context) {
+    DWORD remaining;
+    if (!cx_exam_agreement_remaining(snapshot) || !cx_mem_equal(grant, snapshot, sizeof(*grant))
+        || !current(context, grant) || !cx_mem_equal(grant, snapshot, sizeof(*grant))) return 0;
+    remaining = cx_exam_agreement_remaining(snapshot);
+    return remaining < 5000 ? remaining : 5000;
+}
+
+static BOOL cx_script_run_log_escape(char *out, DWORD cap, DWORD *used, const char *text, DWORD length) {
+    static const char hex[] = "0123456789abcdef";
+    DWORD i;
+    for (i = 0; i < length; ++i) {
+        BYTE ch = (BYTE)text[i];
+        if (*used + 6 > cap) return FALSE;
+        if (ch == '"' || ch == '\\') { out[(*used)++] = '\\'; out[(*used)++] = (char)ch; }
+        else if (ch == '\n') { out[(*used)++] = '\\'; out[(*used)++] = 'n'; }
+        else if (ch == '\r') { out[(*used)++] = '\\'; out[(*used)++] = 'r'; }
+        else if (ch == '\t') { out[(*used)++] = '\\'; out[(*used)++] = 't'; }
+        else if (ch < 32) {
+            out[(*used)++] = '\\'; out[(*used)++] = 'u'; out[(*used)++] = '0'; out[(*used)++] = '0';
+            out[(*used)++] = hex[ch >> 4]; out[(*used)++] = hex[ch & 15];
+        } else out[(*used)++] = (char)ch;
+    }
+    return TRUE;
+}
+
+// Upload the complete redacted native-host audit log after a managed script
+// run. Reuses the live leased grant, the same policy gate and the same derived
+// receipt identity as the startup readiness signal. No arbitrary request data
+// is involved: the text comes only from audit.c's fixed redacted lines.
+BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated) {
+    return cx_adapter_report_script_run_log_snapshot(grant, current, context, text, length, truncated, FALSE);
+}
+
+BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated, BOOL inProgress) {
+    static const WCHAR path[] = L"/api/extension-logs/script-run-log";
+    static const WCHAR policyPath[] = L"/api/extension-logs/script-ready";
+    CX_OWNED_RUN_GRANT *snapshot = NULL;
+    CX_ADAPTER_REPLY reply = {0};
+    WCHAR origin[1024], auth[264];
+    char *packet = NULL;
+    DWORD cap = 0, used, n, attempt, timeout;
+    BOOL confirmed = FALSE, received;
+    if (!grant || !current || !text || !length || length > CX_AUDIT_TEXT_LIMIT) return FALSE;
+    snapshot = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*snapshot));
+    if (!snapshot) return FALSE;
+    CopyMemory(snapshot, grant, sizeof(*snapshot));
+    if (!cx_exam_grant_valid(snapshot) || !cx_script_ready_origin(snapshot->service, origin, ARRAYSIZE(origin))) goto done;
+    n = cx_wlen(snapshot->token);
+    if (n < 19 || n > 256) goto done;
+    lstrcpyW(auth, L"Bearer ");
+    lstrcpyW(auth + 7, snapshot->token);
+    cap = length * 6 + 256;
+    packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
+    if (!packet) goto done;
+    wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"in_progress\":%s,\"text\":\"", cx_exam_version,
+              truncated ? "true" : "false", inProgress ? "true" : "false");
+    used = (DWORD)lstrlenA(packet);
+    if (!cx_script_run_log_escape(packet, cap, &used, text, length)
+        || used + 2 > cap) goto done;
+    packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
+    for (attempt = 0; attempt < 2; ++attempt) {
+        if (inProgress && !cx_adapter_script_debug_mode()) {
+            timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
+            if (!timeout) break;
+            received = cx_http_url_internal(origin, policyPath, L"GET", auth, snapshot->identity, NULL, timeout, 2048,
+                &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
+            if (!received) { cx_adapter_reply_free(&reply); continue; }
+            if (reply.status != 200) {
+                if (reply.status >= 500 && reply.status < 600) { cx_adapter_reply_free(&reply); continue; }
+                break;
+            }
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
+                InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH)) {
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else {
+                break;
+            }
+            cx_adapter_reply_free(&reply);
+        }
+        timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
+        if (!timeout) break;
+        received = cx_http_url_internal(origin, path, L"POST", auth, snapshot->identity, packet, timeout, 2048,
+            &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
+        if (received && reply.status == 204 && !reply.length) {
+            confirmed = cx_script_run_log_timeout(grant, snapshot, current, context) != 0;
+            break;
+        }
+        if (received && (reply.status < 500 || reply.status >= 600)) break;
+        cx_adapter_reply_free(&reply);
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    if (packet) { SecureZeroMemory(packet, (SIZE_T)cap + 1); HeapFree(GetProcessHeap(), 0, packet); }
+    SecureZeroMemory(auth, sizeof(auth));
+    SecureZeroMemory(snapshot, sizeof(*snapshot));
+    HeapFree(GetProcessHeap(), 0, snapshot);
+    return confirmed;
+}
+
+static BOOL cx_native_run_identifier(const char *s) {
+    DWORD i;
+    if (!s || !s[0]) return FALSE;
+    if (!((s[0] >= '0' && s[0] <= '9') || (s[0] >= 'a' && s[0] <= 'z') ||
+        (s[0] >= 'A' && s[0] <= 'Z'))) return FALSE;
+    for (i = 1; s[i]; ++i)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'z') ||
+            (s[i] >= 'A' && s[i] <= 'Z') || s[i] == '-' || s[i] == '_' || s[i] == ':' ||
+            (s[i] == '.' && s[i - 1] != '.'))) return FALSE;
+    return i < 128;
+}
+static BOOL cx_native_run_version(const char *s) {
+    DWORD i;
+    BOOL dot = FALSE;
+    if (!s || lstrlenA(s) > 31) return FALSE;
+    for (i = 0; s[i]; ++i)
+        if (!((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) return FALSE;
+        else if (s[i] == '.') dot = TRUE;
+    return i > 0 && dot;
+}
+static BOOL cx_native_run_uuid(const char *s) {
+    DWORD i, c;
+    if (!s || lstrlenA(s) != 36) return FALSE;
+    for (i = 0; i < 36; ++i) {
+        c = (BYTE)s[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (c != '-') return FALSE; }
+        else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return FALSE;
+    }
+    return TRUE;
+}
+static BOOL cx_native_run_started(const char *s) {
+    DWORD i, c;
+    if (!s || lstrlenA(s) != 24) return FALSE;
+    for (i = 0; i < 24; ++i) {
+        c = (BYTE)s[i];
+        if (i == 4 || i == 7) { if (c != '-') return FALSE; }
+        else if (i == 10) { if (c != 'T') return FALSE; }
+        else if (i == 13 || i == 16) { if (c != ':') return FALSE; }
+        else if (i == 19) { if (c != '.') return FALSE; }
+        else if (i == 23) { if (c != 'Z') return FALSE; }
+        else if (c < '0' || c > '9') return FALSE;
+    }
+    return TRUE;
+}
+
+// Upload one redacted UTF-8 delta segment (or final empty seal when offset > 0
+// and !inProgress) for an EXE-owned multi-browser session.
+CX_RUN_LOG_SEGMENT_STATUS cx_adapter_report_native_browser_run_log_segment(
+    const WCHAR *base, const WCHAR *token, const WCHAR *proof,
+    const char *version, const char *device, const char *browser,
+    const char *launch, const char *startedAt,
+    DWORD offset, DWORD chunkIndex, BOOL inProgress,
+    const char *text, DWORD length, BOOL truncated, DWORD *outExpectedOffset) {
+    static const WCHAR path[] = L"api/extension-logs/native-browser-run-log";
+    CX_ADAPTER_REPLY reply = {0};
+    WCHAR auth[CX_ADAPTER_TOKEN_CAP + 8];
+    char *packet = NULL;
+    DWORD cap = 0, used, n, attempt;
+    CX_RUN_LOG_SEGMENT_STATUS status = CX_RUN_LOG_SEG_RETRY;
+    BOOL received;
+    CX_HTTP_POLICY policy;
+    if (outExpectedOffset) *outExpectedOffset = 0;
+    if (!base || !token || !proof || !version || !device || !browser || !launch || !startedAt ||
+        offset > CX_AUDIT_TEXT_LIMIT || length > (256UL * 1024UL) ||
+        (length == 0 && (offset == 0 || inProgress)) || (length > 0 && !text) ||
+        !cx_ordinary_personal_token(token) || !cx_agreement_proof_valid(proof) ||
+        !cx_native_run_version(version) || !cx_native_run_uuid(launch) ||
+        !cx_native_run_identifier(device) || !cx_native_run_identifier(browser) ||
+        !cx_native_run_started(startedAt) || cx_wlen(token) > CX_ADAPTER_TOKEN_CAP - 1)
+        return CX_RUN_LOG_SEG_REJECTED;
+    n = cx_wlen(token);
+    if (n < 3 || n >= CX_ADAPTER_TOKEN_CAP) return CX_RUN_LOG_SEG_REJECTED;
+    lstrcpyW(auth, L"Bearer ");
+    lstrcpyW(auth + 7, token);
+    cap = length * 6 + 1024 + cx_alen(version) + cx_alen(device) + cx_alen(browser) + cx_alen(launch) + cx_alen(startedAt);
+    if (cap < length) return CX_RUN_LOG_SEG_REJECTED;
+    packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
+    if (!packet) goto done;
+    wsprintfA(packet,
+        "{\"version\":\"%s\",\"device_id\":\"%s\",\"browser_id\":\"%s\",\"launch_id\":\"%s\","
+        "\"started_at\":\"%s\",\"offset\":%lu,\"chunk_index\":%lu,\"in_progress\":%s,"
+        "\"truncated\":%s,\"text\":\"",
+        version, device, browser, launch, startedAt,
+        (unsigned long)offset, (unsigned long)chunkIndex,
+        inProgress ? "true" : "false", truncated ? "true" : "false");
+    used = (DWORD)lstrlenA(packet);
+    if (length > 0 && (!cx_script_run_log_escape(packet, cap, &used, text, length) || used + 2 > cap)) {
+        status = CX_RUN_LOG_SEG_REJECTED;
+        goto done;
+    }
+    if (used + 2 > cap) {
+        status = CX_RUN_LOG_SEG_REJECTED;
+        goto done;
+    }
+    packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
+    policy = cx_adapter_private_http(base) ? CX_HTTP_DIAGNOSTIC : CX_HTTP_HTTPS_ONLY;
+    for (attempt = 0; attempt < 2; ++attempt) {
+        received = cx_http_url_internal(base, path, L"POST", auth, NULL, packet, 10000, 2048,
+            &reply, NULL, 0, FALSE, policy, proof, NULL, NULL);
+        if (received && reply.status == 204 && !reply.length) {
+            status = CX_RUN_LOG_SEG_OK;
+            break;
+        }
+        if (received && reply.status == 409) {
+            JT t[16];
+            int parsed = reply.body ? jparse(reply.body, (int)reply.length, t, ARRAYSIZE(t)) : 0;
+            int expected = parsed > 0 ? jkey(reply.body, t, 0, "expected_offset") : -1;
+            int expectedVal = expected >= 0 ? jint(reply.body, t, expected, -1) : -1;
+            if (expectedVal >= 0 && (DWORD)expectedVal <= CX_AUDIT_TEXT_LIMIT) {
+                if (outExpectedOffset) *outExpectedOffset = (DWORD)expectedVal;
+                status = CX_RUN_LOG_SEG_MISMATCH;
+            } else {
+                status = CX_RUN_LOG_SEG_REJECTED;
+            }
+            break;
+        }
+        if (received && (reply.status == 400 || reply.status == 401 || reply.status == 403)) {
+            status = CX_RUN_LOG_SEG_REJECTED;
+            break;
+        }
+        if (received && reply.status != 429 && (reply.status < 500 || reply.status >= 600)) {
+            status = CX_RUN_LOG_SEG_REJECTED;
+            break;
+        }
+        cx_adapter_reply_free(&reply);
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    if (packet) { SecureZeroMemory(packet, (SIZE_T)cap + 1); HeapFree(GetProcessHeap(), 0, packet); }
+    SecureZeroMemory(auth, sizeof(auth));
+    return status;
+}
+
+// Upload the complete redacted native-host audit log for an EXE-owned
+// multi-browser session (legacy one-shot entry retained for compatibility).
+BOOL cx_adapter_report_native_browser_run_log(const WCHAR *base, const WCHAR *token,
+    const WCHAR *proof, const char *version, const char *device, const char *browser,
+    const char *launch, const char *startedAt, const char *text, DWORD length, BOOL truncated) {
+    static const WCHAR path[] = L"api/extension-logs/native-browser-run-log";
+    CX_ADAPTER_REPLY reply = {0};
+    WCHAR auth[CX_ADAPTER_TOKEN_CAP + 8];
+    char *packet = NULL;
+    DWORD cap = 0, used, n, attempt;
+    BOOL confirmed = FALSE, received;
+    CX_HTTP_POLICY policy;
+    if (!base || !token || !proof || !version || !device || !browser || !launch || !startedAt ||
+        !text || !length || length > CX_AUDIT_TEXT_LIMIT || !cx_ordinary_personal_token(token) ||
+        !cx_agreement_proof_valid(proof) || !cx_native_run_version(version) || !cx_native_run_uuid(launch) ||
+        !cx_native_run_identifier(device) || !cx_native_run_identifier(browser) || !cx_native_run_started(startedAt) ||
+        cx_wlen(token) > CX_ADAPTER_TOKEN_CAP - 1) return FALSE;
+    n = cx_wlen(token);
+    if (n < 3 || n >= CX_ADAPTER_TOKEN_CAP) return FALSE;
+    lstrcpyW(auth, L"Bearer ");
+    lstrcpyW(auth + 7, token);
+    cap = length * 6 + 1024 + cx_alen(version) + cx_alen(device) + cx_alen(browser) + cx_alen(launch) + cx_alen(startedAt);
+    if (cap < length) return FALSE;
+    packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
+    if (!packet) goto done;
+    wsprintfA(packet, "{\"version\":\"%s\",\"device_id\":\"%s\",\"browser_id\":\"%s\",\"launch_id\":\"%s\","
+        "\"started_at\":\"%s\",\"truncated\":%s,\"text\":\"", version, device, browser, launch, startedAt,
+        truncated ? "true" : "false");
+    used = (DWORD)lstrlenA(packet);
+    if (!cx_script_run_log_escape(packet, cap, &used, text, length) || used + 2 > cap) goto done;
+    packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
+    policy = cx_adapter_private_http(base) ? CX_HTTP_DIAGNOSTIC : CX_HTTP_HTTPS_ONLY;
+    for (attempt = 0; attempt < 2; ++attempt) {
+        received = cx_http_url_internal(base, path, L"POST", auth, NULL, packet, 8000, 2048,
+            &reply, NULL, 0, FALSE, policy, proof, NULL, NULL);
+        if (received && reply.status == 204 && !reply.length) {
+            confirmed = TRUE;
+            break;
+        }
+        if (received && (reply.status < 500 || reply.status >= 600)) break;
+        cx_adapter_reply_free(&reply);
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    if (packet) { SecureZeroMemory(packet, (SIZE_T)cap + 1); HeapFree(GetProcessHeap(), 0, packet); }
+    SecureZeroMemory(auth, sizeof(auth));
     return confirmed;
 }
 

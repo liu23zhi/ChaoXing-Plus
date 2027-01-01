@@ -22,48 +22,69 @@ function Assert-Result([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
-function Assert-Pause([string]$Mode, [ValidateSet('host', 'interactive', 'redirected', 'service')][string]$ConsoleCase, [bool]$ExpectPrompt) {
+function Assert-Pause([string]$Mode, [ValidateSet('host', 'interactive', 'redirected', 'service')][string]$ConsoleCase) {
     $tokens = $errors = $null
     $nativeScript = Join-Path $repoRoot 'windows/native-source/build-windows.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($nativeScript, [ref]$tokens, [ref]$errors)
     Assert-Result (-not $errors) 'The checked-in host build script must parse.'
+    # Only the outer CMD wrapper owns an optional pause. Even a guarded
+    # Read-Host in a helper or a catch block would violate the PS1 contract.
+    $prompt = $ast.Find({
+        param($node)
+        ($node -is [Management.Automation.Language.CommandAst] -and
+            $node.GetCommandName() -match '(^|\\)(Read-Host|pause)$') -or
+        ($node -is [Management.Automation.Language.InvokeMemberExpressionAst] -and
+            $node.Member.Value -in @('ReadKey', 'ReadLine', 'Prompt', 'PromptForChoice'))
+    }, $true)
+    Assert-Result ($null -eq $prompt) "Native PowerShell must never prompt for input: $prompt"
     $tail = @($ast.EndBlock.Statements | Select-Object -Last 2)
-    Assert-Result (($tail[0] -is [Management.Automation.Language.AssignmentStatementAst]) -and
-        ($tail[0].Left.VariablePath.UserPath -ceq 'canPrompt') -and
-        ($tail[1] -is [Management.Automation.Language.IfStatementAst])) 'The build script must end with the prompt guard and its branch.'
-    $guard = $tail[0].Extent.Text
-    $body = '$ErrorActionPreference = ''Stop''' + [char]10
+    Assert-Result ($tail.Count -eq 2 -and
+        $tail[0].Extent.Text -match '^&\s+certutil\.exe\s+-hashfile\s+\$hostExe\s+SHA256$' -and
+        $tail[1] -is [Management.Automation.Language.IfStatementAst]) 'The native build must finish with the output hash and its exit check.'
+    # Run the actual final statements in Windows PowerShell, replacing only
+    # certutil with a deterministic status so no build product is needed.
+    $body = @'
+param([int]$HashExit)
+$ErrorActionPreference = 'Stop'
+$hostExe = 'fixture.exe'
+function certutil.exe {
+    [Console]::WriteLine('HASH-CALLED')
+    $global:LASTEXITCODE = $HashExit
+}
+'@
+    $completion = $tail[0].Extent.Text + [char]10 + $tail[1].Extent.Text
     if ($ConsoleCase -ne 'host') {
-        # Exercise the checked-in guard and branch with deterministic console properties.
-        Assert-Result ($guard.Contains('[Environment]::UserInteractive') -and
-            $guard.Contains('[Console]::IsInputRedirected')) 'The prompt guard must check both console properties.'
         $interactive = if ($ConsoleCase -eq 'service') { '$false' } else { '$true' }
         $redirected = if ($ConsoleCase -eq 'redirected') { '$true' } else { '$false' }
-        $guard = $guard.Replace('[Environment]::UserInteractive', $interactive).Replace('[Console]::IsInputRedirected', $redirected)
-        # Read-Host output is assigned to $null in the real branch; use console output as the observation.
-        $body += 'function Read-Host { param([string]$Prompt); [Console]::WriteLine("PAUSE-DEFAULT:" + $Prompt) }' + [char]10
+        $completion = $completion.Replace('[Environment]::UserInteractive', $interactive).Replace('[Console]::IsInputRedirected', $redirected)
     }
-    $body += $guard + [char]10 + $tail[1].Extent.Text + [char]10 + 'Write-Output "AFTER-PAUSE"'
+    $body += [char]10 + $completion + [char]10 + 'Write-Output "AFTER-HASH"'
     $path = Join-Path $root 'verify-pause.ps1'
     Write-Fixture $path $body
     $env:CX_CI_SKIP_BUILD_PAUSE = $Mode
-    $out = & $legacyPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path 2>&1 | Out-String
-    $exit = $LASTEXITCODE
-    Write-Host "PowerShell 5.1 pause: mode='$Mode', console=$ConsoleCase, prompt=$($out.Contains('PAUSE-DEFAULT:')), exit=$exit"
-    Assert-Result ($exit -eq 0 -and $out.Contains('AFTER-PAUSE')) "The build prompt must not turn a completed build into a failure. $out"
-    Assert-Result ($out.Contains('PAUSE-DEFAULT:') -eq $ExpectPrompt) "Unexpected prompt for console=$ConsoleCase and mode='$Mode'. $out"
+    foreach ($hashExit in @(0, 23)) {
+        $out = & $legacyPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path $hashExit 2>&1 | Out-String
+        $exit = $LASTEXITCODE
+        Write-Host "Native completion: mode='$Mode', console=$ConsoleCase, hash=$hashExit, exit=$exit"
+        Assert-Result ($out.Contains('HASH-CALLED') -and $out -notmatch 'Press Enter') "Expected hash execution without a prompt. $out"
+        if ($hashExit -eq 0) {
+            Assert-Result ($exit -eq 0 -and $out.Contains('AFTER-HASH')) "A successful hash must return without pausing. $out"
+        } else {
+            Assert-Result ($exit -ne 0 -and -not $out.Contains('AFTER-HASH') -and $out.Contains('SHA256 output failed.')) "A failed hash must fail the build. $out"
+        }
+    }
 }
 
 $failures = @()
 try {
     try {
-        Assert-Pause '1' 'host' $false
-        Assert-Pause '' 'host' $false
-        Assert-Pause '' 'interactive' $true
-        Assert-Pause '0' 'interactive' $true
-        Assert-Pause '1' 'interactive' $false
-        Assert-Pause '' 'redirected' $false
-        Assert-Pause '' 'service' $false
+        Assert-Pause '1' 'host'
+        Assert-Pause '' 'host'
+        Assert-Pause '' 'interactive'
+        Assert-Pause '0' 'interactive'
+        Assert-Pause '1' 'interactive'
+        Assert-Pause '' 'redirected'
+        Assert-Pause '' 'service'
     } catch {
         $failures += "pause: $_"
     }

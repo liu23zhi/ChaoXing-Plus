@@ -1,0 +1,428 @@
+{
+  "jobs": {
+    "source-checks": [
+      "source"
+    ],
+    "service-contract": [
+      "legacy-service",
+      "current-service"
+    ],
+    "linux-browser": [
+      "linux-alarm"
+    ],
+    "windows-browser": [
+      "extension"
+    ],
+    "windows-panels": [
+      "panels"
+    ],
+    "windows-content": [
+      "content"
+    ],
+    "windows-native": [
+      "shortcuts",
+      "identity",
+      "preferences",
+      "entry",
+      "agreement"
+    ],
+    "windows-modules": [
+      "modules",
+      "artifact"
+    ],
+    "windows-package": [
+      "package"
+    ],
+    "windows-full-host": [
+      "full-host",
+      "real-client-unit",
+      "desktop-env"
+    ],
+    "windows-full-browser": [
+      "full-host-browser"
+    ],
+    "windows-full-window": [
+      "full-window"
+    ],
+    "windows-destructive": [
+      "destructive"
+    ],
+    "windows-release": [
+      "full-product"
+    ]
+  },
+  "suites": {
+    "source": [
+      "scripts/answer-judgement-synonyms.test.mjs",
+      "scripts/answer-text-matching.test.mjs",
+      "scripts/answer-tokenless.test.mjs",
+      "scripts/answer-work-controls-panel.test.mjs",
+      "scripts/answer-wrapper-async.test.mjs",
+      "scripts/build-output-request-logic.test.mjs",
+      "scripts/check-coverage.test.mjs",
+      "scripts/ci/extension-release.test.mjs",
+      "scripts/ci/shared-syntax-contract.test.mjs",
+      "scripts/ci/test-runner.test.mjs",
+      "scripts/coverage-ts-scope.test.mjs",
+      "scripts/cx-answer-notice.test.mjs",
+      "scripts/cx-answer-retry-wiring.test.mjs",
+      "scripts/cx-answer-run-scope.test.mjs",
+      "scripts/cx-audit-fixes.test.mjs",
+      "scripts/cx-cache-mode.test.mjs",
+      "scripts/cx-chapter-expiry.test.mjs",
+      "scripts/cx-chapter-outcomes.test.mjs",
+      "scripts/cx-clear-restart.test.mjs",
+      "scripts/cx-deep-thinking.test.mjs",
+      "scripts/cx-deferred-chapters.test.mjs",
+      "scripts/cx-deferred-course.test.mjs",
+      "scripts/cx-deferred-study.test.mjs",
+      "scripts/cx-domain-scope.test.mjs",
+      "scripts/cx-incident-announcement.test.mjs",
+      "scripts/cx-manual-state.test.mjs",
+      "scripts/cx-media-lifecycle.test.mjs",
+      "scripts/cx-panel-offline-startup.test.mjs",
+      "scripts/cx-question-recognition.test.mjs",
+      "scripts/cx-recovery.test.mjs",
+      "scripts/cx-retry-cache.test.mjs",
+      "scripts/cx-retry-controls-lifecycle.test.mjs",
+      "scripts/cx-secret-font.test.mjs",
+      "scripts/cx-study-diagnostics.test.mjs",
+      "scripts/cx-tracked-worker-pause.test.mjs",
+      "scripts/cx-visible-content-fallback.test.mjs",
+      "scripts/cx-work-panel.test.mjs",
+      "scripts/d04-build-origin.test.mjs",
+      "scripts/d04-native-transport.test.mjs",
+      "scripts/device-conflict-builtin-path.test.mjs",
+      "scripts/device-identity-conflict.test.mjs",
+      "scripts/device-identity-headers.test.mjs",
+      "scripts/device-identity.test.mjs",
+      "scripts/device-quota.test.mjs",
+      "scripts/diagnostic-outbox.test.mjs",
+      "scripts/extension-agreement-content-refresh.test.mjs",
+      "scripts/extension-agreement-device-init.test.mjs",
+      "scripts/extension-agreement-gate-wiring.test.mjs",
+      "scripts/extension-agreement-trust.test.mjs",
+      "scripts/extension-agreement.test.mjs",
+      "scripts/extension-course-metadata.test.mjs",
+      "scripts/extension-d04-admission.test.mjs",
+      "scripts/extension-deep-thinking.test.mjs",
+      "scripts/extension-diagnostic-receipt.test.mjs",
+      "scripts/extension-diagnostic-status.test.mjs",
+      "scripts/extension-diagnostics.test.mjs",
+      "scripts/extension-disabled-bootstrap.test.mjs",
+      "scripts/extension-entry.test.mjs",
+      "scripts/extension-exam-preview.test.mjs",
+      "scripts/extension-onboarding.test.mjs",
+      "scripts/extension-run-log.test.mjs",
+      "scripts/extension-switch-state.test.mjs",
+      "scripts/high-playback-rate-warning.test.mjs",
+      "scripts/ime-spoofing-freeze.test.mjs",
+      "scripts/manifest-permissions.test.mjs",
+      "scripts/motion-preference.test.mjs",
+      "scripts/ordinary-device-admission-request.test.mjs",
+      "scripts/ordinary-native-activation.test.mjs",
+      "scripts/ordinary-native-authority.test.mjs",
+      "scripts/ordinary-question-cache.test.mjs",
+      "scripts/panel-glass-dry.test.mjs",
+      "scripts/panel-runtime.test.mjs",
+      "scripts/panel-status-tab.test.mjs",
+      "scripts/panel-status-visibility.test.mjs",
+      "scripts/panel-ui-contrast.test.mjs",
+      "scripts/panel-visibility.test.mjs",
+      "scripts/pink-panel-ui.test.mjs",
+      "scripts/question-resolver.test.mjs",
+      "scripts/runtime-request-error-classification.test.mjs",
+      "scripts/runtime-request-retry.test.mjs",
+      "scripts/runtime-store.test.mjs",
+      "scripts/status-panel-http.test.mjs",
+      "scripts/status-panel.test.mjs",
+      "scripts/study-panel-state.test.mjs",
+      "scripts/test-temp-directories.test.mjs",
+      "scripts/tiku-adapter-config.test.mjs",
+      "scripts/tiku-adapter-error-classification.test.mjs",
+      "scripts/tiku-adapter-errors.test.mjs",
+      "scripts/tiku-adapter-health.test.mjs",
+      "scripts/tiku-adapter-quota.test.mjs",
+      "scripts/tiku-adapter-search-task.test.mjs",
+      "scripts/tiku-adapter-wiring.test.mjs",
+      "scripts/tiku-config-section.test.mjs",
+      "scripts/unfinished-retry-order.test.mjs",
+      "scripts/wda-poll-window.test.mjs",
+      "scripts/weak-network-panel-loading.test.mjs",
+      "scripts/windows-bootstrap.test.mjs",
+      "scripts/windows-build-features.test.mjs",
+      "scripts/windows-chrome75.test.mjs",
+      "scripts/windows-debug-mode-diagnostics.test.mjs",
+      "scripts/windows-host-options.test.mjs",
+      "scripts/windows-script-session-expiry.test.mjs",
+      "scripts/windows-store-safety.test.mjs",
+      "scripts/windows-wsl-assets.test.mjs",
+      "scripts/work-results-status.test.mjs"
+    ],
+    "legacy-service": [
+      "scripts/ci/three-mode-contract.test.mjs"
+    ],
+    "current-service": [
+      "scripts/ci/current-service.test.mjs"
+    ],
+    "linux-alarm": [
+      "scripts/ci/t08-diagnostics-alarm.browser.test.mjs"
+    ],
+    "extension": [
+      "scripts/ci/owned-profiles.browser.test.mjs",
+      "scripts/extension-agreement-loopback.browser.test.mjs",
+      "scripts/extension-agreement-withdrawal.browser.test.mjs",
+      "scripts/extension-agreement.browser.test.mjs",
+      "scripts/extension-debug-log-panel.browser.test.mjs",
+      "scripts/extension-deep-thinking.browser.test.mjs",
+      "scripts/extension-diagnostics.browser.test.mjs",
+      "scripts/extension-exam-diagnostics.browser.test.mjs",
+      "scripts/extension-onboarding.browser.test.mjs",
+      "scripts/extension-popup-ui.browser.test.mjs",
+      "scripts/extension-shell.test.mjs",
+      "scripts/ordinary-native-settings.browser.test.mjs",
+      "scripts/tab-answer-pause.test.mjs"
+    ],
+    "panels": [
+      "scripts/deep-thinking-guide-layout.browser.test.mjs",
+      "scripts/multi-browser-panel-uuid.browser.test.mjs",
+      "scripts/panel-status-scroll.browser.test.mjs",
+      "scripts/panel-tabs.browser.test.mjs",
+      "scripts/panel-visual.browser.mjs",
+      "scripts/status-panel-layout.browser.test.mjs",
+      "scripts/swal-iframe.browser.mjs",
+      "scripts/windows-host-log.test.mjs",
+      "scripts/windows-manual-answer-worker.test.mjs",
+      "scripts/windows-no-panel-notice.test.mjs",
+      "scripts/windows-panel-shortcut.browser.test.mjs",
+      "scripts/windows-panel-theme.browser.mjs",
+      "scripts/windows-practice-page.test.mjs",
+      "scripts/work-results-refresh.browser.mjs"
+    ],
+    "content": [
+      "scripts/answer-work-controls-browser.test.mjs",
+      "scripts/cx-answer-reset.browser.test.mjs",
+      "scripts/cx-chapter-confirmation.test.mjs",
+      "scripts/cx-chapter-dialog.test.mjs",
+      "scripts/cx-chapter-submission.test.mjs",
+      "scripts/cx-choice-replacement.browser.test.mjs",
+      "scripts/cx-course-session.test.mjs",
+      "scripts/cx-debug-log-panel.browser.mjs",
+      "scripts/cx-deferred-navigation.browser.test.mjs",
+      "scripts/cx-exam-navigation.browser.test.mjs",
+      "scripts/cx-expired-search.browser.test.mjs",
+      "scripts/cx-expiry-browser.test.mjs",
+      "scripts/cx-late-review-ui.browser.test.mjs",
+      "scripts/cx-question-recognition.browser.test.mjs",
+      "scripts/cx-runtime-integration.browser.test.mjs",
+      "scripts/cx-upload-flow.browser.test.mjs",
+      "scripts/cx-work-submit.browser.test.mjs",
+      "scripts/question-image-session.browser.test.mjs",
+      "scripts/question-images.browser.test.mjs"
+    ],
+    "modules": [
+      "scripts/ci/owned-windows-modules.test.mjs",
+      "scripts/windows-native-adapter.test.mjs",
+      "scripts/windows-native-audit.test.mjs",
+      "scripts/windows-native-browser-session.test.mjs",
+      "scripts/windows-native-config.test.mjs",
+      "scripts/windows-native-discovery.test.mjs",
+      "scripts/windows-native-extension-cache.test.mjs"
+    ],
+    "shortcuts": [
+      "scripts/windows-client-shortcuts.test.mjs"
+    ],
+    "identity": [
+      "scripts/device-identity-persistence.browser.test.mjs"
+    ],
+    "preferences": [
+      "scripts/windows-parameter-generator.test.mjs"
+    ],
+    "entry": [
+      "scripts/windows-native-silent-entry.test.mjs"
+    ],
+    "agreement": [
+      "scripts/ci/ordinary-win-agreement.browser.test.mjs"
+    ],
+    "package": [
+      "scripts/generated-powershell-encoding.test.mjs",
+      "scripts/windows-build-script.test.mjs",
+      "scripts/windows-native-build-payload.test.mjs",
+      "scripts/windows-release-package.test.mjs"
+    ],
+    "artifact": [
+      "scripts/ci/windows-release-artifact.test.mjs"
+    ],
+    "real-client-unit": [
+      "scripts/ci-obs-wizard-suppression.test.mjs",
+      "scripts/inject-evidence-assertion.test.mjs",
+      "scripts/inject-report-verdict.test.mjs",
+      "scripts/windows-capture-guard-stats.test.mjs",
+      "scripts/windows-client-capture-guard-report.test.mjs",
+      "scripts/windows-client-capture-guard.test.mjs",
+      "scripts/windows-client-cdp.test.mjs",
+      "scripts/windows-client-database.test.mjs",
+      "scripts/windows-client-dialog.test.mjs",
+      "scripts/windows-client-entry.test.mjs",
+      "scripts/windows-real-client-cleanup.test.mjs"
+    ],
+    "desktop-env": [
+      "scripts/windows-client-diagnostics.test.mjs",
+      "scripts/windows-client-ime-readiness.test.mjs",
+      "scripts/windows-client-input.test.mjs",
+      "scripts/windows-client-shell.test.mjs"
+    ],
+    "full-host": [
+      "scripts/windows-audit-fixes-contract.test.mjs",
+      "scripts/windows-config-example.test.mjs",
+      "scripts/windows-crash-weak-network-restart.test.mjs",
+      "scripts/windows-native-cache.test.mjs",
+      "scripts/windows-native-dpi.test.mjs",
+      "scripts/windows-native-host.test.mjs",
+      "scripts/windows-native-inject-mode-matrix.test.mjs",
+      "scripts/windows-native-process-check.test.mjs",
+      "scripts/windows-native-proxy-actions.test.mjs",
+      "scripts/windows-native-script-lease.test.mjs",
+      "scripts/windows-native-session.test.mjs",
+      "scripts/windows-native-silent.test.mjs",
+      "scripts/windows-silent-launcher.test.mjs"
+    ],
+    "full-host-browser": [
+      "scripts/windows-native-assets.browser.mjs",
+      "scripts/windows-native-injection.browser.mjs"
+    ],
+    "full-window": [
+      "scripts/windows-native-home.test.mjs",
+      "scripts/windows-native-selection.test.mjs"
+    ],
+    "destructive": [
+      "scripts/windows-native-multi-restrictions.test.mjs",
+      "scripts/windows-native-purge.test.mjs",
+      "scripts/windows-native-silent-e2e.test.mjs",
+      "scripts/windows-native-wipe.test.mjs"
+    ],
+    "full-product": [
+      "scripts/windows-native-assets.test.mjs",
+      "scripts/windows-native-cli-selection.test.mjs",
+      "scripts/windows-native-console-helper.test.mjs",
+      "scripts/windows-native-elevation.test.mjs",
+      "scripts/windows-native-help-sync.test.mjs",
+      "scripts/windows-native-multi-assets.test.mjs",
+      "scripts/windows-native-options.test.mjs",
+      "scripts/windows-native-package-launcher.test.mjs",
+      "scripts/windows-native-self-check.test.mjs"
+    ]
+  },
+  "drivers": {
+    "workflow": [
+      "scripts/ci/check-joint-workflow.test.py",
+      "scripts/ci/qemu-win-guest-scripts.test.sh",
+      "scripts/ci/release-archive.test.py"
+    ],
+    "contracts": [
+      "scripts/ci/ordinary-win-agreement/native-host_test.go",
+      "scripts/ci/ordinary-win-agreement/provider_test.go",
+      "windows/native-source/tests/elevation-host-tests.c",
+      "windows/native-source/tests/home-tests.c",
+      "windows/native-source/tests/native-parameter-export-tests.c",
+      "windows/native-source/tests/ordinary-browser-tests.c",
+      "windows/native-source/tests/ordinary-channel-tests.c",
+      "windows/native-source/tests/ordinary-receipts-tests.c",
+      "windows/native-source/tests/owned-cold-host-quota.c",
+      "windows/native-source/tests/owned-device-admission-tests.c",
+      "windows/native-source/tests/owned-device-quota-tests.c",
+      "windows/native-source/tests/owned-exam-agreement-wire-tests.c",
+      "windows/native-source/tests/owned-exam-consent-product-tests.c",
+      "windows/native-source/tests/owned-exam-consent-view-tests.c",
+      "windows/native-source/tests/owned-exam-launcher-diagnostic-tests.c",
+      "windows/native-source/tests/owned-exam-log-tests.c",
+      "windows/native-source/tests/owned-native-d04-inspection.c",
+      "windows/native-source/tests/owned-native-d04-transport.c",
+      "windows/native-source/tests/owned-native-host-agreement-tests.c",
+      "windows/native-source/tests/owned-native-lease-end.c",
+      "windows/native-source/tests/owned-script-authority-tests.c",
+      "windows/native-source/tests/practice-page-tests.c",
+      "windows/native-source/tests/practice-picker-tests.c",
+      "windows/native-source/tests/selection-tests.c",
+      "windows/native-source/tests/silent-entry-tests.c",
+      "windows/native-source/tests/tiku-launcher-contract-tests.c"
+    ],
+    "device": [
+      "scripts/ci/d04-winhttp/provider_current_test.go",
+      "scripts/ci/d04-winhttp/provider_legacy_test.go",
+      "scripts/ci/d04-winhttp/provider_test.go",
+      "scripts/ci/d04-winhttp/test-hosted-cleanup.ps1",
+      "scripts/ci/d04-winhttp/test-hosted.ps1"
+    ],
+    "modules": [
+      "windows/native-source/tests/account-window-tests.c",
+      "windows/native-source/tests/adapter-account-tests.c",
+      "windows/native-source/tests/audit-tests.c",
+      "windows/native-source/tests/browser-session-tests.c",
+      "windows/native-source/tests/config-store-tests.c",
+      "windows/native-source/tests/diagnostics-tests.c",
+      "windows/native-source/tests/discovery-cache-driver.c",
+      "windows/native-source/tests/dpi-tests.c",
+      "windows/native-source/tests/extension-cache-tests.c",
+      "windows/native-source/tests/json-tests.c",
+      "windows/native-source/tests/owned-windows-modules.c",
+      "windows/native-source/tests/process-check-tests.c",
+      "windows/native-source/tests/transport-tests.c"
+    ],
+    "package": [
+      "scripts/ci/windows-build-entry.test.ps1",
+      "scripts/ci/windows-native-d04-output-path.test.ps1"
+    ],
+    "full-host": [
+      "windows/hook-source/tests/proxy-test.c",
+      "windows/native-source/tests/carrier-fixture.c",
+      "windows/native-source/tests/cdp-echo.c",
+      "windows/native-source/tests/cdp-server.c",
+      "windows/native-source/tests/discovery-cache-host-tests.c",
+      "windows/native-source/tests/dpi-child.c",
+      "windows/native-source/tests/dpi-process-tests.c",
+      "windows/native-source/tests/injection-tests.c",
+      "windows/native-source/tests/process-fixture.c",
+      "windows/native-source/tests/script-lease-tests.c",
+      "windows/native-source/tests/session-tests.c",
+      "windows/native-source/tests/silent-tests.c"
+    ],
+    "full-product": [
+      "windows/native-source/tests/admin-client-fixture.c",
+      "windows/native-source/tests/assets-tests.c",
+      "windows/native-source/tests/cli-selection-tests.c",
+      "windows/native-source/tests/console-helper-fixture.c",
+      "windows/native-source/tests/elevation-tests.c",
+      "windows/native-source/tests/env-probe.c",
+      "windows/native-source/tests/multi-assets-tests.c",
+      "windows/native-source/tests/options-tests.c"
+    ],
+    "destructive": [
+      "scripts/ci/qemu-guest-destruct-linux.test.sh",
+      "windows/native-source/tests/purge-tests.c"
+    ]
+  },
+  "excluded": [
+    {
+      "reason": "commit d01337b 已在 host.c 永久禁用 --attach 直连调试入口；底层引擎由 windows-modules（audit/config-store/diagnostics/transport）与真实客户端注入矩阵覆盖",
+      "files": [
+        "scripts/windows-native-attach.test.mjs",
+        "scripts/windows-native-audit.browser.mjs",
+        "scripts/windows-native-config.browser.mjs",
+        "scripts/windows-native-diagnostics.test.mjs",
+        "scripts/windows-native-endpoint-probe.test.mjs",
+        "scripts/windows-native-lifecycle.browser.mjs",
+        "scripts/windows-native-lifecycle.test.mjs",
+        "scripts/windows-native-transport.test.mjs"
+      ]
+    },
+    {
+      "reason": "独立 T07/T08 专用 wire/异步探针辅助源码，仅供专项联调工具按需编译",
+      "files": [
+        "windows/native-source/tests/ordinary-receipts-native-uuid.c",
+        "windows/native-source/tests/owned-device-host-wire.c",
+        "windows/native-source/tests/owned-native-diagnostic-async.c"
+      ]
+    }
+  ]
+}

@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { cp, readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
 import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs';
+import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 
 const origin = 'https://fixture.chaoxing.com';
 const answering = '/exam-ans/exam/test/reVersionTestStartNew';
@@ -20,13 +25,61 @@ const examPage = `<!doctype html><meta charset="utf-8"><title>Local exam fixture
   <script>window.previewCalls = 0; window.topreview = () => ++window.previewCalls;</script>`;
 
 test('packed MV3 requires agreement on exam pages without invoking the preview action', { timeout: 60000 }, async (t) => {
-  const browser = await puppeteer.launch({
-    headless: true, pipe: true, enableExtensions: [resolve('dist')], executablePath: process.env.CX_BROWSER_EXECUTABLE,
+  // Give the real worker a reachable, unsigned notice. No grant, business
+  // admission or consent mutation is available in this loopback fixture.
+  const token = 'tk_owned_exam_fixture', deviceCredential = 'agd_' + 'a'.repeat(43);
+  const body = '本机考试入口测试协议\n'.repeat(100);
+  const status = { version: 'v-exam', content_hash: createHash('sha256').update(body).digest('hex'),
+    deviceId: randomUUID(), needsAcceptance: true };
+  let enrollments = 0, statusReads = 0, browser;
+  const unexpected = [];
+  const server = createServer((req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Client-Mode, X-Agreement-Device, X-Device-Id');
+    const reply = (value, code = 200) => res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(value));
+    const path = req.url.split('?')[0];
+    if (req.method === 'OPTIONS' && ['/api/agreements/devices', '/api/agreements/status', '/api/agreements/current'].includes(path))
+      return res.writeHead(204).end();
+    if (req.method === 'POST' && req.url === '/api/agreements/devices' && !req.headers.authorization
+        && req.headers['x-client-mode'] === 'extension') {
+      enrollments++;
+      return reply({ deviceId: status.deviceId, deviceCredential }, 201);
+    }
+    if (req.method === 'GET' && req.headers.authorization === 'Bearer ' + token
+        && req.headers['x-agreement-device'] === deviceCredential && req.headers['x-client-mode'] === 'extension') {
+      if (req.url === '/api/agreements/status') { statusReads++; return reply(status); }
+      if (req.url === '/api/agreements/current?version=' + status.version)
+        return reply({ ...status, type: 'user_agreement', body, summary: '本机测试', publishedAt: '2026-12-01T00:00:00Z' });
+    }
+    unexpected.push(req.method + ' ' + path);
+    reply({}, 403);
+  });
+  t.after(async () => {
+    try { await browser?.close(); }
+    finally {
+      server.closeAllConnections();
+      if (server.listening) await new Promise(done => server.close(done));
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const ext = join(createTestDirectory('exam-diagnostics'), 'extension');
+  await cp(resolve('dist'), ext, { recursive: true });
+  const configPath = join(ext, 'extension-agreement-config.js');
+  const config = await readFile(configPath, 'utf8');
+  assert.match(config, /^export const defaultBase = .*;$/m);
+  await writeFile(configPath, config.replace(/^export const defaultBase = .*;$/m, 'export const defaultBase = ' + JSON.stringify(base) + ';'));
+  browser = await puppeteer.launch({
+    headless: true, pipe: true, enableExtensions: [ext], executablePath: process.env.CX_BROWSER_EXECUTABLE,
     args: [...diagnosticBrowserArgs, ...(process.platform === 'linux' ? ['--no-sandbox'] : [])]
   });
-  t.after(() => browser.close());
-  await browser.waitForTarget(target => target.type() === 'service_worker'
+  const worker = await browser.waitForTarget(target => target.type() === 'service_worker'
     && /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()));
+  const settings = await browser.newPage();
+  await settings.goto(new URL('extension-tiku-settings.html', worker.url()).href);
+  await settings.evaluate(() => chrome.storage.local.set({ 'cx.new.study.enableAnswer': true }));
   const page = await browser.newPage();
   const logs = [];
   const errors = [];
@@ -51,7 +104,7 @@ test('packed MV3 requires agreement on exam pages without invoking the preview a
   });
 
   const events = () => logs.map(line => {
-    assert.doesNotMatch(line, new RegExp(`${privateMarker}|fixture\\.chaoxing\\.com|enc=`));
+    assert.doesNotMatch(line, new RegExp(`${privateMarker}|${token}|${deviceCredential}|fixture\\.chaoxing\\.com|enc=`));
     const event = JSON.parse(line);
     assert.equal(event.mode, 'browser-extension');
     return event;
@@ -63,20 +116,41 @@ test('packed MV3 requires agreement on exam pages without invoking the preview a
     for (let attempt = 0; terminal && !events().some(terminal) && attempt < 30; attempt++) await sleep(100);
     return events();
   };
+  const checkBlocked = async (path, entry, frame, reason) => {
+    const output = await open(path, record => record.event === 'entry-skipped' && record.frame === frame);
+    assert.ok(output.some(record => record.event === 'runtime-ready' && record.frame === frame), JSON.stringify(output));
+    assert.deepEqual(output.filter(record => record.event === 'entry-skipped'),
+      [{ mode: 'browser-extension', event: 'entry-skipped', entry, frame, reason }], JSON.stringify(output));
+    assert.ok(output.every(record => ['runtime-waiting', 'runtime-ready', 'entry-skipped'].includes(record.event)), JSON.stringify(output));
+    const exam = page.frames().find(candidate => candidate.url().includes(entry === 'preview' ? preview : answering));
+    assert.ok(exam);
+    assert.equal(await exam.evaluate(() => window.previewCalls), 0);
+    assert.equal(await exam.$('.swal2-confirm'), null);
+  };
+  // With no key the exam exits before checking consent. Exercise that
+  // distinct early exit, then configure a real provider binding without signing.
+  await checkBlocked(answering, 'answering', 'top', 'auto-answer-disabled');
+  assert.equal(enrollments, 0);
+  assert.equal(statusReads, 0);
+  await page.goto('about:blank');
+  const saved = await settings.evaluate((base, key) => chrome.runtime.sendMessage({
+    kind: 'chaoxing-plus:agreement', operation: 'configure-source', base, key
+  }), base, token);
+  assert.deepEqual(saved, { sourceSaved: true, serviceBase: base });
+  const view = await settings.evaluate(async () => (await chrome.storage.local.get('agreement.view.v1'))['agreement.view.v1']);
+  assert.equal(view?.phase, 'pending');
+  assert.equal(view.pendingVersion, status.version);
+  assert.equal(view.document?.hash, status.content_hash);
+  assert.equal(view.acceptedVersion, null);
   for (const [path, entry, frame] of [
     [`${answering}?enc=${privateMarker}`, 'answering', 'top'],
     [preview, 'preview', 'top'],
     [`${prefixedPreview}?enc=${privateMarker}`, 'preview', 'top'],
     [ordinary + '?iframe', 'answering', 'iframe']
   ]) {
-    const output = await open(path, record => record.event === 'entry-skipped' && record.frame === frame);
-    assert.ok(output.some(record => record.event === 'runtime-ready' && record.frame === frame), JSON.stringify(output));
-    assert.ok(output.some(record => record.event === 'entry-skipped' && record.entry === entry
-      && record.frame === frame && record.reason === 'agreement-required'), JSON.stringify(output));
-    const exam = page.frames().find(candidate => candidate.url().includes(entry === 'preview' ? preview : answering));
-    assert.ok(exam);
-    assert.equal(await exam.evaluate(() => window.previewCalls), 0);
-    assert.equal(await exam.$('.swal2-confirm'), null);
+    const before = statusReads;
+    await checkBlocked(path, entry, frame, 'agreement-required');
+    assert.ok(statusReads > before, 'the unsigned worker must read current agreement status');
   }
   const list = await open(examList);
   assert.ok(list.some(record => record.event === 'runtime-ready' && record.frame === 'top'), JSON.stringify(list));
@@ -88,6 +162,8 @@ test('packed MV3 requires agreement on exam pages without invoking the preview a
   assert.equal(review.some(record => record.event === 'countdown-started' || record.event === 'answer-started'), false, JSON.stringify(review));
   assert.equal(await page.$('.swal2-confirm'), null);
   assert.deepEqual(await open(ordinary), []);
+  assert.equal(enrollments, 1);
+  assert.deepEqual(unexpected, []);
   assert.deepEqual(searchRequests, []);
   assert.deepEqual(errors, []);
 });

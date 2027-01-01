@@ -71,6 +71,7 @@ export function browserExtensionRuntime(): ExtensionRuntime | undefined {
 type PrivateAgreementState = {
   get?: (key: string) => unknown;
   locked?: () => boolean;
+  panelLocked?: () => boolean;
   isAnswerSetting?: (key: string) => boolean;
   revision?: () => number;
   onLockChange?: (listener: () => void) => void;
@@ -83,6 +84,12 @@ function privateState() {
 
 export function browserSettingsLocked(): boolean {
   return usesBrowserAgreementGate() && privateState()?.locked?.() === true;
+}
+
+// This extra restriction is only for the panel. Keep the live authorization
+// path able to refresh a pending or out-of-date agreement with the worker.
+export function browserPanelSettingsLocked(): boolean {
+  return usesBrowserAgreementGate() && (privateState()?.panelLocked?.() ?? browserSettingsLocked());
 }
 
 export function isBrowserAnswerSetting(key: string): boolean {
@@ -101,9 +108,29 @@ export function onBrowserSettingsLockChanged(listener: () => void) {
   }
 }
 
+export const EXAM_IMAGE_HASH = '87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1';
+export const EXAM_IMAGE_V1_HASH = '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746';
+export const EXAM_IMAGE_HASHES = new Set([EXAM_IMAGE_HASH, EXAM_IMAGE_V1_HASH]);
+
+export async function hasImageAgreement(base: string, key: string, scriptIdentity = '', mayDispatch?: () => boolean): Promise<boolean> {
+  if (!allowedProviderURL(base) || !key) return false;
+  // Exam consent is bound to the leased script, not a browser installation.
+  // The authenticated health probe must also confirm the exact exam digest.
+  if (!usesBrowserAgreementGate()) {
+    return /^sr_[A-Za-z0-9_-]{43}$/.test(key) && /^[0-9a-f]{64}$/.test(scriptIdentity)
+      && (!mayDispatch || mayDispatch());
+  }
+  if (scriptIdentity) return false;
+  return authorizeBrowser(base, key, 'authorize-images', mayDispatch);
+}
+
 export async function hasTikuAgreement(base: string, key: string, mayDispatch?: () => boolean): Promise<boolean> {
   if (!allowedProviderURL(base)) return false;
   if (!usesBrowserAgreementGate()) return true;
+  return authorizeBrowser(base, key, 'authorize', mayDispatch);
+}
+
+async function authorizeBrowser(base: string, key: string, operation: 'authorize' | 'authorize-images', mayDispatch?: () => boolean): Promise<boolean> {
   const runtime = browserExtensionRuntime();
   if (!runtime || !navigator.onLine) return false;
   const ordinaryNative = usesOrdinaryNativeGate();
@@ -132,7 +159,7 @@ export async function hasTikuAgreement(base: string, key: string, mayDispatch?: 
         settled = true;
         clearTimeout(timer);
         window.removeEventListener('pagehide', onLeave);
-        if (ordinaryNative && current()) settings?.nativeAuthorization?.(allowed, revision);
+        if (ordinaryNative && operation === 'authorize' && current()) settings?.nativeAuthorization?.(allowed, revision);
         resolve(allowed && current() && !browserSettingsLocked());
       };
       const onLeave = () => finish(false);
@@ -142,7 +169,7 @@ export async function hasTikuAgreement(base: string, key: string, mayDispatch?: 
         .then(() => {
           // Conflict recovery may end while the digest is in flight. Check at dispatch, not before hashing.
           if (settled || !current()) return;
-          return runtime.sendMessage?.({ kind: 'chaoxing-plus:agreement', operation: 'authorize', ...ordinaryScope });
+          return runtime.sendMessage?.({ kind: 'chaoxing-plus:agreement', operation, ...ordinaryScope });
         })
         .then(answer => finish(answer?.allowed === true && navigator.onLine), onLeave);
     });

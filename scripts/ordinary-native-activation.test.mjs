@@ -39,9 +39,9 @@ test('explicit use checks the exact prior receipt and first use goes through exp
   const cold = wiring.indexOf('cx_device_host_confirmed')
   const register = wiring.indexOf('cx_device_host_admit(path')
   assert.ok(cold >= 0 && cold < register)
-  assert.match(wiring.slice(cold, register), /home_ordinary_window_ready\(home, &home->pendingOwner\)/)
-  const local = wiring.match(/static BOOL home_ordinary_window_ready\([^]*?\n\}/)?.[0]
-  assert.match(local, /home_ordinary_owner_check\(owner, NULL, &capacity\)/)
+  assert.match(wiring.slice(cold, register), /home_ordinary_window_ready_ex\(home, &home->pendingOwner, &transient\)/)
+  const local = wiring.match(/static BOOL home_ordinary_window_ready_ex\([^]*?\n\}/)?.[0]
+  assert.match(local, /home_ordinary_owner_check_ex\(owner, NULL, &capacity, transient\)/)
   assert.match(local, /cx_device_limit_notice\(&capacity, TRUE, home->error/)
   assert.match(local, /if \(access != HOME_NATIVE_CAPACITY\) return FALSE;/)
   assert.match(local, /quotaAcknowledged[\s\S]*deviceInitialized[\s\S]*home_ordinary_same_owner/)

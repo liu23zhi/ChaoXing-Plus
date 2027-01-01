@@ -18,10 +18,11 @@ test('real silent-debug CMD creates no exam-test HWND before or after client-exi
     await copyFile(resolve('windows/native-scripts/start-windows-silent-debug.cmd'), launcher);
     await copyFile(executable, join(directory, 'chaoxing_plus.exe'));
     const ticket = Buffer.from(JSON.stringify({ settings: {
+      'common.settings.tiku-adapter.baseurl': 'https://fixture.invalid/',
       'common.settings.tiku-adapter.script-activation-token': 'fixture',
-      'common.settings.tiku-adapter.script-session-url': 'https://fixture.invalid/activate',
+      'common.settings.tiku-adapter.script-session-url': 'https://fixture.invalid/api/script-command/fixture/activate',
     } })).toString('base64');
-    for (const scenario of ['unsigned', 'client-exit', 'no-client', 'launch-failure']) {
+    for (const scenario of ['unsigned', 'busy', 'client-exit', 'no-client', 'launch-failure']) {
       const output = join(directory, `${scenario}.json`);
       // Keep the unsigned denial case on the explicit command path. A bare
       // double-click is now the independent Windows application shortcut.
@@ -37,11 +38,17 @@ test('real silent-debug CMD creates no exam-test HWND before or after client-exi
       assert.equal(observed.windowsCreated, 0, `${scenario}: actual native home HWND must never be created: ${JSON.stringify(observed)}`);
       assert.equal(observed.windowShows, 0, `${scenario}: actual native home must never be shown`);
       assert.equal(observed.scans, scenario === 'unsigned' ? 0 : 1, `${scenario}: only one launch flow`);
-      assert.equal(observed.launches, ['unsigned', 'no-client'].includes(scenario) ? 0 : 1, `${scenario}: never retry client startup`);
+      assert.equal(observed.unexpectedRequests, 0, `${scenario}: only the test preflight is allowed`);
+      assert.equal(observed.preflights, ['unsigned', 'no-client'].includes(scenario) ? 0 : 1, `${scenario}: check once before startup`);
+      assert.equal(observed.launches, ['unsigned', 'no-client', 'busy'].includes(scenario) ? 0 : 1, `${scenario}: never retry client startup`);
+      if (scenario === 'busy') {
+        assert.equal(observed.stopReason, 'script-preflight-failed');
+        assert.equal(observed.targetLists, 0, 'a busy script must stop before contacting a client');
+      }
       if (scenario === 'client-exit') {
         assert.equal(observed.stopReason, 'client-exit');
         assert.equal(observed.targetLists, 1, 'fixture reaches the real post-endpoint client-exit path');
-        assert.match(await readFile(output + '.log', 'utf8'), /\[error\] \[stop\] client-exit/u);
+        assert.match(await readFile(output + '.log', 'utf8'), /\[错误\] \[结束\][^\r\n]*client-exit/u);
       }
       assert.equal(observed.hostExit, 1, `${scenario}: original failed result is preserved`);
       assert.equal(observed.consoleAllocations, 0, `${scenario}: redirected debug launch must not allocate another terminal`);

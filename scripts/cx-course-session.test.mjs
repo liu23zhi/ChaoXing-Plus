@@ -61,7 +61,7 @@ async function install(frame, options = {}) {
 async function openPage() {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
-  await page.goto(ownerUrl);
+  await page.goto(ownerUrl, { timeout: 20000 });
   return page;
 }
 

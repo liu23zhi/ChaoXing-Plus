@@ -9,7 +9,8 @@ if exist "%~dp0..\native-source\build-windows.ps1" (
 for %%d in ("%CXPLUS_ROOT%") do set "CXPLUS_ROOT=%%~fd"
 cd /d "%CXPLUS_ROOT%" || exit /b 1
 if not exist "%CXPLUS_EXE%" (echo [windows] chaoxing_plus.exe is missing next to this launcher.& echo [windows] Build it with: windows\native-source\build-windows.cmd& exit /b 9009)
-if not defined CXPLUS_SCRIPT_BOOTSTRAP_B64 if "%~1"=="" goto local_client
+set "CXPLUS_FIRST_ARG=%~1"
+if not defined CXPLUS_SCRIPT_BOOTSTRAP_B64 if not defined CXPLUS_FIRST_ARG goto local_client
 for %%d in ("%CXPLUS_EXE%") do set "CXPLUS_EXE_DIR=%%~dpd"
 rem Optional URL/quoted PowerShell input and additional CLI options pass through.
 rem Multi-file debug builds do not support --stage-boot.
