@@ -129,8 +129,9 @@ test('packaged MV3 guides a fresh browser on the first main-site open, persists 
   assert.match(guide.description, /超星学习助手/);
   assert.ok(guide.points.length >= 2);
   assert.equal(guide.actionsHidden, true);
-  assert.equal(await page.evaluate(() => Boolean(document.getElementById('panel-common-work-results'))), false,
-    'the extension runtime waits behind the first-run guide');
+  const panel = await page.$('#panel-common-work-results');
+  assert.ok(panel, 'a pending first-run guide must not block panel initialization');
+  assert.equal(await page.evaluate(() => document.querySelectorAll('#panel-common-work-results').length), 1);
 
   await page.setViewport({ width: 320, height: 480 });
   await sleep(100);
@@ -149,7 +150,8 @@ test('packaged MV3 guides a fresh browser on the first main-site open, persists 
   assert.match(guide.points.join('\n'), /访问令牌/);
 
   await clickGuideAction(page, 'settings');
-  const settingsTarget = await browser.waitForTarget(target => target.url().endsWith('/extension-tiku-settings.html'), { timeout: 5000 });
+  const settingsTarget = await browser.waitForTarget(target => target.type() === 'page'
+    && target.url() === extensionOrigin + '/extension-tiku-settings.html', { timeout: 5000 });
   const settingsPage = await settingsTarget.page();
   assert.ok(settingsPage);
   await settingsPage.close();
@@ -168,7 +170,10 @@ test('packaged MV3 guides a fresh browser on the first main-site open, persists 
 
   await clickGuideAction(page, 'next');
   await page.waitForFunction(() => !document.getElementById('cx-plus-onboarding'), { timeout: 8000 });
-  await page.waitForSelector('#panel-common-work-results', { timeout: 12000 });
+  assert.equal(await panel.evaluate(node => node === document.getElementById('panel-common-work-results')
+    && document.querySelectorAll('#panel-common-work-results').length === 1), true,
+    'completing the first-run guide keeps the original panel without mounting a duplicate');
+  await panel.dispose();
 
   const control = await popup();
   const stored = await control.evaluate(key => chrome.storage.local.get(key), ONBOARDING_KEY);

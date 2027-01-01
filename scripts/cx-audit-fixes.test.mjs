@@ -118,6 +118,7 @@ test('P1-26: mappingRecognize decodes cyclic swaps in a single pass on text node
   let requestCalls = 0;
   const ctx = vm.createContext({
     topWindow,
+    typrMappingLoad: undefined,
     window: { atob: (s) => Buffer.from(s, 'base64').toString('binary') },
     document: doc,
     NodeFilter: { SHOW_TEXT: 4 },
@@ -147,6 +148,7 @@ test('P1-26: mappingRecognize decodes cyclic swaps in a single pass on text node
   await ctx.mappingRecognize(doc);
   assert.equal(requestCalls, 1);
   assert.equal(topWindow.typrMapping, undefined);
+  assert.equal(ctx.typrMappingLoad, undefined, 'failed mapping loads must be retryable');
   assert.equal(childText.data, A + B, 'unmodified when mapping failed');
 
   // Second call retries request, succeeds, and decodes cyclic swap A<->B in one pass.
@@ -665,11 +667,11 @@ test('P2-37: bindPanelDrag removes window listeners on pointercancel and blur wi
   const bindPanelDrag = Function(
     'window', 'state', 'panelPinkTheme', 'createElement', 'currentBrowserUuid',
     'syncWorkResultsPanelVisibility', 'clampPanelPosition', 'saveWorkResultsPanelPosition',
-    'applyPanelVisual', 'toggleWorkResultsPanelVisibility',
+    'applyPanelVisual', 'toggleWorkResultsPanelVisibility', 'isWindowsHostRuntime',
     `${transpile(decls.get('bindPanelDrag'))}\nreturn bindPanelDrag;`
   )(
     fakeWindow, { panels: { workResults: panel } }, new Proxy({}, { get: () => '#eee' }), makeEl,
-    () => '', () => {}, (p) => p, () => {}, () => {}, () => { toggleCalls++; }
+    () => '', () => {}, (p) => p, () => {}, () => {}, () => { toggleCalls++; }, () => false
   );
 
   bindPanelDrag(panel, 'workResults');

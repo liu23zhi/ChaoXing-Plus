@@ -117,6 +117,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
       const cacheModes = [];
       const cacheIdentities = [];
       const requests = [];
+      const outcomes = [];
       const makeAnswerer = await loadAnswererFactory(factoryName, {
         chapterTestTaskQuestionTitleTransform: (titles) => titles[0].innerText,
         workOrExamQuestionTitleTransform: (titles) => titles[0].innerText,
@@ -135,6 +136,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
           requests.push(request);
           return [{ name: '题库', results: [{ answer: 'fresh' }] }];
         },
+        reportSearchOutcome: (kind) => outcomes.push(kind),
         withTikuAdapterAdminWarnings: (infos) => infos,
         appendAIFallbackSearchInfos: async (infos) => infos,
         deduplicateSearchRequest: (_key, request) => request(),
@@ -160,6 +162,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
         stemImages: [{ url: 'https://img.test/1.png', alt: 'formula', index: 0 }], optionImages: []
       } }]);
       assert.equal(requests.length, shouldRequest ? 1 : 0);
+      assert.deepEqual(outcomes, shouldRequest ? ['search'] : []);
       assert.equal(infos[0].results[0].answer, shouldRequest ? 'fresh' : 'cached');
       if (shouldRequest) {
         assert.equal(requests[0].deepThinking, deepThinking);
