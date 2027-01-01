@@ -151,7 +151,11 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/ci/owned-native-contracts.ps1
+          $nativeExit = $LASTEXITCODE
           ./scripts/ci/owned-native-contracts.ps1 -IsolatedLauncherDiagnosticOnly
+          $diagnosticExit = $LASTEXITCODE
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          exit $diagnosticExit
       - name: 普通 Windows 测试通道仅传递协议授权结果
         shell: pwsh
         run: ./scripts/ci/ordinary-win-agreement.ps1 -TiKuHelperRoot ./.t04-owned-provider

@@ -8,6 +8,7 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { runInNewContext } from 'node:vm';
 import { createTestDirectory, resolveTestPath } from '../test-helpers/temp-directory.mjs';
 import {
   assertNoAuthorityInPackages, expectProbe, extensionIdentity, launchOwnedBrowser, makeExtension, ownedMessage, readStockFiles,
@@ -112,6 +113,42 @@ test('owned host bridge accepts only the exact sender, request and one-field nat
   const worker = await readFile(resolveTestPath('src/extension-agreement-worker.js'), 'utf8');
   assert.match(instrumentOwnedWorker(worker, scope), /if \(op === 'authorize'\) \{\n {6}void authorizeOwnedHostRequest/);
   assert.throws(() => instrumentOwnedWorker('missing seam', scope), /test seam changed/);
+});
+
+test('owned worker initializes the display profile before listeners for either install timing', async () => {
+  const dir = join(createTestDirectory('owned-t04-display'), 'fixture');
+  const stock = {
+    manifest: {version: '1.0.0', permissions: ['storage']},
+    worker: '', core: '', provider: '', ordinaryNativeAuthority: ''
+  };
+  await makeExtension(dir, stock, extensionIdentity(), {origin: 'http://127.0.0.1:1', url: 'http://127.0.0.1:1/'});
+  const entry = await readFile(join(dir, 'fixture-worker.js'), 'utf8');
+  const setup = entry.replace("import { registerAgreement } from './extension-agreement-worker.js';", '');
+  for (const installFirst of [true, false]) {
+    const writes = Promise.withResolvers();
+    const settings = {};
+    let install, registered = 0, barrier;
+    const self = { addEventListener(name, listener) {
+      assert.equal(name, 'install');
+      install = () => listener({ waitUntil(promise) { barrier = promise; } });
+    } };
+    const chrome = { storage: { local: { async set(fields) {
+      await writes.promise;
+      Object.assign(settings, fields);
+    } } } };
+    // Only the generated entry point runs here, with no browser or authority.
+    runInNewContext(setup, { self, chrome, registerAgreement() {
+      assert.deepEqual(settings, { 'common.settings.device-instance': 'synthetic-ordinary-host' });
+      registered++;
+    } });
+    if (installFirst) install();
+    assert.equal(registered, 0);
+    writes.resolve();
+    assert.equal(await self.ownedDisplayReady, true);
+    if (!installFirst) install();
+    assert.equal(barrier, self.ownedDisplayReady);
+    assert.equal(registered, 1);
+  }
 });
 
 test('rollback restores a copied test package to stock files and bytes without changing the candidate', async () => {

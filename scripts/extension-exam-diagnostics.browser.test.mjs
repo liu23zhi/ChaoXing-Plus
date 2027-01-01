@@ -109,23 +109,38 @@ test('packed MV3 requires agreement on exam pages without invoking the preview a
     assert.equal(event.mode, 'browser-extension');
     return event;
   });
-  const open = async (path, terminal) => {
+  const inFrame = (event, frame = 'top') => record => record.event === event && record.frame === frame;
+  const readyTimeoutMs = 10_000;
+  const open = async (path, ...required) => {
     logs.length = 0;
     await page.goto(origin + path);
-    await page.waitForSelector('#panel-common-work-results', { timeout: 10000 });
-    for (let attempt = 0; terminal && !events().some(terminal) && attempt < 30; attempt++) await sleep(100);
+    await page.waitForSelector('#panel-common-work-results', { timeout: readyTimeoutMs });
+    // The panel belongs to the top page. Allow the target frame its own
+    // startup budget, regardless of the order of its two console events.
+    const deadline = performance.now() + readyTimeoutMs;
+    while (performance.now() < deadline) {
+      const output = events();
+      if (required.every(matches => output.some(matches))) return output;
+      await sleep(100);
+    }
     return events();
   };
   const checkBlocked = async (path, entry, frame, reason) => {
-    const output = await open(path, record => record.event === 'entry-skipped' && record.frame === frame);
+    const before = statusReads;
+    const output = await open(path, inFrame('runtime-ready', frame), inFrame('entry-skipped', frame));
     assert.ok(output.some(record => record.event === 'runtime-ready' && record.frame === frame), JSON.stringify(output));
     assert.deepEqual(output.filter(record => record.event === 'entry-skipped'),
       [{ mode: 'browser-extension', event: 'entry-skipped', entry, frame, reason }], JSON.stringify(output));
     assert.ok(output.every(record => ['runtime-waiting', 'runtime-ready', 'entry-skipped'].includes(record.event)), JSON.stringify(output));
-    const exam = page.frames().find(candidate => candidate.url().includes(entry === 'preview' ? preview : answering));
+    const expected = frame === 'top' ? path : answering + '?enc=' + privateMarker;
+    const exam = page.frames().find(candidate => candidate.url() === origin + expected);
     assert.ok(exam);
+    assert.equal(exam === page.mainFrame(), frame === 'top');
     assert.equal(await exam.evaluate(() => window.previewCalls), 0);
     assert.equal(await exam.$('.swal2-confirm'), null);
+    if (reason === 'agreement-required') {
+      assert.ok(statusReads > before, 'the unsigned worker must read current agreement status');
+    }
   };
   // With no key the exam exits before checking consent. Exercise that
   // distinct early exit, then configure a real provider binding without signing.
@@ -142,22 +157,17 @@ test('packed MV3 requires agreement on exam pages without invoking the preview a
   assert.equal(view.pendingVersion, status.version);
   assert.equal(view.document?.hash, status.content_hash);
   assert.equal(view.acceptedVersion, null);
-  for (const [path, entry, frame] of [
-    [`${answering}?enc=${privateMarker}`, 'answering', 'top'],
-    [preview, 'preview', 'top'],
-    [`${prefixedPreview}?enc=${privateMarker}`, 'preview', 'top'],
-    [ordinary + '?iframe', 'answering', 'iframe']
-  ]) {
-    const before = statusReads;
-    await checkBlocked(path, entry, frame, 'agreement-required');
-    assert.ok(statusReads > before, 'the unsigned worker must read current agreement status');
-  }
-  const list = await open(examList);
+  // Hosted logs retain only stack locations. Keep one call site per route.
+  await checkBlocked(`${answering}?enc=${privateMarker}`, 'answering', 'top', 'agreement-required');
+  await checkBlocked(preview, 'preview', 'top', 'agreement-required');
+  await checkBlocked(`${prefixedPreview}?enc=${privateMarker}`, 'preview', 'top', 'agreement-required');
+  await checkBlocked(ordinary + '?iframe', 'answering', 'iframe', 'agreement-required');
+  const list = await open(examList, inFrame('runtime-ready'));
   assert.ok(list.some(record => record.event === 'runtime-ready' && record.frame === 'top'), JSON.stringify(list));
   assert.equal(list.some(record => record.event === 'entry-skipped'), false, JSON.stringify(list));
-  const review = await open(prefixedPreview + '-browse', record => record.event === 'entry-skipped');
-  assert.ok(review.some(record => record.event === 'runtime-ready'), JSON.stringify(review));
-  assert.ok(review.some(record => record.event === 'entry-skipped'
+  const review = await open(prefixedPreview + '-browse', inFrame('runtime-ready'), inFrame('entry-skipped'));
+  assert.ok(review.some(inFrame('runtime-ready')), JSON.stringify(review));
+  assert.ok(review.some(record => record.event === 'entry-skipped' && record.frame === 'top'
     && record.reason === 'unsupported-preview-path'), JSON.stringify(review));
   assert.equal(review.some(record => record.event === 'countdown-started' || record.event === 'answer-started'), false, JSON.stringify(review));
   assert.equal(await page.$('.swal2-confirm'), null);
