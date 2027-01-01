@@ -200,13 +200,24 @@ test('manifest-required UAC predicts an elevated directory write for dll-proxy i
   ]);
   assert.equal(readOnly.status, 0, readOnly.stderr);
   try {
-    await assert.rejects(fs.writeFile(path.join(clientDir, 'write-probe.tmp'), 'x'),
-      'the fixture directory must reject writes for the current user');
+    const writeProbe = path.join(clientDir, 'write-probe.tmp');
+    let alreadyElevatedWritable = false;
+    try {
+      await fs.writeFile(writeProbe, 'x');
+      alreadyElevatedWritable = true;
+      await fs.rm(writeProbe, { force: true });
+    } catch {
+      alreadyElevatedWritable = false;
+    }
     const run = spawnSync(probeHost, ['--caps', client], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
     assert.equal(run.status, 0, run.stdout + run.stderr);
     const caps = parseCaps(run.stdout);
     assert.equal(caps.manifestLevel, 2, 'the fixture manifest carries requireAdministrator');
-    if (caps.willElevate === 1) {
+    if (alreadyElevatedWritable) {
+      assert.equal(caps.willElevate, 0, 'an already elevated host does not need another UAC restart');
+      assert.equal(caps.injectMask & 0x4, 0, 'the elevated host can already write the Administrators-writable directory');
+      assert.equal(caps.reasons & 0x4, 0);
+    } else if (caps.willElevate === 1) {
       assert.equal(caps.injectMask & 0x4, 0, 'UAC elevation makes the directory writable for installing dll-proxy');
       assert.equal(caps.reasons & 0x4, 0, 'a predicted elevated write is not reported as an unwritable directory');
     } else {
@@ -219,16 +230,20 @@ test('manifest-required UAC predicts an elevated directory write for dll-proxy i
     const blocked = parseCaps(noElevate.stdout);
     assert.equal(blocked.manifestLevel, 2);
     assert.equal(blocked.willElevate, 0, '--no-elevate disables the future elevated-write estimate');
-    assert.equal(blocked.injectMask & 0x4, 0x4, 'without elevation the unwritable directory keeps dll-proxy unavailable');
-    assert.equal(blocked.reasons & 0x4, 0x4);
+    if (!alreadyElevatedWritable) {
+      assert.equal(blocked.injectMask & 0x4, 0x4, 'without elevation the unwritable directory keeps dll-proxy unavailable');
+      assert.equal(blocked.reasons & 0x4, 0x4);
+    }
 
     // 显式 deny ACE 对提权令牌同样生效：不能假装 UAC 之后可以写。
     const deny = acl(['/deny', `${user}:(OI)(CI)(WD,AD)`]);
     assert.equal(deny.status, 0, deny.stderr);
+    await assert.rejects(fs.writeFile(writeProbe, 'x'),
+      'an explicit deny ACE must block writes even for an elevated runner');
     const denied = spawnSync(probeHost, ['--caps', client], { encoding: 'utf8', timeout: 15_000, windowsHide: true });
     assert.equal(denied.status, 0, denied.stdout + denied.stderr);
     const deniedCaps = parseCaps(denied.stdout);
-    assert.equal(deniedCaps.willElevate, 1, 'the client still asks for UAC');
+    assert.equal(deniedCaps.willElevate, alreadyElevatedWritable ? 0 : 1, 'elevation prediction matches current token state');
     assert.equal(deniedCaps.injectMask & 0x4, 0x4, 'an explicit deny ACE survives elevation and keeps dll-proxy unavailable');
     assert.equal(deniedCaps.reasons & 0x4, 0x4);
   } finally {

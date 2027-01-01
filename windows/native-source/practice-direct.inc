@@ -77,13 +77,13 @@ static BOOL home_direct_interaction_validate(const CX_PRACTICE_INTERACTION *io, 
     if (io->manual) {
         if (!io->answerKey[0]) { home_copy(error, errorCap, L"请填写手动答题按键。"); return FALSE; }
         if (!cx_options_shortcut_allowed(io->answerKey)) {
-            home_copy(error, errorCap, L"答题按键无效，或会被考试客户端键盘钩子拦截，请换一个组合。"); return FALSE;
+            home_copy(error, errorCap, L"答题按键无效、会被客户端拦截，或可能触发客户端退出，请换一个组合。"); return FALSE;
         }
     }
     if (io->panelMode == CX_PRACTICE_PANEL_HOLD) {
         if (!io->panelKey[0]) { home_copy(error, errorCap, L"请填写显示面板按键。"); return FALSE; }
         if (!cx_options_shortcut_allowed(io->panelKey)) {
-            home_copy(error, errorCap, L"显示面板按键无效，或会被考试客户端键盘钩子拦截，请换一个组合。"); return FALSE;
+            home_copy(error, errorCap, L"显示面板按键无效、会被客户端拦截，或可能触发客户端退出，请换一个组合。"); return FALSE;
         }
         if (io->manual && !lstrcmpiW(io->answerKey, io->panelKey)) {
             home_copy(error, errorCap, L"答题按键与显示面板按键不能相同。"); return FALSE;

@@ -34,12 +34,18 @@ export type QuestionTypes = 'single' | 'multiple' | 'completion' | 'judgement' |
 export type AnswerMatchMode = 'exact' | 'similar';
 
 export interface QuestionImageEvidence {
+	base64?: string;
+	mimeType?: string;
+	sha256?: string;
+	optionIndex?: number;
 	url: string;
 	alt: string;
 	index: number;
 }
 
 export interface QuestionEvidence {
+	version?: 2;
+	questionScreenshot?: QuestionImageEvidence;
 	stemImages: QuestionImageEvidence[];
 	optionImages: QuestionImageEvidence[];
 }

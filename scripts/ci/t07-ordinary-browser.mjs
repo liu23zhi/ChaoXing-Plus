@@ -76,7 +76,23 @@ async function installScratchRoot(root, caFile) {
     env[key] = join(root, dir);
     await mkdir(env[key], {mode: 0o700});
   }
-  await runFile('python3', [importer, env.HOME, caFile], {env, timeout: 10000, maxBuffer: 65536});
+  try {
+    const {stdout} = await runFile('python3', [importer, env.HOME, caFile], {env, timeout: 20000, maxBuffer: 65536});
+    requireFixture(stdout.trim() === 'NSS_PRIVATE_DB_READY trust=C,,', 'private-ca-unconfirmed');
+  } catch (error) {
+    // The importer can include system paths in errors. Keep the CI marker fixed.
+    if (error instanceof FixtureFailure) throw error;
+    const message = String(error.stderr || '');
+    if (error.killed) throw new FixtureFailure('private-ca-timeout');
+    if (error.code === 'ENOENT') throw new FixtureFailure('private-ca-python');
+    if (message.includes('mode 0700')) throw new FixtureFailure('private-ca-directory-mode');
+    if (message.includes('cannot open shared object')) throw new FixtureFailure('private-ca-library');
+    if (message.includes('failed (NSS')) throw new FixtureFailure('private-ca-nss');
+    throw new FixtureFailure('private-ca-import');
+  }
+  if (process.env.CHROME_DEVEL_SANDBOX === '/opt/google/chrome/chrome-sandbox') {
+    env.CHROME_DEVEL_SANDBOX = process.env.CHROME_DEVEL_SANDBOX;
+  }
   return env;
 }
 
@@ -295,7 +311,9 @@ async function main() {
     const matchCommitted = (state, device) => state.device === device && state.pending === null && state.hostInstance === null &&
       state.confirmed?.deviceId === device && state.confirmed.keyHash === keyHash && state.confirmed.base === cfg.origin;
     stage = 'scratch';
-    root = await mkdtemp('/tmp/t07-browser-');
+    const tmp = process.env.TMPDIR ?? '';
+    const parent = /^\/(tmp|dev\/shm)\/t08-browser\.[A-Za-z0-9]{8}$/.test(tmp) ? tmp : '/tmp';
+    root = await mkdtemp(join(parent, 't07-browser-'));
     await chmod(root, 0o700);
     stage = 'private-root';
     const env = await installScratchRoot(root, cfg.caFile);
@@ -305,9 +323,11 @@ async function main() {
     let workerURL;
     const internal = path => new URL(path, workerURL).href;
     const launch = async () => {
+      const useAPI = process.env.CX_T08_EXTENSION_MODE === 'api';
       browser = await puppeteer.launch({headless: true, pipe: true, acceptInsecureCerts: false, enableExtensions: true, signal: timeout,
-        userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 25000, protocolTimeout: 18000,
-        args: [...diagnosticBrowserArgs, '--load-extension=' + extension]});
+        userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 30000, protocolTimeout: 30000,
+        args: useAPI ? diagnosticBrowserArgs : [...diagnosticBrowserArgs, '--load-extension=' + extension]});
+      if (useAPI) await browser.installExtension(extension);
       if (!workerURL) {
         const worker = await browser.waitForTarget(t => t.type() === 'service_worker' &&
           /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(t.url()), {timeout: 15000});
@@ -420,6 +440,9 @@ async function main() {
       (pending.document?.version === 'v1.3-extension' &&
         pending.document.hash === '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94') ||
       (pending.document?.version === 'v1.0' && [
+        'a6036a4ee6e194bc2a085447417596a6f1f4cb585cb6fe4be3d257567aed2a54',
+        '6870b60240f47a3db880ba7cde2cfcfa5ee19cbfccc48a98ddbfea0a2bbce887',
+        '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b',
         '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016',
         '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
         '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',

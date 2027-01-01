@@ -176,9 +176,16 @@ def main(owned_home, ca_file):
     home = absolute_path(owned_home)
     root = home.parent
     if (os.environ.get("HOME") != owned_home or home.name != "home"
-            or root.parent not in (Path("/tmp"), Path("/var/tmp"))
             or not re.fullmatch(r"t07-browser-[A-Za-z0-9]{6}", root.name)):
         raise ValueError("expected HOME in a private t07-browser-* fixture scratch directory")
+    if root.parent not in (Path("/tmp"), Path("/var/tmp")):
+        # The Linux suite owns an outer directory so that the parent can
+        # dispose of the profile even if the provider terminates the driver.
+        if (root.parent.parent not in (Path("/tmp"), Path("/dev/shm"))
+                or not re.fullmatch(r"t08-browser\.[A-Za-z0-9]{8}", root.parent.name)):
+            raise ValueError("unexpected fixture directory")
+        with open_directory(root.parent) as parent_fd:
+            require_owned_directory(parent_fd)
     os.umask(0o077)
     with open_directory(root) as root_fd:
         require_owned_directory(root_fd)

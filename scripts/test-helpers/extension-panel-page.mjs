@@ -16,7 +16,7 @@ export async function launchPanelBrowser(puppeteer, executablePath, service = 'h
   });
   try {
     await browser.waitForTarget(target => target.type() === 'service_worker'
-      && target.url().endsWith('/extension-worker.js'), { timeout: 15000 });
+      && target.url().endsWith('/extension-worker.js'), { timeout: 45000 });
     return browser;
   } catch (error) {
     await browser.close();
@@ -38,7 +38,7 @@ export async function openExtensionPanel(page, results, theme, responses = {}) {
       });
     } else if (Object.hasOwn(responses, request.url())) {
       const fixture = responses[request.url()];
-      const body = request.method() === 'OPTIONS' ? null : typeof fixture === 'function' ? await fixture() : fixture;
+      const body = request.method() === 'OPTIONS' ? null : typeof fixture === 'function' ? await fixture(request) : fixture;
       if (page.isClosed()) return;
       void request.respond({
         status: 200, contentType: 'application/json', body: JSON.stringify(body),

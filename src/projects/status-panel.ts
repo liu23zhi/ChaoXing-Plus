@@ -1195,22 +1195,51 @@ let searchHistoryId = 0;
 function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
   const card = createSectionCard(theme);
   card.dataset.cxStatusHistory = 'search';
-  card.append(createSectionTitle(theme, '最近 24 小时'));
+  card.style.overflow = 'visible';
+  card.append(createSectionTitle(theme, '最近 24 小时（悬停放大）'));
   let view: SearchHistoryView;
   const last = STATUS_BUCKET_COUNT - 1;
+  const LOUPE_WINDOW = 9;
   const zoomId = 'cx-search-history-' + (++searchHistoryId);
+
+  const anchor = el('div');
+  anchor.dataset.cxStatusAnchor = 'true';
+  Object.assign(anchor.style, {
+    position: 'relative', width: '100%', minWidth: '0', boxSizing: 'border-box'
+  });
+
   const band = el('button');
   band.type = 'button';
   band.dataset.cxStatusBand = 'search';
-  band.setAttribute('aria-label', '查看最近24小时搜题状态放大层，使用方向键和 Home 或 End 选择时段');
+  band.setAttribute('aria-label', '悬停或按方向键查看最近24小时搜题状态放大镜，使用方向键和 Home 或 End 选择时段');
   band.setAttribute('aria-controls', zoomId);
   band.setAttribute('aria-describedby', zoomId + '-detail');
   band.setAttribute('aria-expanded', 'false');
   Object.assign(band.style, {
-    display: 'flex', flexWrap: 'nowrap', width: '100%', minWidth: '0',
-    height: '44px', alignItems: 'center', border: '0', borderRadius: '6px',
-    padding: '0', background: 'transparent', cursor: 'zoom-in', outlineOffset: '3px'
+    position: 'relative', display: 'flex', flexWrap: 'nowrap', width: '100%', minWidth: '0',
+    height: '44px', alignItems: 'center', border: '0', borderRadius: '8px',
+    padding: '0', background: 'transparent', cursor: 'crosshair', outlineOffset: '3px'
   });
+
+  const ribbon = el('span');
+  ribbon.setAttribute('aria-hidden', 'true');
+  Object.assign(ribbon.style, {
+    position: 'relative', display: 'flex', flexWrap: 'nowrap', width: '100%', minWidth: '0',
+    height: '22px', borderRadius: '6px', overflow: 'hidden',
+    boxShadow: 'inset 0 0 0 1px rgba(15, 23, 42, 0.14)'
+  });
+
+  const cursorMarker = el('span');
+  cursorMarker.dataset.cxStatusCursor = 'true';
+  cursorMarker.hidden = true;
+  cursorMarker.setAttribute('aria-hidden', 'true');
+  Object.assign(cursorMarker.style, {
+    position: 'absolute', top: '0', bottom: '0', width: '3px',
+    transform: 'translateX(-50%)', background: '#ffffff',
+    boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.7), 0 0 6px rgba(15, 23, 42, 0.45)',
+    pointerEvents: 'none', zIndex: '2'
+  });
+  band.append(ribbon);
 
   const detail = createHintLine(theme, '');
   detail.id = zoomId + '-detail';
@@ -1222,27 +1251,122 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
   layer.id = zoomId;
   layer.hidden = true;
   layer.dataset.cxStatusZoom = 'true';
+  layer.dataset.cxPlacement = 'above';
   layer.setAttribute('aria-label', '放大时段与分钟样本');
   Object.assign(layer.style, {
+    position: 'absolute', left: '0', right: '0', bottom: 'calc(100% + 6px)', zIndex: '24',
     minWidth: '0', maxWidth: '100%', boxSizing: 'border-box',
-    background: theme.surface, borderRadius: '10px', padding: '12px', overflowWrap: 'anywhere',
+    background: theme.surfaceStrong, border: '1px solid ' + theme.borderStrong,
+    borderRadius: '12px', padding: '12px', overflowWrap: 'anywhere',
+    boxShadow: '0 14px 36px rgba(15, 23, 42, 0.22), 0 2px 8px rgba(15, 23, 42, 0.08)',
     fontVariantNumeric: 'tabular-nums'
   });
+
+  // Invisible hover bridge connecting the floating loupe to the ribbon so mouse transit stays open.
+  const bridge = el('span');
+  bridge.setAttribute('aria-hidden', 'true');
+  Object.assign(bridge.style, {
+    position: 'absolute', left: '0', right: '0', top: '100%', height: '14px'
+  });
+
+  const caret = el('span');
+  caret.dataset.cxStatusCaret = 'true';
+  caret.setAttribute('aria-hidden', 'true');
+  Object.assign(caret.style, {
+    position: 'absolute', bottom: '-6px', left: '50%', width: '10px', height: '10px',
+    transform: 'translateX(-50%) rotate(45deg)',
+    background: theme.surfaceStrong,
+    borderRight: '1px solid ' + theme.borderStrong,
+    borderBottom: '1px solid ' + theme.borderStrong,
+    pointerEvents: 'none'
+  });
+
+  // Magnifier lens viewport (non-button elements so `previous` remains the first <button> inside layer).
+  const loupeWrap = el('div');
+  loupeWrap.dataset.cxStatusLoupe = 'true';
+  Object.assign(loupeWrap.style, {
+    display: 'flex', flexDirection: 'column', gap: '8px',
+    paddingBottom: '10px', marginBottom: '8px', borderBottom: '1px solid ' + theme.border
+  });
+
+  const lens = el('div');
+  lens.setAttribute('aria-hidden', 'true');
+  Object.assign(lens.style, {
+    position: 'relative', display: 'flex', width: '100%', height: '54px',
+    borderRadius: '8px', overflow: 'hidden', border: '1px solid ' + theme.borderStrong,
+    background: '#0f172a', boxShadow: 'inset 0 1px 4px rgba(0, 0, 0, 0.18)'
+  });
+  const lensCells = Array.from({ length: LOUPE_WINDOW }, () => {
+    const seg = el('span');
+    Object.assign(seg.style, { flex: '1 1 0', minWidth: '0', height: '100%' });
+    lens.append(seg);
+    return seg;
+  });
+  const reticleH = el('span');
+  Object.assign(reticleH.style, {
+    position: 'absolute', left: '0', right: '0', top: '50%', height: '1px',
+    background: 'rgba(15, 23, 42, 0.48)', boxShadow: '0 1px 0 rgba(255, 255, 255, 0.35)',
+    pointerEvents: 'none'
+  });
+  const reticleV = el('span');
+  Object.assign(reticleV.style, {
+    position: 'absolute', top: '0', bottom: '0', left: '50%', width: '1px',
+    transform: 'translateX(-50%)', background: 'rgba(15, 23, 42, 0.55)',
+    boxShadow: '1px 0 0 rgba(255, 255, 255, 0.38)', pointerEvents: 'none'
+  });
+  const reticleBox = el('span');
+  Object.assign(reticleBox.style, {
+    position: 'absolute', top: '3px', bottom: '3px', left: '50%',
+    width: (100 / LOUPE_WINDOW).toFixed(2) + '%', transform: 'translateX(-50%)',
+    border: '2px solid #ffffff', borderRadius: '4px',
+    boxShadow: '0 0 0 1px rgba(15, 23, 42, 0.65), inset 0 0 0 1px rgba(15, 23, 42, 0.4)',
+    pointerEvents: 'none'
+  });
+  lens.append(reticleH, reticleV, reticleBox);
+
+  const readout = el('div');
+  readout.dataset.cxStatusReadout = 'true';
+  Object.assign(readout.style, { display: 'flex', alignItems: 'center', gap: '10px', minWidth: '0' });
+  const swatch = el('span');
+  swatch.setAttribute('aria-hidden', 'true');
+  Object.assign(swatch.style, {
+    flexShrink: '0', width: '30px', height: '30px', borderRadius: '7px',
+    border: '1px solid ' + theme.borderStrong, background: '#94a3b8'
+  });
+  const readoutBody = el('div');
+  Object.assign(readoutBody.style, { minWidth: '0', flex: '1' });
+  const readoutTop = el('div');
+  Object.assign(readoutTop.style, { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' });
+  const readoutLabel = el('strong');
+  Object.assign(readoutLabel.style, { fontSize: '13px', fontWeight: '700', color: theme.text });
+  const readoutBadge = el('span');
+  Object.assign(readoutBadge.style, {
+    display: 'inline-flex', alignItems: 'center', padding: '1px 6px', borderRadius: '5px',
+    fontSize: '11px', fontWeight: '600', background: theme.surface, color: theme.text,
+    border: '1px solid ' + theme.border
+  });
+  readoutTop.append(readoutLabel, readoutBadge);
+  const readoutSub = createHintLine(theme, '');
+  readoutSub.style.marginTop = '2px';
+  readoutBody.append(readoutTop, readoutSub);
+  readout.append(swatch, readoutBody);
+  loupeWrap.append(lens, readout);
+
   const zoomHeading = createSectionTitle(theme, '放大时段');
   const axisText = createHintLine(theme, '');
   const zoomSummary = createHintLine(theme, '');
-  axisText.style.marginTop = '5px';
-  zoomSummary.style.marginTop = '10px';
+  axisText.style.marginTop = '4px';
+  zoomSummary.style.marginTop = '8px';
   const navigation = el('div');
   Object.assign(navigation.style, {
-    display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr)) auto', gap: '6px', margin: '12px 0 8px'
+    display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr)) auto', gap: '6px', margin: '8px 0 6px'
   });
   const zoomButton = (label: string): HTMLButtonElement => {
     const button = el('button');
     button.type = 'button';
     button.textContent = label;
     Object.assign(button.style, {
-      minHeight: '44px', minWidth: '0', border: '1px solid ' + theme.border,
+      minHeight: '36px', minWidth: '0', border: '1px solid ' + theme.border,
       borderRadius: '8px', padding: '4px 6px', background: theme.surfaceStrong, color: theme.text, font: 'inherit',
       fontSize: '12px', cursor: 'pointer'
     });
@@ -1264,10 +1388,10 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
   const minutes = el('div');
   minutes.setAttribute('aria-label', '真实分钟观测');
   Object.assign(minutes.style, {
-    display: 'grid', gap: '4px', marginTop: '10px', paddingTop: '10px', borderTop: '1px solid ' + theme.border
+    display: 'grid', gap: '4px', marginTop: '8px', paddingTop: '8px', borderTop: '1px solid ' + theme.border
   });
   minutes.append(...minuteRows);
-  layer.append(zoomHeading, axisText, navigation, choices, zoomSummary, minutes);
+  layer.append(bridge, caret, loupeWrap, zoomHeading, axisText, navigation, choices, zoomSummary, minutes);
 
   let selected = last;
   // Keep the actual time chosen by the user. The five-minute buckets move
@@ -1276,6 +1400,40 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
   const firstChoice = () => Math.min(last - 4, Math.max(0, selected - 2));
   let openedBy: 'hover' | 'focus' | 'click' | null = null;
   let restoringFocus = false;
+
+  const positionLoupe = () => {
+    const pct = ((selected + 0.5) / STATUS_BUCKET_COUNT) * 100;
+    cursorMarker.style.left = pct.toFixed(2) + '%';
+    caret.style.left = Math.max(6, Math.min(94, pct)).toFixed(2) + '%';
+    const rect = typeof band.getBoundingClientRect === 'function' ? band.getBoundingClientRect() : null;
+    const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 900;
+    const placeBelow = Boolean(rect && rect.height > 0 && rect.top < 280 && viewportHeight - rect.bottom > rect.top);
+    layer.dataset.cxPlacement = placeBelow ? 'below' : 'above';
+    if (placeBelow) {
+      layer.style.bottom = 'auto';
+      layer.style.top = 'calc(100% + 6px)';
+      bridge.style.top = 'auto';
+      bridge.style.bottom = '100%';
+      caret.style.bottom = 'auto';
+      caret.style.top = '-6px';
+      caret.style.borderRight = '0';
+      caret.style.borderBottom = '0';
+      caret.style.borderLeft = '1px solid ' + theme.borderStrong;
+      caret.style.borderTop = '1px solid ' + theme.borderStrong;
+    } else {
+      layer.style.top = 'auto';
+      layer.style.bottom = 'calc(100% + 6px)';
+      bridge.style.bottom = 'auto';
+      bridge.style.top = '100%';
+      caret.style.top = 'auto';
+      caret.style.bottom = '-6px';
+      caret.style.borderLeft = '0';
+      caret.style.borderTop = '0';
+      caret.style.borderRight = '1px solid ' + theme.borderStrong;
+      caret.style.borderBottom = '1px solid ' + theme.borderStrong;
+    }
+  };
+
   const choose = (index: number, userChoice = true) => {
     selected = Math.min(last, Math.max(0, index));
     const { buckets } = view;
@@ -1295,6 +1453,29 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
       ? ' · 覆盖不足' : '';
     detail.textContent = interval + ' · ' + summary + ratio + incomplete;
     if (!openedBy && userChoice) return;
+
+    // Update loupe lens, crosshair reticle, and status swatch readout.
+    const loupeStart = Math.max(0, Math.min(STATUS_BUCKET_COUNT - LOUPE_WINDOW, selected - Math.floor(LOUPE_WINDOW / 2)));
+    for (let i = 0; i < LOUPE_WINDOW; i++) {
+      const slot = loupeStart + i;
+      const cellBucket = buckets[slot];
+      const cellColor = resolveServiceStatusTier(cellBucket.successRate).color;
+      lensCells[i].style.background = cellColor;
+      lensCells[i].style.filter = slot === selected ? 'none' : 'brightness(0.92)';
+    }
+    const focusOffset = selected - loupeStart;
+    const focusPct = (((focusOffset + 0.5) / LOUPE_WINDOW) * 100).toFixed(2) + '%';
+    reticleV.style.left = focusPct;
+    reticleBox.style.left = focusPct;
+    const activeColor = resolveServiceStatusTier(bucket.successRate).color;
+    swatch.style.background = activeColor;
+    readoutLabel.textContent = summary;
+    readoutBadge.textContent = bucket.requests > 0
+      ? formatServiceStatusPercent(bucket.successRate)
+      : (bucket.points.length ? '0 次' : '无采样');
+    readoutSub.textContent = interval + (bucket.requests > 0 ? ' · ' + bucket.succeeded + '/' + bucket.requests + ' 成功' : '');
+    positionLoupe();
+
     axisText.textContent = view.serverClock
       ? '北京时间（UTC+8） · 近 5 自然分钟一格 · 截至 ' + historyTime(view.asOfMs, true)
       : '北京时间（UTC+8） · 服务未提供服务器时钟，暂按本机时点定位';
@@ -1345,18 +1526,25 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
   const open = (cause: 'hover' | 'focus' | 'click') => {
     openedBy = cause;
     layer.hidden = false;
+    cursorMarker.hidden = false;
     band.setAttribute('aria-expanded', 'true');
     choose(selected, false);
   };
   const close = (returnFocus = false) => {
     openedBy = null;
     layer.hidden = true;
+    cursorMarker.hidden = true;
     band.setAttribute('aria-expanded', 'false');
     if (returnFocus) {
       restoringFocus = true;
       band.focus?.();
       restoringFocus = false;
     }
+  };
+  const indexFromPointer = (event: PointerEvent): number | null => {
+    const rect = typeof ribbon.getBoundingClientRect === 'function' ? ribbon.getBoundingClientRect() : null;
+    if (!rect || !rect.width || !Number.isFinite(event.clientX)) return null;
+    return Math.max(0, Math.min(last, Math.floor(((event.clientX - rect.left) / rect.width) * STATUS_BUCKET_COUNT)));
   };
   previous.onclick = () => choose(selected - 1);
   next.onclick = () => choose(selected + 1);
@@ -1365,7 +1553,28 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
     if (!restoringFocus && band.matches?.(':focus-visible')) open('focus');
   };
   band.onpointerenter = event => {
-    if (event.pointerType === 'mouse' && !openedBy) open('hover');
+    if (event.pointerType === 'mouse') {
+      const idx = indexFromPointer(event);
+      if (idx !== null) selected = idx;
+      if (!openedBy) open('hover');
+      else choose(selected);
+    }
+  };
+  band.onpointermove = event => {
+    if (event.pointerType === 'mouse') {
+      const idx = indexFromPointer(event);
+      if (idx !== null) {
+        if (!openedBy) {
+          selected = idx;
+          open('hover');
+        } else if (idx !== selected) {
+          choose(idx);
+        }
+      }
+    }
+  };
+  anchor.onpointerleave = event => {
+    if (event.pointerType === 'mouse' && openedBy === 'hover') close();
   };
   card.onpointerleave = event => {
     if (event.pointerType === 'mouse' && openedBy === 'hover') close();
@@ -1379,12 +1588,22 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
     cell.dataset.cxStatusBucket = String(index);
     cell.style.flex = '1 1 0';
     cell.style.minWidth = '0';
-    cell.style.height = '18px';
+    cell.style.height = '100%';
     cell.setAttribute('aria-hidden', 'true');
-    cell.onpointerenter = event => { if (event.pointerType === 'mouse') choose(index); };
-    band.append(cell);
+    cell.onpointerenter = event => {
+      if (event.pointerType === 'mouse') {
+        if (!openedBy) {
+          selected = index;
+          open('hover');
+        } else {
+          choose(index);
+        }
+      }
+    };
+    ribbon.append(cell);
     return cell;
   });
+  ribbon.append(cursorMarker);
   band.onkeydown = event => {
     let index = selected;
     if (event.key === 'ArrowLeft') index -= 1;
@@ -1398,6 +1617,7 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
   card.onkeydown = event => {
     if (event.key === 'Escape' && openedBy) close(layer.contains?.(event.target as Node | null));
   };
+  anchor.append(band, layer);
   const axis = el('div');
   axis.style.display = 'flex';
   axis.style.justifyContent = 'space-between';
@@ -1405,8 +1625,8 @@ function createSearchHistoryBand(theme: ServiceStatusPanelTheme) {
   const lastTime = createHintLine(theme, '');
   const latest = createHintLine(theme, '');
   axis.append(firstTime, lastTime);
-  card.append(band, axis, detail, layer);
-  card.append(createHintLine(theme, '灰色可表示暂无采样或已采样无请求，请查看放大时段明细。'), latest);
+  card.append(anchor, axis, detail);
+  card.append(createHintLine(theme, '灰色可表示暂无采样或已采样无请求，悬停色带即可放大查看明细。'), latest);
 
   const update = (snapshot: ServiceStatusSnapshot, now: number) => {
     const focused = card.ownerDocument?.activeElement;

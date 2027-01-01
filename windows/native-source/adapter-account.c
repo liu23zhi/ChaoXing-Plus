@@ -1395,6 +1395,27 @@ static DWORD cx_script_ready_timeout(const CX_OWNED_RUN_GRANT *grant, const CX_O
     return remaining < 1200 ? remaining : 1200;
 }
 
+static volatile LONG cx_script_stack_diag_allowed = 0;
+static volatile LONG cx_script_debug_mode = 0;
+
+void cx_adapter_set_script_debug_mode(BOOL enabled) {
+    InterlockedExchange(&cx_script_debug_mode, enabled ? 1 : 0);
+}
+
+BOOL cx_adapter_script_debug_mode(void) {
+    return InterlockedCompareExchange(&cx_script_debug_mode, 0, 0) != 0;
+}
+
+BOOL cx_adapter_script_stack_diagnostics_allowed(void) {
+    if (cx_adapter_script_debug_mode()) return TRUE;
+    return InterlockedCompareExchange(&cx_script_stack_diag_allowed, 0, 0) != 0;
+}
+
+void cx_adapter_reset_script_stack_diagnostics(void) {
+    InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+    InterlockedExchange(&cx_script_debug_mode, 0);
+}
+
 BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
     BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context) {
     static const WCHAR path[] = L"/api/extension-logs/script-ready";
@@ -1419,12 +1440,22 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
             &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
         policyHash = NULL;
         if (received) {
-            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH))
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
+                policyHash = CX_EXAM_STACK_HASH;
+                InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)) {
+                policyHash = CX_EXAM_IMAGE_HASH;
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)) {
                 policyHash = CX_EXAM_NOTICE_HASH;
-            else if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH))
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)) {
                 policyHash = CX_AUTO_DIAGNOSTIC_HASH;
-            else if (cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH)) {
                 policyHash = CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH;
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            }
         }
         if (policyHash) {
             /* A retry cannot borrow another publication's authorization. */
@@ -1488,13 +1519,19 @@ static BOOL cx_script_run_log_escape(char *out, DWORD cap, DWORD *used, const ch
 BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
     BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
     const char *text, DWORD length, BOOL truncated) {
+    return cx_adapter_report_script_run_log_snapshot(grant, current, context, text, length, truncated, FALSE);
+}
+
+BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated, BOOL inProgress) {
     static const WCHAR path[] = L"/api/extension-logs/script-run-log";
     static const WCHAR policyPath[] = L"/api/extension-logs/script-ready";
     CX_OWNED_RUN_GRANT *snapshot = NULL;
     CX_ADAPTER_REPLY reply = {0};
     WCHAR origin[1024], auth[264];
     char *packet = NULL;
-    DWORD cap, used, n, i, attempt, timeout;
+    DWORD cap = 0, used, n, attempt, timeout;
     BOOL confirmed = FALSE, received;
     if (!grant || !current || !text || !length || length > CX_AUDIT_TEXT_LIMIT) return FALSE;
     snapshot = (CX_OWNED_RUN_GRANT *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*snapshot));
@@ -1508,25 +1545,35 @@ BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
     cap = length * 6 + 256;
     packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
     if (!packet) goto done;
-    wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"text\":\"", cx_exam_version, truncated ? "true" : "false");
+    wsprintfA(packet, "{\"version\":\"%s\",\"truncated\":%s,\"in_progress\":%s,\"text\":\"", cx_exam_version,
+              truncated ? "true" : "false", inProgress ? "true" : "false");
     used = (DWORD)lstrlenA(packet);
     if (!cx_script_run_log_escape(packet, cap, &used, text, length)
         || used + 2 > cap) goto done;
     packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
     for (attempt = 0; attempt < 2; ++attempt) {
-        timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
-        if (!timeout) break;
-        received = cx_http_url_internal(origin, policyPath, L"GET", auth, snapshot->identity, NULL, timeout, 2048,
-            &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
-        if (!received) { cx_adapter_reply_free(&reply); continue; }
-        if (reply.status != 200) {
-            if (reply.status >= 500 && reply.status < 600) { cx_adapter_reply_free(&reply); continue; }
-            break;
+        if (inProgress && !cx_adapter_script_debug_mode()) {
+            timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
+            if (!timeout) break;
+            received = cx_http_url_internal(origin, policyPath, L"GET", auth, snapshot->identity, NULL, timeout, 2048,
+                &reply, NULL, 0, FALSE, CX_HTTP_SCRIPT_RECEIPT, NULL, NULL, NULL);
+            if (!received) { cx_adapter_reply_free(&reply); continue; }
+            if (reply.status != 200) {
+                if (reply.status >= 500 && reply.status < 600) { cx_adapter_reply_free(&reply); continue; }
+                break;
+            }
+            if (cx_exam_policy(&reply, "content_hash", CX_EXAM_STACK_HASH)) {
+                InterlockedExchange(&cx_script_stack_diag_allowed, 1);
+            } else if (cx_exam_policy(&reply, "content_hash", CX_EXAM_IMAGE_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)
+                || cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH)) {
+                InterlockedExchange(&cx_script_stack_diag_allowed, 0);
+            } else {
+                break;
+            }
+            cx_adapter_reply_free(&reply);
         }
-        if (!(cx_exam_policy(&reply, "content_hash", CX_EXAM_NOTICE_HASH)
-            || cx_exam_policy(&reply, "content_hash", CX_AUTO_DIAGNOSTIC_HASH)
-            || cx_exam_policy(&reply, "content_hash", CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH))) break;
-        cx_adapter_reply_free(&reply);
         timeout = cx_script_run_log_timeout(grant, snapshot, current, context);
         if (!timeout) break;
         received = cx_http_url_internal(origin, path, L"POST", auth, snapshot->identity, packet, timeout, 2048,
@@ -1592,11 +1639,96 @@ static BOOL cx_native_run_started(const char *s) {
     return TRUE;
 }
 
+// Upload one redacted UTF-8 delta segment (or final empty seal when offset > 0
+// and !inProgress) for an EXE-owned multi-browser session.
+CX_RUN_LOG_SEGMENT_STATUS cx_adapter_report_native_browser_run_log_segment(
+    const WCHAR *base, const WCHAR *token, const WCHAR *proof,
+    const char *version, const char *device, const char *browser,
+    const char *launch, const char *startedAt,
+    DWORD offset, DWORD chunkIndex, BOOL inProgress,
+    const char *text, DWORD length, BOOL truncated, DWORD *outExpectedOffset) {
+    static const WCHAR path[] = L"api/extension-logs/native-browser-run-log";
+    CX_ADAPTER_REPLY reply = {0};
+    WCHAR auth[CX_ADAPTER_TOKEN_CAP + 8];
+    char *packet = NULL;
+    DWORD cap = 0, used, n, attempt;
+    CX_RUN_LOG_SEGMENT_STATUS status = CX_RUN_LOG_SEG_RETRY;
+    BOOL received;
+    CX_HTTP_POLICY policy;
+    if (outExpectedOffset) *outExpectedOffset = 0;
+    if (!base || !token || !proof || !version || !device || !browser || !launch || !startedAt ||
+        offset > CX_AUDIT_TEXT_LIMIT || length > (256UL * 1024UL) ||
+        (length == 0 && (offset == 0 || inProgress)) || (length > 0 && !text) ||
+        !cx_ordinary_personal_token(token) || !cx_agreement_proof_valid(proof) ||
+        !cx_native_run_version(version) || !cx_native_run_uuid(launch) ||
+        !cx_native_run_identifier(device) || !cx_native_run_identifier(browser) ||
+        !cx_native_run_started(startedAt) || cx_wlen(token) > CX_ADAPTER_TOKEN_CAP - 1)
+        return CX_RUN_LOG_SEG_REJECTED;
+    n = cx_wlen(token);
+    if (n < 3 || n >= CX_ADAPTER_TOKEN_CAP) return CX_RUN_LOG_SEG_REJECTED;
+    lstrcpyW(auth, L"Bearer ");
+    lstrcpyW(auth + 7, token);
+    cap = length * 6 + 1024 + cx_alen(version) + cx_alen(device) + cx_alen(browser) + cx_alen(launch) + cx_alen(startedAt);
+    if (cap < length) return CX_RUN_LOG_SEG_REJECTED;
+    packet = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)cap + 1);
+    if (!packet) goto done;
+    wsprintfA(packet,
+        "{\"version\":\"%s\",\"device_id\":\"%s\",\"browser_id\":\"%s\",\"launch_id\":\"%s\","
+        "\"started_at\":\"%s\",\"offset\":%lu,\"chunk_index\":%lu,\"in_progress\":%s,"
+        "\"truncated\":%s,\"text\":\"",
+        version, device, browser, launch, startedAt,
+        (unsigned long)offset, (unsigned long)chunkIndex,
+        inProgress ? "true" : "false", truncated ? "true" : "false");
+    used = (DWORD)lstrlenA(packet);
+    if (length > 0 && (!cx_script_run_log_escape(packet, cap, &used, text, length) || used + 2 > cap)) {
+        status = CX_RUN_LOG_SEG_REJECTED;
+        goto done;
+    }
+    if (used + 2 > cap) {
+        status = CX_RUN_LOG_SEG_REJECTED;
+        goto done;
+    }
+    packet[used++] = '"'; packet[used++] = '}'; packet[used] = 0;
+    policy = cx_adapter_private_http(base) ? CX_HTTP_DIAGNOSTIC : CX_HTTP_HTTPS_ONLY;
+    for (attempt = 0; attempt < 2; ++attempt) {
+        received = cx_http_url_internal(base, path, L"POST", auth, NULL, packet, 10000, 2048,
+            &reply, NULL, 0, FALSE, policy, proof, NULL, NULL);
+        if (received && reply.status == 204 && !reply.length) {
+            status = CX_RUN_LOG_SEG_OK;
+            break;
+        }
+        if (received && reply.status == 409) {
+            JT t[16];
+            int parsed = reply.body ? jparse(reply.body, (int)reply.length, t, ARRAYSIZE(t)) : 0;
+            int expected = parsed > 0 ? jkey(reply.body, t, 0, "expected_offset") : -1;
+            int expectedVal = expected >= 0 ? jint(reply.body, t, expected, -1) : -1;
+            if (expectedVal >= 0 && (DWORD)expectedVal <= CX_AUDIT_TEXT_LIMIT) {
+                if (outExpectedOffset) *outExpectedOffset = (DWORD)expectedVal;
+                status = CX_RUN_LOG_SEG_MISMATCH;
+            } else {
+                status = CX_RUN_LOG_SEG_REJECTED;
+            }
+            break;
+        }
+        if (received && (reply.status == 400 || reply.status == 401 || reply.status == 403)) {
+            status = CX_RUN_LOG_SEG_REJECTED;
+            break;
+        }
+        if (received && reply.status != 429 && (reply.status < 500 || reply.status >= 600)) {
+            status = CX_RUN_LOG_SEG_REJECTED;
+            break;
+        }
+        cx_adapter_reply_free(&reply);
+    }
+done:
+    cx_adapter_reply_free(&reply);
+    if (packet) { SecureZeroMemory(packet, (SIZE_T)cap + 1); HeapFree(GetProcessHeap(), 0, packet); }
+    SecureZeroMemory(auth, sizeof(auth));
+    return status;
+}
+
 // Upload the complete redacted native-host audit log for an EXE-owned
-// multi-browser session. The host has no script lease, so this uses the
-// native-browser personal token plus installation proof already required by
-// receipt-v1. No token or arbitrary caller text is included in the packet;
-// `text` is the fixed-line audit memory written by audit.c only.
+// multi-browser session (legacy one-shot entry retained for compatibility).
 BOOL cx_adapter_report_native_browser_run_log(const WCHAR *base, const WCHAR *token,
     const WCHAR *proof, const char *version, const char *device, const char *browser,
     const char *launch, const char *startedAt, const char *text, DWORD length, BOOL truncated) {

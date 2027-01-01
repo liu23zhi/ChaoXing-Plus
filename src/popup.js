@@ -215,3 +215,28 @@ chrome.storage.onChanged?.addListener((changes, area) => {
     'common.settings.tiku-adapter.baseurl', 'common.settings.tiku-adapter.key', 'common.settings.device-id']
     .some(key => has(changes, key))) void refreshDiagnostics();
 });
+
+// This optional grant does not itself authorize collection or a particular tab.
+if (chrome.permissions?.contains) {
+  const grant = { permissions: ['activeTab'] };
+  const button = document.getElementById('capture-permission');
+  const hint = document.getElementById('capture-state');
+  let enabled = false;
+  const refreshCapture = async () => {
+    enabled = await chrome.permissions.contains(grant);
+    button.textContent = enabled ? '关闭前台截图补救' : '允许前台截图补救';
+    hint.textContent = enabled ? '已允许' : '未允许';
+    document.getElementById('capture-guide').hidden = false;
+  };
+  button.addEventListener('click', async event => {
+    if (!event.isTrusted || button.disabled) return;
+    button.disabled = true;
+    try {
+      if (enabled) await chrome.permissions.remove(grant);
+      else await chrome.permissions.request(grant);
+      await refreshCapture();
+    } catch { hint.textContent = '设置失败，请重试'; }
+    finally { button.disabled = false; }
+  });
+  void refreshCapture().catch(() => {});
+}

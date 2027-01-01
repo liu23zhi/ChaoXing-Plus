@@ -86,14 +86,23 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 
 ## 联合 CI 与人工验收
 
-每个发往 `main` 的 PR 以及合并后的 `main` 都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)。不按浏览器/客户端路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过。
+每个发往 `main` 的 PR、合并后的 `main` 推送以及手动触发都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)，全部跑在 GitHub 托管 runner（不使用自托管 Windows runner），不按路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过：
 
-- **Ubuntu：** 第一方源码、类型检查、扩展构建和分组覆盖率，以及连接固定版本 TiKuHelper 的三模式发送器契约。契约测试使用临时 SQLite 和回环服务，覆盖普通扩展、同设备多浏览器与考试租约。
-- **托管 Windows：** 打包扩展和标签页暂停、Chrome／Edge 临时会话、自有 x86 窗口／授权／回环 WinHTTP 夹具、离线设备配置跨版本兼容，以及合成发布包布局与 SHA-256。上传覆盖率和回归 TAP，不上传可执行安装包。
+- **Ubuntu 源码与服务契约**：运行工作流/清单守卫、类型检查、扩展构建与 7.0.1 扩展 ZIP 核验、单元与分组覆盖率；新旧两版 `TiKuHelper` 服务契约和隔离 Chrome + 真实 Gin 离线网络回归分别独立执行。
+- **Windows 完整构建、第一方与完整产品发行验收**：统一由 `windows-build` 编译 7.0.1 完整原生单文件/多文件宿主（含全部 5 个代理 DLL、`.com` 控制台入口、`package-to-single` 及全部原生测试 EXE，并执行 `proxy-test.exe`）。下游托管 Windows 作业分别执行原有 9 组第一方回归、完整原生宿主与可见窗口/浏览器注入回归、`windows-release` 完整产品打包/复制后全入口 `--self-check` / `release_archive.py` 同口径归档核验，并上传 `Windows 发布包与校验和`。
+- **真实第三方客户端注入矩阵**：由 `windows-real-client-discovery` 与 `windows-real-client` 在托管 Windows 上拉取 Git LFS 私有客户端安装器与仓库 `Examination_Client_Database_*` 变量，执行 3 客户端 × 2 数据库共 6 组真实注入并上传中文现场截图、报告与 SHA-256 清单（外部 fork PR 因无仓库私有变量会在门禁摘要中显式标示跳过）。
+- **四层全托管破坏性清理与真重启关机自毁**：涵盖 ① Windows 原生破坏性清理/暂存自删/多文件痕迹清理单测（`windows-destructive`）；② 托管 Windows 两阶段真实 `HKCU\...\RunOnce` 登记与原文重放（`windows-wiring-probe`）；③ 托管 Ubuntu + KVM Linux 客机强制断电冷启动与双重启幂等自撤销（`qemu-destruct-linux-guest`）；④ 托管 Ubuntu + KVM + `dockurr/windows` 缓存自建 Windows Server 2022 客机（`build-guest-image` → `qemu-shutdown-destruct`，实时同步本次提交的 `purge-tests.exe`）真实重启自毁与配对 teardown 核验，以及只读 `kvm-probe`。
+- [测试清单](scripts/ci/test-manifest.json)覆盖 211 个必跑 Node 测试文件（0 跳过）与 71 项跨语言测试驱动（仅显式排除 8 个依赖 `d01337b` 已禁用 `--attach` 调试直连的旧用例与 3 个独立专项探针 C 源码）。在仓库根目录运行 `python3 -B scripts/ci/check-joint-workflow.py` 核对清单和工作流，运行 `python3 -B scripts/ci/check-joint-workflow.test.py` 验证门禁。
 
-**仍需要 Windows 真机测试。** 托管夹具不能代替原生正式发行构建、真实网络与签名配对等现场验收。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
+**仍需要真机与生产环境复验。** 托管 CI 通过不替代正式商店签名配对、真实超星线上页面、Windows 7/8 实机 HTA、物理键盘组合键与生产站点部署验收。[查看待验收清单](https://github.com/liu23zhi/TikuDoc/blob/main/ChaoXing-Plus/docs/2026-12-02-windows-physical-acceptance.md)。
 
-**真实第三方客户端只做人工验收。** Actions 不下载或运行第三方客户端、访问真实账号或读取用户数据。人工结果单独记录对应提交、授权环境、验收人、日期及结论；未验收就标记「未执行」。CI 通过不等于这部分已通过。
+### 发行归档检查
+
+联合 CI 对本次构建的浏览器扩展 ZIP 逐文件比对内容和 CRC，检查版本、清单引用、页面和模块依赖。Windows 归档检查器的正反例也在每次联合 CI 中运行。
+
+[Windows 发行归档只读核验](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/release-integrity.yml)在 GitHub Release 发布时检查对应标签的附件。发布时需有唯一一份文件名包含 `windows` 的 ZIP，包根目录直接包含 `release-info.json`、`SHA256SUMS.txt`、单文件与多文件两个版本。缺包或版本不符会报告失败。该检查发生在发布之后，不能代替发布审批。
+
+可在同一工作流选择 **Run workflow**，输入本仓库 `main` 上名为 `Windows 发布包与校验和` 或 `windows-release` 的 Actions 产物 ID。报告按产物来源提交和版本归属，旧包明确标记为历史复核。检查器只读验证 GitHub 摘要、内外清单、入口及校验脚本，不执行包内程序，不发布文件。
 
 ## 构建
 

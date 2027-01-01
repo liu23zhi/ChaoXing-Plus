@@ -141,20 +141,35 @@ static BOOL h_page_open(H_NATIVE_PAGE *page, USHORT port, const CX_OPTIONS *opti
         net_free(reply); reply = NULL;
     }
     if (!h_send_command(page, "Runtime.enable", NULL, NULL, NULL, error, errorCap)) goto done;
+    {
+        WCHAR inspectorError[128] = {0};
+        /* 非阻断启用 Inspector，用于在渲染进程崩溃(targetCrashed)或调试分离(detached)时立即落盘诊断。 */
+        (void)h_send_command(page, "Inspector.enable", NULL, NULL, NULL, inspectorError, 128);
+    }
+    if (options->debugMode) {
+        WCHAR logDomainError[128] = {0};
+        /* 调试模式下非阻断启用 Log 域，采集浏览器内核级网络/安全/控制台日志（Log.entryAdded）。 */
+        (void)h_send_command(page, "Log.enable", NULL, NULL, NULL, logDomainError, 128);
+    }
     params = (char *)HeapAlloc(GetProcessHeap(), 0, size);
     if (!params) { h_error(error, errorCap, L"out of memory registering new-document script"); goto done; }
     if (!h_append_bytes(params, size, &at, "{\"source\":", 10)
         || !h_json_quote(params, size, &at, trampoline, trampolineLength)
         || !h_append_bytes(params, size, &at, "}", 1)) goto done;
     if (!h_send_command(page, "Page.addScriptToEvaluateOnNewDocument", params, NULL, NULL, error, errorCap))
-        h_audit_event("warn", "session", "New-document registration unavailable; retaining context and top-frame fallback");
-    page->ensureAt = GetTickCount() + 2500; page->ensurePending = TRUE;
+        h_audit_event("warn", "session", "无法注册新文档预注入脚本（Page.addScriptToEvaluateOnNewDocument 不可用），将保留上下文监听与顶层兜底注入");
+    page->ensureAt = GetTickCount() + 2500; page->ensureStage = 0; page->ensurePending = TRUE;
     page->retryAt = 0;
     ok = h_operation_active();
     if (ok) {
+        char msg[192];
         ++h_report.pageSessions;
         if (page->openedBefore) ++h_report.reconnects;
-        h_audit_event("info", "session", page->openedBefore ? "CDP page reconnected" : "CDP page connected");
+        wsprintfA(msg, "%s（历史页面会话=%lu，累计重连=%lu）",
+                  page->openedBefore ? "CDP 页面重新连接成功" : "CDP 页面连接成功",
+                  (unsigned long)h_report.pageSessions, (unsigned long)h_report.reconnects);
+        h_audit_event_ui("info", "session",
+                         page->openedBefore ? "session-reconnected" : "session-connected", msg);
         page->openedBefore = TRUE;
     }
 done:
@@ -166,7 +181,7 @@ done:
 
 static char *h_bundle_source(const char *bundle, DWORD length, DWORD *wrappedLength) {
     const char prefix[] = "if(!window.__CX_WIN_BUNDLE_LOADED__){\n";
-    const char suffix[] = "\n;window.__CX_WIN_BUNDLE_LOADED__=true;}true;";
+    const char suffix[] = "\n;window.__CX_WIN_BUNDLE_LOADED__=true;}true;\n//# sourceURL=chaoxing-plus.windows.js";
     DWORD at = 0, size = length + sizeof(prefix) + sizeof(suffix);
     char *source = (char *)HeapAlloc(GetProcessHeap(), 0, size);
     if (!source) return NULL;
@@ -197,8 +212,9 @@ static char *h_bundle_source(const char *bundle, DWORD length, DWORD *wrappedLen
       等于把"证据不足"写成"证据显示没跑" —— 这是 bundleSentinelRejected 长期恒为 false
       却仍判红的真正来源。 */
 #define H_BUNDLE_PROBE_DELAY_MS 400UL    /* 首次探测前等待，给页面执行 bundle 的时间 */
-#define H_BUNDLE_PROBE_INTERVAL_MS 500UL /* 之后每次重探的间隔 */
-#define H_BUNDLE_PROBE_MAX 6UL           /* 最多探测次数（含首探），约覆盖 2.9s */
+#define H_BUNDLE_PROBE_INTERVAL_MS 500UL /* 前 6 次重探间隔 */
+#define H_BUNDLE_PROBE_SLOW_INTERVAL_MS 1500UL /* 弱网/慢页面后续重探间隔 */
+#define H_BUNDLE_PROBE_MAX 16UL          /* 最多探测次数（含首探），约覆盖 ~18s 弱网加载窗口 */
 
 /* 排期首次探测。bundle ACK 时调用；已排期则不重排（保持首次的延迟语义）。 */
 static void h_schedule_bundle_probe(H_NATIVE_PAGE *page) {
@@ -243,8 +259,11 @@ static BOOL h_probe_bundle_sentinel(H_NATIVE_PAGE *page) {
         h_current_context = savedContext;
     }
     if (ok) {
+        char msg[192];
         h_report.injectEvidence.bundleInPage = TRUE;
-        h_audit_event("info", "inject", "Bundle sentinel confirmed in the page main world");
+        wsprintfA(msg, "页面主世界哨兵验证通过：业务脚本已确认运行（第%lu次探测，上下文=%d）",
+                  (unsigned long)page->bundleProbeCount, page->bundleContextId);
+        h_audit_event("info", "inject", msg);
         /* 首帧注入可能早于激活完成：bundle 起来后按当前快照补推一次设置，
            让页面拿到会话令牌，避免答题时提示“请先填写题库 key”。 */
         (void)h_config_send(page, error, 256);
@@ -253,17 +272,34 @@ static BOOL h_probe_bundle_sentinel(H_NATIVE_PAGE *page) {
     /* 只有页面明确回了 false / 抛异常才升级为失败。其余（超时、断连、非 boolean 应答）
        都是"没问到"，继续重试，并且绝不写成"页面说没跑"。 */
     if (h_last_eval_state == H_EVAL_REJECTED) {
+        char reasonUtf8[160], msg[320];
         h_report.injectEvidence.bundleSentinelRejected = TRUE;
-        h_audit_event("warn", "inject", "Bundle sentinel rejected by the page (explicit false or exception)");
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
+        wsprintfA(msg, "页面主世界哨兵明确拒绝：页面返回 false 或脚本异常（第%lu次探测，上下文=%d，原因=%s）",
+                  (unsigned long)page->bundleProbeCount, page->bundleContextId,
+                  reasonUtf8[0] ? reasonUtf8 : "脚本返回否定");
+        h_audit_event("warn", "inject", msg);
+        h_run_log_urgent_tick();
         return TRUE;
     }
     if (page->bundleProbeCount >= H_BUNDLE_PROBE_MAX) {
-        h_audit_event("warn", "inject", "Bundle sentinel unconfirmed after all probes; the page did not prove the bundle ran");
+        char reasonUtf8[160], msg[320];
+        h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
+        wsprintfA(msg, "页面主世界哨兵经%lu次探测仍未确认业务脚本运行（上下文=%d，最后状态=%s）",
+                  (unsigned long)page->bundleProbeCount, page->bundleContextId,
+                  reasonUtf8[0] ? reasonUtf8 : "未收到有效布尔应答");
+        h_audit_event("warn", "inject", msg);
+        h_run_log_urgent_tick();
         return TRUE;
     }
-    page->bundleProbeAt = GetTickCount() + H_BUNDLE_PROBE_INTERVAL_MS;
+    page->bundleProbeAt = GetTickCount() + (page->bundleProbeCount < 6 ? H_BUNDLE_PROBE_INTERVAL_MS : H_BUNDLE_PROBE_SLOW_INTERVAL_MS);
     if (!page->bundleProbeAt) page->bundleProbeAt = 1;
     return FALSE;
+}
+
+static DWORD h_next_ensure_delay_ms(DWORD stage) {
+    static const DWORD delays[] = { 3500UL, 6000UL, 8000UL, 15000UL };
+    return stage < ARRAYSIZE(delays) ? delays[stage] : 0UL;
 }
 
 static BOOL h_page_pump(H_NATIVE_PAGE *page, const CX_OPTIONS *options, const char *bootstrap, DWORD bootstrapLength,
@@ -283,10 +319,27 @@ static BOOL h_page_pump(H_NATIVE_PAGE *page, const CX_OPTIONS *options, const ch
         h_dispatch_event(message, length); net_free(message); message = NULL;
     }
     if (page->ensurePending && (LONG)(GetTickCount() - page->ensureAt) >= 0) {
-        page->ensurePending = FALSE; cx_session_request_top_ensure(page->state);
+        DWORD nextDelay;
+        page->ensurePending = FALSE;
+        if (!h_report.injectEvidence.bundleInPage) {
+            cx_session_request_top_ensure(page->state);
+            /* 弱网页面加载慢时按渐进退避补检（2.5s -> 6s -> 12s -> 20s -> 35s），
+               一旦 bundleInPage 确认即停止。 */
+            nextDelay = h_next_ensure_delay_ms(page->ensureStage);
+            if (nextDelay > 0) {
+                ++page->ensureStage;
+                page->ensureAt = GetTickCount() + nextDelay;
+                page->ensurePending = TRUE;
+            }
+        }
     }
     for (i = 0; i < 32 && h_operation_active() && cx_session_next(page->state, &task); ++i) {
+        DWORD taskStart = GetTickCount();
+        DWORD taskElapsed;
+        if (error && errorCap) error[0] = 0;
         h_current_task = task; h_task_pending = TRUE; h_current_context = task.contextId;
+        h_active_stage = task.type == CX_SESSION_TASK_CONFIG ? "推送页面配置"
+            : (task.type == CX_SESSION_TASK_BUNDLE ? "注入业务脚本" : "注入引导脚本");
         if (task.type == CX_SESSION_TASK_BOOTSTRAP) {
             success = h_set_page_config(page->ws, &page->nextId, options, style, styleLength, FALSE, error, errorCap)
                 && h_inject_asset(page->ws, &page->nextId, options->injectStrategy, (DWORD)options->injectRetries, bootstrap, bootstrapLength, error, errorCap);
@@ -297,8 +350,10 @@ static BOOL h_page_pump(H_NATIVE_PAGE *page, const CX_OPTIONS *options, const ch
         } else {
             success = h_inject_asset(page->ws, &page->nextId, options->injectStrategy, (DWORD)options->injectRetries, bundle, bundleLength, error, errorCap);
         }
+        taskElapsed = GetTickCount() - taskStart;
         /* A normal stop can cancel a valid in-flight task without failing it. */
         if ((success || h_operation_active()) && cx_session_complete(page->state, &task, success)) {
+            char msg[384], reasonUtf8[180];
             if (success && task.top && task.type == CX_SESSION_TASK_BOOTSTRAP) {
                 page->uiReady = TRUE; page->uiContext = task.contextId;
                 ++page->uiEpoch; page->uiDelivered = 0; page->uiRetryAt = 0;
@@ -318,12 +373,29 @@ static BOOL h_page_pump(H_NATIVE_PAGE *page, const CX_OPTIONS *options, const ch
                     h_collect_page_diagnostics(page);
                 }
             }
-            h_audit_event(success ? "info" : "warn", task.type == CX_SESSION_TASK_CONFIG ? "config" : (task.type == CX_SESSION_TASK_BUNDLE ? "bundle" : "bootstrap"),
-                task.type == CX_SESSION_TASK_CONFIG ? (success ? "Configuration acknowledged" : "Configuration delivery failed") : (success ? "Injection acknowledged" : "Injection failed"));
+            if (success) {
+                wsprintfA(msg, "%s（上下文=%d，顶层=%s，补检=%s，耗时=%lums）",
+                          task.type == CX_SESSION_TASK_CONFIG ? "页面配置同步成功"
+                              : (task.type == CX_SESSION_TASK_BUNDLE ? "业务脚本注入成功" : "引导脚本注入成功"),
+                          task.contextId, task.top ? "是" : "否", task.ensure ? "是" : "否",
+                          (unsigned long)taskElapsed);
+            } else {
+                h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
+                wsprintfA(msg, "%s（上下文=%d，顶层=%s，补检=%s，耗时=%lums，原因=%s）",
+                          task.type == CX_SESSION_TASK_CONFIG ? "页面配置同步失败"
+                              : (task.type == CX_SESSION_TASK_BUNDLE ? "业务脚本注入失败" : "引导脚本注入失败"),
+                          task.contextId, task.top ? "是" : "否", task.ensure ? "是" : "否",
+                          (unsigned long)taskElapsed, reasonUtf8[0] ? reasonUtf8 : "未返回详细原因");
+            }
+            h_audit_event(success ? "info" : "warn",
+                          task.type == CX_SESSION_TASK_CONFIG ? "config" : (task.type == CX_SESSION_TASK_BUNDLE ? "bundle" : "bootstrap"),
+                          msg);
+            if (!success) h_run_log_urgent_tick();
         }
         /* t89：到点就重探 bundle 哨兵，未确认则排下一次（最多 H_BUNDLE_PROBE_MAX 次）。 */
         h_sample_page(page);
         h_task_pending = FALSE;
+        h_active_stage = "页面主循环轮询";
         if (!h_operation_active()) break;
     }
     /* ⚠️ 2026-11-11（t93）修正：探针**必须**放在 loop 2 外面。
@@ -429,11 +501,21 @@ static BOOL h_targets_refresh(H_NATIVE_PAGE *pages, USHORT port, const CX_OPTION
         lstrcpynA(pages[slot].websocket, entry->websocket, sizeof(entry->websocket));
         pages[slot].seen = TRUE;
         if (!pages[slot].ws && (!pages[slot].retryAt || (LONG)(GetTickCount() - pages[slot].retryAt) >= 0)) {
+            if (error && errorCap) error[0] = 0;
+            h_active_stage = "CDP连接页面";
             if (!h_page_open(&pages[slot], port, options, trampoline, trampolineLength, error, errorCap)) {
+                char reasonUtf8[180], msg[320];
+                h_active_stage = "页面主循环轮询";
                 if (!h_operation_active()) goto done;
                 pages[slot].retryAt = GetTickCount() + 1000;
                 ++h_report.errors;
-                h_audit_event("warn", "session", "CDP connection failed; retry scheduled");
+                h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
+                wsprintfA(msg, "CDP 页面连接失败，1秒后重试（槽位=%lu，原因=%s）",
+                          (unsigned long)slot, reasonUtf8[0] ? reasonUtf8 : "握手或初始化失败");
+                h_audit_event_ui("warn", "session", "session-retry", msg);
+                h_run_log_urgent_tick();
+            } else {
+                h_active_stage = "页面主循环轮询";
             }
         }
     }
@@ -452,8 +534,9 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
     H_NATIVE_PAGE *pages;
     char *body = NULL, *wrapped;
     DWORD length, wrappedLength, i, lastPoll = 0, waitStart = GetTickCount();
-    BOOL ready = FALSE, ok = FALSE;
+    BOOL ready = FALSE, ok = FALSE, probeLogged = FALSE;
     h_zero(&h_report.endpointProbe, sizeof(h_report.endpointProbe));
+    h_active_stage = "等待调试端点";
     pages = (H_NATIVE_PAGE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(H_NATIVE_PAGE) * HOST_MAX_PAGES);
     wrapped = h_bundle_source(bundle, bundleLength, &wrappedLength);
     if (!pages || !wrapped) { h_error(error, errorCap, L"out of memory allocating native sessions"); goto done; }
@@ -463,6 +546,7 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
     while (h_operation_active() && GetTickCount() - waitStart < (DWORD)options->debugTimeoutMs) {
         DWORD elapsed, remaining;
         CX_PORT_OWNER_REASON ownerReason;
+        h_run_log_stream_tick();
         if (h_endpoint_owned_reason(port, options, &ownerReason, error, errorCap)) {
             if (!options->attachPortSet) {
                 h_report.endpointProbe.listenerSeen = TRUE;
@@ -507,12 +591,29 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         if (remaining && h_wait_destroy(remaining < 100 ? remaining : 100)) break;
     }
     h_report.endpointProbe.elapsedMs = GetTickCount() - waitStart;
+    if (h_report.endpointProbe.attempts || ready) {
+        const char *reasonName = cx_endpoint_reason_name(h_report.endpointProbe.lastReason);
+        char probeText[384];
+        wsprintfA(probeText,
+                  "调试端点探测完成：结果=%s，尝试次数=%lu，耗时=%lums，发现监听=%s，归属已验证=%s，版本接口有响应=%s，最终原因=%s (%s)",
+                  ready ? "就绪" : "失败",
+                  (unsigned long)h_report.endpointProbe.attempts,
+                  (unsigned long)h_report.endpointProbe.elapsedMs,
+                  h_report.endpointProbe.listenerSeen ? "是" : "否",
+                  h_report.endpointProbe.ownershipVerified ? "是" : "否",
+                  h_report.endpointProbe.versionResponseReceived ? "是" : "否",
+                  cx_log_endpoint_reason_zh(reasonName), reasonName);
+        h_audit_event(ready ? "info" : "warn", "endpoint-probe", probeText);
+        probeLogged = TRUE;
+    }
+    if (cx_script_lease_destroyed()) h_hide_injected_panels(pages);
     if (!ready) {
         /* 已按远程自毁指令终止：不得改判成端点不可用，也不得覆盖 remote-destruct 原因。 */
         if (h_remote_destruct_requested()) goto done;
         if (h_client_pid && !proc_alive(h_client_pid)) {
             h_report.stopReason = "client-exit-before-endpoint";
             h_error(error, errorCap, L"Owned client exited before the CDP endpoint became ready");
+            h_diagnose_client_exit(h_client_handle, h_client_pid, h_started, TRUE);
         } else if (h_duration && GetTickCount() - h_started >= h_duration) {
             h_report.stopReason = "duration-before-endpoint";
             h_error(error, errorCap, L"Run duration elapsed before the CDP endpoint became ready");
@@ -522,6 +623,7 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         }
         goto done;
     }
+    h_active_stage = "页面主循环轮询";
     do {
         DWORD now = GetTickCount();
         h_current_page = NULL; h_task_pending = FALSE;
@@ -531,25 +633,81 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
             lastPoll = GetTickCount();
         }
         for (i = 0; i < HOST_MAX_PAGES && h_operation_active(); ++i) if (pages[i].ws) {
+            if (error && errorCap) error[0] = 0;
             if (!h_page_pump(&pages[i], options, bootstrap, bootstrapLength, wrapped, wrappedLength, style, styleLength, error, errorCap)) {
+                char reasonUtf8[180], msg[320];
                 if (!h_operation_active()) break;
                 ++h_report.errors;
-                h_audit_event("warn", "session", "CDP connection closed; retry scheduled");
+                h_format_wide_log(error, reasonUtf8, sizeof(reasonUtf8));
+                wsprintfA(msg, "CDP 页面连接已断开，250ms后重试（槽位=%lu，原因=%s）",
+                          (unsigned long)i, reasonUtf8[0] ? reasonUtf8 : "对端关闭连接或读取中断");
+                h_audit_event_ui("warn", "session", "session-retry", msg);
+                h_run_log_urgent_tick();
                 h_page_close(&pages[i]); pages[i].retryAt = GetTickCount() + 250;
             }
         }
         h_current_page = NULL; h_task_pending = FALSE;
         h_silent_tick();
+        h_monitor_client_health();
+        h_run_log_stream_tick();
         if (h_wait_destroy(20)) break;
     } while (h_operation_active());
-    if (h_remote_destruct_requested()
-        || (h_silent_done && InterlockedCompareExchange(&h_silent_destruct_requested, FALSE, FALSE))) {
-        ok = TRUE;
-        goto done;
+    {
+        BOOL clientAliveNow = !h_client_pid || proc_alive(h_client_pid);
+        h_client_alive_at_stop = clientAliveNow;
+        if (h_client_pid && !clientAliveNow) {
+            h_diagnose_client_exit(h_client_handle, h_client_pid, h_started, FALSE);
+        }
+        if (cx_script_lease_destroyed()) h_hide_injected_panels(pages);
+        if (h_remote_destruct_requested()) {
+            lstrcpynA(h_exit_attribution, "收到服务端远程自毁指令", sizeof(h_exit_attribution));
+            ok = TRUE;
+            goto done;
+        }
+        if (h_silent_done && InterlockedCompareExchange(&h_silent_destruct_requested, FALSE, FALSE)) {
+            lstrcpynA(h_exit_attribution,
+                      h_shutdown_pending ? "系统关机/注销触发静默自毁" : "触发本地静默自毁规则",
+                      sizeof(h_exit_attribution));
+            ok = TRUE;
+            goto done;
+        }
+        if (h_duration && GetTickCount() - h_started >= h_duration) {
+            lstrcpynA(h_exit_attribution, "达到指定运行时长", sizeof(h_exit_attribution));
+            ok = !h_config_enabled(options) || h_bundles_completed > 0;
+            h_report.stopReason = "duration";
+            if (!ok) h_error(error, errorCap, L"native session ended without any completed business injection");
+        } else if (!cx_script_lease_valid() && clientAliveNow) {
+            DWORD leaseHttp = 0;
+            CX_SCRIPT_LEASE_FAILURE leaseFail = cx_script_lease_last_failure(&leaseHttp);
+            BOOL offlineDestruct = (leaseFail == CX_LEASE_FAIL_HEARTBEAT_NETWORK || leaseHttp >= 500);
+            char leaseMsg[1024], critPart[144];
+            h_hide_injected_panels(pages);
+            h_format_last_critical(critPart, sizeof(critPart));
+            lstrcpynA(h_exit_attribution,
+                      offlineDestruct
+                          ? "连续断网达到1分钟触发断网自毁并退出(非客户端先退)"
+                          : "脚本租约或心跳失效导致宿主主动终止并关闭客户端(非客户端先退)",
+                      sizeof(h_exit_attribution));
+            wsprintfA(leaseMsg,
+                      "%s：退出归因=%s，失效原因=%s，HTTP状态=%lu，客户端PID=%lu(当前仍存活)，最近关键错误=%s",
+                      offlineDestruct ? "连续断网已达 1 分钟，心跳无法连通服务端，触发断网自毁清理并退出"
+                                      : "脚本租约或心跳已失效，宿主主动停止运行并即将关闭托管客户端",
+                      h_exit_attribution, cx_log_lease_failure_zh((DWORD)leaseFail),
+                      (unsigned long)leaseHttp, (unsigned long)h_client_pid, critPart);
+            h_audit_event("error", "script", leaseMsg);
+            if (offlineDestruct && h_silent_active && !h_silent_done) {
+                h_silent_begin_destruct(TRUE);
+            }
+            h_report.stopReason = "script-lease-lost";
+            h_error(error, errorCap, L"script lease or heartbeat became invalid while the client was still running");
+            ok = FALSE;
+            goto done;
+        } else {
+            ok = !h_config_enabled(options) || h_bundles_completed > 0;
+            h_report.stopReason = "client-exit";
+            if (!ok) h_error(error, errorCap, L"native session ended without any completed business injection");
+        }
     }
-    ok = !h_config_enabled(options) || h_bundles_completed > 0;
-    h_report.stopReason = h_duration && GetTickCount() - h_started >= h_duration ? "duration" : "client-exit";
-    if (!ok) h_error(error, errorCap, L"native session ended without any completed business injection");
     /* 判据 2：dll-proxy 模式必须有代理日志证明 cef_initialize 被接管。
        日志缺失是否等于失败，取决于「客户端到底会不会加载载体 DLL」——
        h_proxy_hook_state 用 h_proxy_carrier_expected（静态导入表）区分出 ABSENT 态，这里只负责定级：
@@ -565,9 +723,10 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
        属结构性改动，需单独评估。 */
     if (h_report.injectEvidence.proxyHookRequired && h_client_pid) {
         H_PROXY_HOOK_STATE hook = h_proxy_hook_state(h_client_pid, h_proxy_carrier_expected);
+        h_audit_proxy_log_detail(h_client_pid);
         if (hook == H_PROXY_HOOK_CONFIRMED) {
             h_report.injectEvidence.proxyHook = TRUE;
-            h_audit_event("info", "inject", "Proxy log confirms the cef_initialize hook");
+            h_audit_event("info", "inject", "代理日志确认已成功拦截 cef_initialize 并注入调试端口");
         } else if (hook == H_PROXY_HOOK_FAILED) {
             h_report.injectEvidence.proxyHook = FALSE;
             h_report.injectEvidence.reason = "proxy-hook-failed";
@@ -576,22 +735,22 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
                 h_error(error, errorCap, L"dll-proxy ran but the proxy log shows no cef_initialize hook");
                 ok = FALSE;
             }
-            h_audit_event("error", "inject", "Proxy log shows the cef_initialize hook never applied");
+            h_audit_event("error", "inject", "代理日志显示 cef_initialize 钩子未能生效");
         } else if (hook == H_PROXY_HOOK_ABSENT) {
             /* 客户端静态导入表里确实有载体 DLL，DLL 文件也在（proxyUsable），却一条日志都没有：
                说明 DLL 根本没被执行（被安全软件拦下、被改名、加载失败）。
                这与 UNKNOWN 的区别是"可证明"——不是"看不到"，是"确定没发生"。 */
             h_report.injectEvidence.proxyHook = FALSE;
             h_report.injectEvidence.reason = "proxy-carrier-absent";
-            h_audit_event("warn", "inject", "Proxy carrier DLL was never loaded: the client imports it but no proxy log exists");
+            h_audit_event("warn", "inject", "代理载体 DLL 未被加载：客户端静态导入了该载体，但未生成任何代理日志（可能被安全软件拦截）");
             if (ok) {
                 h_report.stopReason = "inject-proxy-carrier-absent";
                 h_error(error, errorCap, L"the client imports the proxy carrier DLL but the proxy never ran: no proxy log was written");
                 ok = FALSE;
             }
-            h_audit_event("error", "inject", "Proxy carrier DLL absent: the client never loaded it");
+            h_audit_event("error", "inject", "代理载体 DLL 缺失执行证据：客户端从未加载代理 DLL");
         } else {
-            h_audit_event("warn", "inject", "Proxy log unavailable; cef_initialize hook unverified");
+            h_audit_event("warn", "inject", "代理日志不可用或未包含定论，cef_initialize 拦截状态未证实");
         }
     }
     /* 判据 3：页面主世界哨兵。业务 bundle 已 ACK、哨兵却拿到明确否定（页面回答 false 或
@@ -614,9 +773,19 @@ static BOOL h_watch_targets(USHORT port, const CX_OPTIONS *options, const char *
         h_report.injectEvidence.reason = "injection-failed";
     }
 done:
-    if (!ready && h_report.endpointProbe.attempts) {
+    if (!ready && !probeLogged && h_report.endpointProbe.attempts) {
+        const char *reasonName = cx_endpoint_reason_name(h_report.endpointProbe.lastReason);
+        char probeText[384];
         h_report.endpointProbe.elapsedMs = GetTickCount() - waitStart;
-        h_audit_event("warn", "endpoint-probe", cx_endpoint_reason_name(h_report.endpointProbe.lastReason));
+        wsprintfA(probeText,
+                  "调试端点探测完成：结果=失败，尝试次数=%lu，耗时=%lums，发现监听=%s，归属已验证=%s，版本接口有响应=%s，最终原因=%s (%s)",
+                  (unsigned long)h_report.endpointProbe.attempts,
+                  (unsigned long)h_report.endpointProbe.elapsedMs,
+                  h_report.endpointProbe.listenerSeen ? "是" : "否",
+                  h_report.endpointProbe.ownershipVerified ? "是" : "否",
+                  h_report.endpointProbe.versionResponseReceived ? "是" : "否",
+                  cx_log_endpoint_reason_zh(reasonName), reasonName);
+        h_audit_event("warn", "endpoint-probe", probeText);
     }
     h_report.contexts = 0;
     if (pages) {
@@ -630,4 +799,3 @@ done:
     h_current_page = NULL; h_task_pending = FALSE; h_current_context = 0;
     return ok;
 }
-

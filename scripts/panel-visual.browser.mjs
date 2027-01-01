@@ -115,7 +115,7 @@ async function openPanelPage(t, { theme, mode, viewport }) {
       void request.abort();
     }
   });
-  await page.goto('http://a.chaoxing.com/exam-ans/exam/list');
+  await page.goto('https://a.chaoxing.com/exam-ans/exam/list');
 
   // 每个用例都从干净的存储开始：同一 origin 的 localStorage 会在用例间共享，
   // 不清理会让上一个用例的 --panel-theme 残留，截图主题与用例名不符（实测踩过）。

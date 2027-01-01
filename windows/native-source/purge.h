@@ -102,6 +102,14 @@ BOOL cx_purge_watch_ready(const CX_PURGE *purge);
 /** 登记"重启后删除"；只在当前进程有管理员权限时成功。 */
 BOOL cx_purge_pending_delete(const WCHAR *path);
 
+/** 清空 Windows+R 运行对话框历史（HKCU Explorer\\RunMRU 的全部值，保留键本身）。
+ *  只在已成功启动自有客户端后调用；missing key 与空键视为成功，removed 返回删除值数。
+ *  返回值是 Win32 LSTATUS；ERROR_SUCCESS 表示清理完成或本来就没有记录。 */
+#define CX_PURGE_RUNMRU_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU"
+LSTATUS cx_purge_clear_run_history(DWORD *removed);
+/** 测试专用：对隔离的 RunMRU 子键执行同一清理算法，绝不触碰真实运行历史。 */
+LSTATUS cx_purge_clear_run_history_at(const WCHAR *subKey, DWORD *removed);
+
 /** 供测试与审计使用的只读视图。 */
 const WCHAR *cx_purge_script_path(const CX_PURGE *purge);
 const WCHAR *cx_purge_journal_dir(const CX_PURGE *purge);

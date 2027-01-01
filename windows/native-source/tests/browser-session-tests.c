@@ -2,15 +2,43 @@
 #include "browser-extension.h"
 #include "json.h"
 #include <shellapi.h>
+#ifdef CX_TEST_OWNED_BROWSER_JOB
+#include "../browser-session.c"
+#endif
 
 static void output(const WCHAR *message) {
     char buffer[4096]; DWORD written; int n = WideCharToMultiByte(CP_UTF8, 0, message, -1, buffer, sizeof(buffer), NULL, NULL);
     if (n > 1) WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), buffer, (DWORD)n - 1, &written, NULL);
 }
 
+typedef struct {
+    CX_BROWSER_SESSION *session;
+    DWORD posted;
+} WINDOW_TEST;
+
 static BOOL CALLBACK close_owned_window(HWND window, LPARAM parameter) {
-    DWORD pid; GetWindowThreadProcessId(window, &pid);
-    if (pid == (DWORD)parameter && IsWindowVisible(window)) PostMessageW(window, WM_CLOSE, 0, 0);
+    WINDOW_TEST *test = (WINDOW_TEST *)parameter;
+    DWORD pid = 0;
+    if (!IsWindowVisible(window)) return TRUE;
+    GetWindowThreadProcessId(window, &pid);
+    if (!pid) return TRUE;
+#ifdef CX_TEST_OWNED_BROWSER_JOB
+    /* Edge may hand the window to a child before we get here. Only close
+       windows belonging to this fixture's private job, never by image name. */
+    {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        BOOL owned = FALSE;
+        if (!process) return TRUE;
+        if (test->session->job && IsProcessInJob(process, test->session->job, &owned) && owned) {
+            DWORD current = 0;
+            GetWindowThreadProcessId(window, &current);
+            if (current == pid && PostMessageW(window, WM_CLOSE, 0, 0)) ++test->posted;
+        }
+        CloseHandle(process);
+    }
+#else
+    if (pid == cx_browser_pid(test->session) && PostMessageW(window, WM_CLOSE, 0, 0)) ++test->posted;
+#endif
     return TRUE;
 }
 
@@ -115,8 +143,23 @@ void BrowserSessionTestMain(void) {
     cx_browser_destroy(second);
     if (GetFileAttributesW(secondProfile) != INVALID_FILE_ATTRIBUTES) { output(L"SECOND_PROFILE_REMAINS\n"); cx_browser_destroy(session); ExitProcess(1); }
     if (windowClose) {
-        DWORD started = GetTickCount(); EnumWindows(close_owned_window, (LPARAM)cx_browser_pid(session));
-        do { if (!cx_browser_poll(session, &running, error, 1024)) { output(error); cx_browser_destroy(session); ExitProcess(1); } if (!running) break; Sleep(20); } while ((DWORD)(GetTickCount() - started) < 15000);
+        DWORD started = GetTickCount();
+        WINDOW_TEST probe = {session, 0};
+        /* Wait for a visible window first. Inspecting only the initial PID
+           once can miss the real window or count an unrelated process exit. */
+        do {
+            EnumWindows(close_owned_window, (LPARAM)&probe);
+            if (probe.posted) break;
+            Sleep(50);
+        } while ((DWORD)(GetTickCount() - started) < 10000);
+        if (!probe.posted) { output(L"WINDOW_NOT_FOUND\n"); cx_browser_destroy(session); ExitProcess(1); }
+        output(L"WINDOW_CLOSE_POSTED\n");
+        started = GetTickCount();
+        do {
+            if (!cx_browser_poll(session, &running, error, 1024)) { output(L"WINDOW_POLL_FAILED\n"); output(error); cx_browser_destroy(session); ExitProcess(1); }
+            if (!running) break;
+            Sleep(50);
+        } while ((DWORD)(GetTickCount() - started) < 30000);
         if (running) { output(L"WINDOW_CLOSE_DID_NOT_END_SESSION\n"); cx_browser_destroy(session); ExitProcess(1); }
         output(L"PASS last-window-close cleaned\n");
     } else if (!cx_browser_close(session, error, 1024)) { output(error); cx_browser_destroy(session); ExitProcess(1); }

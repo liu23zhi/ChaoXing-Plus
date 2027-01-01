@@ -10,7 +10,8 @@ for %%d in ("%CXPLUS_ROOT%") do set "CXPLUS_ROOT=%%~fd"
 cd /d "%CXPLUS_ROOT%" || exit /b 1
 rem Native debug entry: keeps this console visible and waits for the host.
 if not exist "%CXPLUS_EXE%" (echo [windows] chaoxing_plus.exe is missing next to this launcher.& echo [windows] Build it with: windows\native-source\build-windows.cmd& exit /b 9009)
-if not defined CXPLUS_SCRIPT_BOOTSTRAP_B64 if "%~1"=="" goto local_client
+set "CXPLUS_FIRST_ARG=%~1"
+if not defined CXPLUS_SCRIPT_BOOTSTRAP_B64 if not defined CXPLUS_FIRST_ARG goto local_client
 "%CXPLUS_EXE%" --console --ui gui --show-inject-reasons %*
 set "EXIT_CODE=%ERRORLEVEL%"
 rem Keep this window open after the launcher finishes (set CXPLUS_NO_PAUSE=1 to skip).

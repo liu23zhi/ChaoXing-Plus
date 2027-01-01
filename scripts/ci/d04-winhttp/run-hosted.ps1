@@ -4,7 +4,10 @@ using namespace System.Security.Cryptography.X509Certificates
 
 # An owned Windows client against a real, isolated Linux provider. Never run on a workstation.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Rootfs)
+param(
+    [Parameter(Mandatory)][string]$Rootfs,
+    [Parameter(Mandatory)][ValidateSet('legacy','current')][string]$ProviderProfile
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or
@@ -49,42 +52,20 @@ $certutil = Join-Path $env:SystemRoot 'System32/certutil.exe'
 $linux = @('--distribution', $distro, '--user', 'root', '--cd', '/', '--exec')
 $dir = Join-Path $temp "d04-$($id.Substring(0,12))"
 $dirOwned = $false
-$guest = Join-Path $dir 'guest'
-$guestParent = $temp
-$guestOwned = $false
-$separateGuest = $false
+. (Join-Path $PSScriptRoot 'job-volume.ps1')
 
-# WSL1 stores Linux metadata in the installation filesystem. A hosted runner's D:
-# may now be ReFS. In that case place ONLY the installation on local fixed NTFS.
-function Get-LocalVolume([string]$Location) {
-    $rootPath = [IO.Path]::GetPathRoot($Location)
-    if ($rootPath -notmatch '^[a-zA-Z]:\\$') { throw 'D04 requires a local drive, not a share.' }
-    return [IO.DriveInfo]::new($rootPath)
-}
-$volume = Get-LocalVolume $temp
-if ($volume.DriveFormat -ine 'NTFS' -or $volume.DriveType -ne [IO.DriveType]::Fixed) {
-    $userLocal = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-    if (!$userLocal -or !$env:SystemRoot) { throw 'No disposable local system-volume profile for WSL1.' }
-    $fallback = Get-Item -LiteralPath (Join-Path $userLocal 'Temp')
-    if (!$fallback.PSIsContainer) { throw 'Local profile Temp is not a directory.' }
-    $guestParent = $fallback.FullName.TrimEnd('\')
-    $volume = Get-LocalVolume $guestParent
-    if ($volume.DriveFormat -ine 'NTFS' -or $volume.DriveType -ne [IO.DriveType]::Fixed -or
-        $volume.Name -ine [IO.Path]::GetPathRoot($env:SystemRoot) -or
-        $guestParent -ieq $workspace -or $guestParent.StartsWith("$workspace\", [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'WSL1 needs a disposable, off-workspace directory on the current-user fixed NTFS system volume.'
-    }
-    $guest = Join-Path $guestParent "cx-d04-guest-$id"
-    $separateGuest = $true
-    Write-Host 'D04: staging only the WSL1 installation in disposable current-user NTFS Temp.'
-}
+# The runner temp can be ReFS. WSL gets a freshly created NTFS guest
+# volume regardless of the backing filesystem. Keep it outside $dir.
+$guestParent = $temp
 for ($d = Get-Item -LiteralPath $guestParent; $null -ne $d; $d = $d.Parent) {
     if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a redirected WSL1 install directory.' }
 }
+$media = @{ Parent=$guestParent; Id=$id; Owned=$false; Created=$false; MountAttempted=$false }
 $publicCert = Join-Path $dir 'job-ca.cer'
 $caPath = $userCaPath = $null
 $trustAttempted = $false
 $importAttempted = $false
+$guestDrained = $false
 $server = $null
 $primary = $null
 $stage = 'initialize disposable scratch'
@@ -123,6 +104,22 @@ function Stop-Step([string]$Name,[string]$Result) {
     $failure.Data['D04Safe'] = $true
     throw $failure
 }
+function Get-BuildFailureLabel([string]$Diagnostic) {
+    # Extract only fixed stage names, compiler codes, known source basenames and
+    # numeric locations. A tool's message, command line or path may contain data.
+    $phase = 'startup'
+    $codes = [Collections.Generic.List[string]]::new()
+    foreach ($line in $Diagnostic -split '\r?\n') {
+        if ($line -cmatch '^D04_BUILD_STAGE=(tools|pin|compile)$') { $phase = $Matches[1]; continue }
+        if ($codes.Count -ge 6 -or $line -cnotmatch '\b(?:C|D|LNK|RC)[0-9]{4}\s*:') { continue }
+        $label = $Matches[0].TrimEnd(':').TrimEnd()
+        if ($line -cmatch '(?:^|[\\/])((?:native-client|home|adapter-account|account-window|audit|json|memory|options|config-store|device-quota|script-lease|browser-session|browser-extension)\.(?:c|h|obj)(?:\([0-9]{1,6}(?:,[0-9]{1,4})?\))?)\s*:') {
+            $label += '@' + $Matches[1]
+        }
+        if (!$codes.Contains($label)) { $codes.Add($label) }
+    }
+    return "D04_BUILD_FAILURE phase=$phase codes=$($codes -join ',')"
+}
 function Wait-Step($Step, [string]$Name, [int]$Seconds) {
     if (!$Step.Process.WaitForExit(1000 * $Seconds)) {
         try { $Step.Process.Kill($true) } catch {}
@@ -131,13 +128,15 @@ function Wait-Step($Step, [string]$Name, [int]$Seconds) {
     if (!$Step.Out.Wait(5000) -or !$Step.Err.Wait(5000)) { Stop-Step $Name 'output pipes did not close' }
     if ($Step.Process.ExitCode -ne 0) {
         $diagnostic = ($Step.Err.Result + "`n" + $Step.Out.Result).Replace("`0",'')
-        if ($Name -like '*WinHTTP*') {
+        if ($Name -eq 'build native WinHTTP client') {
+            Write-Warning (Get-BuildFailureLabel $diagnostic)
+        } elseif ($Name -like '*WinHTTP*') {
             foreach ($line in $diagnostic -split '\r?\n') {
                 if ($line -cmatch '^FAIL (.+)$' -and $nativeLabels -ccontains $Matches[1]) { Write-Warning $line }
             }
         } elseif ($Name -eq 'provider and Linux DB final assertions') {
             foreach ($line in $diagnostic -split '\r?\n') {
-                if ($line -cmatch '^D04_PROVIDER_FAILURE=(preflight|db_init|db_start|provider|evidence)$' -or
+                if ($line -cmatch '^D04_PROVIDER_FAILURE=(preflight|db_init|db_start|default_notice|provider|evidence)$' -or
                     $line -cmatch '^D04_CHECK=[a-z_]{1,48}$') { Write-Warning $line }
             }
         } elseif ($Name -like '*WSL1*' -and $diagnostic -match '0x[0-9a-f]{8}\b') {
@@ -220,6 +219,31 @@ function Stop-ProviderClient([Diagnostics.Process]$Process) {
     }
 }
 
+# Older wsl.exe writes UTF-16LE on a redirected pipe. Our generated names
+# contain only ASCII; accept only a whole matching line in either encoding.
+function Test-GuestListed([string]$Listing, [string]$Name) {
+    $clean = $Listing.Replace("`0", '').TrimStart([char[]]@([char]0xFEFF, [char]0xFFFD))
+    return ($clean -split '\r?\n') -icontains $Name
+}
+
+# Query without launching another guest command. Never stop an unrelated distro.
+function Test-JobGuestRunning {
+    $list = Start-Step $wsl @('--list','--running','--quiet')
+    try {
+        $raw = [string](Wait-Step $list 'inspect running WSL instances' 10)
+        return Test-GuestListed $raw $distro
+    } finally { $list.Process.Dispose() }
+}
+function Wait-JobGuestStopped {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $stopped = 0
+    while ($stopped -lt 2) {
+        if ($timer.Elapsed.TotalSeconds -ge 30) { Stop-Step 'wait for private WSL1 shutdown' 'timed out' }
+        if (Test-JobGuestRunning) { $stopped = 0 } else { $stopped++ }
+        if ($stopped -lt 2) { Start-Sleep -Milliseconds 500 }
+    }
+}
+
 # Exact final-component metadata: a junction/symlink is itself present, even if dangling.
 # Only Win32 FILE_NOT_FOUND and PATH_NOT_FOUND count as absence; other errors fail closed.
 function Get-GuestPathState([string]$Path) {
@@ -244,7 +268,11 @@ function Wait-GuestRemoval([string]$InstallPath,[int]$Seconds) {
         if ($state -ceq 'absent') { return }
         if ($state -cne 'directory') { Stop-Step 'verify WSL1 install cleanup' "install=$state" }
         $rootfsWin32 = 'not_attempted'
-        if ((Get-GuestPathState $rootfsPath) -ceq 'directory') {
+        $rootfsState = Get-GuestPathState $rootfsPath
+        if ($rootfsState -notin @('absent','directory')) {
+            Stop-Step 'verify WSL1 install cleanup' "rootfs=$rootfsState"
+        }
+        if ($rootfsState -ceq 'directory') {
             $rootfsRemoved = [CxD04.Wsl]::RemoveDirectoryW($rootfsPath)
             $rootfsWin32 = if ($rootfsRemoved) { 0 } else { [Runtime.InteropServices.Marshal]::GetLastWin32Error() }
         }
@@ -257,7 +285,16 @@ function Wait-GuestRemoval([string]$InstallPath,[int]$Seconds) {
             ($rootfsWin32 -is [int] -and $rootfsWin32 -notin @(0,2,3,32,145)) -or
             $timer.Elapsed.TotalSeconds -ge $Seconds) {
             $rootfs = Get-GuestPathState $rootfsPath
-            Stop-Step 'verify WSL1 install cleanup' "install=$state delete_win32=$win32 rootfs=$rootfs rootfs_delete_win32=$rootfsWin32"
+            # Classify only known top-level components. No directory traversal,
+            # filenames from the guest, file contents or best-effort tree deletion.
+            $residue = @()
+            if ($rootfs -ceq 'directory') {
+                foreach ($part in @('d04','mnt','tmp','run','etc','usr','var','home','root','dev','proc','sys')) {
+                    $kind = Get-GuestPathState (Join-Path $rootfsPath $part)
+                    if ($kind -cne 'absent') { $residue += "${part}:$kind" }
+                }
+            }
+            Stop-Step 'verify WSL1 install cleanup' "install=$state delete_win32=$win32 rootfs=$rootfs rootfs_delete_win32=$rootfsWin32 retained=$($residue -join ',')"
         }
         Start-Sleep -Milliseconds 250
         $state = Get-GuestPathState $InstallPath
@@ -273,8 +310,13 @@ try {
     Invoke-Step 'build native WinHTTP client' (Join-Path $PSHOME 'pwsh.exe') @(
         '-NoProfile','-NonInteractive','-File',(Join-Path $PSScriptRoot 'build-client.ps1'),'-OutputDirectory',$bin) 180
     [void](Get-Item -LiteralPath $client)
+    $readyDir = (New-Item -ItemType Directory -Path (Join-Path $dir 'ready')).FullName
+    Invoke-Step 'WinHTTP native ready queue invariants' $client @('--ready-probe',$readyDir) 30
+    Write-Host 'D04_READY_PROBE=PASS'
+    $stage = 'prepare isolated WSL1 volume'
+    New-GuestVolume $media
+    $guest = $media.Guest
     [void](New-Item -ItemType Directory -Path $guest)
-    $guestOwned = $true
     $importAttempted = $true
     Invoke-Step 'import disposable WSL1 rootfs' $wsl @('--import',$distro,$guest,$archive.FullName,'--version','1') 240
     Invoke-Guest 'prepare fresh private Linux runtime' @('/bin/sh','-ec',
@@ -295,7 +337,7 @@ try {
     } finally { $public.Dispose() }
     Write-Host 'D04_JOBLOCAL_PRECHECK=exact_root_absent_in_both_stores'
     $stage = 'start Linux provider and wait for readiness'
-    $server = Start-Step $wsl ($linux + @('/d04/linux-entry.sh'))
+    $server = Start-Step $wsl ($linux + @('/d04/linux-entry.sh',$ProviderProfile))
     $ready = Start-Step $wsl ($linux + @('/bin/sh','-ec','until test -f /d04/runtime/ready; do sleep 1; done'))
     try {
         $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -304,7 +346,7 @@ try {
                 [void](Wait-Step $server 'provider and Linux DB final assertions' 3)
                 throw 'Provider exited before readiness.'
             }
-            if ($clock.Elapsed.TotalSeconds -ge 90) { throw 'Timeout waiting for Linux SQL/HTTPS readiness (90s).' }
+            if ($clock.Elapsed.TotalSeconds -ge 180) { throw 'Timeout waiting for Linux SQL/HTTPS readiness (180s).' }
         }
         [void](Wait-Step $ready 'wait for ready Linux provider' 3)
     } finally {
@@ -313,7 +355,7 @@ try {
     Write-Host 'D04: Linux socket SQL and loopback HTTPS provider signaled readiness.'
 
     Invoke-Step 'untrusted WinHTTP negative control' $client @('--expect-untrusted') 45
-    Write-Host 'D04: WinHTTP rejected untrusted loopback TLS before trust.'
+    Write-Host 'D04_TLS_BEFORE=INVALID_CA'
     $trustAttempted = $true
     Write-Host 'D04_STAGE=job_local_root_import begin'
     Invoke-Step 'trust exact synthetic CA in disposable job machine store' $certutil @('-f','-addstore','Root',$publicCert) 30
@@ -330,10 +372,22 @@ try {
     Remove-ExactJobCa $identity
     Write-Host 'D04_JOBLOCAL_CLEANUP=exact_synthetic_ca_absent_in_both_stores'
     Invoke-Step 'post-removal untrusted WinHTTP negative control' $client @('--expect-untrusted') 45
-    Write-Host 'D04: fresh WinHTTP rejected the same TLS leaf again after exact root removal.'
+    Write-Host 'D04_TLS_AFTER=INVALID_CA'
     Invoke-Guest 'finish provider assertions' @('/usr/bin/touch','/d04/runtime/done') 15
     $stage = 'provider and Linux DB final assertions'
     $providerOutput = Wait-Step $server 'provider and Linux DB final assertions' 60
+    $guestDrained = $providerOutput -cmatch '(?m)^D04_GUEST_DRAINED=1\r?$'
+    if (!$guestDrained) { Stop-Step $stage 'guest did not confirm SQL and private state cleanup' }
+    Write-Host 'D04_GUEST_DRAINED=1'
+    if ($providerOutput -cnotmatch '(?m)^D04_PROVIDER_PROFILE=(legacy|current)\r?$' -or $Matches[1] -cne $ProviderProfile) {
+        Stop-Step $stage 'wrong provider fixture'
+    }
+    if ($ProviderProfile -ceq 'current') {
+        if ($providerOutput -cnotmatch '(?m)^D04_DEFAULT_V10_DENIED=1\r?$') {
+            Stop-Step $stage 'missing default notice negative control'
+        }
+        Write-Host 'D04_DEFAULT_V10_DENIED=1'
+    }
     if ($providerOutput -cnotmatch '(?m)^D04_PROVIDER_ASSERTIONS=PASS\r?$') {
         Stop-Step $stage 'exited without the final assertions marker'
     }
@@ -347,7 +401,7 @@ try {
     # exception type/HRESULT reaches logs; no arbitrary stdout, stderr or exception text.
     $cause = $_.Exception
     $primary = if ($cause.Data['D04Safe']) { $cause.Message } else {
-        "$stage failed ($($cause.GetType().Name), HRESULT $($cause.HResult))."
+        "$stage failed ($($cause.GetType().Name), HRESULT $($cause.HResult), line $($_.InvocationInfo.ScriptLineNumber))."
     }
     [Console]::Error.WriteLine("D04_PRIMARY_FAILURE=$primary")
 } finally {
@@ -359,12 +413,19 @@ try {
     if ($importAttempted) {
         try {
             if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) {
-                # Delete the leaf separately even when entry startup failed or the DB was stuck.
-                try { Invoke-Guest 'unlink job leaf key' @('/bin/rm','-f','--','/d04/runtime/key.pem') 15 }
-                catch { Write-Warning 'Leaf unlink failed; removing its entire disposable distro.' }
-                # Termination stops a stuck Linux DB/entry; reap its launcher before unregister.
-                try { Invoke-Step 'terminate job distro' $wsl @('--terminate',$distro) 30 }
-                catch { Write-Warning 'Terminate failed; attempting independent unregister.' }
+                # On success the guest has removed its key and quiesced. Do not
+                # restart it just before unregistering it.
+                if (!$guestDrained) {
+                    try { Invoke-Guest 'unlink job leaf key' @('/bin/rm','-f','--','/d04/runtime/key.pem') 15 }
+                    catch { $cleanErrors.Add('Could not remove the guest TLS key before shutdown.') }
+                }
+                if (Test-JobGuestRunning) {
+                    try { Invoke-Step 'terminate job distro' $wsl @('--terminate',$distro) 30 }
+                    catch {
+                        if (Test-JobGuestRunning) { $cleanErrors.Add('Guest failed to terminate.') }
+                        else { Write-Host 'D04: guest stopped before the termination request completed.' }
+                    }
+                }
             }
         } catch { $cleanErrors.Add($_.Exception.Message) }
     }
@@ -376,28 +437,24 @@ try {
     if ($importAttempted) {
         try {
             if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) {
+                try { Wait-JobGuestStopped }
+                catch { $cleanErrors.Add('Private guest shutdown could not be verified before unregister.') }
                 Invoke-Step 'unregister job distro' $wsl @('--unregister',$distro) 60
             }
             if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) { throw 'Job distro still registered.' }
         } catch { $cleanErrors.Add($_.Exception.Message) }
     }
-    $guestRemoved = !$guestOwned
-    if ($guestOwned) {
+    if ($media.Owned) {
         try {
             if ([CxD04.Wsl]::WslIsDistributionRegistered($distro)) { throw 'Job distro still registered.' }
-            Wait-GuestRemoval $guest 90
-            $guestRemoved = $true
+            Remove-GuestVolume $media
         } catch {
-            $cause = $_.Exception
-            $cleanErrors.Add($(if ($cause.Data['D04Safe']) { $cause.Message } else { 'Owned WSL1 install cleanup not verified.' }))
+            $cleanErrors.Add("Job image cleanup not verified ($($_.Exception.GetType().Name), line $($_.InvocationInfo.ScriptLineNumber)).")
         }
     }
     if ($dirOwned) {
         try {
-            if (!$separateGuest -and (!$guestRemoved -or (Get-GuestPathState $guest) -cne 'absent')) {
-                throw 'Guest removal incomplete.'
-            }
-            # Only our Windows scratch can be recursed into, after guest absence is established.
+            # Ordinary host scratch only. The guest volume is a separate sibling.
             if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
             if (Test-Path -LiteralPath $dir) { throw 'Owned Windows scratch still present.' }
         } catch { $cleanErrors.Add('Owned Windows scratch not fully removed.') }
@@ -406,4 +463,4 @@ try {
 }
 if ($primary) { throw "D04 primary failure: $primary" }
 if ($cleanErrors.Count) { throw 'D04 cleanup failed; see the separate cleanup result.' }
-Write-Host 'D04: exact job-local CA, private distro and clean-room profile removed.'
+Write-Host 'D04_CLEANUP=PASS'

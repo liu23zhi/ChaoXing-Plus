@@ -21,7 +21,12 @@ import { sleep } from '../runtime/dom.js';
 import { readOrdinaryCourseAttachments } from '../runtime/ordinary-course-attachments.js';
 import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { isBrowserExamPreviewPath } from '../extension-exam-preview.js';
-import { reportBrowserExamDiagnostic } from '../runtime/browser-exam-diagnostics.js';
+import {
+  classifySearchFailureReason,
+  isWinHostDebugMode,
+  reportBrowserExamDiagnostic,
+  reportSearchDiagnostic
+} from '../runtime/browser-exam-diagnostics.js';
 import { requestExamPreviewConfirmation } from '../runtime/browser-exam-preview.js';
 import { usesOrdinaryDeviceAdmission } from '../runtime/device-identity.js';
 import { commonWork, enableCopy, playMedia } from '../utils/index.js';
@@ -61,7 +66,13 @@ import {
 } from './common.js';
 import { resolveStudyAutomationFlags } from './study-panel-state.js';
 import { resolveManualAnswerState } from './cx-manual-state.js';
+import {
+  clearManualEditedRoot,
+  clearManualEditedRoots,
+  observeManualAnswerChanges
+} from './cx-manual-state.js';
 import { resetCxQuestionAnswers } from './cx-answer-reset.js';
+import { createQuestionImageSession, imageOptionTexts } from './question-image-session.js';
 import { createCxAnswerRunScope } from './cx-answer-run-scope.js';
 import { observeChapterSubmission } from './cx-chapter-submission.js';
 import { dismissChapterSubmissionDialog, submitChapterSubmissionConfirmation } from './cx-chapter-dialog.js';
@@ -2946,6 +2957,52 @@ function notifyManualAnswerRequired(results: RetryFailureSnapshot[]) {
   $console.warn(manualAnswerRequiredMessage);
 }
 
+function serializeSearchDebugDetail(infos: SearchInformation[]): string {
+  try {
+    return JSON.stringify(
+      infos.map((info) => ({
+        name: info.name,
+        error: info.error,
+        response: info.response,
+        resultCount: Array.isArray(info.results) ? info.results.length : 0
+      }))
+    );
+  } catch {
+    return infos.map((info) => String(info.error || '')).filter(Boolean).join('; ');
+  }
+}
+
+function reportSearchOutcome(
+  kind: 'search' | 'ai-fallback',
+  infos: SearchInformation[],
+  startedAt: number
+) {
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  const debugMode = isWinHostDebugMode();
+  const rawDetail = debugMode ? serializeSearchDebugDetail(infos) : undefined;
+  const answerCount = infos.reduce(
+    (sum, info) => sum + (Array.isArray(info.results) ? info.results.filter((item) => Boolean(item && item.answer)).length : 0),
+    0
+  );
+  if (answerCount > 0) {
+    reportSearchDiagnostic({ kind, status: 'ok', durationMs, count: answerCount, rawDetail });
+    return;
+  }
+  const hasFailure = infos.some((info) => Boolean(info.error || info.response?.error));
+  if (hasFailure) {
+    reportSearchDiagnostic({
+      kind,
+      status: 'error',
+      reason: classifySearchFailureReason(infos),
+      durationMs,
+      count: 0,
+      rawDetail
+    });
+    return;
+  }
+  reportSearchDiagnostic({ kind, status: 'empty', reason: 'no-answer', durationMs, count: 0, rawDetail });
+}
+
 async function appendAIFallbackSearchInfos(
   searchInfos: SearchInformation[],
   workOptions: Pick<CommonWorkOptions, 'enableAIFallbackAnswer' | 'deepThinking' | 'aiFallbackFailureAction'>,
@@ -2954,19 +3011,25 @@ async function appendAIFallbackSearchInfos(
     type: string;
     optionsText: string;
     questionEvidence?: QuestionEvidence;
+    fallbackEvidence?: () => Promise<QuestionEvidence>;
   }
 ) {
   if (await notifyTikuAdapterInsufficientBalance(searchInfos) || !workOptions.enableAIFallbackAnswer || hasAnyResolvedSearchResults(searchInfos)) {
     return searchInfos;
   }
 
+  const aiStartedAt = Date.now();
+  const fallbackEvidence = await payload.fallbackEvidence?.() ?? payload.questionEvidence;
   const fallbackInfos = await requestTikuAdapterAIFallback(getStoredTikuAdapterConfig(), {
     title: payload.title,
     type: payload.type,
-    options: payload.optionsText,
-    questionEvidence: payload.questionEvidence,
+    options: fallbackEvidence?.questionScreenshot
+      ? imageOptionTexts(payload.optionsText.split('\n'), fallbackEvidence).join('\n')
+      : payload.optionsText,
+    questionEvidence: fallbackEvidence,
     deepThinking: workOptions.deepThinking === true
   });
+  reportSearchOutcome('ai-fallback', fallbackInfos, aiStartedAt);
   const fallbackError = fallbackInfos[0]?.response?.error;
   await notifyTikuAdapterInsufficientBalance(fallbackInfos);
 
@@ -3577,7 +3640,13 @@ export const CXProject = Project.create({
         ['作业', '/mooc2/work/dowork']
       ],
       async oncomplete() {
-        await mappingRecognize(document);
+        // Optional encrypted-font restoration may wait for a remote mapping.
+        // Run it in the background so its network budget cannot delay later
+        // scripts or panel rendering. The answer path may still await the same
+        // shared in-flight lookup before it actually searches this document.
+        void mappingRecognize(document).catch((error) => {
+          console.error('[chaoxing-plus] script 超星学习通.cxSecretFontRecognize failed:', error);
+        });
       }
     },
     jfkGuide: {
@@ -6320,6 +6389,7 @@ const JobRunner = {
       return result;
     };
 
+    const imageSession = createQuestionImageSession(getStoredTikuAdapterConfig, answerRun.capture, { disableOptionalImages: isWindowsHostRuntime() });
     const deduplicateSearchRequest = createSearchRequestDeduplicator<SearchInformation[]>();
     const createChapterWorker = (
       questionRoots: HTMLElement[],
@@ -6343,21 +6413,27 @@ const JobRunner = {
         answerSeparators: answerSeparators.split(',').map((s) => s.trim()),
         answerMatchMode: answerMatchMode === 'includes' ? 'similar' : answerMatchMode,
         answerer: async (elements, ctx) => {
-          const title = chapterTestTaskQuestionTitleTransform(elements.title);
+          const title = chapterTestTaskQuestionTitleTransform(elements.title) || (elements.title?.some(node =>
+            node?.querySelector?.('img,svg,canvas,math,mjx-container,.katex,.MathJax')) ? '[题干附图]' : '');
           if (!title) {
             throw new Error('题目为空，请查看题目是否为空，或者忽略此题');
           }
 
           const questionType = resolveChapterQuestionType(ctx.root, elements);
-          const questionEvidence = extractQuestionImageEvidence(elements.title ?? [], ctx.elements.options);
+          const legacyEvidence = extractQuestionImageEvidence(elements.title ?? [], ctx.elements.options);
           const optionTexts = questionType === 'completion' ? [] : extractQuestionOptionTexts(ctx.elements.options);
-          const optionsText = optionTexts.join('\n');
-          const cacheIdentity = { type: questionType ?? 'unknown', options: optionTexts, questionEvidence };
+          const images = await imageSession.prepare(ctx.root, elements.title ?? [], ctx.elements.options,
+            title, optionTexts.join('\n'), legacyEvidence, Boolean(workerOptions.forceAIFallbackOnly));
+          const questionEvidence = images.evidence;
+          const optionsText = imageOptionTexts(optionTexts, questionEvidence).join('\n');
+          const cacheIdentity = { type: questionType ?? 'unknown', options: optionTexts, questionEvidence: images.identity };
           ctx.searchIdentity = cacheIdentity;
 
           const provider = async () => {
             const request = async () => {
               await sleep((searchDelaySeconds ?? 3) * 1000);
+              images.check();
+              const searchStartedAt = Date.now();
               const baseInfos = workerOptions.forceAIFallbackOnly
                 ? []
                 : await defaultAnswerWrapperHandler(answererWrappers, {
@@ -6368,6 +6444,10 @@ const JobRunner = {
                     deepThinking,
                     skipCache: Boolean(workerOptions.skipCache)
                   });
+              if (!workerOptions.forceAIFallbackOnly) {
+                reportSearchOutcome('search', baseInfos, searchStartedAt);
+              }
+              images.observe(baseInfos);
               return withTikuAdapterAdminWarnings(
                 appendAIFallbackSearchInfos(
                   baseInfos,
@@ -6376,13 +6456,14 @@ const JobRunner = {
                     title,
                     type: questionType ?? 'unknown',
                     optionsText,
-                    questionEvidence
+                    questionEvidence,
+                    fallbackEvidence: images.fallback
                   }
                 )
               );
             };
             const requestKey = JSON.stringify([
-              title, questionType ?? 'unknown', optionsText, questionEvidence,
+              title, questionType ?? 'unknown', optionsText, images.identity,
               Boolean(workerOptions.forceAIFallbackOnly), enableAIFallbackAnswer, deepThinking, aiFallbackFailureAction
             ]);
             return workerOptions.skipCache === true ? request() : deduplicateSearchRequest(requestKey, request);
@@ -6518,6 +6599,7 @@ const JobRunner = {
           if (workerOptions.suppressWorkResultsPanelUpdate) return;
           workResultsMethods().setResults?.(simplifyCxWorkResults(res, chapterTestTaskQuestionTitleTransform));
           workResultsMethods().updateWorkStateByResults?.(res);
+          bindChapterManualObserver(res);
         },
         async onElementSearched(elements) {
           const type = resolveQuestionType(elements.type[0] ?? elements.options[0]?.closest('.TiMu') ?? frameDocument);
@@ -6543,25 +6625,50 @@ const JobRunner = {
         }
       }))));
 
+    let stopChapterManualObserver: (() => void) | undefined;
+    const clearChapterManualObserver = () => {
+      stopChapterManualObserver?.();
+      stopChapterManualObserver = undefined;
+    };
+    const bindChapterManualObserver = (res: Array<{ ctx?: { root?: HTMLElement; elements?: { options?: HTMLElement[] } } }>) => {
+      clearChapterManualObserver();
+      if (typeof observeManualAnswerChanges !== 'function') return;
+      const targets = res.flatMap((item, index) => {
+        const root = item.ctx?.root;
+        if (!root) return [];
+        const type = resolveQuestionTypeForWork(root, item.ctx, false) ?? resolveAnswerSearchType(root, false);
+        return [{ root, index, type }];
+      });
+      stopChapterManualObserver = observeManualAnswerChanges({
+        targets,
+        getResult: (index) => workResultsMethods().getResults?.()?.[index],
+        onSync: (index, patch) => workResultsMethods().patchResult?.(index, patch)
+      });
+    };
+
     const cacheableResults: SimplifyWorkResult[] = [];
     const worker = createChapterWorker(roots, {
       onCacheableResult(result) {
         cacheableResults.push(result);
       }
     });
-    const clearRuntimeControls = () => { if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.(); };
+    const clearRuntimeControls = () => {
+      clearChapterManualObserver();
+      if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.();
+    };
     let taskBusy = true;
     let uploadInProgress = false;
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: frameDocument,
-      prepareReset: () => { answerRun.cancel(); taskBusy = false; uploadInProgress = false; },
+      prepareReset: () => { clearChapterManualObserver(); imageSession.expire(); answerRun.cancel(); taskBusy = false; uploadInProgress = false; },
       getQuestions: () => roots.map((root) => ({ question: chapterTestTaskQuestionTitleTransform(Array.from(root.querySelectorAll<HTMLElement>('.Zy_TItle .clearfix'))),
         type: normalizeResultQuestionType(resolveAnswerSearchType(root)), requested: false, resolved: false, searchInfos: [] })),
       authorizeReset: requireTikuWorkAgreement,
       clearAnswers: async () => {
         if (usesBrowserAgreementGate()) await waitForTabAnswerContinue(frameDocument);
         await requireTikuWorkAgreement();
+        if (typeof clearManualEditedRoots === 'function') clearManualEditedRoots(roots);
         resetCxQuestionAnswers(roots);
       },
       isRunning: () => worker.isRunning || taskBusy || uploadInProgress || tikuAdapterBalanceRecoveryState.paused,
@@ -6591,8 +6698,9 @@ const JobRunner = {
         if (!answerRun.isCurrent(retryRun)) return undefined;
         if (resetAnswer) resetCxQuestionAnswers([root]);
 
+        if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
         resetTikuAdapterBalanceGuard(getStoredTikuAdapterConfig());
-        workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+        workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
 
         const chapterRetryCorrelationId = buildChapterCorrelationId(CXAnalyses.getCurrentChapterStayKey(), {
           targetJobId: frame.getAttribute('jobid') ?? frame.getAttribute('data') ?? '',
@@ -6647,7 +6755,8 @@ const JobRunner = {
           maxAttempts,
           error: latestResult.error ?? ''
         }, undefined, { correlationId: chapterActionCorrelationId });
-        workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+        if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
+        workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
 
         try {
           const retryWorker = createChapterWorker([root], {
@@ -6666,6 +6775,7 @@ const JobRunner = {
               cacheableResults.push(simplified);
               workResultsMethods().patchResult?.(index, {
                 ...simplified,
+                searching: false,
                 retrying: false,
                 manual: false
               });
@@ -6678,10 +6788,16 @@ const JobRunner = {
         }
       }
 
-      workResultsMethods().patchResult?.(index, {
-        retrying: false,
-        error: latestResult.result?.finish ? undefined : latestResult.error
-      });
+      if (!latestResult.result?.finish) {
+        const finalSimplified = simplifyWorkResult([latestResult], chapterTestTaskQuestionTitleTransform)[0];
+        workResultsMethods().patchResult?.(index, {
+          ...(finalSimplified ?? {}),
+          searching: false,
+          retrying: false,
+          manual: false,
+          error: latestResult.error
+        });
+      }
       return latestResult;
     }
 
@@ -7617,6 +7733,7 @@ function workOrExam(
     }, undefined, { correlationId: workExamCorrelationId });
   }
 
+  const imageSession = createQuestionImageSession(getStoredTikuAdapterConfig, answerRun.capture, { disableOptionalImages: isWindowsHostRuntime() });
   const deduplicateSearchRequest = createSearchRequestDeduplicator<SearchInformation[]>();
   const createWorkOrExamWorker = (
     questionRoots: string | HTMLElement[],
@@ -7629,7 +7746,7 @@ function workOrExam(
     answerRun.track(trackTikuAdapterWorker(authorizeManualAnswer(new OCSWorker({
       root: questionRoots,
       elements: {
-        title: (root) => Array.from(root.querySelectorAll<HTMLElement>(workOrExamTitleSelector)).filter((element) => Boolean(element.textContent?.trim())),
+        title: (root) => Array.from(root.querySelectorAll<HTMLElement>(workOrExamTitleSelector)).filter((element) => Boolean(element.textContent?.trim() || element.querySelector('img,svg,canvas,math,mjx-container,.katex,.MathJax'))),
         options: '.answerBg .answer_p, .textDIV, .eidtDiv',
         type: questionTypeInputSelector,
         lineAnswerInput: '.line_answer input[name^=answer]',
@@ -7644,22 +7761,28 @@ function workOrExam(
         if (!elements.title) {
           throw new Error('题目为空，请查看题目是否为空，或者忽略此题');
         }
-        const title = workOrExamQuestionTitleTransform(elements.title);
+        const title = workOrExamQuestionTitleTransform(elements.title) || (elements.title?.some(node =>
+            node?.querySelector?.('img,svg,canvas,math,mjx-container,.katex,.MathJax')) ? '[题干附图]' : '');
         if (!title) {
           throw new Error('题目为空，请查看题目是否为空，或者忽略此题');
         }
 
         const typeRoot = resolveWorkOrExamQuestionTypeRoot(elements) ?? elements.options[0]?.closest('.singleQuesId, .questionLi') ?? document;
         const questionType = resolveAnswerSearchType(typeRoot) ?? inferQuestionTypeFromOptionElements(ctx.elements.options);
-        const questionEvidence = extractQuestionImageEvidence(elements.title ?? [], ctx.elements.options);
+        const legacyEvidence = extractQuestionImageEvidence(elements.title ?? [], ctx.elements.options);
         const optionTexts = questionType === 'completion' ? [] : extractQuestionOptionTexts(ctx.elements.options);
-        const optionsText = optionTexts.join('\n');
-        const cacheIdentity = { type: questionType ?? 'unknown', options: optionTexts, questionEvidence };
+        const images = await imageSession.prepare(ctx.root, elements.title ?? [], ctx.elements.options,
+          title, optionTexts.join('\n'), legacyEvidence, false);
+        const questionEvidence = images.evidence;
+        const optionsText = imageOptionTexts(optionTexts, questionEvidence).join('\n');
+        const cacheIdentity = { type: questionType ?? 'unknown', options: optionTexts, questionEvidence: images.identity };
         ctx.searchIdentity = cacheIdentity;
 
         const provider = async () => {
           const request = async () => {
             await sleep((searchDelaySeconds ?? 3) * 1000);
+            images.check();
+            const searchStartedAt = Date.now();
             const baseInfos = await defaultAnswerWrapperHandler(answererWrappers, {
               type: questionType,
               title,
@@ -7668,6 +7791,8 @@ function workOrExam(
               deepThinking,
               skipCache: Boolean(workerOptions.skipCache)
             });
+            reportSearchOutcome('search', baseInfos, searchStartedAt);
+            images.observe(baseInfos);
             return withTikuAdapterAdminWarnings(
               appendAIFallbackSearchInfos(
                 baseInfos,
@@ -7676,13 +7801,14 @@ function workOrExam(
                   title,
                   type: questionType ?? 'unknown',
                   optionsText,
-                  questionEvidence
+                  questionEvidence,
+                  fallbackEvidence: images.fallback
                 }
               )
             );
           };
           const requestKey = JSON.stringify([
-            title, questionType ?? 'unknown', optionsText, questionEvidence,
+            title, questionType ?? 'unknown', optionsText, images.identity,
             false, enableAIFallbackAnswer, deepThinking, aiFallbackFailureAction
           ]);
           return workerOptions.skipCache === true ? request() : deduplicateSearchRequest(requestKey, request);
@@ -7834,11 +7960,38 @@ function workOrExam(
         if (preview_mode) {
           workResultsMethods().setResults?.(simplified);
           workResultsMethods().updateWorkStateByResults?.(res);
+          bindWorkOrExamManualObserver(res, 0);
         } else {
           workResultsMethods().appendResults?.(simplified);
+          const totalAfterAppend = workResultsMethods().getResults?.()?.length ?? simplified.length;
+          bindWorkOrExamManualObserver(res, Math.max(0, totalAfterAppend - simplified.length));
         }
       }
     })), workerOptions.retainForBalanceRecovery === true));
+
+  let stopWorkOrExamManualObserver: (() => void) | undefined;
+  const clearWorkOrExamManualObserver = () => {
+    stopWorkOrExamManualObserver?.();
+    stopWorkOrExamManualObserver = undefined;
+  };
+  const bindWorkOrExamManualObserver = (
+    res: Array<{ ctx?: { root?: HTMLElement; elements?: { options?: HTMLElement[] } } }>,
+    baseIndex: number
+  ) => {
+    clearWorkOrExamManualObserver();
+    if (typeof observeManualAnswerChanges !== 'function') return;
+    const targets = res.flatMap((item, offset) => {
+      const root = item.ctx?.root;
+      if (!root) return [];
+      const questionType = resolveQuestionTypeForWork(root, item.ctx, false) ?? resolveAnswerSearchType(root, false);
+      return [{ root, index: baseIndex + offset, type: questionType }];
+    });
+    stopWorkOrExamManualObserver = observeManualAnswerChanges({
+      targets,
+      getResult: (index) => workResultsMethods().getResults?.()?.[index],
+      onSync: (index, patch) => workResultsMethods().patchResult?.(index, patch)
+    });
+  };
 
   const worker = createWorkOrExamWorker(workOrExamQuestionSelector, { retainForBalanceRecovery: !preview_mode });
 
@@ -7862,7 +8015,8 @@ function workOrExam(
         maxAttempts,
         error: latestResult.error ?? ''
       }, undefined, { correlationId: workExamCorrelationId });
-      workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+      if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
+      workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
 
       try {
         const retryWorker = createWorkOrExamWorker([root], {
@@ -7880,6 +8034,7 @@ function workOrExam(
           if (simplified) {
             workResultsMethods().patchResult?.(index, {
               ...simplified,
+              searching: false,
               retrying: false,
               manual: false
             });
@@ -7892,10 +8047,16 @@ function workOrExam(
       }
     }
 
-    workResultsMethods().patchResult?.(index, {
-      retrying: false,
-      error: latestResult.result?.finish ? undefined : latestResult.error
-    });
+    if (!latestResult.result?.finish) {
+      const finalSimplified = simplifyWorkResult([latestResult], workOrExamQuestionTitleTransform)[0];
+      workResultsMethods().patchResult?.(index, {
+        ...(finalSimplified ?? {}),
+        searching: false,
+        retrying: false,
+        manual: false,
+        error: latestResult.error
+      });
+    }
     return latestResult;
   }
 
@@ -7988,21 +8149,26 @@ function workOrExam(
 
   if (preview_mode) {
     const liveRoots = () => queryWorkOrExamQuestionRoots();
-    const clearRuntimeControls = () => { if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.(); };
+    const clearRuntimeControls = () => {
+      clearWorkOrExamManualObserver();
+      if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.();
+    };
     let taskBusy = true;
     let uploadInProgress = false;
     let retryInFlight = false;
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: document,
-      prepareReset: () => { answerRun.cancel(); taskBusy = false; uploadInProgress = false; retryInFlight = false; },
+      prepareReset: () => { clearWorkOrExamManualObserver(); imageSession.expire(); answerRun.cancel(); taskBusy = false; uploadInProgress = false; retryInFlight = false; },
       getQuestions: () => liveRoots().map((root) => ({ question: workOrExamQuestionTitleTransform(Array.from(root.querySelectorAll<HTMLElement>(workOrExamTitleSelector))),
         type: normalizeResultQuestionType(resolveAnswerSearchType(root)), requested: false, resolved: false, searchInfos: [] })),
       authorizeReset: requireTikuWorkAgreement,
       clearAnswers: async () => {
         if (usesBrowserAgreementGate()) await waitForTabAnswerContinue();
         await requireTikuWorkAgreement();
-        resetCxQuestionAnswers(liveRoots());
+        const rootsToReset = liveRoots();
+        if (typeof clearManualEditedRoots === 'function') clearManualEditedRoots(rootsToReset);
+        resetCxQuestionAnswers(rootsToReset);
       },
       isRunning: () => worker.isRunning || taskBusy || uploadInProgress || tikuAdapterBalanceRecoveryState.paused,
       isStopped: () => worker.isStop || tikuAdapterBalanceRecoveryState.paused,
@@ -8036,8 +8202,9 @@ function workOrExam(
           if (!answerRun.isCurrent(retryRun) || liveRoots()[index] !== root) return undefined;
           if (resetAnswer) resetCxQuestionAnswers([root]);
 
+          if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
           resetTikuAdapterBalanceGuard(getStoredTikuAdapterConfig());
-          workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+          workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
 
           logDebug('info', '动作节点诊断：开始单题重答', {
             index,
@@ -8125,7 +8292,10 @@ function workOrExam(
         throw new Error('考试页面已切换或答题已暂停。');
       }
     };
-    const clearRuntimeControls = () => { if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.(); };
+    const clearRuntimeControls = () => {
+      clearWorkOrExamManualObserver();
+      if (answerRun.isCurrent(initialAnswerRun)) workResultsMethods().clearRuntimeControls?.();
+    };
     let stepwiseCurrentIndex = 0;
     let stepwiseTaskActive = true;
     let stepwiseUploadInProgress = false;
@@ -8223,8 +8393,9 @@ function workOrExam(
         assertRetryRun();
         if (resetAnswer) resetCxQuestionAnswers([root]);
 
+        if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
         resetTikuAdapterBalanceGuard(getStoredTikuAdapterConfig());
-        workResultsMethods().patchResult?.(index, { retrying: true, error: undefined, manual: false });
+        workResultsMethods().patchResult?.(index, { retrying: true, searching: false, error: undefined, manual: false });
         const retryWorker = createWorkOrExamWorker([root], {
           suppressWorkResultsPanelUpdate: true,
           skipCache: shouldSkipCacheForManualRetry(initialResult)
@@ -8289,7 +8460,7 @@ function workOrExam(
 
     workResultsMethods().setRuntimeControls?.({
       ownerDocument: document,
-      prepareReset: () => { answerRun.cancel(); stepwiseTaskActive = false; stepwiseUploadInProgress = false; stepwiseRetryInFlight = false; },
+      prepareReset: () => { clearWorkOrExamManualObserver(); imageSession.expire(); answerRun.cancel(); stepwiseTaskActive = false; stepwiseUploadInProgress = false; stepwiseRetryInFlight = false; },
       getQuestions: () => bulkResetQuestions ?? getStepwiseResults().map(({ question, type, searchIdentity }) => ({
         question, type, searchIdentity, requested: false, resolved: false, searchInfos: []
       })),
@@ -8312,6 +8483,7 @@ function workOrExam(
           assertResetRun();
           const root = queryWorkOrExamQuestionRoots()[0] ?? null;
           if (!root) break;
+          if (typeof clearManualEditedRoot === 'function') clearManualEditedRoot(root);
           resetCxQuestionAnswers([root]);
           visited.push({
             question: getStepwiseQuestionTitle(root), type: normalizeResultQuestionType(resolveAnswerSearchType(root)),
@@ -8483,11 +8655,17 @@ function simplifyCxWorkResults(
     const root: HTMLElement | undefined = ctx?.root;
     if (!root) return item;
     const type = resolveQuestionTypeForWork(root, ctx, false) ?? resolveAnswerSearchType(root, false);
-    return {
+    const simplified: SimplifyWorkResult = {
       ...item,
       type: normalizeResultQuestionType(type) ?? item.type,
       manual: resolveManualAnswerState({ root, type, result: item })
     };
+    if (simplified.manual && simplified.requested) {
+      simplified.finish = true;
+      simplified.resolved = true;
+      simplified.error = undefined;
+    }
+    return simplified;
   });
 }
 
@@ -8675,6 +8853,10 @@ async function readerAndFillHandle(searchInfos: SearchInformation[], list: HTMLE
 }
 
 async function mappingRecognize(doc: Document = document) {
+  // The overwhelming majority of pages have no font-cxsecret markers at all.
+  // Do not perform any remote lookup in that case.
+  const evidence = collectSecretFontEvidence(doc);
+  if (evidence.markedElementCount === 0) return;
   let typrMapping: Record<string, number> = Object.create({});
   try {
     const unsafeTop = topWindow as Window & Record<string, any>;
@@ -8709,10 +8891,7 @@ async function mappingRecognize(doc: Document = document) {
   // 以前这里是一道静默闸门：fontFaceEl 或映射表任一为假就整块跳过、**一个日志都不打**，
   // 页面继续留着 .font-cxsecret 的错位字形送去题库搜索，表现为「答案明明对却填错」，
   // 用户和日志都无从发现。现在把两种失败分开报出来。
-  const restorability = evaluateSecretFontRestorability(
-    collectSecretFontEvidence(doc),
-    typrMapping
-  );
+  const restorability = evaluateSecretFontRestorability(evidence, typrMapping);
   const restorabilityWarning = describeSecretFontRestorability(restorability);
   if (restorabilityWarning) {
     $console.warn(`[chaoxing-plus] ${restorabilityWarning}`, {
@@ -8792,26 +8971,37 @@ async function mappingRecognize(doc: Document = document) {
   }
 }
 
+let typrMappingLoad: Promise<Record<string, number> | undefined> | undefined;
+
 async function loadTyprMapping(): Promise<Record<string, number> | undefined> {
-  try {
-    $console.log('正在加载繁体字库。');
-    const result = await request('https://cdn.ocsjs.com/resources/font/table.json', {
-      authorize: usesBrowserAgreementGate() ? isTikuWorkAllowed : undefined,
-      type: 'fetch',
-      method: 'get',
-      responseType: 'json',
-      timeoutMs: 15000,
-      retry: { maxAttempts: 3, delayMs: 500 }
-    });
-    return result && typeof result === 'object' && Object.keys(result).length > 0
-      ? (result as Record<string, number>)
-      : undefined;
-  } catch (err) {
-    // A denied or transiently failed lookup must not cache an empty mapping.
-    if (err instanceof AgreementRequiredError) return undefined;
-    $console.error('繁体字库加载失败，请刷新页面重试：', String(err));
-    return undefined;
-  }
+  if (typrMappingLoad) return typrMappingLoad;
+  const pending = (async () => {
+    try {
+      $console.log('正在加载繁体字库。');
+      const result = await request('https://cdn.ocsjs.com/resources/font/table.json', {
+        authorize: usesBrowserAgreementGate() ? isTikuWorkAllowed : undefined,
+        type: 'fetch',
+        method: 'get',
+        responseType: 'json',
+        timeoutMs: 15000,
+        retry: { maxAttempts: 3, delayMs: 500 }
+      });
+      return result && typeof result === 'object' && Object.keys(result).length > 0
+        ? (result as Record<string, number>)
+        : undefined;
+    } catch (err) {
+      // A denied or transiently failed lookup must not cache an empty mapping.
+      if (err instanceof AgreementRequiredError) return undefined;
+      $console.error('繁体字库加载失败，请刷新页面重试：', String(err));
+      return undefined;
+    }
+  })();
+  typrMappingLoad = pending;
+  const result = await pending;
+  // Successful non-empty mappings stay shared for this document. Empty or
+  // failed attempts are cleared so a later explicit retry can fetch again.
+  if (!result || Object.keys(result).length === 0) typrMappingLoad = undefined;
+  return result;
 }
 
 export function hasFaceRecognition(root: Document | HTMLElement = topWindow.document): boolean {

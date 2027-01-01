@@ -22,7 +22,7 @@ const EXTENSION_BUNDLE = resolve(root, 'dist/chaoxing-plus.js');
 const WINDOWS_BUNDLE = resolve(root, 'dist-windows/chaoxing-plus.windows.js');
 const BOOTSTRAP = resolve(root, 'windows/share-file/windows-bootstrap.js');
 const PANEL = '#panel-common-work-results';
-const EXAM_URL = 'http://a.chaoxing.com/exam-ans/exam/list';
+const EXAM_URL = 'https://a.chaoxing.com/exam-ans/exam/list';
 
 // The extension reads its own settings. Keep the entire test local and use
 // the real settings form with an already accepted synthetic agreement.
@@ -71,10 +71,10 @@ async function openStatusPanel(browser, base, readSeries = value => value) {
     [base + '/api/service-status/summary']: {
       ...timing, status: 'healthy', windowMinutes: 5, retained: 288, endpoints: { search: { ...sample, samples: 5 } }
     },
-    [base + '/api/service-status/series']: () => readSeries({
+    [base + '/api/service-status/series']: request => readSeries({
       ...timing, latestSampleAt: timing.asOf,
       searchPoints: Array.from({ length: 288 }, (_, index) => ({ minute: Math.floor(now / 60000) - index * 5, ...sample }))
-    })
+    }, request)
   });
   await page.waitForSelector(PANEL + ' [data-cx-panel-tab]');
   return page;
@@ -153,9 +153,21 @@ test('七个页签都能点，切走再切回滚动位置不变', async (t) => {
         ['overview', '结果'], ['tiku', '题库配置'], ['status', '题库状态'], ['cache', '缓存'],
         ['study', '学习设置'], ['answer', '答题设置'], ['agreement', '用户协议']
       ]);
+      // The panel deduplicates in-flight refreshes. Finish the request for
+      // each visit before leaving, so the next visit observes its own GET.
+      const selectStatus = async () => {
+        const [response] = await Promise.all([
+          page.waitForResponse(r => r.url() === base + '/api/service-status/series' &&
+            r.request().method() === 'GET', { timeout: 10000 }),
+          page.click('[data-cx-panel-tab="status"]')
+        ]);
+        assert.equal(response.status(), 200);
+        await page.waitForNetworkIdle({ idleTime: 150, timeout: 10000 });
+      };
       const tabIds = tabs.map(([id]) => id);
       for (const id of tabIds) {
-        await page.click(`[data-cx-panel-tab="${id}"]`);
+        if (id === 'status') await selectStatus();
+        else await page.click(`[data-cx-panel-tab="${id}"]`);
         await page.waitForFunction(({ selector, tab }) => {
           const panel = document.querySelector(selector)?.querySelector(`[data-cx-panel-tab-panel="${tab}"]`);
           return Boolean(panel && panel.getClientRects().length > 0);
@@ -205,7 +217,7 @@ test('七个页签都能点，切走再切回滚动位置不变', async (t) => {
         `列表必须真的滚起来（maxScroll=${scrolled.maxScroll}），否则「切回来还在原位」是恒真断言`);
 
       // 切到 status，再切回 overview。
-      await page.click('[data-cx-panel-tab="status"]');
+      await selectStatus();
       await page.waitForFunction((selector) => {
         const panel = document.querySelector(selector)?.querySelector('[data-cx-panel-tab-panel="status"]');
         return Boolean(panel && panel.getClientRects().length > 0);
@@ -231,12 +243,7 @@ test('七个页签都能点，切走再切回滚动位置不变', async (t) => {
       assert.ok(restored.maxScroll > 0 && restored.items >= 20,
         `切回来后列表必须仍是同一个可滚动的长列表，实际 maxScroll=${restored.maxScroll} items=${restored.items}`);
 
-      // 先等本轮拉取完成。刚切页签时显示的是上一次的缓存。
-      const refreshed = page.waitForResponse(response =>
-        response.url() === base + '/api/service-status/series' && response.request().method() === 'GET');
-      await page.click('[data-cx-panel-tab="status"]');
-      await refreshed;
-      await page.waitForNetworkIdle({ idleTime: 150, timeout: 10000 });
+      await selectStatus();
 
       // 普通用户只看搜题接口。单行 288 格色带展开后可查看每分钟的样本。
       const band = PANEL + ' [data-cx-status-band="search"]';
@@ -286,18 +293,21 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
   const base = await startPanelService(t);
   const puppeteer = (await import('puppeteer-core')).default;
   const browser = await launchPanelBrowser(puppeteer, process.env.CX_BROWSER_EXECUTABLE, base);
-  t.after(() => browser.close());
+  let pending;
+  t.after(() => {
+    pending?.gate.resolve();
+    return browser.close();
+  });
   const band = PANEL + ' [data-cx-status-band="search"]';
   const detail = PANEL + ' [data-cx-status-bucket-detail]';
   const refresh = PANEL + ' [data-cx-status-search] button';
   const statusTab = PANEL + ' [data-cx-panel-tab="status"]';
   const resultsTab = PANEL + ' [data-cx-panel-tab="overview"]';
   const url = base + '/api/service-status/series';
-  let pending;
-  const page = await openStatusPanel(browser, base, async value => {
+  const page = await openStatusPanel(browser, base, async (value, request) => {
     if (!pending) return value;
-    const { started, gate, delay, minutes, requests } = pending;
-    started.resolve();
+    const { gate, started, delay, minutes, requests } = pending;
+    started.resolve(request);
     // Wait for user interaction as well as the simulated response time.
     await Promise.all([gate.promise, new Promise(resolve => setTimeout(resolve, delay))]);
     const at = new Date(Date.parse(value.asOf) + minutes * 60000).toISOString();
@@ -305,15 +315,27 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
       value.searchPoints.map(p => ({ ...p, minute: p.minute + minutes, totalRequests: requests, successRequests: requests })) };
   });
   const begin = async (trigger, minutes, requests, delay = 0) => {
+    // The keyboard-opened magnifier can cover the refresh button. Dismiss it
+    // before clicking, then return to the band while the response is held.
+    if (trigger === refresh && await page.$(band + '[aria-expanded="true"]')) {
+      await page.keyboard.press('Escape');
+      await page.waitForSelector(band + '[aria-expanded="false"]', { timeout: 5000 });
+    }
     const gate = Promise.withResolvers();
+    // Puppeteer serializes request listeners. A later waitForRequest cannot
+    // observe the held request until this fixture has already released it.
     const started = Promise.withResolvers();
     pending = { gate, started, minutes, requests, delay };
-    const response = page.waitForResponse(r => r.url() === url && r.request().method() === 'GET');
-    await page.click(trigger);
-    await started.promise;
+    const timer = setTimeout(() => started.reject(new Error('No history request for ' + trigger)), 8000);
+    const [request] = await Promise.all([started.promise, page.click(trigger)]).finally(() => clearTimeout(timer));
+    assert.equal(request.url(), url);
+    assert.equal(request.method(), 'GET');
     return async () => {
+      // The fixture cannot respond before this point. Listen only for the
+      // request we actually started and await the result immediately.
+      const response = page.waitForResponse(r => r.request() === request, { timeout: 8000 });
       gate.resolve();
-      await response;
+      assert.equal((await response).status(), 200);
       pending = undefined;
       await page.waitForNetworkIdle({ idleTime: 150, timeout: 5000 });
     };
@@ -329,7 +351,7 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
     await page.waitForSelector(band + '[aria-expanded="true"]', { timeout: 5000 });
   };
   await page.click(statusTab);
-  await page.waitForSelector(band + ' [data-cx-status-coverage="traffic"]');
+  await page.waitForSelector(band + ' [data-cx-status-coverage="traffic"]', { timeout: 10000 });
   await page.click(resultsTab);
   const finish = await begin(statusTab, 5, 7, 600);
   await focusBand();
@@ -339,7 +361,7 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
   assert.equal(before.focused, true);
   const previous = await page.$(band);
   await finish();
-  await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes('7 次请求'), {}, detail);
+  await page.waitForFunction(sel => document.querySelector(sel)?.textContent.includes('7 次请求'), { timeout: 8000 }, detail);
   assert.deepEqual(await inspect(), before, '窗口推进五分钟后，选中的是同一个时段而非同一格序号');
   assert.equal(await previous.evaluate(node => node.isConnected), true);
   await previous.dispose();
@@ -358,7 +380,7 @@ test('状态页异步更新保留正在阅读的时段和焦点，用户离开�
   await expired();
   const current = await inspect();
   assert.ok(current.focused && current.expanded === 'true');
-  const latest = await page.$eval(band, node => node.lastElementChild.title.split(' · ')[0]);
+  const latest = await page.$$eval(band + ' [data-cx-status-bucket]', cells => cells.at(-1).title.split(' · ')[0]);
   assert.equal(current.interval, latest, '完整移出 24 小时窗口的时段回退到最新一格');
   assert.match(await page.$eval(detail, node => node.textContent), /9 次请求/);
 
@@ -423,14 +445,44 @@ test('Windows 端只显示考试答题助手四区，长答题结果仍可滚动
       assert.equal(layout.items, 24, '答题结果应直接渲染为题目列表，不依赖已移除的切换按钮');
 
       const scrolled = await page.evaluate((selector) => {
-        const list = document.querySelector(selector).querySelector('[data-work-results-list="true"]');
+        const root = document.querySelector(selector);
+        const rect = root.getBoundingClientRect();
+        const list = root.querySelector('[data-work-results-list="true"]');
+        const detail = root.querySelector('[data-cx-exam-detail="true"]');
         const maxScroll = list.scrollHeight - list.clientHeight;
         list.scrollTop = Math.min(120, maxScroll);
-        return { maxScroll, afterScroll: list.scrollTop, items: list.children.length };
+        return {
+          rootScrollOverflow: root.scrollHeight - root.clientHeight,
+          rootBottom: Math.round(rect.bottom),
+          viewportHeight: window.innerHeight,
+          detailVisible: Boolean(detail && detail.getBoundingClientRect().height > 0 && detail.getBoundingClientRect().bottom <= window.innerHeight),
+          maxScroll,
+          afterScroll: list.scrollTop,
+          items: list.children.length
+        };
       }, PANEL);
-      assert.ok(scrolled.maxScroll > 0, `答题结果列表必须可滚动，实际 maxScroll=${scrolled.maxScroll}`);
+      assert.ok(scrolled.rootScrollOverflow <= 1,
+        `Windows 考试面板外层不应需要滚动，实际 scrollOverflow=${scrolled.rootScrollOverflow}`);
+      assert.ok(scrolled.rootBottom <= scrolled.viewportHeight,
+        `Windows 考试面板底边不应超出视口，bottom=${scrolled.rootBottom} viewport=${scrolled.viewportHeight}`);
+      assert.equal(scrolled.detailVisible, true, '选中题目的答案详情区必须在视口内完整可见');
+      assert.ok(scrolled.maxScroll > 0, `24 题长列表时左栏题目列表必须可内部滚动，实际 maxScroll=${scrolled.maxScroll}`);
       assert.ok(scrolled.afterScroll > 0 && scrolled.items === 24,
         `答题结果列表必须真的滚起来，实际 ${JSON.stringify(scrolled)}`);
+
+      // 验证 1280×720（含 1080p@150% DPI）下外层零滚动且完整显示。
+      await page.setViewport({ width: 1280, height: 720 });
+      const hd = await page.evaluate((selector) => {
+        const root = document.querySelector(selector);
+        const rect = root.getBoundingClientRect();
+        return {
+          overflow: root.scrollHeight - root.clientHeight,
+          bottom: Math.round(rect.bottom),
+          viewportHeight: window.innerHeight
+        };
+      }, PANEL);
+      assert.ok(hd.overflow <= 1 && hd.bottom <= hd.viewportHeight,
+        `1280x720 下外层面板必须完整免滚显示，实际 ${JSON.stringify(hd)}`);
     } finally {
       await context.close();
     }

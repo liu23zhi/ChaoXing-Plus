@@ -164,7 +164,10 @@ for (const [name, ...candidates] of browserCandidates) {
     try {
       await writeFile(packageFile, source.package(entries()));
       const result = await run([browser, packageFile, '--expected-id', source.id, '--window-close'], 90_000);
-      assert.equal(result.code, 0, result.stdout + result.stderr);
+      const stage = result.stdout.match(/^(?:WINDOW_[A-Z_]+|[A-Z_]+_MISMATCH|(?:SECOND_)?PROFILE_REMAINS)$/gm)?.at(-1) ||
+        (result.stdout.includes('SECOND profile=') ? 'SECOND' : result.stdout.includes('STARTED id=') ? 'FIRST' : 'START');
+      assert.equal(result.code, 0, 'OWNED_SESSION_' + stage);
+      assert.match(result.stdout, /^WINDOW_CLOSE_POSTED$/m);
       assert.match(result.stdout, /PASS last-window-close cleaned/);
       assert.match(result.stdout, /PASS loaded-extension settings-injected two-isolated-profiles both-cleaned/);
       const profiles = [...result.stdout.matchAll(/(?:STARTED id=\w+|SECOND) profile=([^\r\n]+)/g)].map(match => match[1]);

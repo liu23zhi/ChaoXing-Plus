@@ -431,3 +431,95 @@ test('切换题库配置修订时隔离热缓存，同配置失败仍保留结�
     mod.setCachedServiceStatusSnapshot(null);
   }
 });
+
+test('悬浮搜题色带立即弹出放大镜并随指针追踪时段与状态摘要', async () => {
+  const mod = await loadStatusPanel();
+  const makeNode = (tag) => {
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      dataset: {},
+      style: {},
+      hidden: false,
+      disabled: false,
+      textContent: '',
+      parentNode: null,
+      ownerDocument: null,
+      append(...items) {
+        for (const item of items) {
+          item.parentNode = this;
+          this.children.push(item);
+        }
+      },
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      getAttribute(name) { return attrs.get(name) ?? null; },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      addEventListener() {},
+      matches() { return false; },
+      focus() {},
+      getBoundingClientRect() { return { left: 10, width: 288, top: 420, bottom: 442, height: 22 }; }
+    };
+    return node;
+  };
+  const fakeDoc = { activeElement: null, createElement: makeNode };
+  const prevDoc = globalThis.document;
+  globalThis.document = fakeDoc;
+  try {
+    const theme = new Proxy({}, { get: () => '#111111' });
+    const now = Date.UTC(2026, 11, 27, 4, 4, 30);
+    const minute = Math.floor(now / 60000);
+    const snapshot = mod.normalizeServiceStatusSnapshot({
+      status: 'healthy',
+      asOf: new Date(now).toISOString(),
+      endpoints: { search: { totalRequests: 5, successRequests: 4, avgLatencyMs: 60, samples: 2 } },
+      searchPoints: [
+        { minute: minute - 5, totalRequests: 2, successRequests: 0, avgLatencyMs: 30 },
+        { minute, totalRequests: 3, successRequests: 3, avgLatencyMs: 20 }
+      ]
+    });
+    const section = mod.createStatusPanelSection({
+      theme,
+      now,
+      snapshot
+    });
+    const flatten = (n) => [n, ...n.children.flatMap(flatten)];
+    const all = flatten(section);
+    const band = all.find((n) => n.dataset.cxStatusBand === 'search');
+    const zoom = all.find((n) => n.dataset.cxStatusZoom === 'true');
+    const loupe = all.find((n) => n.dataset.cxStatusLoupe === 'true');
+    const readout = all.find((n) => n.dataset.cxStatusReadout === 'true');
+    const cursor = all.find((n) => n.dataset.cxStatusCursor === 'true');
+    const anchor = all.find((n) => n.dataset.cxStatusAnchor === 'true');
+    assert.ok(band && zoom && loupe && readout && cursor && anchor);
+    assert.equal(zoom.hidden, true);
+    assert.equal(zoom.style.position, 'absolute');
+
+    // Hovering near the right end opens the floating loupe on bucket 287 (100%).
+    band.onpointerenter({ pointerType: 'mouse', clientX: 297 });
+    assert.equal(zoom.hidden, false);
+    assert.equal(cursor.hidden, false);
+    assert.equal(band.getAttribute('aria-expanded'), 'true');
+    const readoutText = () => flatten(readout).map((n) => n.textContent).join(' ');
+    assert.match(readoutText(), /全部成功.*100%/);
+
+    // Gliding left by 1px switches to bucket 286 (0%).
+    band.onpointermove({ pointerType: 'mouse', clientX: 296 });
+    assert.match(readoutText(), /全失败.*0%/);
+
+    // Leaving anchor closes a hover-opened loupe.
+    anchor.onpointerleave({ pointerType: 'mouse' });
+    assert.equal(zoom.hidden, true);
+    assert.equal(cursor.hidden, true);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});

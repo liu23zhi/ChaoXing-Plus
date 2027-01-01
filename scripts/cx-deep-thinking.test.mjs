@@ -57,7 +57,9 @@ async function loadAnswererFactory(factoryName, dependencies) {
     `return (workerOptions = {}) => (${answerer.getText(parsed)});`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
   ).outputText;
-  return Function(...Object.keys(dependencies), code)(...Object.values(dependencies));
+  const imageSession = { prepare: async (_root, _titles, _options, _title, _text, evidence) =>
+    ({ evidence, identity: evidence, check() {}, observe() {}, fallback: async () => evidence }) };
+  return Function('imageSession', 'imageOptionTexts', ...Object.keys(dependencies), code)(imageSession, rows => rows, ...Object.values(dependencies));
 }
 
 test('normal search sends deepThinking only when enabled on async and legacy routes', async () => {
@@ -115,6 +117,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
       const cacheModes = [];
       const cacheIdentities = [];
       const requests = [];
+      const outcomes = [];
       const makeAnswerer = await loadAnswererFactory(factoryName, {
         chapterTestTaskQuestionTitleTransform: (titles) => titles[0].innerText,
         workOrExamQuestionTitleTransform: (titles) => titles[0].innerText,
@@ -133,6 +136,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
           requests.push(request);
           return [{ name: '题库', results: [{ answer: 'fresh' }] }];
         },
+        reportSearchOutcome: (kind) => outcomes.push(kind),
         withTikuAdapterAdminWarnings: (infos) => infos,
         appendAIFallbackSearchInfos: async (infos) => infos,
         deduplicateSearchRequest: (_key, request) => request(),
@@ -158,6 +162,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
         stemImages: [{ url: 'https://img.test/1.png', alt: 'formula', index: 0 }], optionImages: []
       } }]);
       assert.equal(requests.length, shouldRequest ? 1 : 0);
+      assert.deepEqual(outcomes, shouldRequest ? ['search'] : []);
       assert.equal(infos[0].results[0].answer, shouldRequest ? 'fresh' : 'cached');
       if (shouldRequest) {
         assert.equal(requests[0].deepThinking, deepThinking);

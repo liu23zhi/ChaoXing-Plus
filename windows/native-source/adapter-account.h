@@ -107,9 +107,36 @@ BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
 BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
     BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
     const char *text, DWORD length, BOOL truncated);
+/* Streaming variant: sends the cumulative snapshot with an explicit
+   in_progress flag. The server may replace its own unfinished row only by an
+   appended prefix; final=false seals that same launch row. */
+BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated, BOOL inProgress);
+/* Only TRUE after the server confirms the active leased exam script signed the
+   exact current v1.0 notice disclosing sanitized error types and own-script
+   stack frames (CX_EXAM_STACK_HASH), or when administrator debugMode is active. */
+BOOL cx_adapter_script_stack_diagnostics_allowed(void);
+void cx_adapter_reset_script_stack_diagnostics(void);
+void cx_adapter_set_script_debug_mode(BOOL enabled);
+BOOL cx_adapter_script_debug_mode(void);
 /* A native-owned multi-browser session uploads its complete redacted host
-   audit log after the browser exits. The token + installation proof stay the
-   same receipt-v1 authority; identifiers come from the verified session. */
+   audit log (legacy one-shot or segmented delta chunks). The token +
+   installation proof stay the same receipt-v1 authority; identifiers come
+   from the verified session. */
+#define CX_NATIVE_RUN_LOG_CHUNK_BYTES (32UL * 1024UL)
+typedef enum CX_RUN_LOG_SEGMENT_STATUS {
+    CX_RUN_LOG_SEG_RETRY = 0,
+    CX_RUN_LOG_SEG_OK = 1,
+    CX_RUN_LOG_SEG_MISMATCH = 2,
+    CX_RUN_LOG_SEG_REJECTED = 3
+} CX_RUN_LOG_SEGMENT_STATUS;
+CX_RUN_LOG_SEGMENT_STATUS cx_adapter_report_native_browser_run_log_segment(
+    const WCHAR *base, const WCHAR *token, const WCHAR *proof,
+    const char *version, const char *device, const char *browser,
+    const char *launch, const char *startedAt,
+    DWORD offset, DWORD chunkIndex, BOOL inProgress,
+    const char *text, DWORD length, BOOL truncated, DWORD *outExpectedOffset);
 BOOL cx_adapter_report_native_browser_run_log(const WCHAR *base, const WCHAR *token,
     const WCHAR *proof, const char *version, const char *device, const char *browser,
     const char *launch, const char *startedAt, const char *text, DWORD length, BOOL truncated);

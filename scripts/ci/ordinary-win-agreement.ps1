@@ -37,7 +37,7 @@ try {
 
     $env:CX_T04_PROVIDER_EXE = $providerExe
     $env:CX_T04_NATIVE_EXE = $nativeExe
-    & node --test (Join-Path $PSScriptRoot 'ordinary-win-agreement.browser.test.mjs')
+    & node (Join-Path $PSScriptRoot 'run-suite.mjs') agreement
     if ($LASTEXITCODE -ne 0) { throw 'Owned browser to native agreement test failed.' }
 } finally {
     Remove-Item Env:\CX_T04_PROVIDER_EXE, Env:\CX_T04_NATIVE_EXE -ErrorAction SilentlyContinue

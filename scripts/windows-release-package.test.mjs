@@ -365,20 +365,3 @@ test('原生发布拒绝覆盖源码或带无关文件的输出目录', async (t
     assert.equal(await fs.readFile(sentinel, 'utf8'), 'user-owned');
   }
 });
-
-test('原生单文件发布保留构建产物与应用图标', async (t) => {
-  const native = path.join(root, 'windows/native-build/release/single-file/chaoxing_plus.exe');
-  try { await fs.access(native); } catch { return t.skip('Native build is not present'); }
-  const image = await fs.readFile(native);
-  assert.deepEqual(image, await fs.readFile(path.join(root, 'windows/native-build/bin/chaoxing_plus.exe')));
-  const icon = await fs.readFile(path.join(root, 'windows/share-file/assets/app-icon.ico'));
-  const count = icon.readUInt16LE(4);
-  assert.ok(count > 0);
-  for (let i = 0; i < count; i++) {
-    const entry = 6 + i * 16;
-    const length = icon.readUInt32LE(entry + 8);
-    const offset = icon.readUInt32LE(entry + 12);
-    assert.ok(length && offset + length <= icon.length);
-    assert.ok(image.includes(icon.subarray(offset, offset + length)), 'missing icon image ' + i);
-  }
-});

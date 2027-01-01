@@ -75,7 +75,9 @@ async function loadAnswererFactory(factoryName, dependencies) {
     `${deduplicator?.getText(parsed) ?? ''}\nreturn (workerOptions = {}) => (${answerer.getText(parsed)});`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } }
   ).outputText;
-  return Function(...Object.keys(dependencies), code)(...Object.values(dependencies));
+  const imageSession = { prepare: async (_root, _titles, _options, _title, _text, evidence) =>
+    ({ evidence, identity: evidence, check() {}, observe() {}, fallback: async () => evidence }) };
+  return Function('imageSession', 'imageOptionTexts', ...Object.keys(dependencies), code)(imageSession, rows => rows, ...Object.values(dependencies));
 }
 
 test('automatic retry keeps server deduplication available when the search timed out', async () => {
@@ -234,6 +236,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
     const fallbackPending = deferred();
     const firstSleep = deferred();
     const requests = [];
+    const outcomes = [];
     let fallbackCalls = 0;
     let sleepCalls = 0;
     const makeAnswerer = await loadAnswererFactory(factoryName, {
@@ -258,6 +261,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
         await pending.promise;
         return [];
       },
+      reportSearchOutcome: (kind) => outcomes.push(kind),
       withTikuAdapterAdminWarnings: (result) => result,
       appendAIFallbackSearchInfos: async () => {
         fallbackCalls++;
@@ -293,6 +297,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
     await new Promise(setImmediate);
     assert.equal(requests.length, 1);
     assert.equal(fallbackCalls, forcedFallback ? 2 : 1);
+    assert.deepEqual(outcomes, ['search'], 'merged or AI-only requests do not duplicate search diagnostics');
     fallbackPending.resolve();
     await Promise.all([first, second, duringFallback, ...(forcedFallback ? [forcedFallback] : [])]);
     assert.equal(requests.length, 1);
@@ -307,11 +312,13 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
     assert.ok(results.every((result) => result[0].results[0].answer === 'A'));
     await run(answerer);
     assert.equal(requests.length, 6);
+    assert.deepEqual(outcomes, Array(requests.length).fill('search'));
   });
 
   test(`${factoryName} keeps identical question text with different image evidence in separate pending searches`, async () => {
     const pending = deferred();
     const requests = [];
+    const outcomes = [];
     const fallbackPayloads = [];
     const makeAnswerer = await loadAnswererFactory(factoryName, {
       createSearchRequestDeduplicator: helperModule.createSearchRequestDeduplicator,
@@ -325,6 +332,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
       extractQuestionOptionTexts: (options) => options.map((option) => option.innerText),
       answererWrappers: [],
       defaultAnswerWrapperHandler: async (_wrappers, request) => { requests.push(request); await pending.promise; return []; },
+      reportSearchOutcome: (kind) => outcomes.push(kind),
       withTikuAdapterAdminWarnings: (infos) => infos,
       appendAIFallbackSearchInfos: async (infos, _options, payload) => { fallbackPayloads.push(payload); return infos; },
       enableAIFallbackAnswer: true, deepThinking: false, aiFallbackFailureAction: 'skip',
@@ -344,6 +352,7 @@ for (const factoryName of ['createChapterWorker', 'createWorkOrExamWorker']) {
     assert.equal(requests.length, 2);
     pending.resolve();
     await Promise.all([first, duplicate, distinct]);
+    assert.deepEqual(outcomes, ['search', 'search']);
     assert.deepEqual(fallbackPayloads.map((payload) => payload.questionEvidence.stemImages[0].alt).sort(), ['x2', 'x²']);
   });
 }

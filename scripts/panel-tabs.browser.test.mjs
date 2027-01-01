@@ -1,5 +1,5 @@
 import { launchPanelBrowser, openExtensionPanel } from './test-helpers/extension-panel-page.mjs';
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -21,7 +21,7 @@ const EXTENSION_BUNDLE = resolve(root, 'dist/chaoxing-plus.js');
 const WINDOWS_BUNDLE = resolve(root, 'dist-windows/chaoxing-plus.windows.js');
 const BOOTSTRAP = resolve(root, 'windows/share-file/windows-bootstrap.js');
 const PANEL = '#panel-common-work-results';
-const EXAM_URL = 'http://a.chaoxing.com/exam-ans/exam/list';
+const EXAM_URL = 'https://a.chaoxing.com/exam-ans/exam/list';
 
 // 字段名必须与 SimplifyWorkResult 实体一致：question / requested / resolved / searchInfos。
 // 早期版本这里写的是 title / options / answer（不存在），面板会渲染失败——见下面
@@ -41,18 +41,19 @@ let browser;
 let windowsBundle;
 let bootstrapSource;
 
-test('panel tab contract', async (t) => {
-  if (!existsSync(EXTENSION_BUNDLE) || !existsSync(WINDOWS_BUNDLE)) {
-    return t.skip('dist 未构建（先 npm run build && npm run build:windows）');
-  }
+before(async () => {
+  if (!existsSync(EXTENSION_BUNDLE) || !existsSync(WINDOWS_BUNDLE)) return;
   windowsBundle = await readFile(WINDOWS_BUNDLE, 'utf8');
   bootstrapSource = await readFile(BOOTSTRAP, 'utf8');
 
   const puppeteer = (await import('puppeteer-core')).default;
   const executablePath = process.env.CX_BROWSER_EXECUTABLE;
-  if (!executablePath) return t.skip('未设置 CX_BROWSER_EXECUTABLE');
+  if (executablePath) browser = await launchPanelBrowser(puppeteer, executablePath);
+});
+after(async () => { await browser?.close(); });
 
-  browser = await launchPanelBrowser(puppeteer, executablePath);
+test('panel tab contract', async (t) => {
+  if (!browser) return t.skip('需要构建两个前端包并指定浏览器');
 
   const openPanel = async (mode) => {
     if (mode === 'extension') {
@@ -132,7 +133,7 @@ test('panel tab contract', async (t) => {
     };
   }, PANEL);
 
-  try {
+  {
     // ---- 扩展端：互斥 + 切换 + 首屏可操作 ----
     const extension = await openPanel('extension');
     try {
@@ -215,8 +216,6 @@ test('panel tab contract', async (t) => {
     } finally {
       await windows.close();
     }
-  } finally {
-    // browser 由最后一个用例关闭：提前关闭会让后续用例拿不到实例。
   }
 });
 
@@ -240,7 +239,7 @@ test('坏数据时面板给出可恢复的错误界面，而不是空白', async
     await openExtensionPanel(page, [
       { title: '旧格式题目', qid: 'legacy', options: ['A'], answer: 'A', status: 'success' }
     ]);
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 800));
+    await page.waitForSelector('[data-cx-panel-render-failure] button');
 
     const state = await page.evaluate((selector) => {
       const panel = document.querySelector(selector);
@@ -266,6 +265,5 @@ test('坏数据时面板给出可恢复的错误界面，而不是空白', async
     await page.waitForSelector(`${PANEL} [data-cx-panel-tab]`, { timeout: 5000 });
   } finally {
     await page.close();
-    await browser?.close();
   }
 });
