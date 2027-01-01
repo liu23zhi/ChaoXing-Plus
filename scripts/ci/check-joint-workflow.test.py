@@ -195,6 +195,15 @@ class JointWorkflowTest(unittest.TestCase):
         provider["ref"] = guard.PROVIDERS["windows-device-legacy"][".d04-owned-provider"]
         self.assertTrue(guard.validate_windows(self.windows))
 
+    def test_browser_fixture_and_service_contract_keep_their_own_provider_versions(self):
+        for job in ("linux-browser", "service-contract"):
+            changed = copy.deepcopy(self.workflow)
+            opts = next(s["with"] for s in changed["jobs"][job]["steps"]
+                        if (s.get("with") or {}).get("path") == ".current-service")
+            other = "linux-browser" if job == "service-contract" else "service-contract"
+            opts["ref"] = guard.PROVIDERS[other][".current-service"]
+            self.assertTrue(guard.validate(changed))
+
     def test_real_archive_check_is_read_only(self):
         workflow = self.load("release-integrity.yml")
         self.assertEqual([], guard.validate_release(workflow))

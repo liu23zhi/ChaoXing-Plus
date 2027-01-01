@@ -140,7 +140,7 @@ jobs:
           repository: liu23zhi/TiKuHelper
           ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
           ssh-strict: true
-          ref: a04db1d49b72ecc1c8c53ffe8162c28a99fd395c
+          ref: 1b7076d44d0fe96d30ffb187ae430f5e66dd574e
           path: .current-service
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7

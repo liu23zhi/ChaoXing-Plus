@@ -143,7 +143,8 @@ PROVIDER_CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 CURRENT = "a04db1d49b72ecc1c8c53ffe8162c28a99fd395c"
 PROVIDERS = {
     "service-contract": {".joint-service": "56acb76dc6a92b875abf26781bfab44e787a3880", ".current-service": CURRENT},
-    "linux-browser": {".current-service": CURRENT},
+    # This isolated Gin fixture also observes the segmented extension run-log route.
+    "linux-browser": {".current-service": "1b7076d44d0fe96d30ffb187ae430f5e66dd574e"},
     "windows-native": {
         ".joint-service": "724b497a03ad6b8d27377cd437e440007de70341",
         ".t04-owned-provider": "323227b75fa8ae2151a5f0cb361d1006a6c1aa2a",
