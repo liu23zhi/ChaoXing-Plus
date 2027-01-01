@@ -670,7 +670,7 @@ jobs:
           Write-Host "发现 $($clientFiles.Count) 个客户端、$($databaseVars.Count) 个数据库变量，生成 $($entries.Count) 个注入用例"
 
   windows-real-client:
-    name: 真实客户端注入 ${{ matrix.client }} / 数据库 ${{ matrix.database }}
+    name: 真实客户端注入 · 客户端 ${{ matrix.client }} · 数据库 ${{ matrix.database }}
     needs: [windows-real-client-discovery]
     if: ${{ !cancelled() && inputs.run_real_client && needs.windows-real-client-discovery.result == 'success' }}
     runs-on: windows-2025

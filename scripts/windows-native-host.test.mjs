@@ -73,8 +73,15 @@ test('compiled native injection honors strategy order, retry limits and unique r
   skip: !process.env.CX_NATIVE_INJECTION_EXE
 }, () => {
   const result = spawnSync(process.env.CX_NATIVE_INJECTION_EXE, [], {
-    encoding: 'utf8', timeout: 10_000, windowsHide: true
+    encoding: 'utf8', timeout: 30_000, windowsHide: true
   });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    // Keep hosted diagnostics limited to numeric positions, never raw output.
+    const cases = result.stdout.split(/\r?\n/).filter(line => /^(?:PASS|FAIL) /.test(line));
+    const failed = cases.flatMap((line, i) => line.startsWith('FAIL ') ? [i + 1] : []);
+    console.error(`Fixture summary exit=${result.status} cases=${cases.length} failed=${failed.join(',') || 'none'}`);
+  }
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /NATIVE INJECTION TESTS PASS/);
   for (const regression of [

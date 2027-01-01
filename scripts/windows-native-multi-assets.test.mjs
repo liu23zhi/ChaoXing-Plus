@@ -128,7 +128,8 @@ nativeTest('multi-file GUI host reports external resources and has no JS or prox
     const { types, rcdataIds } = resourceDirectoryInfo(bytes);
     assert.ok(types.includes(3), 'individual icon resources are retained');
     assert.ok(types.includes(14), 'icon group resources are retained');
-    // Multi-file builds may embed only practice-page (106) and WebView2Loader (107);
+    // Multi-file builds may embed only practice-page (106), WebView2Loader (107),
+    // and script-options capabilities manifest (112);
     // none of the 9 JS/CSS/proxy sidecar resources (101-105, 108-111) may be embedded.
     const forbiddenAssetAndProxyIds = [101, 102, 103, 104, 105, 108, 109, 110, 111];
     assert.deepEqual(
@@ -136,8 +137,9 @@ nativeTest('multi-file GUI host reports external resources and has no JS or prox
       [],
       `multi-file EXE must not embed JS/CSS or proxy DLL RCDATA (found ids=${rcdataIds.join(',')})`
     );
+    assert.ok(rcdataIds.includes(112), `multi-file EXE must embed script-options capabilities RCDATA 112 (found ids=${rcdataIds.join(',')})`);
     assert.deepEqual(
-      rcdataIds.filter((id) => id !== 106 && id !== 107),
+      rcdataIds.filter((id) => id !== 106 && id !== 107 && id !== 112),
       [],
       `multi-file EXE contains unexpected RCDATA ids: ${rcdataIds.join(',')}`
     );

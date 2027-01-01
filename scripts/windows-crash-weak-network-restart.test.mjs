@@ -27,7 +27,7 @@ function verifyUdpEndPacket(raw, expectedShortCode, expectedToken, expectedIdent
 }
 
 test('源码接线：15 秒心跳、1 分钟断网自毁、先释放租约再上传最终日志且跳过多余 script-ready', async () => {
-  const read = (rel) => readFile(new URL(`../windows/native-source/${rel}`, import.meta.url), 'utf8');
+  const read = async (rel) => (await readFile(new URL(`../windows/native-source/${rel}`, import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
   const [lease, host, session, homeLog, adapter] = await Promise.all([
     read('script-lease.c'),
     read('host.c'),

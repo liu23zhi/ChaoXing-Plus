@@ -49,7 +49,7 @@ BOOL test_port_owner_ex(USHORT port, DWORD rootPid, DWORD *owner, CX_PORT_OWNER_
 }
 
 static void check(const char *name, BOOL passed) {
-    h_print_utf8(passed ? "PASS " : "FAIL ");
+    h_print_utf8(passed ? "\nPASS " : "\nFAIL ");
     h_print_utf8(name);
     h_print_utf8("\n");
     if (!passed) ++failedChecks;
