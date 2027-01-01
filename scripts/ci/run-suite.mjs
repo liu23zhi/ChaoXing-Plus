@@ -14,7 +14,7 @@ const plan = JSON.parse(readFileSync(new URL('./test-manifest.json', import.meta
 export function failureContext(line) {
   const text = line.trim();
   // Keep only the known test stage. Never relay the underlying error or its arguments.
-  const stage = text.match(/^# Owned T04 ((?:candidate-browser|(?:stock-baseline|stock-restored|wrong-origin|missing-host)-profile)-(?:launch|worker-target|worker-seed|probe|close)|candidate-(?:pending|accepted|rotated|reaccepted)-probe|provider-(?:start|accept|rotate|reaccept)|registry-(?:register|unregister)|(?:extension|broker)-package|candidate-(?:restore|close)|wrong-page-probe|verify-stock-build|owned-page-start|scratch-prepare):/);
+  const stage = text.match(/^# Owned T04 ((?:candidate-browser|(?:stock-baseline|stock-restored|wrong-origin|missing-host)-profile)-(?:launch|worker-target|worker-seed|worker-display|worker-negative-view|worker-storage|probe|close)|candidate-(?:pending|accepted|rotated|reaccepted)-probe|provider-(?:start|accept|rotate|reaccept)|registry-(?:register|unregister)|(?:extension|broker)-package|candidate-(?:restore|close)|wrong-page-probe|verify-stock-build|owned-page-start|scratch-prepare):/);
   if (stage) return 'T04 fixture stage ' + stage[1];
   const fixture = text.match(/^# (Fixture summary exit=(?:null|-?\d{1,10}) cases=\d{1,4} failed=(?:none|\d{1,4}(?:,\d{1,4}){0,39}))$/);
   if (fixture) return fixture[1];
