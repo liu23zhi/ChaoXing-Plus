@@ -199,7 +199,10 @@ export class OCSWorker<E extends RawElements = RawElements> extends CommonEventE
         error = String(err);
       }
 
-      if (this.isClose) return;
+      if (this.isClose) {
+        result.searching = false;
+        return;
+      }
 
       result.ctx = ctx;
       result.searching = false;

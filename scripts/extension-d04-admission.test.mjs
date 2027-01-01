@@ -225,6 +225,7 @@ test('withdraw and explicitly reaccept: status waits for explicit same-slot admi
   assert.equal((await f.run('prepare-withdraw',doc)).withdrawReady,true);
   assert.equal((await f.run('withdraw',doc)).withdrawResult,'withdrawn');
   assert.equal(typeof (await f.authority()).sendStatus,'undefined');
+  await f.run('review-withdrawn');
   await f.run('prepare',doc);
   f.state.clock += 5000;
   assert.equal((await f.run('accept',doc)).phase,'accepted');
@@ -255,6 +256,7 @@ test('pending D04 renewal after opt-out does not swallow explicit ordinary busin
   const f = fixture(), pair = await f.admit(), doc = {version:'v1.1',hash:hash(review)};
   assert.equal((await f.run('prepare-withdraw',doc)).withdrawReady,true);
   assert.equal((await f.run('withdraw',doc)).withdrawResult,'withdrawn');
+  await f.run('review-withdrawn');
   await f.run('prepare',doc); f.state.clock += 5000;
   assert.equal((await f.run('accept',doc)).phase,'accepted');
   f.values[DIAGNOSTICS_OPT_OUT] = false;

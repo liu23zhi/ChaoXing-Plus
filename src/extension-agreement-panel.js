@@ -5,22 +5,33 @@ if (window.parent !== window && window.parent === window.top
   && location.href === chrome.runtime.getURL('extension-agreement-panel.html')) {
   const style = new CSSStyleSheet();
   style.replaceSync(`
-    :root { color-scheme: light; background: #fff; color: #1f2937; font: 14px/1.55 system-ui, sans-serif; }
+
+    :root {
+      color-scheme: light; background: #fff; color: #1c1c1c;
+      font: 14px/1.6 system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+    }
     body { margin: 0; }
-    main { display: grid; gap: 8px; padding: 12px; overflow-wrap: anywhere; }
+    main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px; overflow-wrap: anywhere; }
     [hidden] { display: none !important; }
     h2 { margin: 0; font-size: 16px; }
     p { margin: 0; }
-    .body { white-space: pre-wrap; max-height: min(45vh, 240px); overflow: auto; overscroll-behavior: contain;
-      box-sizing: border-box; background: #f8fafc; border: 1px solid #94a3b8; border-radius: 8px; padding: 10px; }
-    .hint, .acceptance-time { color: #475569; }
+    .body {
+      white-space: pre-wrap; max-height: min(45vh, 240px); overflow: auto; overscroll-behavior: contain;
+      box-sizing: border-box; background: #fafafa; border: 1px solid #e3e3e3; border-radius: 9px;
+      line-height: 1.8; padding: 12px; scrollbar-width: thin; scrollbar-color: #bdbdbd transparent;
+    }
+    .hint, .summary, .acceptance-time { color: #646464; font-size: 13px; }
     .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    button, a { box-sizing: border-box; min-height: 36px; padding: 5px 9px; border: 1px solid #64748b;
-      border-radius: 8px; background: #fff; color: #1e40af; font: inherit; }
-    a { display: inline-flex; align-items: center; }
-    button:not(:disabled) { cursor: pointer; }
-    button:disabled { color: #475569; background: #e2e8f0; }
-    button:focus-visible, a:focus-visible, .body:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+    button, a {
+      box-sizing: border-box; min-height: 36px; padding: 6px 12px; border: 1px solid #d8d8d8;
+      border-radius: 8px; background: #fff; color: #1c1c1c; font: inherit; font-weight: 550;
+    }
+    a { display: inline-flex; align-items: center; background: #1c1c1c; color: #fff; border-color: #1c1c1c; text-decoration: none; }
+    a:hover { background: #383838; }
+    button:enabled { cursor: pointer; }
+    button:enabled:hover { background: #f6f6f6; }
+    button:disabled { color: #707070; background: #f6f6f6; }
+    button:focus-visible, a:focus-visible, .body:focus-visible { outline: 2px solid #1c1c1c; outline-offset: 2px; }
   `);
   document.adoptedStyleSheets = [style];
 
@@ -32,6 +43,8 @@ if (window.parent !== window && window.parent === window.top
   const messages = {
     accepted: '服务端已确认同意当前版本。',
     'accepted-offline': '暂时无法复核协议。以下正文与同意时间为上次服务端确认记录；联网功能仍需复核。',
+    withdrawn: '已撤回同意，扩展已停止连接题库服务。请打开协议页重新签署。',
+    'withdrawal-unconfirmed': '未能确认服务端撤回结果，扩展已停止连接题库服务。请打开协议页核对。',
     pending: '可阅读当前协议。请打开协议页完成签署，签署前受限功能不可用。',
     'sync-pending': '已在本机记录，等待同步；服务端确认前联网功能仍不可用。',
     unavailable: '暂时无法获取当前协议，请检查网络或题库连接后重试。',
@@ -56,12 +69,13 @@ if (window.parent !== window && window.parent === window.top
       ? view.document : null;
     let phase = view?.phase;
     if (view?.consentPending === true) phase = 'sync-pending';
-    if (!navigator.onLine && phase !== 'sync-pending') {
+    if (!navigator.onLine && phase !== 'sync-pending' && phase !== 'withdrawn' && phase !== 'withdrawal-unconfirmed') {
       phase = doc && (phase === 'accepted' || phase === 'accepted-offline') ? 'accepted-offline' : 'offline';
     }
     status.textContent = Object.hasOwn(messages, phase) ? messages[phase]
       : loading ? '正在获取当前协议…' : '暂时无法核实当前协议，请重新获取。';
 
+    retry.hidden = phase === 'withdrawn' || phase === 'withdrawal-unconfirmed';
     summary.textContent = doc ? '版本 ' + doc.version + ' · ' + doc.summary : '';
     summary.hidden = !doc;
     const text = doc?.body ?? '';

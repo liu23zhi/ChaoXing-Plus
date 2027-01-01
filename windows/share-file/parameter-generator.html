@@ -6,40 +6,76 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>原生 EXE 参数生成器</title>
   <style>
-    :root { color-scheme: light; font: 16px/1.6 system-ui, sans-serif; color: #202235; background: #f6f7fc; }
+    :root {
+      color-scheme: light;
+      font: 15px/1.6 system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+      color: #1c1c1c; background: #f6f6f6; accent-color: #1c1c1c;
+      --line: #e3e3e3; --muted: #646464;
+      --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+    }
     * { box-sizing: border-box; }
-    body { max-width: 1080px; margin: auto; padding: 24px; }
-    header { margin-bottom: 18px; }
-    h1 { margin: 0; font-size: 1.65rem; }
-    h2 { margin: 0 0 8px; font-size: 1.1rem; }
+    body { max-width: 1140px; margin: auto; padding: 36px 28px; overflow-wrap: anywhere; }
+    header { margin-bottom: 24px; }
+    h1 { margin: 0 0 12px; font-size: clamp(22px, 3vw, 28px); line-height: 1.35; }
+    h2 { margin: 0 0 16px; font-size: 18px; line-height: 1.45; }
     p { margin: 6px 0; }
-    .muted { color: #526079; font-size: .89rem; }
-    .layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
-    .card { background: white; border: 1px solid #d9dfed; border-radius: 12px; padding: 16px; min-width: 0; }
-    .row, .outputs { display: grid; gap: 12px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    header .muted { margin: 3px 0; }
+    .layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+    .card {
+      min-width: 0; padding: 22px; border: 1px solid var(--line); border-radius: 16px;
+      background: #fff; box-shadow: 0 3px 12px #00000008, 0 1px 2px #00000004;
+    }
+    .row, .outputs { display: grid; min-width: 0; gap: 12px; }
+    .outputs { grid-template-columns: minmax(0, 1fr); gap: 20px; }
     .row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .field { display: block; margin-bottom: 12px; }
-    input:not([type=checkbox]), select, textarea { width: 100%; font: inherit; color: inherit; border: 1px solid #aab6ce; border-radius: 6px; padding: 6px 8px; background: #fff; }
-    textarea { min-height: 110px; resize: vertical; font: .84rem/1.55 ui-monospace, monospace; }
-    #json { min-height: 205px; }
-    button { font: inherit; margin-right: 6px; margin-top: 5px; border: 1px solid #9daed1; border-radius: 6px; padding: 5px 10px; background: #edf2ff; color: #233964; }
-    button:not([disabled]) { cursor: pointer; }
-    button[disabled] { opacity: .55; }
-    #status { color: #245d34; margin-top: 14px; }
-    #status.bad, #presetStatus.bad { color: #922832; }
-    .preset { border-bottom: 1px solid #d9dfed; margin-bottom: 16px; padding-bottom: 14px; }
-    .preset h3 { margin: 0; font-size: 1rem; }
-    .preset pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .84rem; }
-    #advancedSettings summary { cursor: pointer; font-weight: 600; }
-    #advancedFields { display: grid; column-gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); }
-    @media (max-width: 720px) { body { padding: 14px; } .layout { grid-template-columns: 1fr; } }
+    .field { display: block; margin-bottom: 12px; min-width: 0; font-size: 14px; font-weight: 550; }
+    .field + .muted { margin: -6px 0 16px; }
+    input:not([type=checkbox]), select, textarea {
+      display: block; width: 100%; min-height: 40px; margin-top: 5px; padding: 7px 10px;
+      border: 1px solid #c6c6c6; border-radius: 9px; font: inherit; font-weight: normal; color: inherit; background: #fff;
+    }
+    input[type=checkbox] { margin: 0 5px 0 0; width: 16px; height: 16px; vertical-align: -3px; cursor: pointer; }
+    input[type=file]::file-selector-button {
+      margin-right: 8px; padding: 4px 10px; border: 0; border-radius: 6px; cursor: pointer;
+      font: inherit; background: #ededed; color: #1c1c1c;
+    }
+    input:enabled:hover, select:enabled:hover, textarea:hover { border-color: #909090; }
+    textarea, .preset pre { font: 13px/1.7 var(--mono); }
+    textarea { min-height: 130px; padding: 12px 14px; resize: vertical; border-color: var(--line); background: #fafafa; }
+    #json { min-height: 268px; }
+    button {
+      margin: 8px 5px 0 0; min-height: 38px; padding: 6px 13px; font: inherit; font-size: 14px; font-weight: 550;
+      border: 1px solid #d8d8d8; border-radius: 9px; background: #fff; color: #1c1c1c;
+    }
+    button:enabled, summary { cursor: pointer; }
+    button:enabled:hover { border-color: #bdbdbd; background: #f6f6f6; }
+    button[data-copy]:enabled, #applyPreset:enabled { color: #fff; border-color: #1c1c1c; background: #1c1c1c; }
+    button[data-copy]:enabled:hover, #applyPreset:enabled:hover { background: #383838; }
+    button[disabled] { color: #707070; background: #f6f6f6; border-color: var(--line); }
+    :focus-visible { outline: 2px solid #1c1c1c; outline-offset: 2px; }
+    #status { color: #165d45; margin: 14px 0 0; font-size: 14px; }
+    #status.bad, #presetStatus.bad { color: #9c2943; }
+    .preset { padding: 14px; margin-bottom: 18px; border-radius: 10px; background: #f6f6f6; }
+    .preset h3 { margin: 0 0 8px; font-size: 15px; }
+    .preset pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #advancedSettings { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 18px; }
+    #advancedSettings summary { font-size: 14px; font-weight: 600; }
+    #advancedFields { display: grid; gap: 0 12px; grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); }
+    @media (max-width: 760px) {
+      body { padding: 22px 14px; }
+      .layout { grid-template-columns: minmax(0, 1fr); }
+      .card { padding: 16px; }
+      .row { gap: 8px; }
+      .preset { padding: 12px; }
+    }
   </style>
 </head>
 <body>
   <header>
     <h1>原生 EXE 参数生成器</h1>
     <p>只生成普通 Windows 会话的原生 CLI 文本和 JSON。页面不会启动程序、执行命令或记住输入。</p>
-    <p class="muted">CLI 是 Win32 参数文本，不是 Shell 脚本。相对数据目录由实际宿主的工作目录解析；页面不改变工作目录。</p>
+    <p class="muted">CLI 使用 Win32 参数格式，请勿作为 Shell 脚本运行。页面不会改变工作目录。</p>
     <p class="muted">JSON 使用原生宿主同目录的默认配置文件名 chaoxing-plus.json；此页面不会写入宿主配置。</p>
   </header>
   <main class="layout">
@@ -67,8 +103,9 @@
       </label>
       <p class="muted">生成 CLI 时需要填写；仅导出含进阶选项的 JSON 时可留空。</p>
       <label class="field">数据目录
-        <input id="dataDir" type="text" autocomplete="off" maxlength="1023" value=".data">
+        <input id="dataDir" type="text" autocomplete="off" maxlength="1023" value="chaoxing_plus_data" aria-describedby="dataDirHelp">
       </label>
+      <p id="dataDirHelp" class="muted">默认目录 <code>chaoxing_plus_data</code> 位于 EXE 同级。可指定本机盘符绝对路径，其他相对路径以启动时的工作目录为准。数据目录不支持网络共享路径。</p>
       <label class="field"><input id="panelEnabled" type="checkbox" checked> 显示面板</label>
       <label class="field"><input id="panelCollapsed" type="checkbox" checked> 面板初始折叠</label>
       <div class="row">
@@ -140,6 +177,7 @@
       throw new Error(label + '无效：最多 1023 个 UTF-16 单元，不允许控制符或 Shell 扩展字符。');
     }
     const backslash = text.replace(/\//g, '\\');
+    if (!isExe && backslash.startsWith('\\\\')) throw new Error('数据目录不支持网络共享路径，请使用本机目录。');
     const driveRoot = /^[A-Za-z]:\\/u.test(backslash);
     const unc = /^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$/u.exec(backslash);
     const uncRoot = Boolean(unc && !['.', '..'].includes(unc[1]) && !['.', '..', 'pipe', 'mailslot'].includes(unc[2].toLowerCase()));
@@ -176,6 +214,11 @@
 
   function exportsForForm() {
     const dataDir = winPath(byId('dataDir').value, '数据目录', false);
+    const nativePath = byId('nativePath').value;
+    if (dataDir.toLowerCase() === byId('dataDir').defaultValue && /^[\\/]{2}/u.test(nativePath)) {
+      winPath(nativePath, '原生 EXE 路径', true);
+      throw new Error('EXE 位于网络共享目录，请另外指定本机数据目录。');
+    }
     const panelEnabled = byId('panelEnabled').checked;
     const panelCollapsed = byId('panelCollapsed').checked;
     const panelTop = numberField('panelTop', '顶部距离', 0, 10000);
@@ -190,7 +233,7 @@
     }));
     const jsonOnly = Object.keys(advanced).length > 0;
     const cli = jsonOnly ? '' : [
-      quoteWindowsArgument(winPath(byId('nativePath').value, '原生 EXE 路径', true)), '--data-dir', quoteWindowsArgument(dataDir),
+      quoteWindowsArgument(winPath(nativePath, '原生 EXE 路径', true)), '--data-dir', quoteWindowsArgument(dataDir),
       panelEnabled ? '--panel' : '--no-panel', panelCollapsed ? '--panel-collapsed' : '--panel-expanded',
       '--panel-top', panelTop, '--panel-right', panelRight, '--panel-width', panelWidth, '--panel-theme', panelTheme
     ].join(' ');

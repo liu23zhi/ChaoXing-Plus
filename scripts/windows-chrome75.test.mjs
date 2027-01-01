@@ -40,20 +40,29 @@ async function loadTikuAdapterModule() {
   return require(helperModulePath);
 }
 
-test('内置题库 handler 字符串全部是 Chrome 75 可解析语法', async () => {
+test('内置题库 handler 字符串全部是 Chrome 75 可解析语法（含全部 data.*.handler 与 EXE 考试模式回退路径）', async () => {
   const mod = await loadTikuAdapterModule();
   const wrapper = mod.createTikuAdapterAnswererWrapper({
     baseurl: 'https://adapter.local/',
-    key: 'test-key'
+    key: 'sr_exam_test_token',
+    scriptIdentity: '0'.repeat(64)
   });
+  // EXE 考试模式无条件挂载编译期 prepareRequestData / parseResponse，避免运行期 Function(...) 求值风险。
+  assert.equal(typeof wrapper.prepareRequestData, 'function');
+  assert.equal(typeof wrapper.parseResponse, 'function');
+
+  // 动态扫描全部 data.*.handler，避免未来新增字段漏检 Chrome 75 语法（例如 questionEvidence）。
   const handlers = {
-    'response handler': wrapper.handler,
-    'data.question handler': wrapper.data.question.handler,
-    'data.options handler': wrapper.data.options.handler,
-    'data.type handler': wrapper.data.type.handler,
-    'data.skipCache handler': wrapper.data.skipCache.handler,
-    'data.deepThinking handler': wrapper.data.deepThinking.handler
+    'response handler': wrapper.handler
   };
+  let dataHandlerCount = 0;
+  for (const [field, value] of Object.entries(wrapper.data)) {
+    if (value && typeof value === 'object' && typeof value.handler === 'string') {
+      handlers[`data.${field} handler`] = value.handler;
+      dataHandlerCount += 1;
+    }
+  }
+  assert.ok(dataHandlerCount >= 6, `预期至少 6 个 data.*.handler，实际仅发现 ${dataHandlerCount} 个`);
   for (const [label, source] of Object.entries(handlers)) {
     const result = checkChrome75Syntax(source, { label, functionBody: true });
     assert.equal(result.ok, true, `${label} 含 Chrome 75 不支持的语法：${result.unsupported.join('、')}`);
@@ -66,9 +75,36 @@ test('内置题库 handler 字符串全部是 Chrome 75 可解析语法', async 
     resolveOptions({ options: 'A. 选项一\nB. 选项二\nwordNum = "";\n$(document).ready();' }),
     ['A. 选项一', 'B. 选项二']
   );
+  const resolveEvidence = Function(wrapper.data.questionEvidence.handler)();
+  assert.equal(resolveEvidence({}), undefined);
+  assert.deepEqual(resolveEvidence({ questionEvidence: { version: 2, token: 'e2' } }), { version: 2, token: 'e2' });
+  assert.deepEqual(
+    resolveEvidence({ questionEvidence: { stemImages: [{ url: 'https://img/1.png', alt: '图1' }], optionImages: [] } }),
+    { stemImages: [{ url: 'https://img/1.png', alt: '图1', index: 0 }], optionImages: [] }
+  );
+  // 编译期 prepareRequestData 与 Function(...) 回退路径对同一输入产出一致载荷。
+  const sampleEnv = {
+    title: '  测试题目  ',
+    options: 'A. 一\nB. 二',
+    type: 'single',
+    skipCache: false,
+    deepThinking: false,
+    questionEvidence: { version: 2, stemImages: [] }
+  };
+  const prepared = wrapper.prepareRequestData(sampleEnv);
+  assert.equal(prepared.question, '测试题目');
+  assert.deepEqual(prepared.options, ['A. 一', 'B. 二']);
+  assert.equal(prepared.type, 0);
+  assert.equal(prepared.deepThinking, undefined);
+  assert.deepEqual(prepared.questionEvidence, { version: 2, stemImages: [] });
+
   const resolveResponse = Function(wrapper.handler)();
   assert.deepEqual(
     resolveResponse({ question: 'q', type: 0, answer: { answerKeyText: 'A' } }),
+    ['q', 'A', { source: 'tikuAdapter' }]
+  );
+  assert.deepEqual(
+    wrapper.parseResponse({ question: 'q', type: 0, answer: { answerKeyText: 'A' } }),
     ['q', 'A', { source: 'tikuAdapter' }]
   );
   assert.deepEqual(

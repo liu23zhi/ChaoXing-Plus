@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { signer } from './test-helpers/signed-crx-fixture.mjs';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -104,6 +105,15 @@ test('native extension cache is verified, atomic, refreshable and disabled by no
     assert.equal(requests.length, 0, 'root URL and explicit /adapter-service suffix normalize to the same service identity');
 
     const cacheFile = path.join(cacheDir, 'edge.crxcache');
+    const good = await readFile(cacheFile);
+    const current = serviceVersion;
+    serviceVersion = '2.4.0'; requests = [];
+    result = await launch('reject-refresh', cacheDir, base, current);
+    if (handlerError) throw handlerError;
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.equal(requests.length, 2, 'rejected refresh must preserve a valid cache hit');
+    assert.deepEqual(await readFile(cacheFile), good);
+    serviceVersion = current;
     const corrupted = await readFile(cacheFile);
     corrupted[corrupted.length - 1] ^= 0xff;
     await writeFile(cacheFile, corrupted);
@@ -147,5 +157,81 @@ test('native extension cache is verified, atomic, refreshable and disabled by no
     await rm(root, { recursive: true, force: true });
     await new Promise(resolve => server.close(resolve));
     await new Promise(resolve => serverTwo.close(resolve));
+  }
+});
+
+test('private test release switches independently of a verified store cache and needs the same host capability', {
+  skip: !process.env.CX_NATIVE_EXTENSION_CACHE_EXE, timeout: 90_000
+}, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'cx-owned-delivery-'));
+  const store = signer(), lab = signer();
+  const script = '/* signed fixture, never executed */';
+  const manifest = { name: 'Owned shared build', manifest_version: 3, version: '6.3.1',
+    background: { service_worker: 'extension-worker.js', type: 'module' },
+    permissions: ['storage', 'alarms', 'nativeMessaging'] };
+  const pack = (owner, info) => owner.package([{ name: 'manifest.json', bytes: JSON.stringify(info) },
+    { name: 'extension-worker.js', bytes: script }]);
+  const official = pack(store, manifest), testData = pack(lab, manifest);
+  const incompatible = pack(lab, { ...manifest, permissions: ['storage'] });
+  const digest = data => createHash('sha256').update(data).digest('hex');
+  let scenario, requests, failure;
+  const server = http.createServer((req, res) => {
+    try {
+      requests.push(req.url);
+      for (const field of ['authorization', 'x-agreement-device', 'cookie', 'x-device-id']) assert.equal(req.headers[field], undefined);
+      const testPath = '/api/extension-test';
+      const testing = req.url.startsWith(testPath + '/');
+      const prefix = testing ? testPath : '/api/extensions/edge';
+      const bytes = testing ? (scenario === 'incompatible' ? incompatible : testData) : official;
+      const sha256 = digest(bytes);
+      const downloadUrl = prefix + '/download?sha256=' + sha256;
+      if (req.url === prefix + '/latest') {
+        if (testing && scenario === 'disabled') return res.writeHead(404).end();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          source: testing ? 'test' : 'edge', extensionId: testing && scenario !== 'wrong-id' ? lab.id : store.id,
+          version: manifest.version, sha256, size: bytes.length, ordinaryNative: scenario !== 'rejected-manifest',
+          downloadUrl: scenario === 'wrong-source' ? '/api/extensions/edge/download?sha256=' + sha256 : downloadUrl
+        }));
+      }
+      assert.equal(req.url, downloadUrl);
+      if (scenario === 'redirect') return res.writeHead(307, { Location: '/other' }).end();
+      if (scenario === 'tampered') {
+        const corrupt = Buffer.from(bytes); corrupt[corrupt.length - 1] ^= 1;
+        return res.end(corrupt);
+      }
+      res.end(bytes);
+    } catch (e) { failure = e; res.writeHead(500).end(); }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  const cache = path.join(root, 'cache'), file = path.join(cache, 'edge.crxcache');
+  let storeSnapshot, index = 0;
+  for (scenario of ['disabled', 'test', 'wrong-id', 'incompatible', 'wrong-source', 'redirect', 'rejected-manifest', 'tampered', 'disabled']) {
+    requests = []; failure = null;
+    const accept = ['disabled', 'test'].includes(scenario);
+    const target = path.join(root, 'copy-' + index++);
+    const response = await run(process.env.CX_NATIVE_EXTENSION_CACHE_EXE, {
+      CX_EXTENSION_CACHE_TEST_BASE: 'http://127.0.0.1:' + server.address().port,
+      CX_EXTENSION_CACHE_TEST_DIR: cache, CX_CACHE_TEST_STORE: store.id, CX_CACHE_TEST_TARGET: target,
+      CX_EXTENSION_CACHE_TEST_SCENARIO: !accept ? 'reject-delivery' : scenario === 'test' ? 'test-delivery' : 'store-delivery'
+    });
+    if (failure) throw failure;
+    assert.equal(response.code, 0, scenario + ' ' + response.stdout + response.stderr);
+    assert.equal(requests[0], '/api/extension-test/latest');
+    if (scenario !== 'disabled') assert.ok(requests.every(url => url.startsWith('/api/extension-test/')));
+    if (scenario === 'disabled' && storeSnapshot) assert.equal(requests.length, 1, 'use only the prior verified store cache');
+    if (accept) {
+      const copy = JSON.parse(await readFile(path.join(target, 'manifest.json'), 'utf8'));
+      assert.equal(copy.version_name, '普通 Windows 原生通道 v1');
+      assert.equal(copy.key, (scenario === 'test' ? lab : store).key.toString('base64'));
+      assert.deepEqual(copy.permissions, manifest.permissions);
+      assert.equal(await readFile(path.join(target, 'extension-worker.js'), 'utf8'), script);
+    } else await assert.rejects(stat(target), { code: 'ENOENT' });
+    storeSnapshot ??= await readFile(file);
+    assert.deepEqual(await readFile(file), storeSnapshot, 'a test release cannot change the store cache');
   }
 });

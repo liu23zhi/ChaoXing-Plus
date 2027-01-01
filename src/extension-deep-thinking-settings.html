@@ -6,9 +6,38 @@
     <title>深度思考设置 · 超星学习助手</title>
     <link rel="stylesheet" href="./vendor/sweetalert2.min.css" />
     <style>
-      :root { color-scheme: light; font-family: system-ui, sans-serif; color: #202337; background: transparent; }
+      :root {
+        color-scheme: light; font-family: system-ui, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+        color: #1c1c1c; background: transparent;
+      }
       body { margin: 0; }
-      .swal2-popup { max-height: calc(100dvh - 32px); overflow: auto; }
+      .swal2-container .swal2-popup {
+        --swal2-border-radius: 16px;
+        --swal2-color: #1c1c1c;
+        --swal2-confirm-button-background-color: #1c1c1c;
+        --swal2-deny-button-background-color: #f2f2f2;
+        --swal2-deny-button-color: #1c1c1c;
+        --swal2-close-button-color: #646464;
+        --swal2-outline: 0 0 0 2px #fff, 0 0 0 4px #1c1c1c;
+        max-height: calc(100dvh - 32px); overflow: auto; padding-bottom: 24px;
+        border: 1px solid #e3e3e3; box-shadow: 0 10px 28px #0000001f;
+      }
+      .swal2-popup .swal2-title { padding: 28px 40px 0; font-size: 21px; line-height: 1.45; }
+      .swal2-popup .swal2-html-container {
+        padding: 14px 24px 0; color: #525252; font-size: 14px; line-height: 1.8; text-align: left;
+      }
+      .swal2-popup .swal2-actions { gap: 10px; margin: 20px 16px 0; }
+      .swal2-popup .swal2-actions .swal2-styled {
+        margin: 0; min-height: 42px; border-radius: 9px; line-height: 1.5;
+        font-family: inherit; font-size: 14px; font-weight: 600;
+      }
+      .swal2-popup .swal2-close { font-size: 28px; margin: 6px; }
+      .swal2-popup .swal2-close:focus-visible { outline: 2px solid #1c1c1c; outline-offset: -3px; }
+      @media (max-width: 360px) {
+        .swal2-popup .swal2-html-container { padding-inline: 16px; }
+        .swal2-popup .swal2-actions { gap: 8px; margin-inline: 10px; }
+        .swal2-popup .swal2-actions .swal2-styled { padding-inline: 12px; }
+      }
     </style>
   </head>
   <body>

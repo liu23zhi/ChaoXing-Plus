@@ -78,7 +78,7 @@ int wmain(int argc, WCHAR **argv) {
     int status = 1, broker;
     if (cx_ordinary_channel_broker(&broker)) return broker;
     if (argc != 8) return 2;
-    if (!cx_ordinary_channel_open(argv[6], argv[4], argv[5], own_result, NULL, &channel)) {
+    if (!cx_ordinary_channel_open(argv[6], argv[4], argv[5], own_result, NULL, NULL, &channel, error, ARRAYSIZE(error))) {
         fprintf(stderr, "cannot open ordinary result-only channel, system=%lu\n", GetLastError()); goto done;
     }
     cfg.hostName = cx_ordinary_channel_name(channel); cfg.instance = argv[6]; cfg.attach = own_attach; cfg.context = channel;
@@ -87,7 +87,7 @@ int wmain(int argc, WCHAR **argv) {
     lstrcpynW(directory, channel->directory, ARRAYSIZE(directory));
     opts.browserPath = argv[1]; opts.ordinary = &cfg; opts.expectedExtensionId = argv[4]; opts.headless = TRUE;
     opts.crxPath = argv[3]; opts.initialUrl = L"about:blank";
-    if (cx_browser_start(&opts, &legacy, error, 1024) || !wcsstr(error, L"不支持普通 Windows 授权通道")) goto done;
+    if (cx_browser_start(&opts, &legacy, error, 1024) || !wcsstr(error, L"不支持多浏览器模式")) goto done;
     printf("legacy signed package rejected before attaching a browser job\n");
 
     opts.crxPath = argv[2];

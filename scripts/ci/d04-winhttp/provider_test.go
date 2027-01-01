@@ -28,12 +28,21 @@ import (
 
 const (
 	d04Runtime    = "/d04/runtime"
-	d04DSN        = "root@unix(/tmp/d04-ci-mariadb/sql.sock)/d04_ci"
+	d04Socket     = "root@unix(/tmp/d04-ci-mariadb/sql.sock)/"
 	d04Owner      = int32(98451)
+	d04Token      = "d04-ci-synthetic-owner-only"
 	d04ReviewHash = "e9c967cd8432aa719b6f3055548dbd7ec16055b54180ce7198813ba98dfd35d9"
 	d04Agreement  = "/api/agreements/"
 	d04Log        = "/api/extension-logs/"
 )
+
+// Only the matching provider overlay is compiled. The historical build
+// predates client_scope and must still exercise its original common head.
+type d04Target struct {
+	store   service.AgreementStore
+	head    entity.AgreementHead
+	release entity.AgreementRelease
+}
 
 func d04Seed(t *testing.T, db *gorm.DB) int64 {
 	t.Helper()
@@ -42,23 +51,31 @@ func d04Seed(t *testing.T, db *gorm.DB) int64 {
 		t.Fatal("D04_CHECK=reviewed_input")
 	}
 	review := entity.AgreementContent{Version: "v1.1", Summary: "用户协议与必要运行日志告知", Body: string(b)}
-	d, err := (service.AgreementStore{DB: db}).SaveDraft(0, 0, review)
+	target := d04NativeTarget(t, db)
+	d, err := target.store.SaveDraft(0, 0, review)
 	if err != nil {
 		t.Fatal("D04_CHECK=draft")
 	}
-	r := entity.AgreementRelease{DraftID: d.ID, Revision: d.Revision, Version: d.Version, Summary: d.Summary, Body: d.Body, PublishedAt: time.Now().UTC()}
+	r := target.release
+	r.DraftID, r.Revision, r.PublishedAt = d.ID, d.Revision, time.Now().UTC()
+	r.Version, r.Summary, r.Body = d.Version, d.Summary, d.Body
 	// Synthetic initial state only. Do not call the publication API/service.
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&r).Error; err != nil {
 			return err
 		}
-		q := tx.Model(&entity.AgreementHead{}).Where("id=1 AND release_id=0").Update("release_id", r.ID)
+		q := tx.Model(&entity.AgreementHead{}).Where("id = ? AND release_id = ?", target.head.ID, target.head.ReleaseID).Update("release_id", r.ID)
 		if q.Error != nil || q.RowsAffected != 1 {
 			return fmt.Errorf("expected pristine head")
 		}
 		return nil
 	}); err != nil {
 		t.Fatal("D04_CHECK=seed_release")
+	}
+	selected, err := target.store.Current()
+	if err != nil || selected.ID != r.ID || selected.Version != review.Version ||
+		selected.Summary != review.Summary || selected.Body != review.Body {
+		t.Fatal("D04_CHECK=selected_notice")
 	}
 	return r.ID
 }
@@ -206,16 +223,18 @@ func (p *d04Traffic) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
-func TestHostedD04Provider(t *testing.T) {
+func d04FreshRouter(t *testing.T, database string) (http.Handler, *gorm.DB) {
+	t.Helper()
 	if os.Getenv("D04_HOSTED_TEST") != "socket-only-synthetic" {
 		t.Skip("requires disposable Linux CI distro")
 	}
 	wd, _ := os.Getwd()
-	if wd != d04Runtime+"/state" || os.Getenv("SQL_DSN") != d04DSN {
+	dsn := d04Socket + database
+	if wd != d04Runtime+"/state/"+database || os.Getenv("SQL_DSN") != dsn {
 		t.Fatal("D04_CHECK=isolated_target")
 	}
 	// Check the socket, engine, database and empty schema BEFORE product migration.
-	pre, err := sql.Open("mysql", d04DSN)
+	pre, err := sql.Open("mysql", dsn)
 	if err != nil {
 		t.Fatal("D04_CHECK=database_open")
 	}
@@ -223,12 +242,20 @@ func TestHostedD04Provider(t *testing.T) {
 	var noTCP, tables int
 	err = pre.QueryRow("SELECT DATABASE(),VERSION(),@@skip_networking,(SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE())").Scan(&dbName, &version, &noTCP, &tables)
 	pre.Close()
-	if err != nil || dbName != "d04_ci" || !strings.Contains(version, "MariaDB") || noTCP != 1 || tables != 0 {
+	if err != nil || dbName != database || !strings.Contains(version, "MariaDB") || noTCP != 1 || tables != 0 {
 		t.Fatal("D04_CHECK=empty_socket_database")
 	}
 	router, db := newHostAdmissionRouter(t) // actual production manager/migrations and SetAPIRouter
+	if err := db.Raw("SELECT DATABASE(), @@skip_networking").Row().Scan(&dbName, &noTCP); err != nil || dbName != database || noTCP != 1 {
+		t.Fatal("D04_CHECK=manager_database")
+	}
+	return router, db
+}
+
+func TestHostedD04Provider(t *testing.T) {
+	router, db := d04FreshRouter(t, "d04_ci")
 	releaseID := d04Seed(t, db)
-	tokenID := seedHostAccount(t, db, d04Owner, "d04-ci-synthetic-owner-only", 1)
+	tokenID := seedHostAccount(t, db, d04Owner, d04Token, 1)
 	pair, err := tls.LoadX509KeyPair(d04Runtime+"/cert.pem", d04Runtime+"/key.pem")
 	if err != nil {
 		t.Fatal("D04_CHECK=tls_identity")
@@ -306,5 +333,6 @@ wait:
 	if err != nil || next != "" || len(rows) != 1 || rows[0].Mode != "native_browser" || rows[0].Event != "extension.ready" || rows[0].Level != "info" {
 		t.Fatal("D04_CHECK=one_durable_receipt")
 	}
+	t.Log("D04_PROVIDER_PROFILE=" + d04Profile)
 	t.Logf("D04_EVIDENCE enroll=1 accept=1 binding=1 status_zero=%d status_queued=1 batch_posts=2 durable_receipts=1 withdraw=1 after_withdraw_diagnostics=0", p.zero)
 }

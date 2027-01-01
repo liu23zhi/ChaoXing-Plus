@@ -1,10 +1,13 @@
-import { AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, digest } from './extension-agreement-core.js';
+import {
+  AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, DIAGNOSTICS_WITHDRAWAL_FENCE, LEARNING_ENABLED_KEY,
+  SETTINGS_LOCK_KEYS, digest, settingsLocked
+} from './extension-agreement-core.js';
 import {
   DEEP_THINKING_KIND, DEEP_THINKING_KEYS, DEEP_THINKING_SETTINGS_PAGE,
   deepThinkingChoice, isDeepThinkingTarget, readDeepThinkingState
 } from './extension-deep-thinking.js';
 
-const [baseKey, keyKey, deviceKey, instanceKey, scriptKey, enabledKey] = AGREEMENT_CONFIG_KEYS;
+const [baseKey, keyKey, deviceKey, instanceKey, scriptKey] = AGREEMENT_CONFIG_KEYS;
 const sessionKey = 'deep-thinking.inline-dialogs';
 const tokenPattern = /^[a-f0-9-]{36}$/;
 const mountLeaseMs = 10000;
@@ -18,11 +21,16 @@ export function registerDeepThinking(chrome) {
   let inMemory = {};
   let pending = Promise.resolve();
   async function inspect() {
-    const values = await chrome.storage.local.get([...DEEP_THINKING_KEYS, AGREEMENT_VIEW_KEY, ...AGREEMENT_CONFIG_KEYS]);
+    const values = await chrome.storage.local.get([
+      ...DEEP_THINKING_KEYS, ...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY,
+      ...SETTINGS_LOCK_KEYS, DIAGNOSTICS_WITHDRAWAL_FENCE
+    ]);
     const view = values[AGREEMENT_VIEW_KEY];
-    const allowed = values[enabledKey] !== false && !values[instanceKey] && !values[scriptKey] && view?.phase === 'accepted';
+    const allowed = values[LEARNING_ENABLED_KEY] !== false && !settingsLocked(values)
+      && !values[instanceKey] && !values[scriptKey] && view?.phase === 'accepted';
     const scope = allowed ? await digest(JSON.stringify([
-      values[baseKey], values[keyKey], values[deviceKey], view.scope, view.document?.hash
+      values[baseKey], values[keyKey], values[deviceKey], view.scope, view.document?.hash,
+      values[DIAGNOSTICS_WITHDRAWAL_FENCE]
     ])) : null;
     return { state: { ...readDeepThinkingState(values), allowed }, scope };
   }
@@ -40,6 +48,11 @@ export function registerDeepThinking(chrome) {
     pending = task;
     return task;
   }
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) {
+      void enqueue(() => store({}));
+    }
+  });
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const op = message?.operation;

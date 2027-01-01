@@ -1,4 +1,6 @@
-import { AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY } from './extension-agreement-core.js';
+import {
+  AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY, SETTINGS_LOCK_KEYS
+} from './extension-agreement-core.js';
 import {
   DEEP_THINKING_KEYS, DEEP_THINKING_KIND, DEEP_THINKING_SETTINGS_PAGE, isDeepThinkingTarget
 } from './extension-deep-thinking.js';
@@ -7,7 +9,9 @@ if (window.parent !== window && window.parent === window.top
   && location.href === chrome.runtime.getURL(DEEP_THINKING_SETTINGS_PAGE)) {
   const Swal = window.Swal;
   const description = document.getElementById('deep-thinking-description');
-  const watched = [...DEEP_THINKING_KEYS, AGREEMENT_VIEW_KEY, ...AGREEMENT_CONFIG_KEYS];
+  const watched = [
+    ...DEEP_THINKING_KEYS, ...AGREEMENT_CONFIG_KEYS, AGREEMENT_VIEW_KEY, LEARNING_ENABLED_KEY
+  ];
   let token, parentOrigin, state, observer, observedPopup, visibleSince;
   let active = false, opened = false, pending = false;
   let trustedChoice, readyTimer, generation = 0;
@@ -128,7 +132,6 @@ if (window.parent !== window && window.parent === window.top
         width: 'min(464px, calc(100vw - 32px))',
         heightAuto: false,
         confirmButtonText: '立即开启',
-        confirmButtonColor: '#452bb3',
         showDenyButton: true,
         denyButtonText: state.prompted ? '关闭深度思考' : '暂不开启',
         showCloseButton: true,
@@ -155,7 +158,9 @@ if (window.parent !== window && window.parent === window.top
   }
 
   const changed = (changes, area) => {
-    if (area === 'local' && watched.some(key => key in changes)) void refresh();
+    if (area !== 'local') return;
+    if (SETTINGS_LOCK_KEYS.some(key => changes[key]?.newValue !== undefined)) finish();
+    else if (watched.some(key => key in changes)) void refresh();
   };
   window.addEventListener('message', event => {
     if (token || event.source !== window.parent || !isDeepThinkingTarget(event.origin)

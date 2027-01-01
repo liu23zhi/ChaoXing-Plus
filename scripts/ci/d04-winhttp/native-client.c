@@ -32,6 +32,37 @@ static void require(BOOL ok, const char *stage) {
     if (!ok) ExitProcess(1);
 }
 
+/* This fixture never opens external applications. */
+BOOL cx_open_local_client_file(HWND owner, const WCHAR *path, WCHAR *error, DWORD cap) {
+    (void)owner; (void)path; (void)error; (void)cap;
+    require(FALSE, "unexpected request to open a local client");
+    return FALSE;
+}
+
+/* home.c also contains the practice picker. None of its selection services
+ * belong to the ordinary device/receipt path, even on a failed admission. */
+static void unexpected_picker(void) {
+    require(FALSE, "unexpected local client picker call");
+}
+DWORD cx_selection_carrier_count(void) {
+    unexpected_picker();
+    return 0;
+}
+const WCHAR *cx_selection_carrier_name(DWORD index) {
+    (void)index;
+    unexpected_picker();
+    return NULL;
+}
+BOOL cx_selection_client_caps(const WCHAR *path, DWORD *modes, DWORD *choices, DWORD *reasons) {
+    (void)path; (void)modes; (void)choices; (void)reasons;
+    unexpected_picker();
+    return FALSE;
+}
+void cx_selection_reason_text(DWORD reasons, WCHAR *out, DWORD cap) {
+    (void)reasons; (void)out; (void)cap;
+    unexpected_picker();
+}
+
 /* Negative-specific read-only observer; a dead listener or a generic network
  * error must never pass as distrust. Also exercise the actual product probe. */
 static void CALLBACK observe_tls(HINTERNET request, DWORD_PTR context, DWORD status, void *value, DWORD size) {
@@ -137,6 +168,7 @@ static void prepare_dir(const WCHAR *dir) {
     }
     require(empty, "fresh profile contains no existing local agreement or registration");
     home_copy(ci_options.dataDir, ARRAYSIZE(ci_options.dataDir), full);
+    ci_options.dataDirSet = TRUE;
     wsprintfW(ci_options.configPath, L"%s\\c.json", full);
     ci_options.configPathSet = TRUE;
 }
@@ -176,8 +208,14 @@ static BOOL queue_ready(void) {
 }
 
 static void work(BOOL ready, BOOL inspect) {
-    if (ready) require(queue_ready() != home_agreement_withdrawal_held(&ci_home), "owned ready obeys the current withdrawal fence");
+    BOOL withdrawn = home_agreement_withdrawal_held(&ci_home);
+    if (ready) require(queue_ready() == !withdrawn, "owned ready obeys the current withdrawal fence");
     home_device_kick(&ci_home, HOME_DEVICE_RECEIPTS | (inspect ? HOME_DEVICE_INSPECT : 0), 0);
+    if (withdrawn) {
+        require(!ci_home.deviceWorker && !ci_home.devicePending && !ci_home.deviceOperation
+            && !ci_home.diagnosticReadyCount, "withdrawal rejected new work before the worker or queue");
+        return;
+    }
     require(ci_home.deviceWorker && WaitForSingleObject(ci_home.deviceWorker, 120000) == WAIT_OBJECT_0,
         "real host diagnostic worker completed");
     home_device_wait(&ci_home);
@@ -186,7 +224,9 @@ static void work(BOOL ready, BOOL inspect) {
 /* Local-only assertion against the same queue producer used by probe().
  * No transport or diagnostic worker is started with this synthetic owner. */
 static void ready_probe(const WCHAR *dir) {
-    const HOME_NATIVE_READY *first = &ci_home.diagnosticReady[0], *second = &ci_home.diagnosticReady[1];
+    const HOME_NATIVE_READY *first, *second;
+    require(home_reserve_ready(&ci_home), "local ready storage");
+    first = &ci_home.diagnosticReady[0]; second = &ci_home.diagnosticReady[1];
     cx_options_init(&ci_options); prepare_dir(dir);
     ci_home.options = &ci_options;
     ci_home.diagnosticEpoch = 7; ci_home.diagnosticScope = 11;
@@ -207,6 +247,7 @@ static void ready_probe(const WCHAR *dir) {
         && lstrcmpW(first->instance, second->instance) != 0, "second owned ready kept a distinct browser instance");
     InterlockedExchange(&ci_scope.revoked, 1);
     require(!queue_ready() && ci_home.diagnosticReadyCount == 2, "revoked scope did not enqueue another owned ready");
+    home_free_tables(&ci_home);
     SecureZeroMemory(&ci_scope, sizeof(ci_scope)); SecureZeroMemory(&ci_home, sizeof(ci_home));
 }
 
@@ -218,6 +259,7 @@ static void probe(const WCHAR *dir) {
     home_copy(ci_config.adapterBaseUrl, ARRAYSIZE(ci_config.adapterBaseUrl), CI_ORIGIN);
     home_copy(ci_config.apiKey, ARRAYSIZE(ci_config.apiKey), CI_TOKEN);
     ci_home.options = &ci_options; ci_home.config = &ci_config;
+    require(home_reserve_slot(&ci_home, 0) && home_reserve_ready(&ci_home), "owned session and receipt storage");
     ci_home.ordinaryLayout = TRUE; ci_home.pendingConfig = ci_config; ci_home.operation = HOME_EDGE;
     home_instance = GetModuleHandleW(NULL); home_default_font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     ci_action = CI_ACCEPT;
@@ -241,7 +283,7 @@ static void probe(const WCHAR *dir) {
     ci_scope.home = &ci_home; ci_scope.owner = ci_home.admittedOwner;
     lstrcpyW(ci_home.deviceId, ci_home.admittedOwner.device); ci_home.deviceInitialized = TRUE;
     ci_home.pendingAdmitted = FALSE; SecureZeroMemory(&ci_home.pendingOwner, sizeof(ci_home.pendingOwner));
-    require(cx_or_locate(dir, &location) && cx_or_absent(location.path) && cx_or_absent(location.temp), "clean atomic outbox");
+    require(cx_or_locate(ci_options.dataDir, &location, TRUE) && cx_or_absent(location.path) && cx_or_absent(location.temp), "clean atomic outbox");
     work(FALSE, TRUE);
     work(TRUE, FALSE);
     require(outbox_one(&location, firstDevice), "unknown first receipt retained exactly one complete native packet and no staging file");
@@ -255,6 +297,7 @@ static void probe(const WCHAR *dir) {
     require(cx_or_absent(location.path) && cx_or_absent(location.temp), "post-withdraw ready and inspect produced no local packet");
     KillTimer(NULL, timer);
     if (ci_home.deviceJob) { SecureZeroMemory(ci_home.deviceJob, sizeof(*ci_home.deviceJob)); HeapFree(GetProcessHeap(), 0, ci_home.deviceJob); }
+    home_free_tables(&ci_home);
     SecureZeroMemory(&ci_config, sizeof(ci_config)); SecureZeroMemory(&ci_scope, sizeof(ci_scope)); SecureZeroMemory(&ci_home, sizeof(ci_home));
 }
 

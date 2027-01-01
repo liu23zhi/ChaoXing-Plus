@@ -1,17 +1,33 @@
-name: Windows 第一方回归
+name: Windows 全量与验收回归
 
-# Reused by the joint gate; do not trigger a second run or request secrets.
+# Reused by ci-linux.yml; single-run orchestration on GitHub-hosted Windows runners only.
 'on':
-  workflow_call: {}
+  workflow_call:
+    secrets:
+      TIKUHELPER_READONLY_DEPLOY_KEY:
+        required: true
+    inputs:
+      build_artifact_name:
+        description: 'windows-build 上传的共享构建产物名'
+        required: true
+        type: string
+      run_real_client:
+        description: '是否执行依赖仓库私有变量的真实第三方客户端注入矩阵（外部 fork PR 为 false）'
+        required: true
+        type: boolean
+    outputs:
+      release-artifact-url:
+        description: 'Windows 发布包与校验和产物链接'
+        value: ${{ jobs.windows-release.outputs.release-artifact-url }}
 
 permissions:
   contents: read
 
 jobs:
   windows-browser:
-    name: 打包扩展、标签页暂停与浏览器会话
+    name: 打包扩展、签署、撤回与标签页暂停
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
@@ -24,28 +40,75 @@ jobs:
           package-manager-cache: false
       - run: npm ci
       - run: npm run build
-      - name: 回环站点与临时浏览器资料
-        shell: pwsh
-        run: |
-          node --test --test-reporter=tap --test-concurrency=1 --test-timeout=300000 `
-            scripts/tab-answer-pause.test.mjs `
-            scripts/deep-thinking-guide-layout.browser.test.mjs `
-            scripts/extension-diagnostics.browser.test.mjs `
-            scripts/extension-debug-log-panel.browser.test.mjs `
-            scripts/extension-exam-diagnostics.browser.test.mjs `
-            scripts/ci/owned-profiles.browser.test.mjs `
-            scripts/extension-popup-ui.browser.test.mjs `
-            scripts/extension-agreement-withdrawal.browser.test.mjs 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-browser.tap')
-          exit $LASTEXITCODE
-      - name: 上传浏览器回归 TAP
+      - run: node scripts/ci/run-suite.mjs extension
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-browser
+      - name: 上传脱敏检查记录
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: windows-browser-tap
-          path: ${{ runner.temp }}/windows-browser.tap
-          if-no-files-found: warn
-          retention-days: 7
+          name: windows-browser-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-panels:
+    name: 悬浮窗、页签、滚动、焦点与主题
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run build
+      - run: npm run build:windows
+      - run: node scripts/ci/run-suite.mjs panels
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-panels
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-panels-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-content:
+    name: 课程与交互回归（仅本地模拟页面）
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run build
+      - run: npm run build:windows
+      - run: node scripts/ci/run-suite.mjs content
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-content
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-content-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
 
   windows-native:
     name: 原生 HWND、授权边界与回环 WinHTTP
@@ -61,12 +124,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
+          ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
+          ssh-strict: true
           ref: 724b497a03ad6b8d27377cd437e440007de70341
           path: .joint-service
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
+          ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
+          ssh-strict: true
           ref: 323227b75fa8ae2151a5f0cb361d1006a6c1aa2a
           path: .t04-owned-provider
           persist-credentials: false
@@ -82,13 +149,25 @@ jobs:
       - run: npm run build
       - name: 编译并运行自有 x86 窗口、名额、授权与 WinHTTP 夹具
         shell: pwsh
-        run: ./scripts/ci/owned-native-contracts.ps1
+        run: |
+          ./scripts/ci/owned-native-contracts.ps1
+          ./scripts/ci/owned-native-contracts.ps1 -IsolatedLauncherDiagnosticOnly
       - name: 普通 Windows 测试通道仅传递协议授权结果
         shell: pwsh
         run: ./scripts/ci/ordinary-win-agreement.ps1 -TiKuHelperRoot ./.t04-owned-provider
       - name: TiKuHelper 生成配置与原生解析器兼容
         shell: pwsh
         run: ./scripts/ci/tiku-launcher-native-contract.ps1 -TiKuHelperRoot ./.joint-service
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-native
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-native-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
 
   windows-offline:
     name: 普通 Windows 设备配置跨版本离线兼容
@@ -111,10 +190,12 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/t06-offline/run.ps1
 
-  windows-package:
-    name: 测试发布包布局与 SHA-256（仅合成夹具）
+  windows-modules:
+    name: 自有 x86 窗口与组件、已编译窗口的打包完整性
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
+    env:
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -123,22 +204,573 @@ jobs:
         with:
           node-version: '22.23.1'
           package-manager-cache: false
-      - name: 合成包布局、资源缺失和校验失败回归
+      - run: npm ci
+      - run: npm run build:windows
+      - name: 编译并严格执行窗口、组件和复制后校验
         shell: pwsh
+        env:
+          CX_CI_REPORT_DIR: ${{ runner.temp }}/cx-ci
         run: |
-          node --test --test-reporter=tap --test-concurrency=1 --test-timeout=120000 `
-            scripts/windows-native-build-payload.test.mjs `
-            scripts/windows-release-package.test.mjs 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-package.tap')
+          ./scripts/ci/owned-windows-modules.ps1
+          node scripts/ci/run-suite.mjs modules
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/ci/run-suite.mjs artifact
           exit $LASTEXITCODE
-      - name: 上传包校验 TAP（不上传发布包）
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-modules
+      - name: 上传脱敏检查记录
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: windows-package-tap
-          path: ${{ runner.temp }}/windows-package.tap
-          if-no-files-found: warn
-          retention-days: 7
-      - name: 构建入口的退出码、非交互与产物门禁（仅夹具）
+          name: windows-modules-report
+          path: |
+            ${{ runner.temp }}/cx-ci/*.tap
+            ${{ runner.temp }}/cx-ci/build.json
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-package:
+    name: 构建入口、合成包布局与损坏检测
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - run: node scripts/ci/run-suite.mjs package
+      - name: 非交互构建入口与错误传播
         shell: pwsh
         run: ./scripts/ci/windows-build-entry.test.ps1
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-package
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-package-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-device-legacy:
+    name: 历史设备登记、WinHTTP 与隔离 MariaDB
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: liu23zhi/TiKuHelper
+          ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
+          ssh-strict: true
+          ref: 82a8017e48d9051a13f878691bd188b70ab254d8
+          path: .d04-owned-provider
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: .d04-owned-provider/go.mod
+          cache-dependency-path: .d04-owned-provider/go.sum
+      - name: 资源清理边界
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted-cleanup.ps1
+      - name: 受信与拒绝、诊断回执、撤回和资源回收
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted.ps1 -ProviderProfile legacy
+
+  windows-device-current:
+    name: 现行设备登记、WinHTTP 与隔离 MariaDB
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: liu23zhi/TiKuHelper
+          ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
+          ssh-strict: true
+          ref: a04db1d49b72ecc1c8c53ffe8162c28a99fd395c
+          path: .d04-owned-provider
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: .d04-owned-provider/go.mod
+          cache-dependency-path: .d04-owned-provider/go.sum
+      - name: 资源清理边界
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted-cleanup.ps1
+      - name: 受信与拒绝、诊断回执、撤回和资源回收
+        shell: pwsh
+        run: ./scripts/ci/d04-winhttp/test-hosted.ps1 -ProviderProfile current
+
+  windows-full-host:
+    name: 完整原生宿主、注入判据与桌面辅助单测
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CXPLUS_NO_LOG_FILE: '1'
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.build_artifact_name }}
+          path: .
+      - name: 准备完整原生测试环境
+        shell: pwsh
+        run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
+      - run: node scripts/ci/run-suite.mjs full-host
+      - run: node scripts/ci/run-suite.mjs real-client-unit
+      - run: node scripts/ci/run-suite.mjs desktop-env
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-full-host
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-full-host-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-full-browser:
+    name: 完整原生宿主浏览器注入与配置生命周期回归
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CXPLUS_NO_LOG_FILE: '1'
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.build_artifact_name }}
+          path: .
+      - name: 准备完整原生测试环境
+        shell: pwsh
+        run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
+      - run: node scripts/ci/run-suite.mjs full-host-browser
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-full-browser
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-full-browser-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-full-window:
+    name: 完整原生可见窗口与客户端选择器回归
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CXPLUS_NO_LOG_FILE: '1'
+      CX_TEST_NATIVE_WINDOW: '1'
+      PUPPETEER_CHROME_HEADLESS_SHELL_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.build_artifact_name }}
+          path: .
+      - name: 准备完整原生测试环境
+        shell: pwsh
+        run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
+      - run: node scripts/ci/run-suite.mjs full-window
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-full-window
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-full-window-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-destructive:
+    name: 原生破坏性清理、暂存自删与多文件痕迹清理回归
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CXPLUS_NO_LOG_FILE: '1'
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.build_artifact_name }}
+          path: .
+      - name: 准备完整原生测试环境
+        shell: pwsh
+        run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
+      - run: node scripts/ci/run-suite.mjs destructive
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-destructive
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-destructive-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-wiring-probe:
+    name: 自毁登记与真 HKCU RunOnce 原文重放验证
+    runs-on: windows-2025
+    timeout-minutes: 25
+    concurrency:
+      group: cx-wiring-probe-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.build_artifact_name }}
+          path: .
+      - name: 校验 purge-tests.exe 与 RunOnce 基线
+        shell: pwsh
+        run: |
+          $exe = 'windows\native-build\bin\purge-tests.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "缺少 purge 测试产物: $exe" }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+          $baseline = @()
+          if (Test-Path -LiteralPath $key) {
+            $item = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+            if ($null -ne $item) {
+              $baseline = @($item.PSObject.Properties | Where-Object { $_.Name -like 'cxplus-purge-*' } | ForEach-Object { $_.Name })
+            }
+          }
+          Write-Output "运行前 cxplus-purge 登记: $(if ($baseline.Count -eq 0) { '(无)' } else { $baseline -join ', ' })"
+      - name: 阶段一：登记真实 HKCU RunOnce 待删目标（不关机）
+        shell: pwsh
+        env:
+          CX_NATIVE_PURGE_EXE: ${{ github.workspace }}\windows\native-build\bin\purge-tests.exe
+          CX_NATIVE_HOST_EXE: ${{ github.workspace }}\windows\native-build\bin\chaoxing_plus.exe
+        run: ./scripts/vm/run-shutdown-destruct.ps1 -Stage shutdown -NoShutdown
+      - name: 阶段二：按 RunOnce 原文重放并断言续删撤销
+        shell: pwsh
+        env:
+          CX_NATIVE_PURGE_EXE: ${{ github.workspace }}\windows\native-build\bin\purge-tests.exe
+          CX_NATIVE_HOST_EXE: ${{ github.workspace }}\windows\native-build\bin\chaoxing_plus.exe
+        run: ./scripts/vm/run-shutdown-destruct.ps1 -Stage resume -ReplayRunOnce
+      - name: 断言运行后零残留并写入摘要
+        if: ${{ always() }}
+        shell: pwsh
+        run: |
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+          $leftover = @()
+          if (Test-Path -LiteralPath $key) {
+            $item = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+            if ($null -ne $item) {
+              $leftover = @($item.PSObject.Properties | Where-Object { $_.Name -like 'cxplus-purge-*' } | ForEach-Object { $_.Name })
+            }
+          }
+          $tempRoots = @($env:RUNNER_TEMP, $env:TEMP) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          $tempDirs = @($tempRoots | ForEach-Object {
+            Get-ChildItem -LiteralPath $_ -Directory -Filter 'cx-purge-*' -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -ne 'cx-purge-vm-work' } |
+              ForEach-Object { $_.FullName }
+          })
+          $workFiles = @($tempRoots | ForEach-Object {
+            $workDir = Join-Path $_ 'cx-purge-vm-work'
+            if (Test-Path -LiteralPath $workDir -PathType Container) {
+              Get-ChildItem -LiteralPath $workDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+            }
+          })
+          @(
+            '## 自毁续删语义验证（托管 Windows 两阶段 RunOnce）'
+            ''
+            "- 运行后 RunOnce 残留：$(if ($leftover.Count -eq 0) { '无' } else { $leftover -join ', ' })"
+            "- 运行后续删脚本目录残留：$(if ($tempDirs.Count -eq 0) { '无' } else { $tempDirs -join ', ' })"
+            "- 工作目录目标文件残留：$(if ($workFiles.Count -eq 0) { '无' } else { $workFiles -join ', ' })"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          if ($leftover.Count -gt 0 -or $tempDirs.Count -gt 0 -or $workFiles.Count -gt 0) {
+            throw "RunOnce 或临时目录存在残留: runOnce=$($leftover -join ',') dirs=$($tempDirs -join ',') files=$($workFiles -join ',')"
+          }
+      - name: 上传探针证据
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: cx-vm-wiring-probe
+          path: |
+            ${{ runner.temp }}/cx-purge-*.log
+            ${{ runner.temp }}/cx-purge-*.txt
+          if-no-files-found: warn
+          retention-days: 2
+
+  windows-release:
+    name: Windows 完整产品发行验收与产物校验
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CXPLUS_NO_LOG_FILE: '1'
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    outputs:
+      release-artifact-url: ${{ steps.upload_release.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22.23.1'
+          package-manager-cache: false
+      - run: npm ci
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.build_artifact_name }}
+          path: .
+      - name: 准备完整原生测试环境
+        shell: pwsh
+        run: ./scripts/ci/prepare-windows-test-environment.ps1 -RequireBrowsers
+      - name: 运行完整产品与打包启动器回归套件
+        run: node scripts/ci/run-suite.mjs full-product
+      - name: 构建 Windows 完整发布包
+        run: npm run release:windows
+      - name: 发布目录复制后全入口自检与归档同口径校验
+        shell: pwsh
+        run: ./scripts/ci/verify-windows-release.ps1
+      - name: 逐组核对实跑文件
+        run: node scripts/ci/run-suite.mjs --verify windows-release
+      - name: 上传脱敏检查记录
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-release-report
+          path: ${{ runner.temp }}/cx-ci/*.tap
+          if-no-files-found: error
+          retention-days: 1
+      - name: 上传 Windows 完整发布包与校验和
+        id: upload_release
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: Windows 发布包与校验和
+          path: windows/native-build/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-real-client-discovery:
+    name: 发现真实第三方客户端注入矩阵
+    if: ${{ inputs.run_real_client }}
+    runs-on: windows-2025
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: 扫描 LFS 客户端与数据库变量
+        id: discover
+        shell: pwsh
+        env:
+          REPOSITORY_VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          $clientDirectory = Join-Path $env:GITHUB_WORKSPACE 'tests/private-clients'
+          if (-not (Test-Path -LiteralPath $clientDirectory -PathType Container)) {
+            throw "私有客户端目录不存在: $clientDirectory"
+          }
+          $clientFiles = @(Get-ChildItem -LiteralPath $clientDirectory -Filter 'chaoxing-exam-*.exe' -File -Recurse | Sort-Object FullName)
+          if ($clientFiles.Count -eq 0) { throw '私有客户端目录中没有 chaoxing-exam-*.exe' }
+
+          $repositoryVars = $env:REPOSITORY_VARS_JSON | ConvertFrom-Json
+          $databaseVars = @()
+          foreach ($property in $repositoryVars.PSObject.Properties) {
+            $match = [regex]::Match([string]$property.Name, '^Examination_Client_Database_(.+)$', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            $value = [string]$property.Value
+            if ($match.Success -and -not [string]::IsNullOrWhiteSpace($value)) {
+              $compactValue = $value -replace '\s', ''
+              if ($compactValue -ceq 'enabled') {
+                throw "变量 $($property.Name) 仍是旧的 enabled 标记；请写入 UserExamInfo.db 的 Base64 文本"
+              }
+              Write-Output "::add-mask::$compactValue"
+              $databaseVars += [pscustomobject]@{ Name = [string]$property.Name; Suffix = $match.Groups[1].Value }
+            }
+          }
+          if ($databaseVars.Count -eq 0) { throw '没有配置非空的 Examination_Client_Database_* Base64 变量' }
+
+          $entries = foreach ($clientFile in $clientFiles) {
+            $fileName = [IO.Path]::GetFileNameWithoutExtension($clientFile.Name)
+            if ($fileName -notmatch '^chaoxing-exam-(?<version>v[0-9.]+)$') {
+              throw "无法从客户端文件名识别版本: $($clientFile.Name)"
+            }
+            $version = $Matches.version
+            $injectMode = if ($fileName -match '^chaoxing-exam-v4\.3\.') {
+              'dll-proxy'
+            } elseif ($fileName -match '^chaoxing-exam-v4\.1\.4\.') {
+              'cdp-port'
+            } else {
+              throw "未定义客户端注入通道: $($clientFile.Name)"
+            }
+            $relativePath = [IO.Path]::GetRelativePath($env:GITHUB_WORKSPACE, $clientFile.FullName).Replace([IO.Path]::DirectorySeparatorChar, '/')
+            foreach ($databaseVar in $databaseVars) {
+              [ordered]@{
+                client = $version
+                installer = $relativePath
+                inject_mode = $injectMode
+                database = $databaseVar.Suffix
+                database_var = $databaseVar.Name
+              }
+            }
+          }
+          $matrix = [ordered]@{ include = @($entries) } | ConvertTo-Json -Compress -Depth 5
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "matrix=$matrix`n", [Text.UTF8Encoding]::new($false))
+          Write-Host "发现 $($clientFiles.Count) 个客户端、$($databaseVars.Count) 个数据库变量，生成 $($entries.Count) 个注入用例"
+
+  windows-real-client:
+    name: 真实客户端注入 ${{ matrix.client }} / 数据库 ${{ matrix.database }}
+    needs: [windows-real-client-discovery]
+    if: ${{ !cancelled() && inputs.run_real_client && needs.windows-real-client-discovery.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.windows-real-client-discovery.outputs.matrix) }}
+    steps:
+      - name: 检出代码与 Git LFS 客户端资产
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          lfs: true
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.build_artifact_name }}
+          path: .
+      - name: 校验私有客户端资产
+        shell: pwsh
+        run: |
+          $path = '${{ matrix.installer }}'
+          if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Git LFS 客户端资产缺失: $path" }
+          $size = (Get-Item -LiteralPath $path).Length
+          if ($size -lt 100MB) { throw "客户端资产大小异常: $size bytes" }
+      - name: 确保 7-Zip 可用
+        shell: pwsh
+        run: |
+          if (-not (Get-Command 7z.exe -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles '7-Zip\7z.exe'))) {
+            choco install 7zip --no-progress -y
+          }
+      - name: 准备桌面环境（分辨率 / 冻结输入法探针 / 虚拟摄像头）
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'cx-real-client-prep.log'
+          ./scripts/ci/prepare-windows-real-client-environment.ps1 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { Write-Host "desktop preparation exited $LASTEXITCODE; the injection report still decides the result" }
+      - name: 执行真实客户端注入
+        shell: pwsh
+        env:
+          DATABASE_VARIABLE_NAME: ${{ matrix.database_var }}
+          DATABASE_BASE64: ${{ vars[matrix.database_var] }}
+        run: |
+          if ($env:DATABASE_VARIABLE_NAME -notmatch '^Examination_Client_Database_.+$') {
+            throw "数据库变量名格式错误: $env:DATABASE_VARIABLE_NAME"
+          }
+          $db = [string]$env:DATABASE_BASE64
+          if ([string]::IsNullOrWhiteSpace($db)) { throw "数据库 Base64 变量为空: $env:DATABASE_VARIABLE_NAME" }
+          $compactDb = $db -replace '\s', ''
+          if ([string]::IsNullOrWhiteSpace($compactDb)) { throw "数据库 Base64 变量为空: $env:DATABASE_VARIABLE_NAME" }
+          if (($compactDb.Length % 4) -ne 0 -or $compactDb -notmatch '^[A-Za-z0-9+/]+={0,2}$') {
+            throw "变量 $env:DATABASE_VARIABLE_NAME 必须是 UserExamInfo.db 的 Base64 文本"
+          }
+          Write-Output "::add-mask::$compactDb"
+          $attempts = 2
+          for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+            Write-Host "::group::真实客户端注入尝试 $attempt/$attempts"
+            $code = 0
+            try {
+              & ./scripts/windows-real-client-injection.ps1 `
+                -ClientInstaller (Resolve-Path '${{ matrix.installer }}').Path `
+                -InjectMode '${{ matrix.inject_mode }}' `
+                -DatabaseBase64 $compactDb `
+                -NativeHost (Resolve-Path 'windows/native-build/bin/chaoxing_plus.exe').Path `
+                -CaseName '${{ matrix.client }}-${{ matrix.database }}' `
+                -PanelAllPages `
+                -ErrorAction Stop
+              $code = $LASTEXITCODE
+              if ($null -eq $code) { $code = 0 }
+            } catch {
+              Write-Host "::warning::注入脚本抛出异常：$($_.Exception.Message)"
+              $code = 1
+              try {
+                Get-Process -Name 'CXExam','chaoxing_plus' -ErrorAction SilentlyContinue |
+                  Stop-Process -Force -ErrorAction SilentlyContinue
+              } catch { }
+              Start-Sleep -Seconds 3
+            } finally {
+              Write-Host '::endgroup::'
+            }
+            if ($code -eq 0) { exit 0 }
+            Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter 'cx-real-client-*' -File -ErrorAction SilentlyContinue | ForEach-Object {
+              $extension = [IO.Path]::GetExtension($_.Name)
+              $base = [IO.Path]::GetFileNameWithoutExtension($_.Name)
+              $target = Join-Path $env:RUNNER_TEMP ("$base-attempt$attempt$extension")
+              if ($target -ne $_.FullName) { Move-Item -LiteralPath $_.FullName -Destination $target -Force }
+            }
+            if ($attempt -lt $attempts) {
+              Write-Host "::warning::注入尝试 $attempt/$attempts 失败（退出码 $code），15 秒后自动重试"
+              Start-Sleep -Seconds 15
+            } else {
+              Write-Host "::error::注入尝试 $attempts 次均失败（最后一次退出码 $code）"
+              exit $code
+            }
+          }
+      - name: 上传注入现场
+        if: ${{ always() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: 真实客户端注入报告-${{ matrix.client }}-数据库${{ matrix.database }}
+          path: |
+            ${{ runner.temp }}/cx-real-client-*.png
+            ${{ runner.temp }}/cx-real-client-*.json
+            ${{ runner.temp }}/cx-real-client-*.log
+            ${{ runner.temp }}/cx-real-client-*.txt
+          if-no-files-found: warn
+          retention-days: 1

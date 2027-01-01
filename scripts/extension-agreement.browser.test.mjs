@@ -62,6 +62,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const examSearches = [];
   let denyAgreementStatus = false, outageHits = 0, acceptanceMetadataHits = 0;
   const statusHits = [];
+  let delayedStatus;
   const course = '<!doctype html><title>Owned course</title><input id="curCourseId" value="course">' +
     '<input id="curClazzId" value="class"><input id="curChapterId" value="chapter">' +
     '<div class="posCatalog_select posCatalog_active" id="chapter"><input class="jobUnfinishCount" value="1"></div>' +
@@ -132,9 +133,11 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       function saveQuestion() { window.examWriteCalls++; }
       function submitExam() { window.examWriteCalls++; }
     </script>`;
+  const websiteRequests = [];
   const service = createServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, async (req, res) => {
     const url = new URL(req.url, 'https://localhost');
     const path = url.pathname;
+    if (path === '/') websiteRequests.push({ target: req.url, auth: req.headers.authorization, proof: req.headers['x-agreement-device'] });
     if (!path.startsWith('/api/')) {
       if (path === '/fixture/preview-attempt' && req.method === 'POST') {
         previewCalls++;
@@ -149,7 +152,7 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       return;
     }
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device, X-Device-Id, X-Device-Instance, Idempotency-Key');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Client-Mode, X-Agreement-Device, X-Device-Id, X-Device-Instance, Idempotency-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     if (unavailable && path.startsWith('/api/agreements/')) {
@@ -161,6 +164,11 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     const authorized = req.headers.authorization === 'Bearer ' + (second ? secondAccess : access);
     if (path.startsWith('/api/service-status/')) {
       statusHits.push({ second, authorized, hasAuthorization: Boolean(req.headers.authorization) });
+      if (delayedStatus && path.endsWith('/summary')) {
+        delayedStatus.started();
+        await delayedStatus.wait;
+        if (res.destroyed) return;
+      }
       return reply({ schemaVersion: 1, status: 'healthy', retained: 0 });
     }
     if (path === '/api/search/health') {
@@ -530,8 +538,11 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       assert.equal(await first.$eval(bar, element => {
         const selected = element.querySelector('[aria-selected="true"]').getBoundingClientRect();
         const bounds = element.getBoundingClientRect();
-        return element.scrollWidth > element.clientWidth && selected.left >= bounds.left - 1 && selected.right <= bounds.right + 1;
-      }), true, 'the last tab remains visible after selecting it on a narrow panel');
+        const wraps = element.lastElementChild.offsetTop > element.firstElementChild.offsetTop;
+        return (wraps || element.scrollWidth > element.clientWidth)
+          && selected.left >= bounds.left - 1 && selected.right <= bounds.right + 1
+          && selected.top >= bounds.top - 1 && selected.bottom <= bounds.bottom + 1;
+      }), true, 'the selected answer tab remains fully visible when the narrow strip wraps or scrolls');
     } finally {
       await first.setViewport(viewport);
     }
@@ -556,6 +567,90 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       await chooseTab('overview');
     }
     assert.equal(searches, searchCount, 'settings changes do not start a search on a passive page');
+  });
+  await t.test('the private withdrawal lock retires an in-flight status read and open answer controls across tabs', async () => {
+    // Drive the same two storage markers as the worker without changing
+    // this fixture's server consent. The withdrawal suite covers the full
+    // two-step user action, lost acknowledgement and fresh confirmation.
+    const markers = ['agreement.withdrawal-hold.v1', 'agreement.settings-locked.v1'];
+    const preference = 'cx.new.study.upload';
+    const before = await setup.evaluate(key => chrome.storage.local.get(key), preference);
+    const status = await browser.newPage(), answer = await browser.newPage();
+    const choose = async (page, name) => {
+      await page.bringToFront();
+      const tab = '[data-cx-panel-tab="' + name + '"]';
+      await page.waitForSelector(tab + ':enabled:not([aria-disabled="true"])', { timeout: 6000 });
+      // A background agreement refresh can rebuild the tab strip between
+      // Puppeteer's scroll and click. Resolve and dispatch in one turn.
+      await page.evaluate(selector => document.querySelector(selector).click(), tab);
+    };
+    const frozen = page => page.waitForFunction(() =>
+      document.querySelector('[data-cx-panel-tab="tiku"]:enabled:not([aria-disabled="true"])') &&
+      document.querySelector('iframe[data-cx-tiku-settings-frame]') &&
+      ['status', 'answer'].every(name => {
+        const tab = document.querySelector('[data-cx-panel-tab="' + name + '"]');
+        return tab && !tab.disabled && tab.getAttribute('aria-disabled') === 'true';
+      }) && !document.querySelector('[data-cx-status-kind], [data-cx-panel-tab-panel="answer"] button'),
+    { timeout: 6000, polling: 75 });
+    const requests = statusHits.length;
+    let started, resume;
+    const sent = new Promise(resolve => { started = resolve; });
+    delayedStatus = { started, wait: new Promise(resolve => { resume = resolve; }) };
+    try {
+      await Promise.all([status.goto(ownedPage + 'fixture/inflight'), answer.goto(ownedPage + 'fixture/settings')]);
+      await choose(answer, 'answer');
+      const oldAction = await answer.evaluateHandle(() =>
+        Array.from(document.querySelectorAll('[data-cx-panel-tab-panel="answer"] button'))
+          .find(button => button.textContent.trim() === '自动保存'));
+      assert.ok(oldAction.asElement());
+      await choose(status, 'status');
+      await Promise.race([sent, new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('no authorized status request to suspend')), 5000).unref();
+      })]);
+      await setup.evaluate(([hold, lock]) => chrome.storage.local.set({ [hold]: 'withdrawal-unconfirmed', [lock]: true }), markers);
+      await Promise.all([frozen(status), frozen(answer)]);
+      for (const page of [status, answer]) {
+        assert.equal(await page.$eval('[data-cx-panel-tab][aria-selected="true"]', el => el.dataset.cxPanelTab), 'agreement');
+      }
+      resume();
+      await answer.evaluate((button, key) => {
+        button.click();
+        document.dispatchEvent(new CustomEvent('chaoxing-plus:shared-store-sync', { detail: { [key]: 'save' } }));
+        document.querySelector('[data-cx-panel-tab="status"]').click();
+      }, oldAction, preference);
+      await answer.bringToFront();
+      await answer.keyboard.press('Enter');
+      await frozen(answer);
+      await choose(answer, 'study');
+      await answer.waitForSelector('[data-cx-deep-thinking-toggle]:disabled');
+      assert.ok(await answer.$('[data-cx-panel-tab-panel="study"] button:enabled'));
+      await choose(answer, 'cache');
+      await status.reload();
+      await frozen(status);
+      assert.equal(statusHits.length, requests + 1, 'no follow-up series or stale status refresh');
+      assert.deepEqual(await setup.evaluate(key => chrome.storage.local.get(key), preference), before);
+      await setup.evaluate(keys => chrome.storage.local.remove(keys), markers);
+      // Removing the synthetic markers alone is not a receipt. Re-read
+      // the unchanged server consent just as a real re-sign does.
+      const confirmed = await openPrivateReader();
+      try { await waitUi(confirmed, '服务端已确认同意当前版本'); }
+      finally { await confirmed.close(); }
+      await answer.waitForSelector('[data-cx-panel-tab="answer"]:enabled:not([aria-disabled="true"])');
+      await answer.evaluate(button => button.click(), oldAction);
+      assert.deepEqual(await setup.evaluate(key => chrome.storage.local.get(key), preference), before);
+      await oldAction.dispose();
+      delayedStatus = undefined;
+      await choose(status, 'status');
+      await status.waitForSelector('[data-cx-status-kind="empty"]', { timeout: 8000 });
+      assert.equal(statusHits.length, requests + 3, 'a fresh status read can run independently');
+    } finally {
+      resume();
+      delayedStatus = undefined;
+      await setup.evaluate(keys => chrome.storage.local.remove(keys), markers);
+      await Promise.all([status.close(), answer.close()]);
+      await first.bringToFront();
+      await waitUi(first, '已确认同意');
+    }
   });
   await t.test('a signed provider outage keeps the panel open without extra requests from other tabs', async () => {
     const work = await browser.newPage(), other = await browser.newPage(), review = await browser.newPage();
@@ -770,7 +865,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const beforeStatus = statusHits.length;
   await first.bringToFront();
   await byText(first, '题库状态');
-  await first.waitForSelector('[data-cx-status-kind="agreement-required"]', { timeout: 8000 });
+  await first.waitForSelector('[data-cx-panel-tab="agreement"][aria-selected="true"]', { timeout: 8000 });
+  assert.equal(await first.$('[data-cx-status-kind]'), null);
   assert.equal(statusHits.length, beforeStatus, 'the updated agreement must be signed before either status read');
   await click(first, 'dismiss');
   await byText(first, '题库配置');
@@ -789,11 +885,29 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   };
   await settings.waitForSelector('.source-save:enabled');
   assert.equal(await settings.$eval('.source-key', input => input.value), '', 'stored token is never pre-filled');
+  assert.equal(await settings.$eval('#token-hint', hint => hint.textContent), '留空则继续使用原令牌。如需更新，请输入新令牌。');
   await settings.type('.source-key', 'unsubmitted-draft');
   await byText(first, '结果');
   await byText(first, '题库配置');
   assert.equal(await settings.$eval('.source-key', input => input.value), 'unsubmitted-draft', 'unrelated panel re-render retains the iframe');
-  await settings.$eval('.source-key', input => { input.value = ''; });
+  assert.deepEqual(await settings.$$eval('.actions button', buttons => buttons.map(b => b.textContent)),
+    ['保存', '取消', '删除已保存的令牌', '跳转到网站']);
+  const activeSource = await settings.$eval('.source-base', el => el.value);
+  const editBase = value => settings.$eval('.source-base', (el, value) => {
+    el.value = value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, value);
+  await editBase(activeSource + '/');
+  assert.match(await settings.$eval('#token-hint', el => el.innerText), /留空则继续使用原令牌/u);
+  await editBase('https://draft.invalid/ignored');
+  assert.match(await settings.$eval('#token-hint', el => el.innerText), /不适用于此服务.*清除原令牌/u);
+  assert.equal(await settings.$eval('.source-key', input => input.placeholder), '可留空');
+  await clickSetting('source-website', true);
+  assert.match(await settings.$eval('.source-status', el => el.textContent), /先保存或取消/);
+  await clickSetting('source-cancel', true);
+  assert.deepEqual(await settings.evaluate(() => [document.querySelector('.source-base').value, document.querySelector('.source-key').value]),
+    [activeSource, ''], 'cancel resets the form without writing the draft');
+  assert.equal(await settings.$eval('.source-key', input => input.placeholder), '已保存');
   const beforeDiagnosis = healthHits;
   await clickSetting('source-probe');
   const sourceMessage = (tab, text) => tab.waitForFunction(value =>
@@ -803,6 +917,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
       throw new Error('题库配置状态：期望 ' + text + '，实际 ' + JSON.stringify(observed), { cause });
     });
   await sourceMessage(settings, '同意当前用户协议');
+  assert.equal(await settings.$eval('.source-status', el => el.dataset.tone), 'warning');
+  assert.equal(await settings.$eval('.source-agreement', el => !el.hidden && el.href), readerURL);
   assert.equal(healthHits, beforeDiagnosis, 'diagnosing an approved provider still requires current consent');
   const updated = await openPrivateReader();
   try {
@@ -816,9 +932,12 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   await byText(first, '题库状态');
   for (let n = 0; n < 60 && statusHits.length < beforeStatus + 2; n++) await new Promise(resolve => setTimeout(resolve, 75));
   assert.deepEqual(statusHits.slice(beforeStatus), Array(2).fill({ second: false, authorized: true, hasAuthorization: true }));
+  await first.waitForSelector('[data-cx-status-kind="empty"]', { visible: true, timeout: 8000 });
   await byText(first, '题库配置');
-  await clickSetting('source-probe');
+  await clickSetting('source-probe', true);
   await sourceMessage(settings, '已用 3/2 台');
+  assert.equal(await settings.$eval('.source-status', el => el.dataset.tone), 'success');
+  assert.equal(await settings.$eval('.source-agreement', el => el.hidden), true);
   assert.equal(healthHits, beforeDiagnosis + 1);
   const beforeSwitch = statusHits.length;
   await settings.$eval('.source-base', (el, value) => { el.value = value; }, 'https://127.0.0.1:' + port + '/');
@@ -839,6 +958,21 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   for (let n = 0; n < 60 && statusHits.length < beforeSwitch + 2; n++) await new Promise(resolve => setTimeout(resolve, 75));
   assert.deepEqual(statusHits.slice(beforeSwitch), Array(2).fill({ second: true, authorized: true, hasAuthorization: true }));
   await byText(first, '题库配置');
+  const website = 'https://127.0.0.1:' + port + '/';
+  const beforeHome = websiteRequests.length;
+  await settings.$eval('.source-website', button => button.click());
+  assert.equal(websiteRequests.length, beforeHome);
+  const openHome = browser.waitForTarget(target => target.type() === 'page' && target.url() === website, { timeout: 8000 });
+  await clickSetting('source-website', true);
+  const homeTab = await (await openHome).page();
+  await sourceMessage(settings, '已打开网站首页');
+  assert.deepEqual(websiteRequests.slice(beforeHome), [{target: '/', auth: undefined, proof: undefined}]);
+  await homeTab.close();
+  await first.bringToFront();
+  await clickSetting('source-clear', true);
+  await sourceMessage(settings, '再次确认');
+  await clickSetting('source-cancel', true);
+  assert.equal(await settings.$eval('.source-clear', button => button.textContent), '删除已保存的令牌');
   await clickSetting('source-clear', true);
   await sourceMessage(settings, '再次确认');
   await settings.$eval('.source-clear', button => button.click());
@@ -846,13 +980,15 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
     'synthetic confirmation does not clear a local token');
   await clickSetting('source-clear', true);
   await sourceMessage(settings, '已移除本地令牌');
+  assert.equal(await settings.$eval('.source-clear', button => button.disabled), true);
+  assert.match(await settings.$eval('#token-hint', el => el.innerText), /尚未保存访问令牌/u);
   await clickSetting('source-probe', true);
   await sourceMessage(settings, '请先配置访问令牌');
   assert.equal(healthHits, beforeDiagnosis + 1, 'revoked key does not create a new health request');
   const beforeClearRefresh = statusHits.length;
   await first.bringToFront();
   await byText(first, '题库状态');
-  await first.waitForFunction(() => document.body.textContent.includes('状态数据需要通过访问令牌读取'));
+  await first.waitForFunction(() => document.body.textContent.includes('状态数据需要通过访问令牌读取。请在「题库配置」里填写访问令牌后刷新。'));
   assert.equal(statusHits.length, beforeClearRefresh);
 
   await setup.evaluate(() => chrome.storage.local.set({ 'common.settings.extension-enabled': false }));

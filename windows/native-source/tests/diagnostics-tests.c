@@ -5,6 +5,7 @@ static CX_OPTIONS options;
 static WCHAR testRoot[32768], blockedPath[32768];
 static WCHAR successOutputPath[32768];
 static WCHAR errorText[512];
+static BOOL contains_text(const WCHAR *text, const WCHAR *needle);
 
 static void output(const char *text) {
     DWORD written;

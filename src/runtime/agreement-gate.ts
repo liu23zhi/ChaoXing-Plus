@@ -1,3 +1,13 @@
+import '../ordinary-provider.js';
+
+const transport = (globalThis as typeof globalThis & {
+  __CXPLUS_PROVIDER_TRANSPORT__: (url: string) => '' | 'https' | 'loopback' | 'lan';
+}).__CXPLUS_PROVIDER_TRANSPORT__;
+
+export function allowedProviderURL(url: string): boolean {
+  return Boolean(transport(url));
+}
+
 /** The ordinary browser bundle runs only as an isolated MV3 content script. */
 declare const __CXPLUS_BROWSER_AGREEMENT_GATE__: boolean;
 declare const __CXPLUS_ORDINARY_NATIVE__: boolean;
@@ -19,17 +29,122 @@ type ExtensionRuntime = {
 export function usesBrowserAgreementGate(): boolean {
   return typeof __CXPLUS_BROWSER_AGREEMENT_GATE__ !== 'undefined' && __CXPLUS_BROWSER_AGREEMENT_GATE__;
 }
+function usesOrdinaryNativeGate(): boolean {
+  return typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
+}
+// All modes bind credentials to the selected provider. Decline redirects
+// before a server can send a POST body or a token to a different origin.
+export async function fetchProvider(url: string, init: RequestInit): Promise<Response> {
+  if (!allowedProviderURL(url)) throw new Error('题库服务需要 HTTPS。本机回环和局域网私有 IPv4、IPv6 地址可用 HTTP。');
+  const browser = usesBrowserAgreementGate();
+  const native = usesOrdinaryNativeGate();
+  const mode = native ? 'native_browser' : 'extension';
+  const headers = { ...(init.headers as Record<string, string> | undefined) };
+  for (const field of Object.keys(headers)) {
+    if (field.toLowerCase() === 'x-agreement-device') throw new AgreementRequiredError();
+    if (field.toLowerCase() === 'x-client-mode') delete headers[field];
+  }
+  if (browser) headers['X-Client-Mode'] = mode;
+  const revision = privateState()?.revision?.();
+  const response = await fetch(url, { ...init, headers, redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer' });
+  if (browser && response.status === 403 && typeof response.clone === 'function') {
+    const hint = await response.clone().json().catch(() => null);
+    if (hint?.code === 'agreement_required' && hint.clientKind === mode) {
+      if (privateState()?.revision?.() === revision && !browserSettingsLocked()) {
+        if (native) privateState()?.nativeAuthorization?.(false, revision);
+        else {
+          try {
+            await browserExtensionRuntime()?.sendMessage?.({ kind: 'chaoxing-plus:agreement', operation: 'agreement-required' });
+          } catch { /* The request stays rejected when the worker is unavailable. */ }
+        }
+      }
+      throw new AgreementRequiredError();
+    }
+  }
+  return response;
+}
 export function browserExtensionRuntime(): ExtensionRuntime | undefined {
   const runtime = (globalThis as { chrome?: { runtime?: ExtensionRuntime } }).chrome?.runtime;
   return usesBrowserAgreementGate() && runtime?.id && typeof runtime.sendMessage === 'function' ? runtime : undefined;
 }
 
+type PrivateAgreementState = {
+  get?: (key: string) => unknown;
+  locked?: () => boolean;
+  panelLocked?: () => boolean;
+  isAnswerSetting?: (key: string) => boolean;
+  revision?: () => number;
+  onLockChange?: (listener: () => void) => void;
+  nativeAuthorization?: (allowed: boolean, revision?: number) => void;
+};
+
+function privateState() {
+  return (globalThis as { __CXPLUS_PRIVATE_SETTINGS__?: PrivateAgreementState }).__CXPLUS_PRIVATE_SETTINGS__;
+}
+
+export function browserSettingsLocked(): boolean {
+  return usesBrowserAgreementGate() && privateState()?.locked?.() === true;
+}
+
+// This extra restriction is only for the panel. Keep the live authorization
+// path able to refresh a pending or out-of-date agreement with the worker.
+export function browserPanelSettingsLocked(): boolean {
+  return usesBrowserAgreementGate() && (privateState()?.panelLocked?.() ?? browserSettingsLocked());
+}
+
+export function isBrowserAnswerSetting(key: string): boolean {
+  return usesBrowserAgreementGate() && privateState()?.isAnswerSetting?.('cx.new.study.' + key) === true;
+}
+
+export function onBrowserSettingsLockChanged(listener: () => void) {
+  if (!usesBrowserAgreementGate()) return;
+  const bridge = privateState();
+  if (bridge) bridge.onLockChange?.(listener);
+  else {
+    // On a very early injection there is no documentElement yet; the
+    // isolated bootstrap installs the bridge at DOMContentLoaded.
+    const boot = (globalThis as { __CXPLUS_EXTENSION_BOOT__?: Promise<boolean> }).__CXPLUS_EXTENSION_BOOT__;
+    void boot?.then(active => { if (active) privateState()?.onLockChange?.(listener); });
+  }
+}
+
+export const EXAM_IMAGE_HASH = '87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1';
+export const EXAM_IMAGE_V1_HASH = '97460f1b71be4b5b45c69d735559416a7b8fc3b500331ab02f0f3fd9e8131746';
+export const EXAM_IMAGE_HASHES = new Set([EXAM_IMAGE_HASH, EXAM_IMAGE_V1_HASH]);
+
+export async function hasImageAgreement(base: string, key: string, scriptIdentity = '', mayDispatch?: () => boolean): Promise<boolean> {
+  if (!allowedProviderURL(base) || !key) return false;
+  // Exam consent is bound to the leased script, not a browser installation.
+  // The authenticated health probe must also confirm the exact exam digest.
+  if (!usesBrowserAgreementGate()) {
+    return /^sr_[A-Za-z0-9_-]{43}$/.test(key) && /^[0-9a-f]{64}$/.test(scriptIdentity)
+      && (!mayDispatch || mayDispatch());
+  }
+  if (scriptIdentity) return false;
+  return authorizeBrowser(base, key, 'authorize-images', mayDispatch);
+}
+
 export async function hasTikuAgreement(base: string, key: string, mayDispatch?: () => boolean): Promise<boolean> {
+  if (!allowedProviderURL(base)) return false;
   if (!usesBrowserAgreementGate()) return true;
+  return authorizeBrowser(base, key, 'authorize', mayDispatch);
+}
+
+async function authorizeBrowser(base: string, key: string, operation: 'authorize' | 'authorize-images', mayDispatch?: () => boolean): Promise<boolean> {
   const runtime = browserExtensionRuntime();
   if (!runtime || !navigator.onLine) return false;
-  const ordinaryNative = typeof __CXPLUS_ORDINARY_NATIVE__ !== 'undefined' && __CXPLUS_ORDINARY_NATIVE__;
-  if (!ordinaryNative && (!base || !key)) return false;
+  const ordinaryNative = usesOrdinaryNativeGate();
+  if (!ordinaryNative && (!base || !key || browserSettingsLocked())) return false;
+  const settings = privateState();
+  if (ordinaryNative) {
+    // The native wire deliberately carries only a boolean. Bind that answer
+    // locally to the host's private source, never to a caller-supplied URL.
+    const configured = settings?.get?.('common.settings.tiku-adapter.baseurl');
+    if (typeof configured !== 'string' || !base || !key || base.replace(/\/+$/, '') !== configured.replace(/\/+$/, '') ||
+        key !== settings?.get?.('common.settings.tiku-adapter.key')) return false;
+  }
+  const revision = settings?.revision?.();
+  const current = () => revision === settings?.revision?.() && (!mayDispatch || mayDispatch());
   try {
     let ordinaryScope = {};
     if (!ordinaryNative) {
@@ -38,10 +153,14 @@ export async function hasTikuAgreement(base: string, key: string, mayDispatch?: 
       ordinaryScope = { base, keyHash };
     }
     return await new Promise<boolean>(resolve => {
+      let settled = false;
       const finish = (allowed: boolean) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         window.removeEventListener('pagehide', onLeave);
-        resolve(allowed);
+        if (ordinaryNative && operation === 'authorize' && current()) settings?.nativeAuthorization?.(allowed, revision);
+        resolve(allowed && current() && !browserSettingsLocked());
       };
       const onLeave = () => finish(false);
       const timer = setTimeout(onLeave, 20000);
@@ -49,10 +168,10 @@ export async function hasTikuAgreement(base: string, key: string, mayDispatch?: 
       void Promise.resolve()
         .then(() => {
           // Conflict recovery may end while the digest is in flight. Check at dispatch, not before hashing.
-          if (mayDispatch && !mayDispatch()) return;
-          return runtime.sendMessage?.({ kind: 'chaoxing-plus:agreement', operation: 'authorize', ...ordinaryScope });
+          if (settled || !current()) return;
+          return runtime.sendMessage?.({ kind: 'chaoxing-plus:agreement', operation, ...ordinaryScope });
         })
-        .then(answer => finish(answer?.allowed === true && navigator.onLine && (!mayDispatch || mayDispatch())), onLeave);
+        .then(answer => finish(answer?.allowed === true && navigator.onLine), onLeave);
     });
   } catch {
     return false;

@@ -235,8 +235,23 @@ int wmain(void) {
     CX_OWNED_EXAM_CONSENT *c;
     CX_OWNED_EXAM_READY e={0};
     int seen;
+    check(xco_approved_v1(NULL,"v1.0",CX_EXAM_STACK_HASH) &&
+        !xco_approved_v1(NULL,"v1.0",CX_BROWSER_STACK_HASH) &&
+        !xco_approved_v1(NULL,"custom",CX_EXAM_STACK_HASH) &&
+        xco_approved_v1(NULL,"v1.0",CX_EXAM_IMAGE_HASH) &&
+        !xco_approved_v1(NULL,"v1.0",CX_BROWSER_IMAGE_HASH) &&
+        !xco_approved_v1(NULL,"custom",CX_EXAM_IMAGE_HASH), "image and stack notices are pinned to the exam scope");
     check(xco_approved_v1(NULL,"v1.2-retention","5375c27baf3a133e59e9f00e2b636dfb4474d8e258106fb1e67f3db7c2e26567") &&
         !xco_approved_v1(NULL,"v1.2-retention",DIGEST), "configurable retention requires its own exact notice");
+    check(xco_approved_v1(NULL,"v1.3-extension","2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94") &&
+        !xco_approved_v1(NULL,"v1.3-extension","5375c27baf3a133e59e9f00e2b636dfb4474d8e258106fb1e67f3db7c2e26567") &&
+        !xco_approved_v1(NULL,"v1.2-retention","2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94") &&
+        !xco_approved_v1(NULL,"v1.3","2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94"), "extension terms require the exact version and digest");
+    check(xco_approved_v1(NULL,"v1.0",DIGEST) &&
+        xco_approved_v1(NULL,"v1.0","93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2") &&
+        !xco_approved_v1(NULL,"v1.0","2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94") &&
+        !xco_approved_v1(NULL,"v1.3-extension","93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2") &&
+        !xco_approved_v1(NULL,"v1.0","93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c3"), "only the two reviewed v1.0 digests qualify");
     if (!cx_load_http()||!cx_grant_capture(&g,origin,token,identity,L"2099-01-01T00:00:00Z")) return 2;
     g_http.open=open_http;g_http.connect=connect_http;g_http.openRequest=request_http;
     g_http.setTimeouts=timeouts_http;g_http.setOption=options_http;g_http.addHeaders=headers_http;

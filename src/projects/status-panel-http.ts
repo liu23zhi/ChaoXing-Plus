@@ -21,7 +21,7 @@ import {
   type ServiceStatusSnapshot
 } from './status-panel.js';
 import { authorizedReadHeaders } from '../runtime/device-identity.js';
-import { AgreementRequiredError } from '../runtime/agreement-gate.js';
+import { AgreementRequiredError, fetchProvider } from '../runtime/agreement-gate.js';
 
 /**
  * 请求通道签名：给一个绝对 URL，返回已解析的 JSON。
@@ -156,7 +156,9 @@ export function createServiceStatusHttpFetcher(options: ServiceStatusHttpFetcher
   const endpoint = String(options.endpoint ?? SERVICE_STATUS_ENDPOINT).trim();
   const timeoutMs = Number.isFinite(options.timeoutMs) ? Number(options.timeoutMs) : SERVICE_STATUS_REQUEST_TIMEOUT_MS;
 
-  return async (): Promise<ServiceStatusSnapshot | null> => {
+  return async (refresh): Promise<ServiceStatusSnapshot | null> => {
+    const signal = refresh?.signal;
+    if (signal?.aborted) return null;
     const readConfig = () => options.getConfig ? options.getConfig() : {
       baseurl: resolveOptionsBaseUrl(options), accessKey: options.accessKey ?? '', scriptIdentity: options.scriptIdentity
     };
@@ -165,6 +167,7 @@ export function createServiceStatusHttpFetcher(options: ServiceStatusHttpFetcher
     if (!config) return null;
     const { baseurl, scriptIdentity } = config;
     const stillCurrent = () => {
+      if (signal?.aborted) return false;
       if (!options.getConfig) return true;
       try {
         const latest = options.getConfig();
@@ -186,6 +189,8 @@ export function createServiceStatusHttpFetcher(options: ServiceStatusHttpFetcher
     }
 
     const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    const cancel = () => controller?.abort();
+    signal?.addEventListener('abort', cancel, { once: true });
     const timer = controller && timeoutMs > 0
       ? setTimeout(() => controller.abort(), timeoutMs)
       : undefined;
@@ -278,6 +283,7 @@ export function createServiceStatusHttpFetcher(options: ServiceStatusHttpFetcher
       options.onError?.(error);
       return null;
     } finally {
+      signal?.removeEventListener('abort', cancel);
       if (timer !== undefined) {
         clearTimeout(timer);
       }
@@ -332,7 +338,7 @@ export const fetchServiceStatusRequester: ServiceStatusRequester = async (url, i
     }
   };
   if (!mayDispatch()) throw new Error('service configuration changed or request canceled');
-  const response = await fetch(url, requestInit);
+  const response = await fetchProvider(url, requestInit);
   if (!response.ok) {
     const error = new Error(`service-status HTTP ${response.status}`) as Error & {
       status?: number;

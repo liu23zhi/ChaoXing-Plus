@@ -26,13 +26,14 @@ $cl = (Get-Command cl.exe -CommandType Application -ErrorAction Stop | Select-Ob
 
 $source = Join-Path $repo 'windows/native-source'
 $files = @('tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-    'device-quota.c', 'adapter-account.c', 'script-lease.c') |
+    'device-quota.c', 'adapter-account.c', 'script-lease.c', 'audit.c') |
     ForEach-Object { (Get-Item -LiteralPath (Join-Path $source $_)).FullName }
 $flags = @('/nologo', '/TC', '/utf-8', '/DUNICODE', '/D_UNICODE', '/O1', '/Gy', '/MT',
     '/GS-', '/Gs9999999', '/Zl', '/Fe:owned-script-inspect-wire.exe')
 $link = @('/link', '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeScriptInspectMatrixTestMain',
     '/MACHINE:X86', '/INCREMENTAL:NO', '/OPT:REF', 'kernel32.lib', 'user32.lib', 'gdi32.lib',
-    'shell32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib')
+    'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib',
+    'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'version.lib')
 Push-Location -LiteralPath $out.FullName
 try {
     & $cl @flags @files @link | Out-Host

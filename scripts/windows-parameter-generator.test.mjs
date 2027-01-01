@@ -12,6 +12,7 @@ const safeRoot = process.env.CX_NATIVE_PARAMETER_FIXTURES_DIR || createTestDirec
 const prefix = 'common.settings.windows-panel-';
 const exe = 'C:\\普通窗口\\chaoxing_plus.exe';
 const dir = "C:\\Owned-T22-261129\\资料 O'Neil\\";
+const defaultDir = 'chaoxing_plus_data';
 const fields = ['nativePath', 'dataDir', 'panelEnabled', 'panelCollapsed', 'panelTop', 'panelRight', 'panelWidth', 'panelTheme',
   'extensionEnabled', 'answerThreads', 'enableAnswer', 'enableAIFallbackAnswer', 'useAsyncTikuSearch',
   'aiFallbackFailureAction', 'enableLocalQuestionCache'];
@@ -102,22 +103,32 @@ test('CLI and JSON export the same explicit ordinary settings with pathological 
   });
 });
 
-test('defaults, numeric boundaries and valid UNC/relative directory text remain representable', async () => {
+test('the EXE-relative default, local absolute and working-directory relative settings round-trip', async () => {
   await inGenerator(async page => {
-    await set(page, { nativePath: exe });
+    await set(page, { answerThreads: '2' });
+    assert.equal(JSON.parse((await result(page)).json).dataDir, defaultDir);
+    await set(page, { nativePath: exe, answerThreads: '' });
     let out = await result(page);
-    assert.ok(out.cli);
-    assert.deepEqual(JSON.parse(out.json), { dataDir: '.data', settings: {
+    assert.match(out.cli, /--data-dir "chaoxing_plus_data"/u);
+    assert.match(await page.$eval('#dataDirHelp', el => el.textContent), /chaoxing_plus_data.*EXE 同级.*启动时的工作目录/);
+    assert.deepEqual(JSON.parse(out.json), { dataDir: defaultDir, settings: {
       [prefix + 'enabled']: true, [prefix + 'collapsed']: true, [prefix + 'top']: 16,
       [prefix + 'right']: 16, [prefix + 'width']: 460, [prefix + 'theme']: 'pink'
     } });
-    await set(page, { nativePath: '\\\\owned-fixture\\share\\chaoxing_plus.exe', dataDir: '\\\\owned-fixture\\share\\数据\\',
+    await set(page, { nativePath: '\\\\owned-fixture\\share\\chaoxing_plus.exe' });
+    out = await result(page);
+    assert.equal(out.cli + out.json, '');
+    assert.match(out.status, /EXE 位于网络共享目录.*本机数据目录/);
+    await set(page, { dataDir: 'D:\\数据\\',
       panelEnabled: false, panelCollapsed: true, panelTop: '0', panelRight: '10000', panelWidth: '320', panelTheme: 'green' });
     out = await result(page);
     assert.match(out.cli, /--no-panel --panel-collapsed --panel-top 0 --panel-right 10000 --panel-width 320 --panel-theme green$/);
-    assert.equal(JSON.parse(out.json).dataDir, '\\\\owned-fixture\\share\\数据\\');
+    assert.equal(JSON.parse(out.json).dataDir, 'D:\\数据\\');
+    await set(page, { nativePath: exe, dataDir: '.data' });
+    assert.equal(JSON.parse((await result(page)).json).dataDir, '.data');
     await set(page, { dataDir: 'owned demo\\子目录', panelWidth: '800' });
     assert.equal(JSON.parse((await result(page)).json).settings[prefix + 'width'], 800);
+    assert.equal(JSON.parse((await result(page)).json).dataDir, 'owned demo\\子目录');
   });
 });
 
@@ -132,6 +143,7 @@ test('invalid executable, path or value clears both previously valid exports', a
       { dataDir: 'C:相对' }, { dataDir: '"quoted"' }, { dataDir: '%HOME%\\temp' },
       { dataDir: '--not-a-directory' }, { dataDir: 'x'.repeat(1024) },
       { dataDir: 'C:\\tmp\\CON.txt' }, { dataDir: 'C:\\tmp.\\data' },
+      { dataDir: '\\\\owned-fixture\\share\\数据' }, { dataDir: '//owned-fixture/share/data' },
       { dataDir: '\\\\owned-fixture\\pipe\\not-storage' }, { dataDir: '\\\\owned-fixture\\mailslot\\not-storage' },
       { panelTop: '10001' }, { panelWidth: '801' }, { panelWidth: '572.5' }, { panelWidth: '' },
     ]) {
@@ -183,7 +195,7 @@ test('generator is a single offline file; input is never stored', async () => {
     assert.ok((await result(page)).cli);
     await page.reload();
     assert.equal(await page.$eval('#nativePath', input => input.value), '');
-    assert.equal(await page.$eval('#dataDir', input => input.value), '.data');
+    assert.equal(await page.$eval('#dataDir', input => input.value), defaultDir);
     assert.equal((await result(page)).cli, '');
   });
 });
@@ -281,7 +293,7 @@ test('provider preset: preview and note are read-only; explicit use exports only
     page.on('request', req => { if (!req.url().startsWith('file:')) attempted.push(req.url()); });
     await selectPreset(page, file, '已读取');
     assert.equal(await page.$eval('#nativePath', el => el.value), '');
-    assert.equal(await page.$eval('#dataDir', el => el.value), '.data');
+    assert.equal(await page.$eval('#dataDir', el => el.value), defaultDir);
     assert.equal((await result(page)).json, '', 'selecting a file is only a preview');
     assert.deepEqual(JSON.parse(await page.$eval('#presetConfig', el => el.textContent)), preset.config);
     assert.equal(await page.$eval('#presetNote', el => el.textContent), preset.note);
@@ -293,7 +305,7 @@ test('provider preset: preview and note are read-only; explicit use exports only
       HTMLAnchorElement.prototype.click = () => { tally.push('download'); };
     });
     await set(page, { nativePath: exe });
-    assert.equal(JSON.parse((await result(page)).json).dataDir, '.data');
+    assert.equal(JSON.parse((await result(page)).json).dataDir, defaultDir);
     await page.click('#applyPreset');
     const output = await result(page);
     assert.equal(await page.$eval('#nativePath', el => el.value), exe, 'the provider never supplies or replaces the local executable');
@@ -318,7 +330,7 @@ test('provider preset: preview and note are read-only; explicit use exports only
     await page.reload();
     assert.equal(await page.$eval('#presetConfig', el => el.textContent), '');
     assert.equal(await page.$eval('#applyPreset', el => el.disabled), true);
-    assert.equal(await page.$eval('#dataDir', el => el.value), '.data');
+    assert.equal(await page.$eval('#dataDir', el => el.value), defaultDir);
   });
 });
 
@@ -346,6 +358,7 @@ test('provider preset: invalid files clear only preview and cannot alter the for
       JSON.stringify({ ...preset, note: '\0' }),
       JSON.stringify({ ...preset, note: '\uD800' }),
       JSON.stringify({ ...preset, config: { ...preset.config, dataDir: '\\\\server\\pipe\\name' } }),
+      JSON.stringify({ ...preset, config: { ...preset.config, dataDir: '\\\\server\\share\\data' } }),
       JSON.stringify({ ...preset, config: { ...preset.config, dataDir: '\\\\server\\share\\a\u2028b' } }),
       JSON.stringify({ ...preset, config: { ...preset.config, dataDir: 'C:relative' } }),
       JSON.stringify({ ...preset, config: { ...preset.config, settings: { ...preset.config.settings, surprise: true } } }),

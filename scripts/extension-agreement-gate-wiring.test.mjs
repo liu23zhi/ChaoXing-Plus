@@ -1,7 +1,121 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 import { loadCompiledTypeScriptModule } from './test-helpers/load-compiled-typescript.mjs';
+
+test('the isolated settings bridge waits for withdrawal state and rejects an older startup snapshot', async () => {
+  const key = 'cx.new.study.enableAnswer';
+  const lock = 'agreement.settings-locked.v1';
+  const events = new Map(), reads = [], writes = [];
+  let changed;
+  // Leave the document in loading state so storage can deliver its change
+  // notification before the initial asynchronous get has returned.
+  const scope = {
+    window: { addEventListener() {} }, mountCxAgreement() {}, btoa, Event, CustomEvent,
+    location: { href: 'https://school.chaoxing.com/' },
+    document: {
+      documentElement: { setAttribute() {}, removeAttribute() {} }, readyState: 'loading',
+      addEventListener(name, listener) { events.set(name, listener); },
+      dispatchEvent() {}, querySelectorAll: () => []
+    },
+    chrome: { runtime: {}, storage: {
+      onChanged: { addListener(listener) { changed = listener; } },
+      local: { get(keys, reply) { reads.push(reply); }, set(values) { writes.push(values[key]); } }
+    } }
+  };
+  runInNewContext(await readFile(new URL('../src/extension-entry.js', import.meta.url), 'utf8'), scope);
+  const edit = () => events.get('chaoxing-plus:shared-store-sync')({ detail: { [key]: false } });
+  edit();
+  assert.deepEqual(writes, [], 'no answer settings writes before the first snapshot');
+  changed({ [lock]: { newValue: true } }, 'local');
+  reads.shift()({});
+  edit();
+  assert.deepEqual(writes, [], 'a stale snapshot cannot unlock the bridge');
+  changed({ [lock]: { oldValue: true } }, 'local');
+  edit();
+  assert.deepEqual(writes, []);
+  reads.shift()({});
+  edit();
+  assert.deepEqual(writes, [false], 'a fresh snapshot with both markers absent restores editing');
+});
+
+test('the ordinary native bridge validates the literal host input before exposing a personal token', async () => {
+  const code = (await Promise.all(['ordinary-provider.js', 'extension-entry.js'].map(name =>
+    readFile(new URL('../src/' + name, import.meta.url), 'utf8')))).join('\n');
+  const provider = 'common.settings.tiku-adapter.baseurl', credential = 'common.settings.tiku-adapter.key';
+  const base = 'http://127.0.0.1:8060', token = 'tk_fixture';
+  function boot(raw, overrides = {}) {
+    const host = { [provider]: raw, [credential]: token, 'common.settings.device-id': 'fixture',
+      'common.settings.device-instance': '01234567-89ab-4cde-8f01-23456789abcd', ...overrides };
+    const scope = {
+      window: new EventTarget(), mountCxAgreement() {}, btoa, Event, EventTarget, CustomEvent, URL,
+      location: { href: 'https://fixture.chaoxing.com/' },
+      document: { documentElement: { removeAttribute() {} }, readyState: 'loading',
+        addEventListener() {}, dispatchEvent() {}, querySelectorAll: () => [] },
+      chrome: {
+        runtime: { getManifest: () => ({ version_name: '普通 Windows 原生通道 v1', permissions: ['nativeMessaging'] }) },
+        storage: { local: { get(_keys, reply) { reply(host); } } }
+      }
+    };
+    runInNewContext(code, scope);
+    const bridge = scope.__CXPLUS_PRIVATE_SETTINGS__;
+    assert.equal(bridge.get(credential), undefined);
+    bridge.nativeAuthorization(true);
+    return bridge;
+  }
+  for (const [raw, canonical] of [
+    ['http://10.10.4.7:8680', 'http://10.10.4.7:8680'],
+    ['http://[::1]:8060', 'http://[::1]:8060'],
+    ['http://[FC01:0:0::a]:8680/api', 'http://[fc01::a]:8680'],
+    ['http://[fe80::1]:8680', 'http://[fe80::1]:8680'],
+    ['http://172.16.0.1:8680', 'http://172.16.0.1:8680'],
+    ['http://192.168.1.10:8680/api/', 'http://192.168.1.10:8680'],
+    [base, base], [base + '/adapter-service/', base], ['HTTP://127.0.0.1:80/API', 'http://127.0.0.1'],
+    ['HTTPS://FIXTURE.invalid:443/api/', 'https://fixture.invalid']
+  ]) {
+    const bridge = boot(raw);
+    assert.equal(bridge.get(provider), canonical);
+    assert.equal(bridge.get(credential), token);
+  }
+  for (const raw of ['http://192.168.001.1', 'http://172.32.0.1', 'http://10.0.0.1:080',
+    'http://[::ffff:127.0.0.1]', 'http://[::ffff:7f00:1]', 'http://[::1]:080',
+    'http://[fe80::1%25eth0]:8680', 'http://[2001:db8::1]', 'http://[fec0::2]', 'http://[::]', 'http://private.lan', 'http://fixture.invalid', 'http://127.1:8060', 'http://127.0.0.1:0080',
+    'http://127.0.0.1:65536', 'http://user@127.0.0.1', base + '/other', base + '?']) {
+    assert.equal(boot(raw).get(credential), undefined);
+  }
+  for (const overrides of [{ [credential]: 'sr_fixture' }, { 'common.settings.device-instance': 'invalid' },
+    { 'common.settings.device-id': '' }, { 'common.settings.tiku-adapter.script-identity': 'script' }]) {
+    assert.equal(boot(base, overrides).locked(), true);
+  }
+});
+
+test('the ordinary native bridge unlocks a signed tokenless host profile with an empty credential', async () => {
+  const code = (await Promise.all(['ordinary-provider.js', 'extension-entry.js'].map(name =>
+    readFile(new URL('../src/' + name, import.meta.url), 'utf8')))).join('\n');
+  const base = 'http://127.0.0.1:8060';
+  const scope = {
+    window: new EventTarget(), mountCxAgreement() {}, btoa, Event, EventTarget, CustomEvent, URL,
+    location: { href: 'https://fixture.chaoxing.com/' },
+    document: { documentElement: { removeAttribute() {} }, readyState: 'loading',
+      addEventListener() {}, dispatchEvent() {}, querySelectorAll: () => [] },
+    chrome: {
+      runtime: { getManifest: () => ({ version_name: '普通 Windows 原生通道 v1', permissions: ['nativeMessaging'] }) },
+      storage: { local: { get(_keys, reply) { reply({
+        'common.settings.tiku-adapter.baseurl': base,
+        'common.settings.tiku-adapter.key': '',
+        'common.settings.device-id': 'fixture',
+        'common.settings.device-instance': '01234567-89ab-4cde-8f01-23456789abcd'
+      }); } } }
+    }
+  };
+  runInNewContext(code, scope);
+  const bridge = scope.__CXPLUS_PRIVATE_SETTINGS__;
+  bridge.nativeAuthorization(true);
+  assert.equal(bridge.get('common.settings.tiku-adapter.baseurl'), base);
+  assert.equal(bridge.get('common.settings.tiku-adapter.key'), '');
+  assert.equal(bridge.locked(), false);
+});
 
 test('ordinary packaged browser gate stops the real task, synchronous, AI and evidence entry points before fetch', async () => {
   const old = { window: globalThis.window, document: globalThis.document, chrome: globalThis.chrome, online: globalThis.navigator, fetch: globalThis.fetch };
@@ -85,8 +199,9 @@ test('ordinary answer application and final save/submit revalidate even if work 
   assert.match(source, /await waitForTabAnswerContinue\(\);\s*await requireTikuWorkAgreement\(\);\s*if \(shouldSubmit\)/);
 });
 
-for (const native of [false, true]) {
-  test((native ? 'ordinary native' : 'extension') + ' status, health and polling need a current grant for each network read', async t => {
+for (const mode of ['extension', 'ordinary native', 'ordinary native loopback']) {
+  test(mode + ' status, health and polling need a current grant for each network read', async t => {
+    const native = mode !== 'extension';
     const names = ['chrome', 'window', 'navigator', 'fetch', '__CXPLUS_BROWSER_AGREEMENT_GATE__', '__CXPLUS_ORDINARY_NATIVE__',
       '__CXPLUS_PRIVATE_SETTINGS__'];
     const previous = names.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
@@ -96,7 +211,8 @@ for (const native of [false, true]) {
         else delete globalThis[k];
       }
     });
-    const baseurl = 'https://owned.fixture.invalid/provider', key = 'owned-key';
+    const baseurl = mode === 'ordinary native loopback' ? 'http://127.0.0.1:8060' : 'https://owned.fixture.invalid/provider';
+    const key = 'tk_owned-key';
     const id = '87b7affd-0846-48d7-b169-bb5caf48eb81';
     const identity = { deviceId: 'owned-device', clientInstance: id };
     const sent = [], checks = [];
@@ -108,7 +224,7 @@ for (const native of [false, true]) {
     globalThis.__CXPLUS_PRIVATE_SETTINGS__ = {
       has: () => true, revision: () => revision, set: () => assert.fail('no new identity'),
       get: k => ({ 'common.settings.device-id': identity.deviceId, 'common.settings.device-instance': native ? id : '',
-        'common.settings.tiku-adapter.baseurl': baseurl })[k]
+        'common.settings.tiku-adapter.baseurl': baseurl, 'common.settings.tiku-adapter.key': key })[k]
     };
     globalThis.chrome = { runtime: { id: 'owned', async sendMessage(message) {
       if (message.operation === 'admit-device') return identity;
@@ -121,6 +237,9 @@ for (const native of [false, true]) {
       sent.push(path);
       assert.equal(init.headers.Authorization, 'Bearer ' + key);
       assert.equal(init.headers['X-Device-Id'], identity.deviceId);
+      assert.equal(init.headers['X-Client-Mode'], native ? 'native_browser' : 'extension');
+      assert.equal(init.headers['X-Agreement-Device'], undefined);
+      assert.equal(init.redirect, 'error');
       if (path === revokeAt) allowed = false;
       if (path === '/api/search/health') return Response.json({ success: true, status: 'succeeded', taskId: 'probe',
         statusUrl: baseurl + '/api/search/status?taskId=probe' });
@@ -145,6 +264,15 @@ for (const native of [false, true]) {
     await assert.rejects(gmRequest(baseurl + '/api/search', { headers: { Authorization: 'Bearer ' + key } }), /阅读并同意/);
     assert.deepEqual(sent, []);
     allowed = true;
+    if (native) {
+      const { hasTikuAgreement } = await loadCompiledTypeScriptModule('src/runtime/agreement-gate.ts');
+      const before = checks.length;
+      assert.equal(await hasTikuAgreement('https://other.invalid', key), false);
+      assert.equal(await hasTikuAgreement('http://127.0.0.1:8061', key), false);
+      assert.equal(await hasTikuAgreement('http://127.1:8060', key), false);
+      assert.equal(await hasTikuAgreement(baseurl, 'another-fixture'), false);
+      assert.equal(checks.length, before, 'the host boolean cannot authorize a substituted provider or credential');
+    }
     revokeAt = '/api/service-status/summary';
     assert.equal((await current()).kind, 'agreement-required');
     assert.deepEqual(sent.splice(0), [revokeAt], 'withdrawal during the summary must suppress the series and its previous data');

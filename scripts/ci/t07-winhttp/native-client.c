@@ -124,10 +124,10 @@ static BOOL current_scope(void *context, const CX_OWNED_RUN_GRANT *grant) {
 
 static BOOL review_notice(void *context, const char *version, const WCHAR *body) {
     FIXTURE *fixture = (FIXTURE *)context;
-    /* Pinned older providers still publish v1.0. The production component
+    /* Pinned providers may still publish earlier notices. The production component
        verifies each version's exact SHA-256 before invoking this callback. */
     if (fixture->reviewed || !version || !body || !*body ||
-        (strcmp(version, "v1.0") && strcmp(version, "v1.2-retention")))
+        (strcmp(version, "v1.0") && strcmp(version, "v1.2-retention") && strcmp(version, "v1.3-extension")))
         return FALSE;
     ++fixture->reviewed;
     return TRUE;

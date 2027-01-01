@@ -38,7 +38,7 @@ export async function pollTikuAdapterTask<T>(
 ): Promise<TikuAdapterTaskEnvelope<T>> {
   const taskId = String(initial.taskId ?? '').trim();
   if (!taskId) {
-    throw new Error('tikuAdapter task response is missing taskId');
+    throw new Error('Task response is missing taskId');
   }
 
   const statusUrl = resolveStatusUrl(options.statusUrlBase, taskId, initial.statusUrl);
@@ -118,7 +118,7 @@ export async function pollTikuAdapterTask<T>(
     }
   }
 
-  throw new Error(`tikuAdapter task polling timed out after ${Math.round(timeoutMs / 1000)} seconds`);
+  throw new Error(`Task polling timed out after ${Math.round(timeoutMs / 1000)} seconds`);
 }
 
 export async function pollTikuAdapterSearchTask<T>(
@@ -129,7 +129,7 @@ export async function pollTikuAdapterSearchTask<T>(
     ? initial
     : await pollTikuAdapterTask(initial, options);
   if (terminal.result === undefined) {
-    throw new Error('tikuAdapter search task completed without a result');
+    throw new Error('Search task completed without a result');
   }
   return terminal.result;
 }
@@ -167,7 +167,7 @@ function getThrownErrorCode(error: unknown) {
 
 function consecutiveFailureError(count: number, message: string, code?: string) {
   return new TikuAdapterTaskPollingError(
-    `${count} consecutive tikuAdapter task status query failures${message ? `: ${message}` : ''}`,
+    `${count} consecutive task status query failures${message ? `: ${message}` : ''}`,
     code
   );
 }

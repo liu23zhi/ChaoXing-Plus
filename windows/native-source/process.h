@@ -33,6 +33,13 @@ DWORD proc_stop_owned(DWORD rootPid);
 BOOL proc_pe(const WCHAR *path, WORD *machine, WORD *subsystemMajor,
              WORD *subsystemMinor, WCHAR *version, DWORD cap);
 BOOL proc_alive(DWORD pid);
+/* Retrieves the exit code of an exited owned (or openable) process. Returns
+   FALSE while STILL_ACTIVE or when the process handle cannot be queried. */
+BOOL proc_exit_code(DWORD pid, DWORD *exitCode);
+/* Summarizes observed processes in an owned process tree (including CEF child
+   renderer/GPU processes) before proc_stop_owned releases the retained handles. */
+BOOL proc_tree_exit_summary(DWORD rootPid, DWORD *totalSeen, DWORD *stillAlive,
+                            DWORD *crashedCount, DWORD *lastCrashCode);
 
 #endif
 

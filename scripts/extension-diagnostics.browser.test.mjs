@@ -16,8 +16,15 @@ const puppeteer = createRequire(resolve(process.env.CX_BROWSER_DEPENDENCIES || '
 const outboxKey = 'extension.diagnostics.outbox.v2';
 const device = 'owned-ordinary-profile', agreementDevice = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 const token = 'owned-fixture-access', proof = 'agd_' + 'a'.repeat(43);
-const body = '由本机测试夹具提供的正文，不是正式政策。\n'.repeat(250);
+// Exercise an existing pre-upgrade v1.0 site with its original reviewed text.
+// Reuse the native fixture's JSON string literals without running any C code.
+const header = await readFile(new URL('../windows/native-source/tests/owned-exam-consent-notice-fixture.h', import.meta.url), 'utf8');
+const legacy = JSON.parse(header.split(/\r?\n/).filter(line => line.trimStart().startsWith('"'))
+  .map(line => JSON.parse(line)).join(''));
+const {body, summary} = legacy;
 const hash = createHash('sha256').update(body).digest('hex');
+assert.equal(legacy.version, 'v1.0');
+assert.equal(hash, 'bf373d707b4ed613a435174bcb5839029380e932aa19d367835bb66509124eed');
 async function status(page, text) {
   try {
     // The install/reader tab may be foreground; don't wait on that tab's rAF.
@@ -50,7 +57,7 @@ async function tlsFixture(root) {
   return {cert, key, sha: createHash('sha256').update(spki).digest('base64')};
 }
 
-test('packaged ordinary browser: authenticated consent, exact durable receipt, same worker launch, cold retry and opt-out', {timeout: 115_000}, async t => {
+test('packaged ordinary browser: authenticated consent, exact durable receipt, same worker launch, cold retry and read-only status', {timeout: 115_000}, async t => {
   let stage = 'initialize';
   t.after(() => t.diagnostic('last owned diagnostic flow stage: ' + stage));
   const root = createTestDirectory('extension-diagnostic-receipt');
@@ -65,7 +72,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
       res.writeHead(code, {'Content-Type': 'application/json', 'Cache-Control': 'no-store'}).end(JSON.stringify(contents));
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Agreement-Device, X-Client-Mode, X-Device-Id');
     if (req.method === 'OPTIONS') return res.writeHead(204).end();
     const at = new URL(req.url, 'https://127.0.0.1');
     const knownRoute = at.pathname.startsWith('/api/agreements/') ? 'agreement' : at.pathname.startsWith('/api/extension-logs/') ? 'diagnostics' : 'other';
@@ -80,7 +87,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
         return reply({deviceId: agreementDevice, deviceCredential: proof}, 201);
       }
       if (!['/api/agreements/status','/api/agreements/current','/api/agreements/consents',
-        '/api/extension-logs/receipt-policy','/api/extension-logs/batches'].includes(at.pathname)) {
+        '/api/extension-logs/receipt-policy','/api/extension-logs/batches','/api/extension-logs/extension-run-log'].includes(at.pathname)) {
         if (at.pathname.startsWith('/api/extension-logs')) forbiddenCalls++;
         return reply({}, 404);
       }
@@ -90,7 +97,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
       if (at.pathname === '/api/agreements/status') return reply(view);
       if (at.pathname === '/api/agreements/current') {
         assert.equal(at.searchParams.get('version'), 'v1.0');
-        return reply({...view, summary: '本地协议', type:'user_agreement', body, publishedAt:'2026-11-28T05:00:00.000Z'});
+        return reply({...view, summary, type:'user_agreement', body, publishedAt:'2026-11-28T05:00:00.000Z'});
       }
       if (at.pathname === '/api/agreements/consents') {
         assert.ok(authorized, 'consent reached using authorized fixture identity');
@@ -109,6 +116,15 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
       }
       assert.equal(req.method,'POST');
       if (!consent || !adminEnabled) { forbiddenCalls++; return reply({},403); }
+      if (at.pathname === '/api/extension-logs/extension-run-log') {
+        const segment = await data();
+        assert.deepEqual(Object.keys(segment).sort(), ['chunk_index','device_id','in_progress','launch_id','offset','started_at','text','truncated','version']);
+        assert.equal(segment.device_id, device);
+        assert.match(segment.launch_id, /^[a-f0-9-]{36}$/);
+        if (segment.text) assert.match(segment.text, /\[(?:信息|警告|错误)\]/u);
+        if (hold) return reply({}, 503);
+        return res.writeHead(204).end();
+      }
       const packet = await data();
       const {batch_id, entries, ...scope} = packet;
       assert.deepEqual(Object.keys(scope).sort(), ['device_id','launch_id','mode','version']);
@@ -215,7 +231,7 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
   assert.notEqual([...durable.values()][4].launch_id, initial.launch_id);
   assert.equal([...durable.values()][4].device_id, initial.device_id);
 
-  stage = 'admin default-off and personal withdrawal';
+  stage = 'admin policy and read-only status';
   await eventually(async () => await pendingCount(popup) === 0, 'prior authorized batch is not yet confirmed');
   // Observe the fresh event before asking the (previously authorized) popup
   // to refresh. Sending it later or storing it briefly both violate policy.
@@ -240,10 +256,11 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
   await popup.reload(); await status(popup, '已启用');
   assert.equal(packets.length, attemptsBeforeDisable, 'enabling diagnostics must not replay the denied event');
   await popup.bringToFront();
-  await popup.click('#diagnostics-enabled');
-  await status(popup, '已关闭诊断回传');
+  assert.equal(await popup.$('#diagnostics-enabled'), null);
+  assert.equal(await popup.$$eval('[role="switch"]', elements => elements.length), 1);
   await openDiagnosticPage(browser);
-  assert.deepEqual([durable.size, forbiddenCalls], [5,0]);
+  await eventually(() => durable.size === 6, 'a fresh event did not resume automatically when policy allowed it');
+  assert.equal(forbiddenCalls, 0);
   assert.ok(policies > 0);
   if (errors.length) throw errors[0];
   stage = 'all owned ordinary diagnostic checks passed';

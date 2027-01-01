@@ -50,6 +50,22 @@ static BOOL apply(const char *json) {
     return cx_options_apply_json_utf8(&baseOptions, json, text_length(json), errorText, 512);
 }
 
+static void test_home_data_directory(void) {
+    WCHAR *custom[] = { L"--data-dir", L"D:\\普通资料\\data", L"--console", L"--ui", L"gui" };
+    WCHAR *inlineDir[] = { L"--data-dir=./custom profile", L"--ui=gui" };
+    WCHAR *direct[] = { L"--data-dir", L"local", L"--list-clients" };
+    WCHAR *console[] = { L"--data-dir=local", L"--ui", L"cli" };
+    reset();
+    check(cx_options_is_home_cli(0, NULL) && cx_options_is_home_cli(2, custom) &&
+        cx_options_is_home_cli(ARRAYSIZE(custom), custom), "setting a profile directory still opens the ordinary home");
+    check(cx_options_is_home_cli(ARRAYSIZE(inlineDir), inlineDir) &&
+        cx_options_parse_cli(&cliOptions, ARRAYSIZE(inlineDir), inlineDir, errorText, ARRAYSIZE(errorText))
+        && cliOptions.dataDirSet && !lstrcmpW(cliOptions.dataDir, L"./custom profile"),
+        "inline data root is parsed as the same ordinary shortcut");
+    check(!cx_options_is_home_cli(1, custom) && !cx_options_is_home_cli(ARRAYSIZE(direct), direct) &&
+        !cx_options_is_home_cli(ARRAYSIZE(console), console), "an incomplete directory or explicit workflow is not a home shortcut");
+}
+
 static void test_layer_priority(void) {
     WCHAR *arguments[] = {
         L"--answer-threads", L"4", L"--panel-width", L"600",
@@ -74,6 +90,39 @@ static void test_layer_priority(void) {
               "version flag parses in the CLI layer");
         check(!baseOptions.version, "version flag stays off unless requested");
     }
+}
+
+static void test_panel_theme(void) {
+    static const char saved[] = "{\"common.settings.windows-panel-theme\":\"pink\"}";
+    WCHAR *arguments[] = { L"--panel-theme", L"pink" };
+    DWORD length = 0;
+    reset();
+    check(!baseOptions.panelThemeSet
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"neutral\""),
+        "complete panel uses neutral when no theme was supplied");
+    check(cx_options_merge_ordinary_browser_settings(&baseOptions, "{}", 2, "{}", 2,
+        settingsJson, sizeof(settingsJson), &length, errorText, 512)
+        && !text_contains(settingsJson, "common.settings.windows-panel-theme"),
+        "ordinary browser leaves an unspecified theme unset");
+    check(cx_options_merge_ordinary_browser_settings(&baseOptions, saved, sizeof(saved) - 1, "{}", 2,
+        settingsJson, sizeof(settingsJson), &length, errorText, 512)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"pink\""),
+        "ordinary browser preserves a saved pink theme");
+    check(apply("{\"panelTheme\":\"blue\"}") && baseOptions.panelThemeSet
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"blue\""),
+        "top-level theme survives panel serialization");
+    reset();
+    check(apply("{\"settings\":{\"common.settings.windows-panel-theme\":\"green\"}}") && baseOptions.panelThemeSet
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"green\""),
+        "nested settings theme survives panel serialization");
+    check(cx_options_parse_cli(&cliOptions, ARRAYSIZE(arguments), arguments, errorText, 512)
+        && cx_options_merge(&baseOptions, &cliOptions, errorText, 512) && baseOptions.panelThemeSet
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-panel-theme\":\"pink\""),
+        "explicit CLI pink overrides saved settings and is distinct from the default");
 }
 
 static void test_strings_and_no_disk_write(void) {
@@ -118,6 +167,76 @@ static void test_shared_settings(void) {
     check(text_contains(settingsJson, "\"common.settings.unknown-key\":\"keep\""), "unknown unmanaged setting survives filtering");
     reset();
     check(!apply("{\"log\":\"true\"}"), "JSON string boolean is rejected");
+}
+
+static void test_startup_provider_layers(void) {
+    static const char base[] = "{\"panelWidth\":520,\"settings\":{"
+        "\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid/School\","
+        "\"common.settings.tiku-adapter.key\":\"tk_lower\","
+        "\"common.settings.keep\":17}}";
+    static const char selected[] = "{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://two.invalid\"}}";
+    WCHAR *arguments[] = { L"--options-json", L"{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid/school\"}}" };
+    DWORD length = 0;
+    reset(); cx_options_init(&layerOptions);
+    check(apply(base) && cx_options_apply_json_utf8(&layerOptions, selected, sizeof(selected) - 1, errorText, 512)
+        && cx_options_merge(&baseOptions, &layerOptions, errorText, 512)
+        && cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.tiku-adapter.baseurl\":\"https://two.invalid\"")
+        && !text_contains(settingsJson, "tiku-adapter.key") && !text_contains(settingsJson, "tk_lower")
+        && text_contains(settingsJson, "\"common.settings.keep\":17") && baseOptions.panelWidth == 520,
+        "a selected configuration changing only the provider never inherits the default token");
+    check(apply("{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://one.invalid/School\"}}")
+        && !text_contains(baseOptions.sharedSettingsJson, "tk_lower"),
+        "changing back in another layer does not revive a discarded token");
+    reset();
+    check(apply(base) && cx_options_parse_cli(&cliOptions, 2, arguments, errorText, 512)
+        && cx_options_apply_pending_json(&baseOptions, &cliOptions, errorText, 512)
+        && !text_contains(baseOptions.sharedSettingsJson, "tk_lower"),
+        "inline startup JSON cannot carry a token across case-sensitive service paths");
+    reset();
+    check(apply(base) && apply("{\"settings\":{\"common.settings.tiku-adapter.baseurl\":\"https://ONE.invalid:443/Sch\\u006fol/\"}}")
+        && apply("{\"settings\":{\"common.settings.keep\":21}}")
+        && text_contains(baseOptions.sharedSettingsJson, "tk_lower"),
+        "equivalent provider spelling and unrelated startup settings keep the configured token");
+    reset();
+    check(apply(base) && apply("{\"settings\":{\"common.settings.tiku-adapter.\\u006bey\":\"tk_new\","
+        "\"common.settings.tiku-adapter.baseurl\":\"https://two.invalid\"}}")
+        && text_contains(baseOptions.sharedSettingsJson, "tk_new") && !text_contains(baseOptions.sharedSettingsJson, "tk_lower"),
+        "an explicit new provider token from the same startup layer wins");
+    reset();
+    check(apply("{\"settings\":{\"common.settings.tiku-adapter.key\":\"tk_unbound\"}}") && apply(selected)
+        && !text_contains(baseOptions.sharedSettingsJson, "tk_unbound"),
+        "a token without a lower provider cannot follow a new startup address");
+}
+
+static void test_ordinary_answer_mode(void) {
+    static const char previous[] = "{\"common.settings.windows-answer-mode\":\"manual\","
+        "\"common.settings.windows-answer-key\":\"Alt+F8\","
+        "\"cx.new.study.enableAnswer\":false,\"cx.new.study.enableExamAutoSubmit\":false}";
+    static const char custom[] = "{\"common.settings.windows-answer-\\u006dode\":\"manual\","
+        "\"common.settings.windows-answer-\\u006bey\":\"Ctrl+Shift+S\","
+        "\"common.settings.windows-auto-submit\":false,\"common.settings.windows-answer-threads\":3}";
+    DWORD length = 0;
+    reset();
+    check(apply("{\"answerMode\":\"manual\",\"answerKey\":\"Ctrl+F8\",\"settings\":{\"common.settings.extension-enabled\":false}}")
+        && cx_options_finalize(&baseOptions, errorText, 512), "legacy manual host settings still load");
+    check(cx_options_merge_ordinary_browser_settings(&baseOptions, previous, sizeof(previous) - 1,
+        custom, sizeof(custom) - 1, settingsJson, sizeof(settingsJson), &length, errorText, 512)
+        && count_occurrences(settingsJson, "\"common.settings.windows-answer-mode\"") == 1
+        && text_contains(settingsJson, "\"common.settings.windows-answer-mode\":\"auto\"")
+        && !text_contains(settingsJson, "windows-answer-key")
+        && !text_contains(settingsJson, "Alt+F8") && !text_contains(settingsJson, "Ctrl+Shift+S"),
+        "ordinary sessions override even escaped legacy manual settings without forwarding a shortcut");
+    check(text_contains(settingsJson, "\"common.settings.extension-enabled\":false")
+        && text_contains(settingsJson, "\"cx.new.study.enableAnswer\":false")
+        && text_contains(settingsJson, "\"cx.new.study.enableExamAutoSubmit\":false")
+        && text_contains(settingsJson, "\"common.settings.windows-auto-submit\":false")
+        && text_contains(settingsJson, "\"common.settings.windows-answer-threads\":3"),
+        "automatic mode preserves disabled learning, disabled submissions and unrelated session choices");
+    check(cx_options_effective_settings_json_utf8(&baseOptions, settingsJson, sizeof(settingsJson), &length)
+        && text_contains(settingsJson, "\"common.settings.windows-answer-mode\":\"manual\"")
+        && text_contains(settingsJson, "\"common.settings.windows-answer-key\":\"Ctrl+F8\""),
+        "ordinary session projection leaves the exam host mode and shortcut intact");
 }
 
 static void test_diagnostic_switches(void) {
@@ -247,6 +366,18 @@ static void test_shortcuts(void) {
     }
     check(validFunctionKeys, "native F1 through F24 shortcuts remain accepted");
     check(rejectedFunctionKeys, "native function shortcuts reject leading zeroes and out-of-range keys");
+    check(cx_options_shortcut_allowed(L"F8") && cx_options_shortcut_allowed(L"Ctrl+Shift+7")
+        && cx_options_shortcut_allowed(L"F9") && cx_options_shortcut_allowed(L"Alt+ArrowUp")
+        && !cx_options_shortcut_allowed(L"Ctrl+W") && !cx_options_shortcut_allowed(L"Escape")
+        && !cx_options_shortcut_allowed(L"Ctrl+Q") && !cx_options_shortcut_allowed(L"Ctrl+Shift+Q")
+        && !cx_options_shortcut_allowed(L"Ctrl+F4") && !cx_options_shortcut_allowed(L"Ctrl+R")
+        && !cx_options_shortcut_allowed(L"F5") && !cx_options_shortcut_allowed(L"F11")
+        && !cx_options_shortcut_allowed(L"F12") && !cx_options_shortcut_allowed(L"Ctrl+Shift+I")
+        && !cx_options_shortcut_allowed(L"Ctrl+Shift+J") && !cx_options_shortcut_allowed(L"Alt+ArrowLeft")
+        && !cx_options_shortcut_allowed(L"Alt+ArrowRight")
+        && !cx_options_shortcut_allowed(L"Alt+F4") && !cx_options_shortcut_allowed(L"Win+A")
+        && !cx_options_shortcut_allowed(L"") && !cx_options_shortcut_allowed(L"Ctrl+Ctrl+A"),
+        "direct-test shortcut validation shares the exam client's hook restrictions");
 }
 
 static void test_invalid_inputs(void) {
@@ -257,6 +388,8 @@ static void test_invalid_inputs(void) {
     check(errorText[0] != 0, "malformed JSON includes a diagnostic");
     reset(); check(!apply("[]"), "non-object JSON root is rejected");
     reset(); check(!apply("{\"notImplementedNativeFlag\":true}"), "unknown top-level JSON field is rejected");
+    reset(); check(!apply("{\"practiceClientPicked\":true}") && !baseOptions.practiceClientPicked,
+        "configuration cannot confirm a local practice client");
     reset(); check(apply("{\"executionMode\":\"delete-suspend\"}")
         && cx_options_finalize(&baseOptions, errorText, 512)
         && baseOptions.deleteSuspend && baseOptions.noDiskWrite,
@@ -554,7 +687,11 @@ static void test_silent_script_settings_override_defaults(void) {
 }
 
 void WINAPI WinMainCRTStartup(void) {
+    test_home_data_directory();
+    test_panel_theme();
     test_layer_priority(); test_strings_and_no_disk_write(); test_shared_settings(); test_diagnostic_switches(); test_bounded_shared_merges(); test_shortcuts();
+    test_startup_provider_layers();
+    test_ordinary_answer_mode();
     test_invalid_inputs(); test_nested_unsupported_options(); test_selection_conflicts(); test_scan_aliases(); test_selection_layer_priority();
     test_elevation_options();
     test_dpi_options();

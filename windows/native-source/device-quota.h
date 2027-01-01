@@ -23,8 +23,6 @@
 #define CX_DEVICE_ID_CAP 64
 #define CX_DEVICE_INSTANCE_CAP 64
 #define CX_DEVICE_LIMIT_SOURCE_CAP 32
-/* 与 home.c 的 HOME_MAX_SESSIONS 及 141 §6.2 的 count 上界一致。 */
-#define CX_DEVICE_MAX_SESSIONS 8
 
 /*
    chrome.storage.local 的键名。必须与扩展侧（src/runtime/device-identity.ts）
@@ -37,7 +35,8 @@
 typedef struct CX_DEVICE_QUOTA {
     BOOL known;                 /* FALSE = 还没取到过配额（fail-open，不得据此拦截） */
     int limit;                  /* 生效上限，0 = 不限 */
-    int used;                   /* Σ max(1, session_count) */
+    int used;                   /* Saturated only for comparisons with the 32-bit limit. */
+    WCHAR largeUsed[20];        /* Exact service total if it exceeds INT_MAX. */
     int available;              /* max(0, limit - used)；limit=0 时为 -1（不限） */
     WCHAR limitSource[CX_DEVICE_LIMIT_SOURCE_CAP];
     WCHAR error[256];           /* 最近一次失败原因；成功时清空 */
@@ -87,6 +86,13 @@ BOOL cx_device_host_d04_restore(const WCHAR *configPath, const WCHAR *base, cons
 BOOL cx_device_host_confirmed(const WCHAR *configPath, const WCHAR *baseUrl, const WCHAR *ordinaryApiKey,
     WCHAR *id, DWORD cap);
 
+/* Stable local candidate for ordinary agreement review without an API key.
+   Not evidence of binding, admission or consent. Never call from the locked
+   admission callback: that callback already receives its exact candidate. */
+BOOL cx_device_host_agreement_id(const WCHAR *configPath, WCHAR *out, DWORD cap);
+/* Read only. An empty result denotes a fresh profile, FALSE an unreadable one. */
+BOOL cx_device_host_read_agreement_id(const WCHAR *configPath, WCHAR *out, DWORD cap);
+
 /* Explicit ordinary-host admission.
    TRUE only after candidate consent, a matched server receipt and atomic
    local promotion. A rotated candidate needs its own consent; it does not
@@ -100,27 +106,23 @@ BOOL cx_device_host_admit(const WCHAR *configPath, const WCHAR *baseUrl,
 /* 每个浏览器会话一个新的实例标识（141 §4.3：不持久化，用于区分「同 id 不同实例」）。 */
 BOOL cx_device_instance_new(WCHAR *out, DWORD cap);
 
-/* device_id 落在哪个配置文件（141 §5.1 指定的就是 windows/data/config.json）：
-     1) --config 显式路径（用户明确指定，最高优先）
-     2) 当前目录下的 windows\data\config.json —— 标准仓库布局。
-        start-windows.cmd 会先 cd 到仓库根，所以正常启动走这一支。
-        （必须排在 dataDir 之前：dataDir 默认是 ".data"，那是宿主的数据目录，
-         不是 141 要求的配置位置。）
-     3) <dataDir>\config.json —— 非标准布局时的兜底
-   三者都拿不到时返回 FALSE —— 调用方仍可用内存里的 id，只是不持久化（fail-open）。 */
-BOOL cx_device_config_path(const WCHAR *configPath, const WCHAR *dataDir,
-    WCHAR *out, DWORD cap);
+/* The ordinary business identity always belongs to the data root, independent
+   of the startup options file. Cold reads do not create any profile files. */
+BOOL cx_device_config_path(const WCHAR *dataDir, BOOL create, WCHAR *out, DWORD cap);
 
-/* count 上界 CX_DEVICE_MAX_SESSIONS，下界 0；越界按边界收敛。 */
+/* 会话数与服务端单个设备的非负 INT 字段一致。 */
 int cx_device_sessions_clamp(int count);
 
 /* 解析 GET /api/user/device-quota 的响应体。成功时 quota->known = TRUE。 */
 BOOL cx_device_quota_parse(const char *body, DWORD length, CX_DEVICE_QUOTA *quota);
 
+typedef BOOL (*CX_DEVICE_PROBE)(const WCHAR *base, const WCHAR *auth, const WCHAR *device,
+    BOOL quota, struct CX_ADAPTER_REPLY *reply);
+
 /* GET /api/user/device-quota（Bearer <adapter key>）。
    FALSE 时 quota->error 给出可显示的原因；调用方必须 fail-open。 */
 BOOL cx_device_quota_fetch(const WCHAR *baseUrl, const WCHAR *apiKey,
-    DWORD timeoutMs, CX_DEVICE_QUOTA *quota);
+    const WCHAR *deviceId, CX_DEVICE_PROBE probe, CX_DEVICE_QUOTA *quota);
 
 /* POST /api/user/device-sessions { deviceId, count }。失败不阻断本地操作。 */
 BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
@@ -130,8 +132,12 @@ BOOL cx_device_sessions_report(const WCHAR *baseUrl, const WCHAR *apiKey,
    只表示「该提醒」，绝不表示「要拦截」。 */
 BOOL cx_device_over_limit(const CX_DEVICE_QUOTA *quota);
 
+/* Only display fixed labels for trusted source values, including on denial. */
+const WCHAR *cx_device_limit_label(const CX_DEVICE_QUOTA *quota);
+void cx_device_limit_notice(const CX_DEVICE_QUOTA *quota, BOOL sessions, WCHAR *out, DWORD cap);
+
 /* 首页状态栏文案（141 §8.1）：
-   可用设备：X / Y　本 exe 占用：Z 个（N 个浏览器会话） */
+   设备已用：X / Y　当前客户端占用：Z 个 */
 BOOL cx_device_status_text(const CX_DEVICE_QUOTA *quota, int openSessions,
     WCHAR *out, DWORD cap);
 

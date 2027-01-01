@@ -1,6 +1,6 @@
 /// <reference path="../types.d.ts" />
 import md5 from 'md5';
-import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
+import { AGREEMENT_REQUIRED_MESSAGE, AgreementRequiredError, hasTikuAgreement, hasImageAgreement, EXAM_IMAGE_HASHES, allowedProviderURL, fetchProvider, usesBrowserAgreementGate } from '../runtime/agreement-gate.js';
 import { type SearchInformation, type QuestionEvidence } from '../core/index.js';
 import type { AnswererWrapper } from '../core/answer-wrapper/interface.js';
 import { pollTikuAdapterSearchTask, pollTikuAdapterTask, type TikuAdapterTaskEnvelope } from '../core/answer-wrapper/task-poller.js';
@@ -118,12 +118,7 @@ export function isValidTikuAdapterBaseUrl(raw: string): boolean {
     return false;
   }
 
-  try {
-    const url = new URL(normalized);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
+  return !/[?#]/.test(normalized) && allowedProviderURL(normalized);
 }
 
 export function resolveTikuAdapterBaseUrl(raw: string, fallback = DEFAULT_TIKU_BASE_URL): string {
@@ -148,6 +143,25 @@ export function createTikuAdapterSearchHealthUrl(baseurl: string): string {
   return normalized ? `${normalized}/api/search/health` : '';
 }
 
+// The server only advertises v2 for the current, verified device/script
+// agreement. Never infer image consent from an extension or server version.
+export async function canSendQuestionImages(config: TikuAdapterConfig): Promise<boolean> {
+  const base = resolveTikuAdapterBaseUrl(config.baseurl);
+  if (!base || !config.key || !await hasImageAgreement(base, config.key, config.scriptIdentity)) return false;
+  try {
+    const probe = await requestTikuAdapterJSON<{ imageEvidenceVersion?: number; imageAgreementHash?: string }>(
+      createTikuAdapterSearchHealthUrl(base), config.key, {
+        method: 'GET', timeoutMs: TIKU_ADAPTER_SEARCH_HEALTH_TIMEOUT_MS,
+        retryAttempts: 1, retryDelayMs: 0, scriptIdentity: config.scriptIdentity
+      });
+    return probe.imageEvidenceVersion === 2 && (!config.scriptIdentity || EXAM_IMAGE_HASHES.has(String(probe.imageAgreementHash || '')));
+  } catch {
+    // Older providers keep URL-only search. Normal transport independently
+    // rechecks agreement/identity even when image negotiation failed.
+    return false;
+  }
+}
+
 /**
  * Verify server reachability and access-token validity without running a search.
  * The health endpoint only reads or creates an owner-scoped synthetic task and
@@ -168,7 +182,7 @@ export async function testTikuAdapterConfig(
   try {
     const deviceHeaders = await authorizedReadHeaders({ baseurl, key }, () => !controller.signal.aborted);
     if (controller.signal.aborted) throw controller.signal.reason;
-    const response = await fetch(createTikuAdapterSearchHealthUrl(baseurl), {
+    const response = await fetchProvider(createTikuAdapterSearchHealthUrl(baseurl), {
       method: 'GET',
       headers: {
         ...deviceHeaders,
@@ -283,7 +297,7 @@ export async function requestTikuAdapterAnswerEvidence(
     const deviceHeaders = await tikuAdapterAdmittedDeviceHeaders({ baseurl, key }, { mayDispatch });
     if (!(await hasTikuAgreement(baseurl, key, mayDispatch))) throw new Error(AGREEMENT_REQUIRED_MESSAGE);
     if (controller.signal.aborted) throw controller.signal.reason;
-    const response = await fetch(createTikuAdapterEvidenceUrl(baseurl), {
+    const response = await fetchProvider(createTikuAdapterEvidenceUrl(baseurl), {
       method: 'POST',
       headers: {
         // 141 §7 入口 3：上传答题证据。设备头放在最前，业务头覆盖它。
@@ -567,7 +581,8 @@ export async function requestTikuAdapterAIFallback(config: TikuAdapterConfig, pa
   const response = sanitizeAIFallbackResponse(rawResponse);
 
   const question = String(response?.result?.question ?? payload.title ?? '').trim();
-  const answer = String(response?.result?.answer ?? '').trim();
+  const labels = fallbackImageLabels(requestPayload, response.result?.answers);
+  const answer = labels ?? String(response?.result?.answer ?? '').trim();
   const errorCode = response?.error?.code;
   const errorMessage = String(response?.error?.message ?? '').trim();
 
@@ -580,12 +595,12 @@ export async function requestTikuAdapterAIFallback(config: TikuAdapterConfig, pa
             {
               question,
               answer,
-              extra_data: { ai: true, ...(response.result?.answers ? { answerParts: [...response.result.answers] } : {}) }
+              extra_data: { ai: true, ...(!labels && response.result?.answers ? { answerParts: [...response.result.answers] } : {}) }
             }
           ]
         : [],
       response,
-      data: payload,
+      data: payload.questionEvidence?.version === 2 ? { ...payload, questionEvidence: undefined } : payload,
       error: response?.success ? undefined : `${errorCode || 'UPSTREAM_ERROR'}${errorMessage ? `: ${errorMessage}` : ''}`
     }
   ];
@@ -659,6 +674,21 @@ function sanitizeAIFallbackResponse(value: unknown): TikuAdapterAIFallbackResult
     ...meta,
     error: { code, message }
   };
+}
+
+// The fallback API returns option text, not the answerKeyText used by
+// /search. Convert synthetic image slots back to unambiguous display labels.
+function fallbackImageLabels(request: ReturnType<typeof buildTikuAdapterAIFallbackPayload>, answers?: string[]) {
+  if (request.questionEvidence?.version !== 2 || ![0, 1].includes(request.type) ||
+      !answers?.some(value => /^\[选项[A-Z]图\]$/.test(value))) return;
+  const labels: string[] = [];
+  for (const value of answers) {
+    const matches = request.options.map(item => /^([A-Z])[.．、:：]\s*(.*)$/.exec(item))
+      .filter(match => match && match[2] === value);
+    if (matches.length !== 1) return;
+    labels.push(matches[0]![1]);
+  }
+  return labels.join('');
 }
 
 function buildTikuAdapterAIFallbackPayload(payload: {
@@ -852,6 +882,36 @@ function shouldPollAIFallbackTask(response: TikuAdapterAIFallbackResult | undefi
     || Boolean(response?.taskId && response?.status === 'succeeded' && !response.result && !response.error);
 }
 
+// Size the whole JSON envelope, including any duplicated legacy URLs.
+// Drop recoverable bytes first, never split a Base64 string or alter the
+// reusable collection shared with a subsequent fallback.
+export function serializeQuestionRequest(data: Record<string, unknown>): string {
+  const limit = 23 * 1024 * 1024;
+  const encoded = JSON.stringify(data);
+  if (encoded.length <= limit / 3) return encoded;
+  let over = new TextEncoder().encode(encoded).byteLength - limit;
+  if (over <= 0) return encoded;
+  const evidence = data.questionEvidence as QuestionEvidence | undefined;
+  if (evidence?.version === 2) {
+    const stemImages = evidence.stemImages.map(image => ({ ...image }));
+    const optionImages = evidence.optionImages.map(image => ({ ...image }));
+    const candidates = [...stemImages, ...optionImages].sort((a, b) =>
+      Number(!!b.url) - Number(!!a.url) || (b.base64?.length ?? 0) - (a.base64?.length ?? 0));
+    for (const image of candidates) {
+      if (over <= 0) break;
+      if (image.base64) {
+        over -= image.base64.length;
+        delete image.base64;
+      }
+    }
+    const smaller = { ...evidence, stemImages, optionImages };
+    if (over > 0) delete smaller.questionScreenshot;
+    const body = JSON.stringify({ ...data, questionEvidence: smaller });
+    if (new TextEncoder().encode(body).byteLength <= limit) return body;
+  }
+  throw new Error('搜题内容过大，请缩小图片后重试。');
+}
+
 async function requestTikuAdapterJSON<T>(
   url: string,
   key: string,
@@ -873,7 +933,8 @@ async function requestTikuAdapterJSON<T>(
   });
   const scriptIdentity = String(options.scriptIdentity ?? '').trim();
   const identity = { ...requestIdentity, baseurl: options.balanceScopeBaseurl ?? requestIdentity.baseurl };
-  if (usesBrowserAgreementGate() && requestIdentity.baseurl !== identity.baseurl) throw new Error('题库响应地址与已确认配置不一致。');
+  if (!allowedProviderURL(url) || ((usesBrowserAgreementGate() || (globalThis as {__CX_WIN_HOST__?: unknown}).__CX_WIN_HOST__)
+    && requestIdentity.baseurl !== identity.baseurl)) throw new Error('题库响应地址与已确认配置不一致。');
   // Polling an existing task only delivers its original result; it creates no new fee.
   const existingTaskDelivery = options.method === 'GET' && options.deferBalanceBlockUntilPollingCompletes === true;
   if (!scriptIdentity && !existingTaskDelivery && isTikuAdapterBalanceBlocked(identity.baseurl, identity.key)) {
@@ -882,7 +943,7 @@ async function requestTikuAdapterJSON<T>(
 
   let lastError: unknown;
   let maxAttempts = Math.max(1, options.retryAttempts);
-  const requestBody = options.method === 'POST' ? JSON.stringify(options.data ?? {}) : undefined;
+  const requestBody = options.method === 'POST' ? serializeQuestionRequest(options.data ?? {}) : undefined;
   // 141 §4.2 / S7：设备冲突只重试一次。放在循环外，跨 attempt 保持。
   let deviceConflictRetried = false;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -892,7 +953,7 @@ async function requestTikuAdapterJSON<T>(
       throw createTikuAdapterRequestError({ code: 'INSUFFICIENT_BALANCE' });
     }
     const remainingMs = options.deadlineAt === undefined ? Infinity : options.deadlineAt - Date.now();
-    if (remainingMs <= 0) throw new Error('tikuAdapter request timed out');
+    if (remainingMs <= 0) throw new Error('Request timed out');
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), Math.min(options.timeoutMs, remainingMs));
     try {
@@ -904,8 +965,11 @@ async function requestTikuAdapterJSON<T>(
         throw new AgreementRequiredError();
       }
       if (controller.signal.aborted) throw controller.signal.reason;
-      const response = await fetch(url, {
-        method: options.method,
+      if ((options.data?.questionEvidence as QuestionEvidence | undefined)?.version === 2 &&
+        !await hasImageAgreement(identity.baseurl, key, scriptIdentity, mayDispatch)) throw new AgreementRequiredError();
+      if (controller.signal.aborted) throw controller.signal.reason;
+      const response = await fetchProvider(url, {
+          method: options.method,
         headers: {
           // 141 §7 入口 4：配置探测 / 搜索任务 / 轮询共用的 JSON 通道。
           // 设备头放最前，Authorization 等业务头随后覆盖同名键。
@@ -978,7 +1042,7 @@ async function requestTikuAdapterJSON<T>(
       clearTimeout(timeout);
     }
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'tikuAdapter request failed'));
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'Request failed'));
 }
 
 function readRetryAfterMs(value: string | null): number | undefined {
@@ -1112,11 +1176,15 @@ const staticTikuFields = {
                 ? 3
                 : value === 'completion' || value === 'fill' || value === 'line'
                   ? 2
-                  : value === 'reader' ? 4 : -1;
+                  : value === 'reader'
+                    ? 4
+                    : value === '15'
+                      ? 15
+                      : -1;
         },
   skipCache: (env: Record<string, any>) => typeof env.skipCache === 'boolean' ? env.skipCache : undefined,
   deepThinking: (env: Record<string, any>) => env.deepThinking === true ? true : undefined,
-  questionEvidence: (env: Record<string, any>) => { const value = env.questionEvidence; if (!value || typeof value !== 'object') return undefined; const normalize = (items: unknown) => Array.isArray(items) ? items.map((item, index) => ({ url: String(item && item.url || ''), alt: String(item && item.alt || ''), index: Number.isInteger(item && item.index) ? item.index : index })).filter((item: { url: string; alt: string }) => item.url || item.alt) : []; return { stemImages: normalize(value.stemImages), optionImages: normalize(value.optionImages) }; },
+  questionEvidence: (env: Record<string, any>) => { const value = env.questionEvidence; if (value?.version === 2) return value; if (!value || typeof value !== 'object') return undefined; const normalize = (items: unknown) => Array.isArray(items) ? items.map((item, index) => ({ url: String(item && item.url || ''), alt: String(item && item.alt || ''), index: Number.isInteger(item && item.index) ? item.index : index })).filter((item: { url: string; alt: string }) => item.url || item.alt) : []; return { stemImages: normalize(value.stemImages), optionImages: normalize(value.optionImages) }; },
 };
 
 const staticTikuResponse = (res: any) => {
@@ -1193,14 +1261,12 @@ export function createTikuAdapterAnswererWrapper(config: TikuAdapterConfig): Ans
       maxAttempts: TIKU_ADAPTER_AI_FALLBACK_RETRY_ATTEMPTS,
       delayMs: TIKU_ADAPTER_AI_FALLBACK_RETRY_DELAY_MS
     },
-    ...(usesBrowserAgreementGate() ? {
-      prepareRequestData: (env: Record<string, any>) => ({
-        qid: '', question: staticTikuFields.question(env), options: staticTikuFields.options(env),
-        type: staticTikuFields.type(env), courseName: '', extra: '', skipCache: staticTikuFields.skipCache(env),
-        deepThinking: staticTikuFields.deepThinking(env), questionEvidence: staticTikuFields.questionEvidence(env)
-      }),
-      parseResponse: staticTikuResponse
-    } : {}),
+    prepareRequestData: (env: Record<string, any>) => ({
+      qid: '', question: staticTikuFields.question(env), options: staticTikuFields.options(env),
+      type: staticTikuFields.type(env), courseName: '', extra: '', skipCache: staticTikuFields.skipCache(env),
+      deepThinking: staticTikuFields.deepThinking(env), questionEvidence: staticTikuFields.questionEvidence(env)
+    }),
+    parseResponse: staticTikuResponse,
     data: {
       qid: '',
       question: {
@@ -1229,7 +1295,11 @@ export function createTikuAdapterAnswererWrapper(config: TikuAdapterConfig): Ans
                 ? 3
                 : value === 'completion' || value === 'fill' || value === 'line'
                   ? 2
-                  : value === 'reader' ? 4 : -1;
+                  : value === 'reader'
+                    ? 4
+                    : value === '15'
+                      ? 15
+                      : -1;
         }`
       },
       courseName: '',
@@ -1241,7 +1311,8 @@ export function createTikuAdapterAnswererWrapper(config: TikuAdapterConfig): Ans
         handler: `return (env) => env.deepThinking === true ? true : undefined`
       },
       questionEvidence: {
-        handler: `return (env) => { const value = env.questionEvidence; if (!value || typeof value !== 'object') return undefined; const normalize = (items) => Array.isArray(items) ? items.map((item, index) => ({ url: String(item && item.url || ''), alt: String(item && item.alt || ''), index: Number.isInteger(item && item.index) ? item.index : index })).filter((item) => item.url || item.alt) : []; return { stemImages: normalize(value.stemImages), optionImages: normalize(value.optionImages) }; }`
+        // 保持 ES2019 语法（兼容 CEF/Chromium 75，禁用 ?. / ??）。
+        handler: `return (env) => { const value = env.questionEvidence; if (value && value.version === 2) return value; if (!value || typeof value !== 'object') return undefined; const normalize = (items) => Array.isArray(items) ? items.map((item, index) => ({ url: String(item && item.url || ''), alt: String(item && item.alt || ''), index: Number.isInteger(item && item.index) ? item.index : index })).filter((item) => item.url || item.alt) : []; return { stemImages: normalize(value.stemImages), optionImages: normalize(value.optionImages) }; }`
       }
     },
     handler: `return (res) => {

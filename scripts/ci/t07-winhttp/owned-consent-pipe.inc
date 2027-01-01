@@ -64,7 +64,8 @@ static HINTERNET WINAPI pipe_open_request(HINTERNET connection, LPCWSTR verb, LP
     } else if (!lstrcmpW(verb, L"GET")) {
         if (!lstrcmpW(path, L"/api/agreements/decisions")) ownedPipe.route = PIPE_STATUS;
         else if (!lstrcmpW(path, L"/api/agreements/current?version=v1.0") ||
-                 !lstrcmpW(path, L"/api/agreements/current?version=v1.2-retention")) ownedPipe.route = PIPE_NOTICE;
+                 !lstrcmpW(path, L"/api/agreements/current?version=v1.2-retention") ||
+                 !lstrcmpW(path, L"/api/agreements/current?version=v1.3-extension")) ownedPipe.route = PIPE_NOTICE;
         else if (!lstrcmpW(path, L"/api/extension-logs/receipt-policy?mode=native_exam")) ownedPipe.route = PIPE_POLICY;
     }
     return ownedPipe.route == PIPE_NONE ? NULL : PIPE_REQUEST;

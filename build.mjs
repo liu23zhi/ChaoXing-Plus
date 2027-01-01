@@ -3,6 +3,7 @@ import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { copyFileSync, mkdirSync, existsSync, writeFileSync } from 'fs';
 
+import { extensionArchive } from './scripts/build/extension-archive.mjs';
 import { extensionStatusOrigin } from './scripts/build/d04-origin.mjs';
 
 process.env.VITE_CJS_IGNORE_WARNING = '1';
@@ -11,9 +12,9 @@ const { build } = _require('vite');
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const watchMode = process.argv.includes('--watch');
-const ordinaryNative = process.argv.includes('--ordinary-native');
-const d04ProviderOrigin = extensionStatusOrigin(process.env.D04_PROVIDER_ORIGIN, ordinaryNative);
-const outDir = ordinaryNative ? 'dist-native-ordinary' : 'dist';
+const version = '7.0.1';
+const d04ProviderOrigin = extensionStatusOrigin(process.env.D04_PROVIDER_ORIGIN);
+const outDir = 'dist';
 const output = path => resolve(__dirname, outDir, path);
 const defaultTikuBaseUrl = process.env.DEFAULT_TIKU_BASE_URL ?? 'https://tiku.zelly.cn/';
 
@@ -31,20 +32,21 @@ function copyStaticFiles() {
     manifest_version: 3,
     default_locale: 'zh_CN',
     name: '超星学习助手',
-    version: '6.3.0',
+    version,
     description: '给超星网站使用的自动学习与自动搜题扩展。',
     icons: {
       '512': 'icon_512X512.png'
     },
-    ...(ordinaryNative ? { version_name: '普通 Windows 原生通道 v1' } : {}),
-    permissions: ordinaryNative ? ['storage', 'nativeMessaging'] : ['storage', 'alarms'],
+    permissions: ['storage', 'alarms', 'nativeMessaging'],
+    optional_permissions: ['activeTab'],
     background: { service_worker: 'extension-worker.js', type: 'module' },
     host_permissions: chaoxingHosts,
     action: {
       default_popup: 'popup.html'
     },
     content_scripts: [
-      { ...contentCoverage, js: ['extension-agreement-view.js', 'extension-agreement-content.js', 'extension-entry.js'], run_at: 'document_start' },
+      { ...contentCoverage, js: ['extension-agreement-view.js', 'extension-agreement-content.js',
+        'ordinary-provider.js', 'extension-entry.js'], run_at: 'document_start' },
       // Static library imports may require <head>; keep privileged runtime isolated and run after DOM creation.
       { ...contentCoverage, js: ['chaoxing-plus.js'], run_at: 'document_end' },
       // No network, credentials or commands in this narrow, read-only MAIN script.
@@ -52,11 +54,9 @@ function copyStaticFiles() {
         js: ['extension-course-metadata.js'], run_at: 'document_start', all_frames: true }
     ],
     web_accessible_resources: [
-      ...(!ordinaryNative ? [
-        { matches: chaoxingHosts, resources: ['extension-tiku-settings.html'] },
-        { matches: chaoxingHosts, resources: ['extension-agreement-panel.html'] },
-        { matches: chaoxingHosts, resources: ['extension-deep-thinking-settings.html'] }
-      ] : []),
+      { matches: chaoxingHosts, resources: ['extension-tiku-settings.html'] },
+      { matches: chaoxingHosts, resources: ['extension-agreement-panel.html'] },
+      { matches: chaoxingHosts, resources: ['extension-deep-thinking-settings.html'] },
       {
         matches: ['<all_urls>'],
         resources: ['vendor/sweetalert2.min.css', 'vendor/sweetalert2.all.min.js']
@@ -72,8 +72,9 @@ function copyStaticFiles() {
     copyFileSync('src/extension-entry.js', output('extension-entry.js'));
   }
   for (const file of [
-    'extension-tab-pause.js', 'extension-worker.js', 'extension-agreement-core.js', 'extension-exam-preview.js',
-    'extension-agreement-worker.js', 'ordinary-native-authority.js', 'extension-agreement-view.js', 'extension-agreement-content.js',
+    'extension-tab-pause.js', 'extension-worker.js', 'extension-question-images.js', 'extension-agreement-core.js', 'extension-exam-preview.js',
+    'extension-agreement-worker.js', 'extension-switch-state.js', 'ordinary-native-authority.js', 'ordinary-provider.js', 'ordinary-question-cache.js', 'extension-agreement-view.js', 'extension-agreement-content.js',
+    'extension-onboarding.js',
     'extension-agreement.html', 'extension-course-metadata.js',
     'extension-deep-thinking.js', 'extension-deep-thinking-worker.js',
     'extension-deep-thinking-settings.html', 'extension-deep-thinking-settings.js'
@@ -81,16 +82,19 @@ function copyStaticFiles() {
     copyFileSync('src/' + file, output(file));
   }
 
-  if (!ordinaryNative) {
-    for (const file of ['extension-tiku-settings.html', 'extension-tiku-settings.css', 'extension-tiku-settings.js',
+  for (const file of ['extension-tiku-settings.html', 'extension-tiku-settings.css', 'extension-tiku-settings.js',
       'extension-agreement-panel.html', 'extension-agreement-panel.js']) {
-      copyFileSync('src/' + file, output(file));
-    }
+    copyFileSync('src/' + file, output(file));
   }
 
-  writeFileSync(output('extension-agreement-config.js'), 'export const defaultBase = ' + JSON.stringify(defaultTikuBaseUrl) + ';\nexport const ordinaryNative = ' + ordinaryNative + ';\nexport const d04ProviderOrigin = ' + JSON.stringify(d04ProviderOrigin) + ';\n');
+  writeFileSync(output('extension-agreement-config.js'), [
+    'export const defaultBase = ' + JSON.stringify(defaultTikuBaseUrl) + ';',
+    "export const ordinaryNative = globalThis.chrome?.runtime?.getManifest?.()?.version_name === '普通 Windows 原生通道 v1';",
+    'export const d04ProviderOrigin = ' + JSON.stringify(d04ProviderOrigin) + ';', ''
+  ].join('\n'));
 
   copyFileSync('src/extension-diagnostic-receipt.js', output('extension-diagnostic-receipt.js'));
+  copyFileSync('src/extension-run-log.js', output('extension-run-log.js'));
   mkdirSync(output('runtime'), { recursive: true });
   copyFileSync('src/runtime/diagnostic-outbox.js', output('runtime/diagnostic-outbox.js'));
 
@@ -133,7 +137,7 @@ async function main() {
       __DEFAULT_TIKU_BASE_URL__: JSON.stringify(defaultTikuBaseUrl),
       __CXPLUS_WINDOWS_INJECTION_LOG__: 'false',
       __CXPLUS_BROWSER_AGREEMENT_GATE__: 'true',
-      __CXPLUS_ORDINARY_NATIVE__: JSON.stringify(ordinaryNative)
+      __CXPLUS_ORDINARY_NATIVE__: 'globalThis.__CXPLUS_ORDINARY_HOST__'
     },
     build: {
       watch: watchMode ? {} : null,
@@ -158,6 +162,11 @@ async function main() {
   });
 
   copyStaticFiles();
+  if (!watchMode) {
+    const archive = resolve(__dirname, 'chaoxing-plus-' + version + '.zip');
+    writeFileSync(archive, extensionArchive(output('')));
+    console.log('浏览器扩展 ZIP', archive);
+  }
 }
 
 main().catch((err) => {

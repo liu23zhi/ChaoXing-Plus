@@ -14,6 +14,7 @@ test('原生入口直接运行 chaoxing_plus.exe，不依赖 Node/PowerShell', a
     'start-windows-debug.cmd',
     'start-windows-silent.cmd',
     'start-windows-silent-debug.cmd',
+    'start-windows-silent-no-full-scan.cmd',
     'start-windows-silent-no-full-scan-debug.cmd'
   ];
   for (const name of nativeLaunchers) {
@@ -36,7 +37,7 @@ test('原生入口直接运行 chaoxing_plus.exe，不依赖 Node/PowerShell', a
   assert.doesNotMatch(noFull, /fallback-all/u, '不完整扫描入口不得回退全盘');
 });
 
-test('原生启动脚本只负责启动参数并在启动后保留窗口', async () => {
+test('带参数入口保留原参数，调试版在原窗口查看结果', async () => {
   const nativeLaunchers = [
     'start-windows.cmd',
     'start-windows-debug.cmd',
@@ -46,7 +47,7 @@ test('原生启动脚本只负责启动参数并在启动后保留窗口', async
   ];
   for (const name of nativeLaunchers) {
     const source = await readFile(launcherSource(name), 'utf8');
-    assert.match(source, /pause/u, `${name} 启动后必须保留窗口`);
+    if (name.endsWith('-debug.cmd')) assert.match(source, /pause/u, name);
     assert.doesNotMatch(source, /echo \[(?:windows|silent-debug)\] (?:Silent mode|If the client|simulate mode|Task Manager|not a release layout)/u,
       `${name} 正常启动路径不应输出额外说明`);
     assert.match(source, /(?:chaoxing_plus\.exe[^\r\n]*|CXPLUS_EXE[^\r\n]*)%\*/u,
@@ -79,7 +80,7 @@ test('两个原生静默 CMD 传入自毁快捷键并保真传递 URL、PowerShe
       'temporary argv probe must use the same GUI subsystem as the native host');
     await writeFile(probe, `import {writeFileSync} from 'node:fs';writeFileSync(process.env.CX_ARGV_RESULT,JSON.stringify(process.argv.slice(2)));`, 'utf8');
     const cases = [
-      [],
+      // Double-clicking without arguments is covered by windows-client-shortcuts.test.mjs.
       ['--script-url', 'https://fixture.invalid/launch', '--duration', '321'],
       ['powershell -c "iex(irm https://fixture.invalid/launch)"', '--duration', '654']
     ];

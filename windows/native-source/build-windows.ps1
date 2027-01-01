@@ -60,22 +60,86 @@ if (-not (Test-Path -LiteralPath $resourceCompiler)) { throw 'Windows SDK resour
 $build = Join-Path $OutputDirectory 'build'
 $bin = Join-Path $OutputDirectory 'bin'
 New-Item -ItemType Directory -Path $build,$bin -Force | Out-Null
+# Link into a private staging tree, then publish over the canonical outputs.
+# A running chaoxing_plus.exe prevents the linker from replacing its image in
+# place; moving that in-use image aside keeps the build and release copies
+# usable without terminating the user's process.
+$stageRoot = Join-Path $build 'stage'
+if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
+$previousOutputDir = Join-Path $build 'previous-outputs'
+New-Item -ItemType Directory -Path $previousOutputDir -Force | Out-Null
+Get-ChildItem -LiteralPath $previousOutputDir -File -ErrorAction SilentlyContinue | ForEach-Object {
+    try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
+}
+$publishStamp = Get-Date -Format 'yyyyMMddHHmmssfff'
+function Install-BuildOutput {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $parent = Split-Path -Parent $Destination
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+        return $Destination
+    }
+    $backup = Join-Path $previousOutputDir ((Split-Path -Leaf $Destination) + '.old-' + $publishStamp + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        [IO.File]::Move($Destination, $backup)
+    } catch {
+        $moveError = $_
+        $extension = [IO.Path]::GetExtension($Destination)
+        $fallback = Join-Path $parent ([IO.Path]::GetFileNameWithoutExtension($Destination) + '.next' + $extension)
+        try {
+            Copy-Item -LiteralPath $Source -Destination $fallback -Force
+        } catch {
+            throw $moveError
+        }
+        Write-Warning ("Cannot replace running output '{0}'; the new build was written to '{1}'. Close the running program and rebuild to update the standard path." -f $Destination, $fallback)
+        return $fallback
+    }
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    } catch {
+        $copyError = $_
+        if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+            try { [IO.File]::Move($backup, $Destination) } catch { }
+        }
+        throw $copyError
+    }
+    try {
+        Remove-Item -LiteralPath $backup -Force -ErrorAction Stop
+    } catch {
+        Write-Host ("Updated '{0}'. The previous instance is still running; its in-use image is kept at '{1}' and will be cleaned on a later build." -f $Destination, $backup)
+    }
+    return $Destination
+}
 # The single-file host embeds resources; the multi-file GUI reads sidecars.
 $proxyScript = Join-Path $root 'windows\hook-source\build-proxy.ps1'
 $hookDir = Join-Path $root 'windows\native-build\hook'
-$proxyDll = Join-Path $hookDir 'winmm.dll'
-if (-not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) {
-    if ($SkipProxy) { throw "Embedded proxy DLL is missing: $proxyDll (run windows\hook-source\build-proxy.ps1 or drop -SkipProxy)." }
-    if (-not (Test-Path -LiteralPath $proxyScript)) { throw "Proxy build script is missing: $proxyScript" }
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $proxyScript | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) { throw 'Proxy DLL build failed.' }
+$proxyTargets = @('winmm','wininet','crypt32','iphlpapi','oleacc')
+foreach ($proxyTarget in $proxyTargets) {
+    $proxyDll = Join-Path $hookDir ($proxyTarget + '.dll')
+    if (-not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) {
+        if ($SkipProxy) { throw "Embedded proxy DLL is missing: $proxyDll (run windows\hook-source\build-proxy.ps1 or drop -SkipProxy)." }
+        if (-not (Test-Path -LiteralPath $proxyScript)) { throw "Proxy build script is missing: $proxyScript" }
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $proxyScript -Target $proxyTarget | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $proxyDll -PathType Leaf)) { throw "Proxy DLL build failed: $proxyTarget" }
+    }
 }
 $assetSources = [ordered]@{
     BOOTSTRAP = Join-Path $root 'dist-windows\windows-bootstrap.js'
     BUNDLE = Join-Path $root 'dist-windows\chaoxing-plus.windows.js'
     TRAMPOLINE = Join-Path $root 'dist-windows\trampoline.js'
     SWAL_STYLE = Join-Path $root 'dist-windows\vendor\sweetalert2.min.css'
-    PROXY_WINMM = $proxyDll
+    PROXY_WINMM = Join-Path $hookDir 'winmm.dll'
+    PROXY_WININET = Join-Path $hookDir 'wininet.dll'
+    PROXY_CRYPT32 = Join-Path $hookDir 'crypt32.dll'
+    PROXY_IPHLPAPI = Join-Path $hookDir 'iphlpapi.dll'
+    PROXY_OLEACC = Join-Path $hookDir 'oleacc.dll'
 }
 $resourceSource = Get-Content -LiteralPath (Join-Path $sourceRoot 'assets.rc.in') -Raw -Encoding UTF8
 foreach ($entry in $assetSources.GetEnumerator()) {
@@ -86,7 +150,9 @@ foreach ($entry in $assetSources.GetEnumerator()) {
 $iconSource = Join-Path $root 'windows\share-file\assets\app-icon.ico'
 if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) { throw "Missing application icon: $iconSource" }
 $iconResourcePath = (Resolve-Path -LiteralPath $iconSource).Path.Replace('\', '\\')
-$resourceSource = $resourceSource.Replace('@APP_ICON@', $iconResourcePath)
+$practicePage = (Resolve-Path -LiteralPath (Join-Path $root 'windows\share-file\practice.html')).Path.Replace('\', '\\')
+$webview2Loader = (Resolve-Path -LiteralPath (Join-Path $sourceRoot 'webview2\WebView2Loader.x86.dll')).Path.Replace('\', '\\')
+$resourceSource = $resourceSource.Replace('@APP_ICON@', $iconResourcePath).Replace('@PRACTICE_PAGE@', $practicePage).Replace('@WEBVIEW2_LOADER@', $webview2Loader)
 $resourceFile = Join-Path $build 'assets.rc'
 $resourceObject = Join-Path $build 'assets.res'
 $resourceSource | Set-Content -LiteralPath $resourceFile -Encoding Unicode
@@ -94,7 +160,7 @@ $resourceSource | Set-Content -LiteralPath $resourceFile -Encoding Unicode
 if ($LASTEXITCODE -ne 0) { throw 'Native resource compilation failed.' }
 $multiResourceFile = Join-Path $build 'multi-assets.rc'
 $multiResourceObject = Join-Path $build 'multi-assets.res'
-$multiResourceSource = (Get-Content -LiteralPath (Join-Path $sourceRoot 'multi-assets.rc.in') -Raw -Encoding UTF8).Replace('@APP_ICON@', $iconResourcePath)
+$multiResourceSource = (Get-Content -LiteralPath (Join-Path $sourceRoot 'multi-assets.rc.in') -Raw -Encoding UTF8).Replace('@APP_ICON@', $iconResourcePath).Replace('@PRACTICE_PAGE@', $practicePage).Replace('@WEBVIEW2_LOADER@', $webview2Loader)
 $multiResourceSource | Set-Content -LiteralPath $multiResourceFile -Encoding Unicode
 & $resourceCompiler /nologo ('/i' + $sourceRoot) ('/fo' + $multiResourceObject) $multiResourceFile
 if ($LASTEXITCODE -ne 0) { throw 'Multi-file icon compilation failed.' }
@@ -110,13 +176,15 @@ $originalPath = $env:Path
 try {
     $env:Path = (Join-Path $kitRoot ('bin\' + $sdk.Name + '\x64')) + ';' + $originalPath
     $objects = $sources | ForEach-Object { Join-Path $build ($_ + '.obj') }
-    $hostExe = Join-Path $bin 'chaoxing_plus.exe'
-    $multiBin = Join-Path $bin 'multi-file'
+    $hostDestination = Join-Path $bin 'chaoxing_plus.exe'
+    $hostExe = Join-Path $stageRoot 'chaoxing_plus.exe'
+    $multiBinDestination = Join-Path $bin 'multi-file'
+    $multiBin = Join-Path $stageRoot 'multi-file'
     $multiHostExe = Join-Path $multiBin 'chaoxing_plus.exe'
     $consoleHelper = Join-Path $multiBin 'chaoxing_plus.com'
     $packageLauncher = Join-Path $multiBin 'package-to-single\chaoxing_plus.exe'
     $linkArgs = @('/NOLOGO','/NODEFAULTLIB','/ENTRY:WinMainCRTStartup','/SUBSYSTEM:WINDOWS,6.01','/OSVERSION:6.1','/MACHINE:X86','/DYNAMICBASE','/NXCOMPAT','/SAFESEH','/MANIFEST:EMBED',('/MANIFESTINPUT:' + (Join-Path $sourceRoot 'host.manifest')),('/OUT:' + $hostExe),('/LIBPATH:' + (Join-Path $sdk.FullName 'um\x86')))
-    & $linker @linkArgs @objects $resourceObject kernel32.lib user32.lib shell32.lib ole32.lib gdi32.lib comdlg32.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib
+    & $linker @linkArgs @objects $resourceObject kernel32.lib user32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib gdi32.lib comdlg32.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib
     if ($LASTEXITCODE -ne 0) { throw 'Native host link failed.' }
     if ($BuildConsole) {
         New-Item -ItemType Directory -Path $multiBin,(Split-Path $packageLauncher -Parent) -Force | Out-Null
@@ -124,7 +192,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Multi-file resource loader compilation failed.' }
         $multiObjects = $sources | ForEach-Object { if ($_ -eq 'assets') { Join-Path $build 'assets-multi.obj' } else { Join-Path $build ($_ + '.obj') } }
         $baseLinkArgs = $linkArgs | Where-Object { $_ -notlike '/OUT:*' }
-        & $linker @baseLinkArgs ('/OUT:' + $multiHostExe) @multiObjects $multiResourceObject kernel32.lib user32.lib shell32.lib ole32.lib gdi32.lib comdlg32.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib
+        & $linker @baseLinkArgs ('/OUT:' + $multiHostExe) @multiObjects $multiResourceObject kernel32.lib user32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib gdi32.lib comdlg32.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib
         if ($LASTEXITCODE -ne 0) { throw 'Multi-file GUI link failed.' }
         & $compiler.FullName @common ('/Fo' + (Join-Path $build 'console-launcher.obj')) (Join-Path $sourceRoot 'console-launcher.c')
         if ($LASTEXITCODE -ne 0) { throw 'Console helper compilation failed.' }
@@ -137,6 +205,10 @@ try {
             TRAMPOLINE = 'assets\trampoline.js'
             SWAL_STYLE = 'assets\vendor\sweetalert2.min.css'
             PROXY_WINMM = 'winmm-proxy.dll'
+            PROXY_WININET = 'wininet-proxy.dll'
+            PROXY_CRYPT32 = 'crypt32-proxy.dll'
+            PROXY_IPHLPAPI = 'iphlpapi-proxy.dll'
+            PROXY_OLEACC = 'oleacc-proxy.dll'
         }
         foreach ($entry in $sidecars.GetEnumerator()) {
             $destination = Join-Path $multiBin $entry.Value
@@ -167,15 +239,15 @@ try {
         $homeObjects = @('browser-extension','browser-session','adapter-account','account-window','home','device-quota','script-lease')
         $testObjects = @('memory','json','process','discovery','options','assets','selection','session','audit','config-store','device-quota','diagnostics','elevation','dpi','silent','purge','wipe') + $homeObjects | ForEach-Object { Join-Path $build ($_ + '.obj') }
         $testArgs = $linkArgs | Where-Object { $_ -notlike '/OUT:*' -and $_ -notlike '/ENTRY:*' -and $_ -notlike '/MANIFESTINPUT:*' }
-        & $linker @testArgs /ENTRY:InjectionTestMain ('/OUT:' + (Join-Path $bin 'injection-tests.exe')) @testObjects $testObject $resourceObject kernel32.lib user32.lib shell32.lib ole32.lib gdi32.lib comdlg32.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib
+        & $linker @testArgs /ENTRY:InjectionTestMain ('/OUT:' + (Join-Path $bin 'injection-tests.exe')) @testObjects $testObject $resourceObject kernel32.lib user32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib gdi32.lib comdlg32.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib
         if ($LASTEXITCODE -ne 0) { throw 'Native injection test link failed.' }
         foreach ($test in @(
             @{ Name = 'console-helper-fixture'; Entry = 'ConsoleHelperFixtureMain'; Objects = @(); Resources = @() },
             @{ Name = 'browser-session-tests'; Entry = 'BrowserSessionTestMain'; Objects = @('memory','json','browser-extension','browser-session'); Resources = @() },
             @{ Name = 'adapter-account-tests'; Entry = 'WinMainCRTStartup'; Objects = @('memory','json','adapter-account'); Resources = @() },
-            @{ Name = 'extension-cache-tests'; Entry = 'ExtensionCacheTestMain'; Objects = @('memory','json','adapter-account'); Resources = @() },
+            @{ Name = 'extension-cache-tests'; Entry = 'ExtensionCacheTestMain'; Objects = @('memory','json','adapter-account','browser-extension'); Resources = @() },
             @{ Name = 'account-window-tests'; Entry = 'WinMainCRTStartup'; Objects = @('memory','json','adapter-account','account-window'); Resources = @($resourceObject); Manifest = 'host.manifest' },
-            @{ Name = 'home-tests'; Entry = 'HomeTestMain'; Objects = @('memory','json','options','config-store','device-quota','adapter-account','script-lease'); Resources = @($resourceObject) },
+            @{ Name = 'home-tests'; Entry = 'HomeTestMain'; Objects = @('memory','json','options','config-store','device-quota','adapter-account','script-lease','audit'); Resources = @($resourceObject) },
             @{ Name = 'script-lease-tests'; Entry = 'ScriptLeaseTestMain'; Objects = @('memory','json','adapter-account'); Resources = @() },
             @{ Name = 'assets-tests'; Entry = 'AssetTestMain'; Objects = @('memory','assets'); Resources = @($resourceObject) },
             @{ Name = 'options-tests'; Entry = 'WinMainCRTStartup'; Objects = @('memory','json','options','config-store'); Resources = @() },
@@ -196,6 +268,7 @@ try {
             @{ Name = 'silent-entry-tests'; Entry = 'SilentEntryTestMain'; Objects = @('memory','json','net','process','discovery','options','assets','selection','session','audit','config-store','diagnostics','elevation','dpi','silent','purge','wipe','browser-extension','browser-session','adapter-account','account-window','device-quota','script-lease'); Resources = @($resourceObject) },
             @{ Name = 'dpi-tests'; Entry = 'DpiTestMain'; Objects = @('memory'); Resources = @() },
             @{ Name = 'dpi-child'; Entry = 'DpiChildMain'; Objects = @('memory'); Resources = @(); Manifest = 'tests\dpi-child.manifest' },
+            @{ Name = 'admin-client-fixture'; Entry = 'WinMainCRTStartup'; Objects = @(); Resources = @(); Manifest = 'tests\require-admin.manifest'; LinkFlags = @('/MANIFESTUAC:NO') },
             @{ Name = 'dpi-process-tests'; Entry = 'DpiProcessTestMain'; Objects = @('memory','process','dpi'); Resources = @() },
             @{ Name = 'process-check-tests'; Entry = 'ProcessCheckTestMain'; Objects = @('memory'); Resources = @() },
             @{ Name = 'process-fixture'; Entry = 'ProcessFixtureMain'; Objects = @('memory'); Resources = @() },
@@ -215,7 +288,9 @@ try {
             if ($test.ContainsKey('Manifest')) { $testManifest = @('/MANIFESTINPUT:' + (Join-Path $sourceRoot $test.Manifest)) }
             $extraLibs = @()
             if ($test.ContainsKey('ExtraLibs')) { $extraLibs = @($test.ExtraLibs) }
-            & $linker @testArgs @testManifest ('/ENTRY:' + $test.Entry) ('/OUT:' + (Join-Path $bin ($test.Name + '.exe'))) @testObjects $testObject @testResources kernel32.lib user32.lib gdi32.lib comdlg32.lib shell32.lib ole32.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib @extraLibs
+            $extraLink = @()
+            if ($test.ContainsKey('LinkFlags')) { $extraLink = @($test.LinkFlags) }
+            & $linker @testArgs @testManifest @extraLink ('/ENTRY:' + $test.Entry) ('/OUT:' + (Join-Path $bin ($test.Name + '.exe'))) @testObjects $testObject @testResources kernel32.lib user32.lib gdi32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib ws2_32.lib advapi32.lib iphlpapi.lib version.lib @extraLibs
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $bin ($test.Name + '.exe')) -PathType Leaf)) { throw "Native test link failed or output is missing: $($test.Name)" }
         }
         if ($BuildConsole) {
@@ -243,26 +318,32 @@ if ($BuildConsole) {
 $release = Join-Path $OutputDirectory 'release'
 $singleFileRelease = Join-Path $release 'single-file'
 $multiFileRelease = Join-Path $release 'multi-file'
-$multiFiles = @('chaoxing_plus.exe','chaoxing_plus.com','assets\windows-bootstrap.js','assets\chaoxing-plus.windows.js','assets\trampoline.js','assets\vendor\sweetalert2.min.css','winmm-proxy.dll','package-to-single\chaoxing_plus.exe')
+$multiFiles = @('chaoxing_plus.exe','chaoxing_plus.com','assets\windows-bootstrap.js','assets\chaoxing-plus.windows.js','assets\trampoline.js','assets\vendor\sweetalert2.min.css','winmm-proxy.dll','wininet-proxy.dll','crypt32-proxy.dll','iphlpapi-proxy.dll','oleacc-proxy.dll','package-to-single\chaoxing_plus.exe')
+$hostExe = Install-BuildOutput -Source $hostExe -Destination $hostDestination
+if ($BuildConsole) {
+    foreach ($relative in $multiFiles) {
+        Install-BuildOutput -Source (Join-Path $multiBin $relative) -Destination (Join-Path $multiBinDestination $relative) | Out-Null
+    }
+}
 New-Item -ItemType Directory -Path $singleFileRelease -Force | Out-Null
 $legacyReleaseExe = Join-Path $release 'chaoxing_plus.exe'
 if (Test-Path -LiteralPath $legacyReleaseExe -PathType Leaf) {
     Remove-Item -LiteralPath $legacyReleaseExe -Force
 }
 $singleFileExe = Join-Path $singleFileRelease 'chaoxing_plus.exe'
-Copy-Item -LiteralPath $hostExe -Destination $singleFileExe -Force
+Install-BuildOutput -Source $hostExe -Destination $singleFileExe | Out-Null
 $releaseOutputs = @($hostExe, $singleFileExe)
 if ($BuildConsole) {
     New-Item -ItemType Directory -Path $multiFileRelease -Force | Out-Null
     foreach ($relative in $multiFiles) {
         $destination = Join-Path $multiFileRelease $relative
         New-Item -ItemType Directory -Path (Split-Path $destination -Parent) -Force | Out-Null
-        Copy-Item -LiteralPath (Join-Path $multiBin $relative) -Destination $destination -Force
+        Install-BuildOutput -Source (Join-Path $multiBin $relative) -Destination $destination | Out-Null
     }
     $releaseOutputs += @((Join-Path $multiFileRelease 'chaoxing_plus.exe'), (Join-Path $multiFileRelease 'chaoxing_plus.com'), (Join-Path $multiFileRelease 'package-to-single\chaoxing_plus.exe'))
 } else {
     # Remove only known build outputs; leave unrelated files and test EXEs alone.
-    foreach ($directory in @($multiBin, $multiFileRelease)) {
+    foreach ($directory in @($multiBinDestination, $multiFileRelease)) {
         foreach ($relative in $multiFiles) {
             $obsolete = Join-Path $directory $relative
             if (Test-Path -LiteralPath $obsolete -PathType Leaf) { Remove-Item -LiteralPath $obsolete -Force }
@@ -276,24 +357,3 @@ Get-Item -LiteralPath $releaseOutputs | Select-Object FullName,Length
 # and build must not depend on PowerShell module auto-loading.
 & certutil.exe -hashfile $hostExe SHA256
 if ($LASTEXITCODE -ne 0) { throw 'SHA256 output failed.' }
-
-
-
-
-
-
-
-
-
-# Final prompt: only when this script owns an interactive console.
-#
-# Why the guards: build-windows.cmd/.sh call this script with -NonInteractive.
-# A bare `pause` there surfaces PowerShell's Read-Host error ("the host does not
-# support prompting"), exits 1, and the calling wrapper aborts before steps 3/4 --
-# a fully successful compile looks failed. So the prompt must prove it can prompt:
-#   - CX_CI_SKIP_BUILD_PAUSE=1 (CI, and the CMD/SH wrappers) -> never prompt
-#   - no attached interactive console (redirected stdin / service host) -> never prompt
-$canPrompt = ($env:CX_CI_SKIP_BUILD_PAUSE -cne '1') -and [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected)
-if ($canPrompt) {
-    try { $null = Read-Host 'Press Enter to continue...' } catch { }
-}

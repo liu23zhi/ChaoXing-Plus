@@ -8,7 +8,7 @@ import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 
 const execFileAsync = promisify(execFile);
 const outDir = createTestDirectory('runtime-store');
-const helperModulePath = resolve(outDir, 'store.js');
+const helperModulePath = resolve(outDir, 'runtime', 'store.js');
 const helperSourcePath = resolve(process.cwd(), 'src', 'runtime', 'store.ts');
 const tscCliPath = resolve(process.cwd(), 'scripts', 'test-helpers', 'tsc-compat.mjs');
 let importVersion = 0;
@@ -29,14 +29,10 @@ async function compileStoreHelper() {
 }
 
 async function loadStoreModule() {
-  try {
-    await compileStoreHelper();
-    const moduleUrl = new URL(pathToFileURL(helperModulePath).href);
-    moduleUrl.searchParams.set('v', String(importVersion++));
-    return await import(moduleUrl.href);
-  } catch {
-    return {};
-  }
+  await compileStoreHelper();
+  const moduleUrl = new URL(pathToFileURL(helperModulePath).href);
+  moduleUrl.searchParams.set('v', String(importVersion++));
+  return import(moduleUrl.href);
 }
 
 test('runtime store falls back to shared bootstrap values when localStorage is empty', async () => {

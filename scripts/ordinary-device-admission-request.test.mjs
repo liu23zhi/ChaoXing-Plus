@@ -137,12 +137,13 @@ test('an unrelated owned service under /api is not TiKuHelper, without headers, 
 
 test('ordinary worker accepts inherited same-origin child documents but not opaque or unowned senders', async () => {
   const { registerAgreement } = await import('../src/extension-agreement-worker.js');
-  let listener, reads = 0;
+  const reads = [];
+  let listener;
   const entry = { addListener() {} };
   registerAgreement({
     runtime: { id: 'owned', getURL: name => 'chrome-extension://owned/' + name,
       onMessage: { addListener: fn => { listener = fn; } }, onInstalled: entry },
-    storage: { local: { async get() { reads++; return {}; } }, onChanged: entry },
+    storage: { local: { async get(keys) { reads.push(keys); return {}; } }, onChanged: entry },
     tabs: { onRemoved: entry }
   }, base);
   const sender = { id: 'owned', tab: { id: 7 }, frameId: 1, documentId: 'owned-doc', documentLifecycle: 'active',
@@ -154,13 +155,15 @@ test('ordinary worker accepts inherited same-origin child documents but not opaq
     });
     assert.equal(reply, null, 'eligible sender does not replace the missing owner/receipt');
   }
-  assert.equal(reads, 2);
+  assert.equal(reads.filter(keys => keys.includes('agreement.withdrawal-hold.v1')).length, 2);
+  assert.equal(reads.filter(keys => keys.includes(sourceKey)).length, 2);
+  const beforeRejected = reads.length;
   for (const rejected of [{ ...sender, id: 'other-extension' }, { ...sender, origin: 'null' },
     { ...sender, origin: 'https://fixture.invalid' }, { ...sender, frameId: 0 },
     { ...sender, documentLifecycle: 'prerender' }, { ...sender, url: 'data:text/plain,owned' }]) {
     assert.equal(listener(message, rejected, () => assert.fail('not an authorized sender')), false);
   }
-  assert.equal(reads, 2);
+  assert.equal(reads.length, beforeRejected, 'untrusted messages cannot even read storage');
 });
 
 test('an extension-owned resource retry checks consent again without leaking device identity to the resource host', () => owned(async f => {
@@ -175,4 +178,14 @@ test('an extension-owned resource retry checks consent again without leaking dev
   }), /阅读并同意/);
   assert.equal(checks, 2);
   assert.deepEqual(f.requests, [undefined]);
+}));
+
+test('a live agreement rejection forces a new worker observation and never retries the refused operation', () => owned(async f => {
+  f.reply = m => m.operation === 'admit-device' ? {deviceId: accepted,clientInstance} : {allowed:true};
+  f.answer = () => Response.json({code:'agreement_required',clientKind:'extension'}, {status:403});
+  await assert.rejects(request(url, {headers:authorization, timeoutMs:2000}), /阅读并同意/);
+  assert.equal(f.requests.length,1);
+  assert.equal(f.requests[0]['X-Client-Mode'],'extension');
+  assert.equal(f.requests[0]['X-Agreement-Device'],undefined);
+  assert.deepEqual(f.messages.at(-1),{kind:'chaoxing-plus:agreement',operation:'agreement-required'});
 }));

@@ -166,6 +166,7 @@ typedef struct CX_OPTIONS {
     BOOL silentScenario;
     BOOL silentDeleteSimulate;
     BOOL selfDestructCompleted; /* runtime result only; never read from CLI or serialized settings */
+    BOOL practiceClientPicked; /* Only the local test page can confirm clientPath for this run. */
     BOOL silentClientPathSet;
     WCHAR injectMode[CX_OPTIONS_SHORT_CAP];
     WCHAR injectProxyDir[CX_OPTIONS_PATH_CAP];
@@ -224,6 +225,8 @@ BOOL cx_options_apply_pending_json(CX_OPTIONS *options,
 BOOL cx_options_merge(CX_OPTIONS *destination, const CX_OPTIONS *layer,
                       WCHAR *error, DWORD errorCap);
 BOOL cx_options_finalize(CX_OPTIONS *options, WCHAR *error, DWORD errorCap);
+/* After CLI validation: presentation options and a data root still open the home window. */
+BOOL cx_options_is_home_cli(int argc, WCHAR **argv);
 /* Exact, non-privileged argument sequence emitted by the offline ordinary exporter. */
 BOOL cx_options_is_ordinary_export_cli(int argc, WCHAR **argv);
 BOOL cx_options_ordinary_export_config_ok(const CX_OPTIONS *options);
@@ -233,6 +236,9 @@ BOOL cx_options_merge_ordinary_browser_settings(const CX_OPTIONS *options,
 BOOL cx_options_effective_settings_json_utf8(const CX_OPTIONS *options,
                                              char *out, DWORD capacity,
                                              DWORD *length);
+/* One printable base key plus optional Ctrl/Alt/Shift, and not swallowed by
+   the exam client's low-level keyboard hook. Used by the direct-test UI. */
+BOOL cx_options_shortcut_allowed(const WCHAR *value);
 
 #endif
 

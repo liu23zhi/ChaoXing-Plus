@@ -63,6 +63,8 @@ BOOL cx_silent_hotkey(CX_SILENT *silent, const WCHAR *shortcut);
 BOOL cx_silent_fullscreen(CX_SILENT *silent, BOOL fullscreen, DWORD pid);
 /** 客户端进程结束；只有此前已启动过客户端时才触发。 */
 BOOL cx_silent_client_exited(CX_SILENT *silent, DWORD pid);
+/** 远程自毁指令：只要尚未完成收尾，允许从任意前期状态进入待收尾状态。 */
+BOOL cx_silent_remote_destruct(CX_SILENT *silent);
 /** 进入收尾阶段，返回是否为第一次收尾（避免重复删除）。 */
 BOOL cx_silent_finish(CX_SILENT *silent, WCHAR *reason, DWORD reasonCap);
 

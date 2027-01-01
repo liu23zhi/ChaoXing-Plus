@@ -176,7 +176,7 @@ test('modal alerts inject a SweetAlert style reset so page rem scaling does not 
   assert.equal(source.includes('#${swalTargetId} .swal2-popup {'), true);
   assert.equal(source.includes('font-size: 16px !important;'), true);
   assert.equal(source.includes('--swal2-container-padding: 10px;'), true);
-  assert.equal(source.includes('--swal2-border-radius: 5px;'), true);
+  assert.equal(source.includes('--swal2-border-radius: 16px;'), true);
 });
 
 test('modal alerts claim the top z-index and the last paint slot so they cover the floating panels', async () => {

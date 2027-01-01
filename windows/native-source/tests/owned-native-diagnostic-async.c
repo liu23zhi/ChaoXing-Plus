@@ -46,7 +46,7 @@ static BOOL WINAPI mock_timeouts(HINTERNET request, int dns, int connect, int se
 }
 static BOOL WINAPI mock_headers(HINTERNET request, LPCWSTR headers, DWORD size, DWORD flags) {
     static const WCHAR expected[] = L"Accept: application/json\r\nContent-Type: application/json; charset=utf-8\r\n"
-        L"Authorization: Bearer synthetic-ordinary\r\nX-Agreement-Device: agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n";
+        L"Authorization: Bearer synthetic-ordinary\r\nX-Client-Mode: native_browser\r\nX-Agreement-Device: agd_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n";
     CHECK(request == REQUEST && size == (DWORD)-1 && flags == (WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)
         && !lstrcmpW(headers, expected));
     return TRUE;

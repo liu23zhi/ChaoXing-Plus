@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { extensionArchive } from './build/extension-archive.mjs';
 
 const buildScriptPath = resolve(process.cwd(), 'build.mjs');
 const packageJsonPath = resolve(process.cwd(), 'package.json');
@@ -30,7 +31,7 @@ after(async () => {
 
 const expectedDescription = '给超星网站使用的自动学习与自动搜题扩展。';
 const expectedHomepage = 'https://www.chaoxing.com/';
-const expectedPopupDescription = '在支持的页面使用学习工具；在这里管理扩展和诊断设置。';
+const expectedPopupDescription = '在支持的超星页面使用学习工具。';
 const expectedExtensionEnabledKey = 'common.settings.extension-enabled';
 
 test('build script declares extension icons, popup, and updated description', async () => {
@@ -41,17 +42,21 @@ test('build script declares extension icons, popup, and updated description', as
   assert.equal(source.includes("'512': 'icon_512X512.png'"), true);
 });
 
-test('package versions follow the extension manifest version from build script', async () => {
-  const source = await readFile(buildScriptPath, 'utf8');
+test('browser ZIP uses the built manifest version and contains the exact extension output', async () => {
+  const dist = resolve(process.cwd(), 'dist');
+  const manifest = JSON.parse(await readFile(resolve(dist, 'manifest.json'), 'utf8'));
+  assert.equal(typeof manifest.version, 'string');
+  assert.match(manifest.version, /^\d+(?:\.\d+){1,3}$/u);
+  const archive = await readFile(resolve(process.cwd(), 'chaoxing-plus-' + manifest.version + '.zip'));
+  assert.ok(archive.equals(extensionArchive(dist)), 'browser ZIP and dist must come from the same build');
+});
+
+test('the independent Windows package version stays in sync with its lock file', async () => {
   const packageJson = JSON.parse(await readFile(packageJsonPath, 'utf8'));
   const packageLock = JSON.parse(await readFile(packageLockPath, 'utf8'));
-  const manifestVersion = source.match(/version: '([^']+)'/)?.[1];
-
-  assert.equal(typeof manifestVersion, 'string');
-  const expectedPackageVersion = manifestVersion.split('.').concat(['0', '0']).slice(0, 3).join('.');
-  assert.equal(packageJson.version, expectedPackageVersion);
-  assert.equal(packageLock.version, expectedPackageVersion);
-  assert.equal(packageLock.packages[''].version, expectedPackageVersion);
+  assert.match(packageJson.version, /^\d+\.\d+\.\d+$/u);
+  assert.equal(packageLock.version, packageJson.version);
+  assert.equal(packageLock.packages[''].version, packageJson.version);
 });
 
 test('popup page introduces the extension for Chaoxing users', async () => {
@@ -75,7 +80,7 @@ test('popup page ships an enable and disable switch for the whole extension', as
   assert.doesNotMatch(control, /\bchecked\b/u);
   assert.match(source, /id="extension-title">启用扩展</u);
   assert.match(source, /id="extension-enabled-state" role="status"[^>]+>正在加载扩展设置…/u);
-  assert.match(source, /关闭后，扩展不再在受支持页面运行。更改后已打开的相关页面会刷新。/u);
+  assert.match(source, /仅控制学习工具。切换会刷新超星页面，不影响协议和诊断。/u);
 });
 
 test('popup uses a responsive safe-area-aware layout on narrow screens', async () => {
@@ -84,8 +89,7 @@ test('popup uses a responsive safe-area-aware layout on narrow screens', async (
   assert.equal(source.includes('box-sizing: border-box;'), true);
   assert.match(source, /@media\s*\(max-width:\s*480px\)/);
   assert.equal(source.includes('width: 440px;'), true);
-  assert.equal(source.includes('max-height: 85dvh;'), true);
-  assert.equal(source.includes('overflow-y: auto;'), true);
+  assert.doesNotMatch(source, /max-height:\s*\d+dvh/u, 'avoid viewport-dependent height during toolbar sizing');
   assert.equal(source.includes('min-height: 100svh;'), false);
   assert.equal(source.includes('env(safe-area-inset-top)'), true);
   assert.equal(source.includes('env(safe-area-inset-bottom)'), true);
@@ -120,18 +124,17 @@ test('popup renders desktop width and mobile natural-height constraints in Chrom
     });
     const shortMobileLayout = await page.evaluate(() => ({
       bodyWidth: document.body.getBoundingClientRect().width,
-      maxHeight: getComputedStyle(document.body).maxHeight,
-      clientHeight: document.body.clientHeight,
-      scrollHeight: document.body.scrollHeight,
-      overflowY: getComputedStyle(document.body).overflowY,
-      display: getComputedStyle(document.body).display
+      clientHeight: document.documentElement.clientHeight,
+      scrollHeight: document.documentElement.scrollHeight,
+      overflowY: getComputedStyle(document.body).overflowY
     }));
     assert.equal(shortMobileLayout.bodyWidth, 390);
-    assert.equal(shortMobileLayout.maxHeight, '340px');
-    assert.ok(shortMobileLayout.clientHeight <= 340);
     assert.ok(shortMobileLayout.scrollHeight > shortMobileLayout.clientHeight);
-    assert.equal(shortMobileLayout.overflowY, 'auto');
-    assert.equal(shortMobileLayout.display, 'block');
+    assert.equal(shortMobileLayout.overflowY, 'visible');
+    assert.ok(await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      return document.querySelector('#open-chaoxing').getBoundingClientRect().bottom <= innerHeight;
+    }), 'the document can scroll to the last control on short screens');
 
     await page.setViewport({ width: 390, height: 1200 });
     await page.setContent(html);
@@ -142,7 +145,7 @@ test('popup renders desktop width and mobile natural-height constraints in Chrom
     }));
     assert.ok(tallMobileLayout.clientHeight < 600);
     assert.equal(tallMobileLayout.scrollHeight, tallMobileLayout.clientHeight);
-    assert.equal(tallMobileLayout.maxHeight, '1020px');
+    assert.equal(tallMobileLayout.maxHeight, 'none');
   } finally {
     await page.close();
   }
@@ -172,7 +175,8 @@ test('popup keeps usable controls inside the extra-narrow popup viewport', { tim
 
     assert.equal(layout.bodyWidth, layout.clientWidth);
     assert.ok(layout.scrollWidth <= layout.clientWidth, 'no horizontal clipping even at 150 CSS px');
-    assert.ok(layout.copyWidth > 0 && layout.labelHeight > 0 && layout.stateHeight > 0);
+    assert.ok(layout.copyWidth >= 56 && layout.labelHeight > 0 && layout.labelHeight <= 21 && layout.stateHeight > 0,
+      'a narrow layout must wrap the switch below its label instead of stacking individual characters');
     assert.ok(layout.switchWidth >= 44 && layout.switchRight <= layout.clientWidth);
   } finally {
     await page.close();

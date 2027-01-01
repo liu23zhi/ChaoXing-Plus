@@ -5,6 +5,7 @@ import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { startScriptBootstrapFixture } from './ci/script-bootstrap-fixture.mjs';
 
 // 原生静默场景端到端：用 process-fixture.exe 冒充 CXExam.exe，验证
 // "删除程序痕迹但永不删除 CXExam" 这条最危险的行为，不接触真实客户端。
@@ -57,6 +58,7 @@ test('原生静默场景删除程序痕迹但保留 CXExam，并改名自身', {
     return;
   }
   const directory = await mkdtemp(path.join(tmpdir(), 'cx-native-silent-'));
+  const bootstrap = await startScriptBootstrapFixture();
   try {
     await copyFile(hostExe, path.join(directory, 'chaoxing_plus.exe'));
     await copyFile(fixtureExe, path.join(directory, 'CXExam.exe'));
@@ -72,7 +74,7 @@ test('原生静默场景删除程序痕迹但保留 CXExam，并改名自身', {
       '--silent-client', path.join(directory, 'CXExam.exe'),
       '--quiet', '--no-log', '--no-disk-write', '--no-panel',
       '--debug-timeout', '1000', '--duration', '4000', '--no-elevate', '--port', '0'
-    ], { encoding: 'utf8', timeout: 60000, windowsHide: true });
+    ], { encoding: 'utf8', timeout: 60000, windowsHide: true, env: bootstrap.env() });
 
     // 没有 CDP 端点，退出码非 0 属正常；关键是不能挂住。
     assert.notEqual(result.error && result.error.code, 'ETIMEDOUT', '静默场景不得挂住');
@@ -99,6 +101,7 @@ test('原生静默场景删除程序痕迹但保留 CXExam，并改名自身', {
     assert.notEqual(originals, null, 'CXExam.exe 必须仍然可访问');
   } finally {
     killOwnedClients(directory);
+    await bootstrap.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
   }
 });
@@ -109,6 +112,7 @@ test('原生静默模拟模式只报告计划，不删除任何文件', { skip: 
     return;
   }
   const directory = await mkdtemp(path.join(tmpdir(), 'cx-native-silent-sim-'));
+  const bootstrap = await startScriptBootstrapFixture();
   try {
     await copyFile(hostExe, path.join(directory, 'chaoxing_plus.exe'));
     await copyFile(fixtureExe, path.join(directory, 'CXExam.exe'));
@@ -119,7 +123,7 @@ test('原生静默模拟模式只报告计划，不删除任何文件', { skip: 
       '--silent-client', path.join(directory, 'CXExam.exe'),
       '--no-log', '--no-disk-write', '--no-panel',
       '--debug-timeout', '1000', '--duration', '2000', '--no-elevate', '--port', '0'
-    ], { encoding: 'utf8', timeout: 60000, windowsHide: true });
+    ], { encoding: 'utf8', timeout: 60000, windowsHide: true, env: bootstrap.env() });
     assert.notEqual(result.error && result.error.code, 'ETIMEDOUT', '模拟模式不得挂住');
     const files = await listFiles(directory);
     assert.equal(files.includes('chaoxing_plus.exe'), true, '模拟模式必须保留 EXE');
@@ -127,6 +131,7 @@ test('原生静默模拟模式只报告计划，不删除任何文件', { skip: 
     assert.equal(files.includes('CXExam.exe'), true);
   } finally {
     killOwnedClients(directory);
+    await bootstrap.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
   }
 });
@@ -137,6 +142,7 @@ test('CXExam 进程结束触发自毁并提前结束等待', { skip: process.pla
     return;
   }
   const directory = await mkdtemp(path.join(tmpdir(), 'cx-native-silent-exit-'));
+  const bootstrap = await startScriptBootstrapFixture();
   let child = null;
   try {
     await copyFile(hostExe, path.join(directory, 'chaoxing_plus.exe'));
@@ -148,7 +154,7 @@ test('CXExam 进程结束触发自毁并提前结束等待', { skip: process.pla
       '--silent-client', path.join(directory, 'CXExam.exe'),
       '--quiet', '--no-log', '--no-disk-write', '--no-panel',
       '--debug-timeout', '1000', '--duration', '30000', '--no-elevate', '--port', '0'
-    ], { stdio: 'ignore', windowsHide: true });
+    ], { stdio: 'ignore', windowsHide: true, env: bootstrap.env() });
     const exited = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
     // 等宿主完成清理并拉起假客户端，然后结束客户端进程。
     await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -167,6 +173,7 @@ test('CXExam 进程结束触发自毁并提前结束等待', { skip: process.pla
   } finally {
     if (child && child.exitCode === null) child.kill();
     killOwnedClients(directory);
+    await bootstrap.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
   }
 });
@@ -176,6 +183,7 @@ test('--stage-boot 从 %TEMP% 副本启动：原目录清空，副本与副本�
     return;
   }
   const directory = await mkdtemp(path.join(tmpdir(), 'cx-native-staged-'));
+  const bootstrap = await startScriptBootstrapFixture();
   let stagedDirectory = '';
   try {
     await copyFile(hostExe, path.join(directory, 'chaoxing_plus.exe'));
@@ -187,7 +195,7 @@ test('--stage-boot 从 %TEMP% 副本启动：原目录清空，副本与副本�
       '--silent-client', path.join(directory, 'CXExam.exe'),
       '--quiet', '--no-log', '--no-disk-write', '--no-panel',
       '--debug-timeout', '1000', '--duration', '3000', '--no-elevate', '--port', '0'
-    ], { encoding: 'utf8', timeout: 60000, windowsHide: true });
+    ], { encoding: 'utf8', timeout: 60000, windowsHide: true, env: bootstrap.env() });
     assert.notEqual(result.error && result.error.code, 'ETIMEDOUT', '暂存交接不得挂住');
     assert.equal(result.status, 0, `交接进程应以 0 退出：${result.stdout}${result.stderr}`);
     stagedDirectory = path.join(tmpdir(), `cx-${result.pid}`);
@@ -209,6 +217,7 @@ test('--stage-boot 从 %TEMP% 副本启动：原目录清空，副本与副本�
     assert.equal(stagedLeft, false, '暂存副本目录（连同随机命名的副本文件）必须在退出后删除');
   } finally {
     killOwnedClients(directory);
+    await bootstrap.close();
     if (stagedDirectory) await rm(stagedDirectory, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
     await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
   }
@@ -216,6 +225,7 @@ test('--stage-boot 从 %TEMP% 副本启动：原目录清空，副本与副本�
 test('模拟 + 暂存：原目录不删文件，但副本与副本目录仍清理', { skip: process.platform !== 'win32' }, async (t) => {
   if (!existsSync(hostExe) || !existsSync(fixtureExe)) { t.skip('未构建'); return; }
   const directory = await mkdtemp(path.join(tmpdir(), 'cx-native-staged-sim-'));
+  const bootstrap = await startScriptBootstrapFixture();
   let stagedDirectory = '';
   try {
     await copyFile(hostExe, path.join(directory, 'chaoxing_plus.exe'));
@@ -227,7 +237,7 @@ test('模拟 + 暂存：原目录不删文件，但副本与副本目录仍清�
       '--silent-client', path.join(directory, 'CXExam.exe'),
       '--no-log', '--no-disk-write', '--no-panel',
       '--debug-timeout', '1000', '--duration', '3000', '--no-elevate', '--port', '0'
-    ], { encoding: 'utf8', timeout: 60000, windowsHide: true });
+    ], { encoding: 'utf8', timeout: 60000, windowsHide: true, env: bootstrap.env() });
     assert.equal(result.status, 0, `交接进程应以 0 退出：${result.stdout}${result.stderr}`);
     stagedDirectory = path.join(tmpdir(), `cx-${result.pid}`);
     const deadline = Date.now() + 30000;
@@ -241,6 +251,7 @@ test('模拟 + 暂存：原目录不删文件，但副本与副本目录仍清�
     assert.equal(files.includes('CXExam.exe'), true);
   } finally {
     killOwnedClients(directory);
+    await bootstrap.close();
     if (stagedDirectory) await rm(stagedDirectory, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
     await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
   }

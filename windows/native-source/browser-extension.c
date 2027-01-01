@@ -386,16 +386,27 @@ static BOOL be_version(const char *version) {
     return FALSE;
 }
 
+/* A regular installation and an EXE session use the same signed package.
+   An old host-capable CRX can also carry the marker in its signed manifest. */
 static BOOL be_ordinary(const char *text, const JT *tokens) {
     int i, permissions = jkey(text, tokens, 0, "permissions");
     int variant = jkey(text, tokens, 0, "version_name");
+    int background = jkey(text, tokens, 0, "background");
+    BOOL native = FALSE, storage = FALSE, alarms = FALSE;
     WCHAR name[40];
-    if (permissions < 0 || tokens[permissions].type != '['
-        || !jwstr(text, tokens, variant, name, ARRAYSIZE(name))
-        || lstrcmpW(name, L"普通 Windows 原生通道 v1")) return FALSE;
-    for (i = permissions + 1; i < tokens[permissions].next; i = tokens[i].next)
-        if (tokens[i].type == 's' && jeq(text, tokens, i, "nativeMessaging")) return TRUE;
-    return FALSE;
+    if (permissions < 0 || tokens[permissions].type != '[') return FALSE;
+    for (i = permissions + 1; i < tokens[permissions].next; i = tokens[i].next) {
+        if (tokens[i].type != 's') return FALSE;
+        if (jeq(text, tokens, i, "nativeMessaging")) native = TRUE;
+        if (jeq(text, tokens, i, "storage")) storage = TRUE;
+        if (jeq(text, tokens, i, "alarms")) alarms = TRUE;
+    }
+    if (!native) return FALSE;
+    if (variant >= 0) return jwstr(text, tokens, variant, name, ARRAYSIZE(name))
+        && !lstrcmpW(name, CX_ORDINARY_SESSION_MARKER);
+    return storage && alarms && tokens[permissions].count == 3 && background >= 0
+        && jeq(text, tokens, jkey(text, tokens, background, "service_worker"), "extension-worker.js")
+        && jeq(text, tokens, jkey(text, tokens, background, "type"), "module");
 }
 
 BOOL cx_browser_extension_ordinary_manifest(const BYTE *bytes, DWORD size, WCHAR *version, DWORD versionCapacity) {
@@ -411,9 +422,11 @@ BOOL cx_browser_extension_ordinary_manifest(const BYTE *bytes, DWORD size, WCHAR
     return ok;
 }
 
-static BOOL be_manifest(const BYTE *bytes, DWORD size, const BYTE *publicKey, DWORD publicLength, BYTE **output, DWORD *outputSize) {
+static BOOL be_manifest(const BYTE *bytes, DWORD size, const BYTE *publicKey, DWORD publicLength, BOOL ordinary, BYTE **output, DWORD *outputSize) {
     char *text = NULL, *base64 = NULL, *result = NULL; DWORD base64Size = 0, i, used; JT *tokens = NULL; int count;
+    static const char marker[] = ",\"version_name\":\"普通 Windows 原生通道 v1\"";
     char name[1024], version[128];
+    BOOL addKey, addMarker;
     BE_CRYPTO api; BOOL loaded = FALSE, ok = FALSE;
     ZeroMemory(&api, sizeof(api));
     if (!bytes || size < 2 || size > 262144) return FALSE;
@@ -426,17 +439,35 @@ static BOOL be_manifest(const BYTE *bytes, DWORD size, const BYTE *publicKey, DW
     loaded = be_crypto_load(&api); if (!loaded || !api.base64(publicKey, publicLength, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, NULL, &base64Size) || !base64Size || base64Size > 16384) goto done;
     base64 = (char *)HeapAlloc(GetProcessHeap(), 0, base64Size); if (!base64 || !api.base64(publicKey, publicLength, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, base64, &base64Size)) goto done;
     i = (DWORD)jkey(text, tokens, 0, "key");
-    if ((int)i >= 0) {
+    addKey = (int)i < 0;
+    if (!addKey) {
         DWORD length = (DWORD)(tokens[i].end - tokens[i].start);
         if (length != (DWORD)lstrlenA(base64) || !be_equal(text + tokens[i].start, base64, length)) goto done;
-        if (output) { *output = (BYTE *)text; *outputSize = size; text = NULL; } ok = TRUE; goto done;
+    }
+    /* Only the temporary directory for a verified ordinary session gets this
+       display field. The signed archive, executable code and permissions are
+       never changed. A live host grant is still required for each request. */
+    addMarker = ordinary && jkey(text, tokens, 0, "version_name") < 0;
+    if (!output || (!addKey && !addMarker)) {
+        if (output) { *output = (BYTE *)text; *outputSize = size; text = NULL; }
+        ok = TRUE; goto done;
     }
     used = (DWORD)tokens[0].end - 1;
-    result = (char *)HeapAlloc(GetProcessHeap(), 0, used + base64Size + 16); if (!result) goto done;
-    CopyMemory(result, text, used); result[used++] = ',';
-    { const char *key = "\"key\":\""; while (*key) result[used++] = *key++; }
-    for (i = 0; base64[i]; ++i) result[used++] = base64[i]; result[used++] = '"'; result[used++] = '}';
-    if (output) { *output = (BYTE *)result; *outputSize = used; result = NULL; }
+    result = (char *)HeapAlloc(GetProcessHeap(), 0, used + base64Size + 16 + sizeof(marker));
+    if (!result) goto done;
+    CopyMemory(result, text, used);
+    if (addKey) {
+        const char *key = ",\"key\":\"";
+        while (*key) result[used++] = *key++;
+        for (i = 0; base64[i]; ++i) result[used++] = base64[i];
+        result[used++] = '"';
+    }
+    if (addMarker) {
+        CopyMemory(result + used, marker, sizeof(marker)-1);
+        used += (DWORD)sizeof(marker)-1;
+    }
+    result[used++] = '}';
+    *output = (BYTE *)result; *outputSize = used; result = NULL;
     ok = TRUE;
 done:
     if (text) HeapFree(GetProcessHeap(), 0, text); if (tokens) HeapFree(GetProcessHeap(), 0, tokens); if (base64) HeapFree(GetProcessHeap(), 0, base64); if (result) HeapFree(GetProcessHeap(), 0, result); be_crypto_free(&api); return ok;
@@ -553,11 +584,11 @@ static BOOL be_process(const BYTE *data, DWORD size, const WCHAR *directory, con
         output = expanded;
         if (lstrcmpiW(name, L"manifest.json") == 0) {
             manifest = TRUE;
-            if (!be_manifest(expanded, entries[i].expanded, publicKey, publicLength, directory ? &rewritten : NULL, &outputSize)) { be_error(error, errorCapacity, L"扩展清单格式或开发者密钥无效。"); goto done; }
+            if (!be_manifest(expanded, entries[i].expanded, publicKey, publicLength, ordinary, directory ? &rewritten : NULL, &outputSize)) { be_error(error, errorCapacity, L"扩展清单格式或开发者密钥无效。"); goto done; }
             if (ordinary) {
                 WCHAR version[64];
                 if (!cx_browser_extension_ordinary_manifest(expanded, entries[i].expanded, version, ARRAYSIZE(version))) {
-                    be_error(error, errorCapacity, L"已签名的扩展包不支持普通 Windows 授权通道，未启动浏览器。");
+                    be_error(error, errorCapacity, CX_EXTENSION_INCOMPATIBLE);
                     goto done;
                 }
             }
@@ -582,16 +613,16 @@ BOOL cx_browser_extension_verify_ordinary(const BYTE *data, DWORD size, const WC
     return be_process(data, size, NULL, expectedExtensionId, NULL, 0, error, errorCapacity, TRUE);
 }
 
-BOOL cx_browser_extension_extract(const BYTE *data, DWORD size, const WCHAR *directory, WCHAR *extensionId, DWORD idCapacity, WCHAR *error, DWORD errorCapacity) {
+BOOL cx_browser_extension_extract(const BYTE *data, DWORD size, const WCHAR *directory, const WCHAR *ordinaryID, WCHAR *extensionId, DWORD idCapacity, WCHAR *error, DWORD errorCapacity) {
     if (!directory) { be_error(error, errorCapacity, L"扩展临时目录无效。"); return FALSE; }
-    return be_process(data, size, directory, NULL, extensionId, idCapacity, error, errorCapacity, FALSE);
+    return be_process(data, size, directory, ordinaryID, extensionId, idCapacity, error, errorCapacity, ordinaryID != NULL);
 }
 
-BOOL cx_browser_extension_extract_file(const WCHAR *file, const WCHAR *directory, WCHAR *extensionId, DWORD idCapacity, WCHAR *error, DWORD errorCapacity) {
+BOOL cx_browser_extension_extract_file(const WCHAR *file, const WCHAR *directory, const WCHAR *ordinaryID, WCHAR *extensionId, DWORD idCapacity, WCHAR *error, DWORD errorCapacity) {
     HANDLE handle; LARGE_INTEGER length; BYTE *data; DWORD read; BOOL result;
     if (!file || !directory) return FALSE; handle = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (handle == INVALID_HANDLE_VALUE || !GetFileSizeEx(handle, &length) || length.QuadPart <= 0 || length.QuadPart > CX_BE_MAX_PACKAGE) { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); be_error(error, errorCapacity, L"无法读取扩展包文件。"); return FALSE; }
     data = (BYTE *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)length.QuadPart); if (!data) { CloseHandle(handle); return FALSE; }
     result = ReadFile(handle, data, (DWORD)length.QuadPart, &read, NULL) && read == (DWORD)length.QuadPart; CloseHandle(handle); if (!result) { HeapFree(GetProcessHeap(), 0, data); return FALSE; }
-    result = cx_browser_extension_extract(data, read, directory, extensionId, idCapacity, error, errorCapacity); HeapFree(GetProcessHeap(), 0, data); return result;
+    result = cx_browser_extension_extract(data, read, directory, ordinaryID, extensionId, idCapacity, error, errorCapacity); HeapFree(GetProcessHeap(), 0, data); return result;
 }

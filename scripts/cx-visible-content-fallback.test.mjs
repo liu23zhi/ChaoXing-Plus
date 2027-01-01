@@ -570,7 +570,9 @@ test('cx uses synthetic click dispatch for answering and next-question switching
   assert.equal(source.includes("element.dispatchEvent(new MouseEvent('mousedown', sharedEventInit));"), true);
   assert.equal(source.includes("element.dispatchEvent(new MouseEvent('mouseup', sharedEventInit));"), true);
   assert.equal(source.includes("element.dispatchEvent(new MouseEvent('click', sharedEventInit));"), true);
-  assert.equal(source.includes('triggerSyntheticClick(next);'), true);
+  assert.equal(source.includes('triggerSyntheticClick(option);'), true);
+  assert.equal(source.includes('triggerSyntheticClick(saveButton);'), true);
+  assert.equal(source.includes('next.click();'), true);
 });
 
 test('cx chapter answering uses the current question type input directly instead of falling back to the whole frame', async () => {
@@ -578,7 +580,7 @@ test('cx chapter answering uses the current question type input directly instead
 
   assert.equal(source.includes('function resolveChapterQuestionType('), true);
   assert.equal(source.includes('const typeInput = elements.type?.[0] as HTMLInputElement | undefined;'), true);
-  assert.equal(source.includes('return normalizeResultQuestionType(inputType) ?? inferQuestionTypeFromOptionElements(elements.options ?? getChapterQuestionOptions(root))'), true);
+  assert.equal(source.includes('return inputType ?? inferQuestionTypeFromOptionElements(elements.options ?? getChapterQuestionOptions(root))'), true);
   assert.equal(source.includes('const questionType = resolveChapterQuestionType(ctx.root, elements);'), true);
   assert.equal(source.includes('const type = resolveChapterQuestionType(ctx.root, elements);'), true);
   assert.equal(source.includes('章节测试单题结果诊断'), true);

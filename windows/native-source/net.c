@@ -598,9 +598,18 @@ int net_pipe_frame_parse(const char *buffer, DWORD available,
     if (frameLength) *frameLength = length + 4;
     return 1;
 }
+static BOOL net_pipe_write_all(HANDLE handle, const char *data, DWORD length) {
+    DWORD total = 0;
+    while (total < length) {
+        DWORD chunk = 0;
+        if (!WriteFile(handle, data + total, length - total, &chunk, NULL) || !chunk) return FALSE;
+        total += chunk;
+    }
+    return TRUE;
+}
+
 BOOL net_pipe_send_frame(HANDLE writeHandle, const char *payload, DWORD length) {
     char header[4];
-    DWORD written = 0;
     if (!writeHandle || writeHandle == INVALID_HANDLE_VALUE) return FALSE;
     if (length && !payload) return FALSE;
     if (length > CX_PIPE_MAX_FRAME) return FALSE;
@@ -608,19 +617,25 @@ BOOL net_pipe_send_frame(HANDLE writeHandle, const char *payload, DWORD length) 
     header[1] = (char)((length >> 8) & 0xFF);
     header[2] = (char)((length >> 16) & 0xFF);
     header[3] = (char)((length >> 24) & 0xFF);
-    if (!WriteFile(writeHandle, header, 4, &written, NULL) || written != 4) return FALSE;
-    if (length) {
-        if (!WriteFile(writeHandle, payload, length, &written, NULL) || written != length) return FALSE;
-    }
+    if (!net_pipe_write_all(writeHandle, header, 4)) return FALSE;
+    if (length && !net_pipe_write_all(writeHandle, payload, length)) return FALSE;
     return TRUE;
 }
-static BOOL net_pipe_read_exact(HANDLE handle, char *buffer, DWORD need, DWORD deadline, DWORD timeoutMs) {
+
+static BOOL net_pipe_read_exact(HANDLE handle, char *buffer, DWORD need, DWORD start, DWORD timeoutMs, DWORD *outGot) {
     DWORD got = 0;
+    if (outGot) *outGot = 0;
     while (got < need) {
         DWORD available = 0;
-        if (!PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL)) return FALSE;
+        if (!PeekNamedPipe(handle, NULL, 0, NULL, &available, NULL)) {
+            if (outGot) *outGot = got;
+            return FALSE;
+        }
         if (available == 0) {
-            if (timeoutMs && GetTickCount() >= deadline) return FALSE;
+            if (timeoutMs && (DWORD)(GetTickCount() - start) >= timeoutMs) {
+                if (outGot) *outGot = got;
+                return FALSE;
+            }
             Sleep(5);
             continue;
         }
@@ -628,24 +643,29 @@ static BOOL net_pipe_read_exact(HANDLE handle, char *buffer, DWORD need, DWORD d
             DWORD want = available;
             DWORD chunk = 0;
             if (want > need - got) want = need - got;
-            if (!ReadFile(handle, buffer + got, want, &chunk, NULL) || !chunk) return FALSE;
+            if (!ReadFile(handle, buffer + got, want, &chunk, NULL) || !chunk) {
+                if (outGot) *outGot = got;
+                return FALSE;
+            }
             got += chunk;
         }
     }
+    if (outGot) *outGot = got;
     return TRUE;
 }
 
 int net_pipe_recv_frame(HANDLE readHandle, char **payload, DWORD *length, DWORD timeoutMs) {
     char header[4];
-    DWORD deadline;
+    DWORD start, headerGot = 0;
     DWORD bodyLength;
     char *body;
     if (payload) *payload = NULL;
     if (length) *length = 0;
     if (!readHandle || readHandle == INVALID_HANDLE_VALUE) return -1;
-    deadline = GetTickCount() + (timeoutMs ? timeoutMs : 0);
-    if (!net_pipe_read_exact(readHandle, header, 4, deadline, timeoutMs)) {
-        return (timeoutMs && GetTickCount() >= deadline) ? 0 : -1;
+    start = GetTickCount();
+    if (!net_pipe_read_exact(readHandle, header, 4, start, timeoutMs, &headerGot)) {
+        /* 仅当尚未消费任何包头字节时超时才返回 0；已消费部分包头后超时说明流已失步，必须返回 -1。 */
+        return (headerGot == 0 && timeoutMs && (DWORD)(GetTickCount() - start) >= timeoutMs) ? 0 : -1;
     }
     bodyLength = (DWORD)(unsigned char)header[0]
                | ((DWORD)(unsigned char)header[1] << 8)
@@ -654,7 +674,7 @@ int net_pipe_recv_frame(HANDLE readHandle, char **payload, DWORD *length, DWORD 
     if (bodyLength > CX_PIPE_MAX_FRAME) return -1;
     body = (char *)HeapAlloc(GetProcessHeap(), 0, bodyLength + 1);
     if (!body) return -1;
-    if (bodyLength && !net_pipe_read_exact(readHandle, body, bodyLength, deadline, timeoutMs)) {
+    if (bodyLength && !net_pipe_read_exact(readHandle, body, bodyLength, start, timeoutMs, NULL)) {
         HeapFree(GetProcessHeap(), 0, body);
         return -1;
     }

@@ -22,14 +22,17 @@ BOOL cx_ordinary_receipts_pump(const WCHAR *dir, const WCHAR *base, const WCHAR 
 
 /* Same contract as pump. keep is optional, fast and non-reentrant: it is
    checked with the outbox locked. FALSE cancels and purges local work, but
-   cannot recall an already-dispatched request. Manual opt-out always applies. */
+   cannot recall an already-dispatched request. This unscoped API always
+   honors a manual opt-out. */
 BOOL cx_ordinary_receipts_pump_guarded(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *browser,
     const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context);
 
 /* The confirmed consent generation (body digest and decision epoch) is an
    additional local binding. It never enters a queued or uploaded JSON packet.
-   An old-generation file can never be replayed from a fresh authorization. */
+   An old-generation file can never be replayed from a fresh authorization.
+   Only an exact accepted mandatory notice with a live keep guard supersedes
+   a legacy opt-out. The caller verifies the version and current decision. */
 BOOL cx_ordinary_receipts_pump_scoped(const WCHAR *dir, const WCHAR *base, const WCHAR *ordinaryKey,
     const WCHAR *agreementProof, const WCHAR *device, const WCHAR *consentGeneration,
     const WCHAR *browser, const WCHAR *version, BOOL recordReady, BOOL (*keep)(void *), void *context);
@@ -64,6 +67,10 @@ BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, co
    or cannot be purged; in that case the persisted opt-out remains in force. */
 BOOL cx_ordinary_receipts_local_enabled(const WCHAR *dir);
 BOOL cx_ordinary_receipts_set_local_enabled(const WCHAR *dir, BOOL enabled);
+
+/* Local policy only, for an already verified hash:epoch. No write, consent,
+   D04 admission or server permission is implied by this result. */
+BOOL cx_ordinary_receipts_enabled_for_generation(const WCHAR *dir, const WCHAR *consentGeneration);
 
 /* Worker-thread only. Drop this directory's pending diagnostics after an
    explicit denial or unbinding, with no HTTP request or new disk state. */

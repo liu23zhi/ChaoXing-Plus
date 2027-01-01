@@ -122,6 +122,39 @@ test('worker serializes fresh choices, applies one atomic write, protects later 
   assert.deepEqual(worker.windows, []);
 });
 
+test('tool switch and withdrawal stop an existing dialog even when the last accepted view survives worker restart', async () => {
+  for (const [key, value] of [
+    ['common.settings.extension-enabled', false],
+    ['agreement.withdrawal-hold.v1', 'withdrawal-unconfirmed'],
+    ['agreement.withdrawal-hold.v1', 'withdrawn'],
+    ['agreement.settings-locked.v1', true]
+  ]) {
+    const worker = workerFixture();
+    const { token } = await worker.open();
+    assert.equal((await worker.inspect(token)).allowed, true);
+    worker.values[key] = value;
+    worker.bind();
+    assert.equal((await worker.inspect(token)).allowed, false);
+    assert.deepEqual(await worker.choice(token, true), { saved: false });
+    assert.deepEqual(await worker.open(webDocument(2)), { opened: false });
+    assert.deepEqual(await worker.open(webDocument(2), 'prompt'), { opened: false });
+    assert.deepEqual(worker.writes, []);
+    assert.equal(worker.values[view].phase, 'accepted');
+  }
+});
+
+test('a dialog opened before withdrawal cannot overwrite settings after a later re-sign', async () => {
+  const worker = workerFixture();
+  const { token } = await worker.open();
+  assert.equal((await worker.inspect(token)).allowed, true);
+  worker.values['agreement.diagnostics-withdrawal-fence.v1'] = crypto.randomUUID();
+  worker.bind();
+  assert.deepEqual(await worker.choice(token, true), {saved:false});
+  assert.deepEqual(worker.writes, []);
+  const fresh = await worker.open();
+  assert.equal((await worker.inspect(fresh.token)).allowed, true);
+});
+
 test('actual getWorkOptions consumes the same canonical ordinary preference as the production control', () => {
   const src = readFileSync(new URL('../src/projects/common.ts', import.meta.url), 'utf8');
   const parsed = ts.createSourceFile('common.ts', src, ts.ScriptTarget.Latest, true);

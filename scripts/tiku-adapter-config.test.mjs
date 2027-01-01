@@ -792,7 +792,7 @@ test('cx logs adapter warnings only through the admin debug log path', async () 
 
   // 必须存在一个只写调试日志的转发函数。
   assert.match(source, /function logTikuAdapterWarnings/);
-  assert.match(source, /logDebug\('warn', 'tikuAdapter 管理提示'/);
+  assert.match(source, /logDebug\('warn', '题库管理提示'/);
 
   // 提示不得进入用户可见的提示/弹窗/错误通道。
   const forwardingBlock = source.slice(
@@ -970,4 +970,24 @@ test('T26 envelope: invalid HTTP JSON is not a successful or usable result', asy
       assert.deepEqual(info.results.map(row => row.answer), [answer]);
     }
   });
+});
+
+test('large image requests shed recoverable bytes first and preserve immutable URLs and screenshots', async () => {
+  const mod = await loadHelperModule();
+  const large = 'A'.repeat(8 * 1024 * 1024);
+  const url = 'https://p.ananas.chaoxing.com/math.png?sig=keep';
+  const questionEvidence = {
+    version: 2,
+    stemImages: [{ url, base64: large }],
+    optionImages: [{ optionIndex: 0, base64: large }],
+    questionScreenshot: { base64: large }
+  };
+  const raw = mod.serializeQuestionRequest({ question: '大图', questionEvidence });
+  const sent = JSON.parse(raw).questionEvidence;
+  assert.ok(Buffer.byteLength(raw) < 23 * 1024 * 1024);
+  assert.equal(sent.stemImages[0].url, url);
+  assert.equal(sent.stemImages[0].base64, undefined);
+  assert.equal(sent.optionImages[0].base64.length, large.length);
+  assert.equal(sent.questionScreenshot.base64.length, large.length);
+  assert.equal(questionEvidence.stemImages[0].base64.length, large.length);
 });

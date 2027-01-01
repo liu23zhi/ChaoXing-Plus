@@ -9,6 +9,7 @@ windows/node-build/
 .tmp-native-discovery/
 windows/native-source/build/
 windows/data/
+chaoxing_plus_data/
 /windows/local-features.json
 *.log
 .DS_Store
@@ -19,3 +20,4 @@ release-ci/
 # 覆盖率 TAP（CI 产物，不入库）
 coverage.tap
 dist-native-ordinary/
+/chaoxing-plus-*.zip

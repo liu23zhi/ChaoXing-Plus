@@ -25,7 +25,8 @@ test('built MV3 log window defaults to off and follows only the extension prefer
   const page = await openDiagnosticPage(browser);
   const workPanel = '#panel-common-work-results';
   const answerTab = workPanel + ' [data-cx-panel-tab="answer"]';
-  const logSwitch = workPanel + ' [data-cx-panel-tab-panel="answer"] button[title^="开启后在页面右下角显示调试日志窗口"]';
+  const studyTab = workPanel + ' [data-cx-panel-tab="study"]';
+  const logSwitch = workPanel + ' [data-cx-panel-tab-panel="study"] button[title^="开启后在页面右下角显示调试日志窗口"]';
   const snapshot = async () => {
     await page.waitForSelector(workPanel);
     return await page.$(panel) !== null;
@@ -48,6 +49,11 @@ test('built MV3 log window defaults to off and follows only the extension prefer
 
   await page.bringToFront();
   await page.click(answerTab);
+  await page.waitForSelector(workPanel + ' [data-cx-panel-tab="agreement"][aria-selected="true"]');
+  assert.equal(await page.$(workPanel + ' [data-cx-panel-tab-panel="answer"] button'), null);
+  // This profile has no agreement receipt. The local log switch is also
+  // available in study settings independently of the protected answer tab.
+  await page.click(studyTab);
   assert.match(await page.$eval(logSwitch, button => button.textContent), /已关闭/u);
   await page.click(logSwitch);
   await page.waitForSelector(panel, { visible: true });
@@ -55,7 +61,7 @@ test('built MV3 log window defaults to off and follows only the extension prefer
 
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector(panel, { visible: true });
-  await page.click(answerTab);
+  await page.click(studyTab);
   assert.match(await page.$eval(logSwitch, button => button.textContent), /已开启/u);
   await page.click(logSwitch);
   await page.waitForSelector(panel, { hidden: true });

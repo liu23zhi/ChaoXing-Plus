@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnAsync, startScriptBootstrapFixture } from './ci/script-bootstrap-fixture.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const native = path.join(root, 'windows', 'native-source');
@@ -27,7 +28,7 @@ test('native host sources expose ordinary auditable execution boundaries', async
     'the account window UI test process must use the same DPI manifest as the production host');
   assert.ok(/cx_diagnostics_write_page_json\(/.test(host), 'native host must persist the diagnostics schema through the module');
   assert.ok(/if \(task\.top\).*h_collect_page_diagnostics/s.test(host), 'only top-level bundle tasks may trigger diagnostics');
-  assert.ok(/Page diagnostics sample failed; continuing without page diagnostics/.test(host), 'diagnostic failure must remain non-fatal');
+  assert.ok(/页面渲染诊断采样失败，继续运行/.test(host), 'diagnostic failure must remain non-fatal');
   assert.match(host, /windows-bootstrap\.js/);
   assert.match(host, /chaoxing-plus\.windows\.js/);
   assert.match(host, /WinMainCRTStartup/);
@@ -48,16 +49,24 @@ test('native host sources expose ordinary auditable execution boundaries', async
   assert.match(build, /SkipAssetCopy/);
 });
 
-test('native debug launcher keeps the homepage unless an explicit workflow is supplied', async () => {
-  const [host, launcher] = await Promise.all([
+test('the interactive CMD pair keeps the host-injected shortcut path while the EXE keeps its homepage', async () => {
+  const [host, local, normal, debug] = await Promise.all([
     fs.readFile(path.join(native, 'host.c'), 'utf8'),
+    fs.readFile(path.join(native, 'local-client-open.inc'), 'utf8'),
+    fs.readFile(path.join(root, 'windows', 'native-scripts', 'start-windows.cmd'), 'utf8'),
     fs.readFile(path.join(root, 'windows', 'native-scripts', 'start-windows-debug.cmd'), 'utf8')
   ]);
-  assert.match(launcher, /--console\s+--ui\s+gui\s+--show-inject-reasons/u);
-  assert.match(host, /h_equal\(argv\[argument\], L"--console"\)/u);
-  assert.match(host, /h_equal\(argv\[argument\], L"--show-inject-reasons"\)/u);
-  assert.match(host, /h_equal\(argv\[argument\], L"--ui"\)/u);
-  assert.match(host, /h_equal\(argv\[argument\], L"gui"\)/u);
+  assert.match(normal, /^start "" "%CXPLUS_EXE%" --open-local-client choose$/mu);
+  assert.match(debug, /^"%CXPLUS_EXE%" --open-local-client choose --console$/mu);
+  const main = host.slice(host.indexOf('int WINAPI WinMain('));
+  const parse = main.indexOf('h_local_open_parse(');
+  assert.ok(parse > 0 && parse < main.indexOf('cx_options_load_default('));
+  assert.match(main, /!h_local_open_mode && \(ordinaryExportCli \|\| cx_options_is_home_cli\(argc - 1, argv \+ 1\)\)/u);
+  assert.match(local, /o->selectClient = TRUE; o->selectClientSet = TRUE;/u,
+    'interactive shortcut must use the complete native selector');
+  assert.match(host, /cx_select_client\(shown, /u,
+    'the complete selector supplies injection mode and proxy carrier controls');
+  assert.match(host, /h_local_apply_options\(&h_base_options, h_local_open_mode, h_local_open_debug/u);
 });
 
 test('compiled native injection honors strategy order, retry limits and unique request IDs', {
@@ -134,12 +143,17 @@ test('compiled native common discovery does not crash while reading default envi
 
 test('compiled native explicit index never opens auto GUI with redirected input', {
   skip: !process.env.CX_NATIVE_HOST_EXE
-}, () => {
-  const result = spawnSync(process.env.CX_NATIVE_HOST_EXE, [
-    '--scan-mode', 'common', '--client-index', '2147483647', '--ui', 'auto', '--no-disk-write'
-  ], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-  assert.equal(result.status, 1, `index must fail before showing GUI: ${result.error ?? ''} ${result.stdout}`);
-  assert.match(result.stdout, /client-index is outside|no valid CXExam/);
+}, async () => {
+  const bootstrap = await startScriptBootstrapFixture();
+  try {
+    const result = await spawnAsync(process.env.CX_NATIVE_HOST_EXE, [
+      '--scan-mode', 'common', '--client-index', '2147483647', '--ui', 'auto', '--no-disk-write'
+    ], { timeout: 10_000, windowsHide: true, env: bootstrap.env() });
+    assert.equal(result.status, 1, `index must fail before showing GUI: ${result.error ?? ''} ${result.stdout}`);
+    assert.match(result.stdout, /client-index is outside|no valid CXExam/);
+  } finally {
+    await bootstrap.close();
+  }
 });
 
 test('native host CLI writes help and machine-readable output to redirected stdout', {
@@ -218,7 +232,7 @@ test('native host CLI writes help and machine-readable output to redirected stdo
   const nativeCapabilities = JSON.parse(capabilities.stdout);
   assert.equal(nativeCapabilities.host, 'native');
   assert.equal(nativeCapabilities.embeddedResources, true);
-  assert.equal(nativeCapabilities.embeddedResourceCount, 5);
+  assert.equal(nativeCapabilities.embeddedResourceCount, 9);
   assert.equal(nativeCapabilities.deleteSuspend, true);
   assert.equal(nativeCapabilities.wipe, true);
   assert.equal(nativeCapabilities.selfDestruct, true);
@@ -318,7 +332,8 @@ test('compiled native startup failure retains its exit code and a redacted repor
   try {
     const privatePath = path.join(directory, 'private-client-canary', 'CXExam.exe');
     const result = spawnSync(process.env.CX_NATIVE_HOST_EXE, [
-      '--client', privatePath, '--no-log', '--quiet', '--report', 'failure-report.json'
+      '--elevated', '--elevated-client', privatePath, '--options-json', '{}',
+      '--no-log', '--quiet', '--report', 'failure-report.json'
     ], { cwd: directory, encoding: 'utf8', timeout: 10_000, windowsHide: true });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.equal(result.stdout + result.stderr, '');

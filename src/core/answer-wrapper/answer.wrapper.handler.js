@@ -6,18 +6,24 @@ export async function defaultAnswerWrapperHandler(answererWrappers, env) {
     const searchInfos = [];
     const temp = answererWrappers.map((wrapper) => ({
         ...JSON.parse(JSON.stringify(wrapper)),
-        executeRequest: wrapper.executeRequest
+        executeRequest: wrapper.executeRequest,
+        prepareRequestData: wrapper.prepareRequestData,
+        parseResponse: wrapper.parseResponse
     }));
     if (temp.length === 0) {
         throw new Error('题库配置不能为空，请配置后重新开始自动答题。');
     }
     await Promise.all(temp.map(async (wrapper) => {
-        const { name = '未知题库', homepage = '#', method = 'get', type = 'fetch', contentType = 'json', headers = {}, data: wrapperData = {}, timeoutSeconds = AnswerWrapperHandlerConfig.timeout_seconds ?? 60, retry, executeRequest, handler = 'return (res)=> [JSON.stringify(res), undefined]' } = wrapper;
+        const { name = '未知题库', homepage = '#', method = 'get', type = 'fetch', contentType = 'json', headers = {}, data: wrapperData = {}, timeoutSeconds = AnswerWrapperHandlerConfig.timeout_seconds == null ? 60 : AnswerWrapperHandlerConfig.timeout_seconds, retry, executeRequest, handler = 'return (res)=> [JSON.stringify(res), undefined]' } = wrapper;
         try {
             let results = [];
             let requestData;
             let url;
-            if (method.toLocaleLowerCase() === 'get') {
+            if (wrapper.prepareRequestData) {
+                url = new URL(wrapper.url);
+                requestData = wrapper.prepareRequestData(env);
+            }
+            else if (method.toLocaleLowerCase() === 'get') {
                 url = new URL(resolvePlaceHolder(wrapper.url, { encodeURI: true }));
                 Object.keys(wrapperData).forEach((key) => {
                     url.searchParams.set(key, resolvePlaceHolder(wrapperData[key]));
@@ -67,7 +73,7 @@ export async function defaultAnswerWrapperHandler(answererWrappers, env) {
             if (responseData === undefined) {
                 throw new Error('题库请求超时，可能是题库问题，或者请检查网络或者重试。');
             }
-            const responseHandler = Function(handler)();
+            const responseHandler = wrapper.parseResponse ? wrapper.parseResponse : Function(handler)();
             if (typeof responseHandler !== 'function') {
                 throw new Error('handler 响应处理器必须返回一个函数');
             }
@@ -94,7 +100,8 @@ export async function defaultAnswerWrapperHandler(answererWrappers, env) {
                 homepage,
                 results,
                 response: responseData,
-                data: requestData
+                data: requestData && requestData.questionEvidence && requestData.questionEvidence.version === 2
+                    ? { ...requestData, questionEvidence: undefined } : requestData
             });
         }
         catch (error) {
@@ -106,7 +113,7 @@ export async function defaultAnswerWrapperHandler(answererWrappers, env) {
                 results: [],
                 response: undefined,
                 data: undefined,
-                error: error?.message || '题库连接失败'
+                error: (error && error.message) || '题库连接失败'
             });
         }
     }));
@@ -115,7 +122,7 @@ export async function defaultAnswerWrapperHandler(answererWrappers, env) {
             const matches = data.match(/\${(.*?)}/g) || [];
             matches.forEach((placeHolder) => {
                 const value = env[placeHolder.replace(/\${(.*)}/, '$1')];
-                data = data.replace(placeHolder, options?.encodeURI ? encodeURIComponent(value) : value);
+                data = data.replace(placeHolder, options && options.encodeURI ? encodeURIComponent(value) : value);
             });
         }
         else if (typeof data === 'object' && data !== null) {

@@ -62,12 +62,13 @@ export async function startOwnedPage() {
 export async function readStockFiles(dist) {
   const manifest = JSON.parse(await readFile(join(dist, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['storage', 'alarms']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'nativeMessaging']);
   assert.deepEqual(manifest.background, { service_worker: 'extension-worker.js', type: 'module' });
   return {
     manifest,
     worker: await readFile(join(dist, 'extension-agreement-worker.js'), 'utf8'),
     core: await readFile(join(dist, 'extension-agreement-core.js'), 'utf8'),
+    provider: await readFile(join(dist, 'ordinary-provider.js'), 'utf8'),
     ordinaryNativeAuthority: await readFile(join(dist, 'ordinary-native-authority.js'), 'utf8')
   };
 }
@@ -80,7 +81,7 @@ export async function makeExtension(directory, stock, identity, owned, hostName)
     name: 'Owned ordinary Windows agreement test (unpacked fixture only)',
     version: stock.manifest.version,
     key: identity.key,
-    permissions: hostName ? [...stock.manifest.permissions.filter(p => p !== 'alarms'), 'nativeMessaging'] : stock.manifest.permissions,
+    permissions: stock.manifest.permissions.filter(p => hostName ? p !== 'alarms' : p !== 'nativeMessaging'),
     host_permissions: [match],
     background: { service_worker: 'fixture-worker.js', type: 'module' },
     content_scripts: [{ matches: [match], all_frames: false, world: 'ISOLATED', run_at: 'document_idle', js: ['probe.js'] }]
@@ -105,6 +106,7 @@ export async function makeExtension(directory, stock, identity, owned, hostName)
     'manifest.json': JSON.stringify(manifest),
     'extension-agreement-worker.js': worker,
     'extension-agreement-core.js': stock.core,
+    'ordinary-provider.js': stock.provider,
     'ordinary-native-authority.js': stock.ordinaryNativeAuthority,
     'fixture-worker.js': "import { registerAgreement } from './extension-agreement-worker.js';\nregisterAgreement(chrome, " + JSON.stringify(shapeBase) + ");\n",
     'extension-agreement.html': '<!doctype html><title>Owned ordinary agreement settings fixture</title>',

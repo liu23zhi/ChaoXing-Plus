@@ -129,7 +129,7 @@ test('cx keeps the work and exam answer entry points behind the countdown outsid
   const source = await readFile(cxProjectPath, 'utf8');
 
   assert.equal(source.includes('const confirmed = isWindowsHostRuntime() ? await waitForInitialAnswerRun(confirmBeforeAutoAnswer(worker)) : true;'), false);
-  assert.equal(source.match(/const confirmed = await waitForInitialAnswerRun\(confirmBeforeAutoAnswer\(worker\)\);/g)?.length, 2);
+  assert.equal(source.match(/const confirmed = browserExam \|\| await waitForInitialAnswerRun\(confirmBeforeAutoAnswer\(worker\)\);/g)?.length, 2);
 });
 
 test('cx remembers a manual answer choice for the current page and pauses the chapter scan', async () => {
@@ -157,7 +157,7 @@ test('Windows no-auto-submit prevents both chapter and work/exam submit actions'
   assert.equal(source.includes("getWindowsRuntimeSetting<boolean>('auto-submit', true) !== false"), true);
   assert.equal(source.includes('const shouldSubmit = autoSubmitEnabled && upload === \'submit\' && uploadable;'), true);
   assert.match(source, /const shouldAllowSubmitForPage = upload === 'submit'\s+&& autoSubmitEnabled/);
-  assert.match(source, /if \(shouldSubmit\) \{[^{}]{0,200}await submitWorkOrExamPage\(type\);/);
+  assert.match(source, /if \(shouldSubmit\) (?:\{[^{}]{0,200})?await submitWorkOrExamPage\(type\);/);
   assert.match(chapterFlow, /if \(shouldSubmit\) \{[\s\S]*?performChapterAction\('submit',[\s\S]*?\} else \{[\s\S]*?await saveChapter\(\);/);
   assert.match(chapterFlow, /const saveChapter = async \(\) => \{[\s\S]*?resolveChapterAction\('noSubmit'\)/);
   assert.equal(chapterFlow.includes(".alert = () => {}"), false);

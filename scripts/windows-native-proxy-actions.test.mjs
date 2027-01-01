@@ -114,9 +114,9 @@ test('dll-proxy 自动安装后在运行结束时自动还原', { skip: process.
     assert.equal(existsSync(join(dir, 'winmm.dll')), false);
 
     const result = run([
+      '--elevated', '--elevated-client', client, '--options-json', '{}',
       '--inject-mode', 'dll-proxy',
       '--proxy-source', proxyDll,
-      '--client', client,
       '--no-elevate', '--no-log', '--no-disk-write',
       '--duration', '2'
     ]);
@@ -140,7 +140,7 @@ test('auto 模式对加壳客户端自动选择 dll-proxy 并清理临时代理'
 
     const report = join(dir, 'report.json');
     const result = run([
-      '--client', client,
+      '--elevated', '--elevated-client', client, '--options-json', '{}',
       '--report', report,
       '--no-elevate', '--no-log',
       '--duration', '2'
@@ -233,7 +233,7 @@ test('端口拿不到端点时自动改用 settings-only 代理重试（端口�
     await writeFile(client, image);
 
     const result = run([
-      '--client', client,
+      '--elevated', '--elevated-client', client, '--options-json', '{}',
       '--no-elevate', '--no-log', '--no-disk-write',
       '--debug-timeout', '1500', '--duration', '2000'
     ]);

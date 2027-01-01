@@ -1,5 +1,8 @@
 /* Ordinary host, receipt-v1; only the host's own ready event can enter this outbox. */
 #include "ordinary-receipts.h"
+#include "ordinary-data.h"
+#include "ordinary-network.h"
+#include "diagnostic-notice.h"
 #include "native-d04.h"
 #include "adapter-account.h"
 #include "device-quota.h"
@@ -14,7 +17,7 @@ BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const 
 #endif
 static BOOL cx_or_request(const WCHAR *base, const WCHAR *method, const WCHAR *path, const WCHAR *auth,
     const WCHAR *proof, const char *body, DWORD limit, CX_ADAPTER_REPLY *reply, HANDLE stop) {
-    return stop ? CX_ORDINARY_DIAGNOSTIC_REQUEST(base, method, path, auth, proof, body, limit, reply, stop)
+    return (stop || cx_test_network(base) != CX_PUBLIC) ? CX_ORDINARY_DIAGNOSTIC_REQUEST(base, method, path, auth, proof, body, limit, reply, stop)
         : cx_adapter_agreement_request(base, method, path, auth, proof, body, limit, reply);
 }
 static BOOL cx_or_stopped(HANDLE stop) {
@@ -203,7 +206,7 @@ done:
     return ok;
 }
 static BOOL cx_or_drop(const WCHAR *path) {
-    return DeleteFileW(path) || GetLastError() == ERROR_FILE_NOT_FOUND;
+    return DeleteFileW(path) || cx_ordinary_missing(GetLastError());
 }
 static BOOL cx_or_write_bytes(HANDLE file, const char *bytes, DWORD size) {
     DWORD count = 0;
@@ -238,7 +241,7 @@ static BOOL cx_or_load(const WCHAR *path, const WCHAR *temp, const char *binding
     char header[sizeof(CX_OR_HEADER) + 66], *text;
     CX_OR_FIELDS fields;
     BOOL ok, changed = FALSE;
-    if (file == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    if (file == INVALID_HANDLE_VALUE) return cx_ordinary_missing(GetLastError());
     if (!GetFileInformationByHandle(file, &info)) { CloseHandle(file); return FALSE; }
     if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
         || info.nFileSizeHigh || info.nFileSizeLow >= CX_OR_DISK_CAP) {
@@ -333,23 +336,17 @@ static void cx_or_shift(CX_OR_QUEUE *queue) {
 typedef struct CX_OR_LOCATION {
     WCHAR root[MAX_PATH], path[MAX_PATH], temp[MAX_PATH], optOut[MAX_PATH];
     HANDLE mutex;
+    BOOL mandatory;
 } CX_OR_LOCATION;
 
-static BOOL cx_or_locate(const WCHAR *dir, CX_OR_LOCATION *location) {
-    DWORD n, attrs;
-    const WCHAR *separator;
-    if (!dir || !*dir) return FALSE;
-    n = GetFullPathNameW(dir, ARRAYSIZE(location->root), location->root, NULL);
-    if (!n || n >= ARRAYSIZE(location->root) - ARRAYSIZE(CX_OR_FILE) - 6) return FALSE;
-    while (n > 3 && location->root[n - 1] == L'\\') location->root[--n] = 0;
-    attrs = GetFileAttributesW(location->root);
-    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)
-        || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
-    separator = location->root[n - 1] == L'\\' ? L"" : L"\\";
-    wsprintfW(location->path, L"%s%s%s", location->root, separator, CX_OR_FILE);
+static BOOL cx_or_locate(const WCHAR *dir, CX_OR_LOCATION *location, BOOL create) {
+    if (!dir || !*dir || !cx_ordinary_child(dir, CX_ORDINARY_DIAGNOSTICS, location->root,
+        ARRAYSIZE(location->root) - ARRAYSIZE(CX_OR_FILE) - 6, TRUE, create)) return FALSE;
+    wsprintfW(location->path, L"%s\\%s", location->root, CX_OR_FILE);
     wsprintfW(location->temp, L"%s.tmp", location->path);
-    wsprintfW(location->optOut, L"%s%s%s", location->root, separator, CX_OR_OPT_OUT);
+    wsprintfW(location->optOut, L"%s\\%s", location->root, CX_OR_OPT_OUT);
     location->mutex = NULL;
+    location->mandatory = FALSE;
     return TRUE;
 }
 
@@ -396,27 +393,62 @@ typedef enum CX_OR_MODE { CX_OR_MODE_UNREADABLE, CX_OR_MODE_ON, CX_OR_MODE_OFF }
 static CX_OR_MODE cx_or_local_mode(const CX_OR_LOCATION *location) {
     WIN32_FILE_ATTRIBUTE_DATA data;
     if (!GetFileAttributesExW(location->optOut, GetFileExInfoStandard, &data))
-        return GetLastError() == ERROR_FILE_NOT_FOUND ? CX_OR_MODE_ON : CX_OR_MODE_UNREADABLE;
+        return cx_ordinary_missing(GetLastError()) ? CX_OR_MODE_ON : CX_OR_MODE_UNREADABLE;
     return !(data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
         && !data.nFileSizeHigh && !data.nFileSizeLow ? CX_OR_MODE_OFF : CX_OR_MODE_UNREADABLE;
 }
 
+/* The host supplies the accepted digest and epoch, never a user setting.
+   Match exact ASCII code units and the host's positive safe-integer range. */
+static BOOL cx_or_bind_generation(CX_OR_LOCATION *location, const WCHAR *generation) {
+    DWORD i;
+    BOOL browser = TRUE, image = TRUE, current = TRUE, previous = TRUE;
+    if (!generation) return FALSE;
+    for (i = 0; i < 64; ++i) {
+        WCHAR c = generation[i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return FALSE;
+        if (c != (WCHAR)CX_BROWSER_NOTICE_HASH[i]) browser = FALSE;
+        if (c != (WCHAR)CX_BROWSER_IMAGE_HASH[i]) image = FALSE;
+        if (c != (WCHAR)CX_AUTO_DIAGNOSTIC_HASH[i]) current = FALSE;
+        if (c != (WCHAR)CX_PREVIOUS_AUTO_DIAGNOSTIC_HASH[i]) previous = FALSE;
+    }
+    if (generation[64] != L':' || generation[65] < L'1' || generation[65] > L'9') return FALSE;
+    generation += 65;
+    for (i = 1; generation[i]; ++i)
+        if (i >= 16 || generation[i] < L'0' || generation[i] > L'9') return FALSE;
+    if (i == 16 && CompareStringOrdinal(generation, 16, L"9007199254740991", 16, FALSE) == CSTR_GREATER_THAN)
+        return FALSE;
+    location->mandatory = image || browser || current || previous;
+    return TRUE;
+}
+
+static BOOL cx_or_locally_allowed(const CX_OR_LOCATION *location) {
+    CX_OR_MODE mode = cx_or_local_mode(location);
+    return mode == CX_OR_MODE_ON || (location->mandatory && mode == CX_OR_MODE_OFF);
+}
+
 static void cx_or_try_off_cleanup(CX_OR_LOCATION *location) {
     if (!cx_or_lock(location, 0)) return;
-    if (cx_or_local_mode(location) != CX_OR_MODE_ON) (void)cx_or_purge(location);
+    if (!cx_or_locally_allowed(location)) (void)cx_or_purge(location);
     cx_or_unlock(location);
+}
+
+BOOL cx_ordinary_receipts_enabled_for_generation(const WCHAR *dir, const WCHAR *consentGeneration) {
+    CX_OR_LOCATION location;
+    return cx_or_locate(dir, &location, FALSE) && cx_or_bind_generation(&location, consentGeneration)
+        && cx_or_locally_allowed(&location);
 }
 
 BOOL cx_ordinary_receipts_local_enabled(const WCHAR *dir) {
     CX_OR_LOCATION location;
-    return cx_or_locate(dir, &location) && cx_or_local_mode(&location) == CX_OR_MODE_ON;
+    return cx_or_locate(dir, &location, FALSE) && cx_or_local_mode(&location) == CX_OR_MODE_ON;
 }
 
 BOOL cx_ordinary_receipts_set_local_enabled(const WCHAR *dir, BOOL enabled) {
     CX_OR_LOCATION location;
     CX_OR_MODE mode;
     BOOL ok;
-    if (!cx_or_locate(dir, &location)) return FALSE;
+    if (!cx_or_locate(dir, &location, !enabled)) return FALSE;
     if (!enabled) {
         HANDLE marker = CreateFileW(location.optOut, GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_NEW,
@@ -445,18 +477,18 @@ BOOL cx_ordinary_receipts_set_local_enabled(const WCHAR *dir, BOOL enabled) {
 BOOL cx_ordinary_receipts_discard(const WCHAR *dir) {
     CX_OR_LOCATION location;
     BOOL removed;
-    if (!cx_or_locate(dir, &location) || !cx_or_lock(&location, 1500)) return FALSE;
+    if (!cx_or_locate(dir, &location, FALSE) || !cx_or_lock(&location, 1500)) return FALSE;
     removed = cx_or_purge(&location);
     cx_or_unlock(&location);
     return removed;
 }
 
 static BOOL cx_or_running(const CX_OR_LOCATION *location, BOOL (*keep)(void *), void *context) {
-    return (!keep || keep(context)) && cx_or_local_mode(location) == CX_OR_MODE_ON;
+    return (!keep || keep(context)) && cx_or_locally_allowed(location);
 }
 
 static BOOL cx_or_absent(const WCHAR *path) {
-    return GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+    return GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && cx_ordinary_missing(GetLastError());
 }
 
 /* The caller holds the outbox lock. Every packet is one committed batch.
@@ -501,12 +533,14 @@ BOOL cx_ordinary_receipts_pump_d04_until(const WCHAR *dir, const WCHAR *base, co
     if (deferReady) *deferReady = FALSE;
     if (readyAt) observed = *readyAt;
     if (!base || lstrlenW(base) < 9 || lstrlenW(base) >= CX_ADAPTER_TOKEN_CAP
-        || CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL || !cx_or_key(ordinaryKey, agreementProof)
+        || (CompareStringOrdinal(base, 8, L"https://", 8, TRUE) != CSTR_EQUAL && cx_test_network(base) == CX_PUBLIC)
+        || !cx_or_key(ordinaryKey, agreementProof)
         || !cx_or_ascii(device, deviceId, sizeof(deviceId)) || !cx_or_identifier(deviceId)
-        || (consentGeneration && (!consentGeneration[0] || lstrlenW(consentGeneration) > 81))
         || (recordReady && (!cx_or_ascii(browser, browserId, sizeof(browserId)) || !cx_or_identifier(browserId)
             || !cx_or_ascii(version, release, sizeof(release)) || !cx_or_version(release)))) return FALSE;
-    if (!cx_or_locate(dir, &location) || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts) - (consentGeneration ? 0 : 1), binding)
+    if (!cx_or_locate(dir, &location, TRUE)
+        || (consentGeneration && (!cx_or_bind_generation(&location, consentGeneration) || (location.mandatory && !keep)))
+        || !cx_or_hash(scopeParts, ARRAYSIZE(scopeParts) - (consentGeneration ? 0 : 1), binding)
         || !cx_or_lock_until(&location, 1500, stop)) return FALSE;
     if (!cx_or_running(&location, keep, context)) goto cancelled;
     if (cx_or_stopped(stop)) goto done;
@@ -586,7 +620,7 @@ release:
     cx_or_unlock(&location);
     /* OFF could have been published just before we released the queue, after
        our last in-lock check. Either we now purge, or its new owner will. */
-    if (cx_or_local_mode(&location) != CX_OR_MODE_ON) {
+    if (!cx_or_locally_allowed(&location)) {
         cx_or_try_off_cleanup(&location);
         received = FALSE;
     }

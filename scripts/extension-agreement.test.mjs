@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { createAgreementController, readAgreementJSON } from '../src/extension-agreement-core.js';
 
 const base = 'https://tiku.fixture.test/sub';
@@ -20,7 +20,8 @@ function fixture({ decisions = false } = {}) {
     'common.settings.tiku-adapter.key': key,
     'common.settings.device-id': 'fixture-browser'
   };
-  const body = version => 'Fixture only <script>not markup</script> ' + version;
+  const body = version => 'Fixture only <script>not markup</script> ' + version
+    + (bodyMode === 'same-version-change' ? ' replaced' : '');
   const service = async (url, init) => {
     const u = new URL(url);
     const endpoint = u.pathname.split('/').at(-1);
@@ -28,7 +29,7 @@ function fixture({ decisions = false } = {}) {
       redirect: init.redirect, credentials: init.credentials });
     if (disconnected) throw Error('offline');
     if (endpoint === 'devices') return new Response(JSON.stringify({ deviceId, deviceCredential: secret }), { status: 201 });
-    if (endpoint === 'current' && !u.search && Object.keys(init.headers).length === 0) {
+    if (endpoint === 'current' && !u.search && Object.keys(init.headers).every(name => name === 'X-Client-Mode')) {
       return Response.json({ type: 'user_agreement', version: published, summary: 'test-only',
         body: bodyMode === 'bad-hash' ? 'Replacement' : body(published), content_hash: hash(body(published)),
         publishedAt: '2026-01-01T00:00:00Z', needsAcceptance: null });
@@ -102,7 +103,13 @@ function fixture({ decisions = false } = {}) {
   let controller = makeController();
   const run = (op, data = {}, reader = 'tab1') => controller.run(op, data, reader);
   const advance = by => { time += by; };
-  return { run, reads, writes, memory, advance, restart: () => { controller = makeController(); }, publish: version => { published = version; },
+  const switchLearning = value => {
+    const name = 'common.settings.extension-enabled';
+    const oldValue = memory[name];
+    memory[name] = value;
+    controller.changed({ [name]: {oldValue, newValue:value} });
+  };
+  return { run, reads, writes, memory, advance, switchLearning, authority: () => controller.diagnosticAuthority(), restart: () => { controller = makeController(); }, publish: version => { published = version; },
     stamp: value => { acceptedAt = value; },
     failPost: value => { postFailure = value; },
     offline: () => { disconnected = true; }, online: () => { disconnected = false; browserOffline = false; },
@@ -151,7 +158,9 @@ test('new install remains incomplete until current content staged and a delibera
   assert.equal(view.document.body, 'Fixture only <script>not markup</script> v1');
   assert.deepEqual(f.reads.map(x => x.endpoint), ['devices', 'status', 'current']);
   assert.equal(f.reads[0].method, 'POST');
-  assert.deepEqual(f.reads[0].headers, {});
+  assert.deepEqual(f.reads[0].headers, { 'X-Client-Mode':'extension' });
+  assert.ok(f.reads.every(row => row.headers['X-Client-Mode'] === 'extension'));
+  assert.equal(f.reads[1].headers['X-Device-Id'], 'fixture-browser');
   assert.equal(f.reads[2].url, base + '/api/agreements/current?version=v1');
   assert.ok(f.reads.every(x => x.redirect === 'error' && x.credentials === 'omit'));
   assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
@@ -195,7 +204,7 @@ test('a rejected device or token does not prevent a public, read-only agreement 
   assert.equal(view.canWithdraw, false);
   assert.equal(view.acceptedVersion, null);
   assert.deepEqual(f.reads.at(-1), { endpoint: 'current', url: base + '/api/agreements/current',
-    headers: {}, method: 'GET', body: undefined, redirect: 'error', credentials: 'omit' });
+    headers: { 'X-Client-Mode':'extension' }, method: 'GET', body: undefined, redirect: 'error', credentials: 'omit' });
   assert.deepEqual((await f.run('refresh')).document, view.document, 'background refresh during backoff preserves read-only text');
   assert.equal((await f.run('prepare', grip(view))).canSign, false);
   f.advance(5000);
@@ -361,7 +370,7 @@ test('upgraded caches need a matching previous admission, and a withdrawal block
   assert.notEqual((await f.run('withdraw', grip(signed))).phase, 'accepted-offline');
   f.setBrowserOffline();
   f.restart();
-  assert.equal((await f.run('refresh')).phase, 'offline');
+  assert.equal((await f.run('refresh')).phase, 'withdrawal-unconfirmed');
 });
 
 test('the worker restores one five-minute alarm for unavailable onboarding or a retained panel, and clears it when ready', async () => {
@@ -458,6 +467,23 @@ test('forced live refresh honors HTTP 429 with or without Retry-After', async ()
   }
 });
 
+test('a provider cannot replace an accepted v1.0 body under the same version after restart', async () => {
+  const f = fixture({ decisions: true });
+  f.publish('v1.0');
+  f.reviseDecision(true);
+  const original = await f.run('refresh');
+  assert.equal(original.phase, 'accepted');
+  f.corruptBody('same-version-change');
+  f.restart();
+  const changed = await f.run('refresh');
+  assert.equal(changed.phase, 'contract');
+  assert.deepEqual(changed.document, original.document);
+  assert.equal(changed.canSign, false);
+  assert.equal(f.reads.filter(x => x.endpoint === 'current').length, 1);
+  assert.equal((await f.run('authorize', { base, keyHash: proof })).allowed, false);
+  assert.equal((await f.authority()).state, 'waiting-agreement');
+});
+
 test('old contract, wrong configuration, stale read and oversized decoded bodies all fail closed', async () => {
   const f = fixture();
   f.omitHash();
@@ -537,9 +563,11 @@ test('browser installation opens only verified pending onboarding; an update lea
     } });
     return { values, slots, tabs };
   }
-  const settle = () => new Promise(resolve => setImmediate(resolve));
   async function settled(condition) {
-    for (let i = 0; i < 100 && !condition(); i++) await settle();
+    // WebCrypto runs outside the event loop. Counting turns can time out
+    // before a digest completes when other test workers are busy.
+    const deadline = performance.now() + 2000;
+    while (!condition() && performance.now() < deadline) await delay(2);
     assert.ok(condition());
   }
   const outage = installFixture(false);
@@ -549,7 +577,7 @@ test('browser installation opens only verified pending onboarding; an update lea
   assert.deepEqual(outage.tabs, [], 'the offline reader must not open automatically');
 
   const { slots, values, tabs } = installFixture(true);
-  slots.installed({ reason: 'chrome_update' }); await settle();
+  slots.installed({ reason: 'chrome_update' }); await nextTurn();
   assert.deepEqual(tabs, []);
   slots.installed({ reason: 'install' });
   await settled(() => tabs.length === 1);
@@ -560,13 +588,13 @@ test('browser installation opens only verified pending onboarding; an update lea
       ? { phase: 'accepted', acceptedVersion: 'v1', installState }
       : { phase: 'pending', pendingVersion: 'v1', installState };
     Object.assign(values, { 'agreement.install.v1': installState, 'agreement.view.v1': view });
-    slots.installed({ reason: 'update' }); await settle();
+    slots.installed({ reason: 'update' }); await nextTurn();
     assert.deepEqual(tabs, ['chrome-extension://test-extension/extension-agreement.html']);
     assert.equal(values['agreement.install.v1'], installState);
     assert.deepEqual(values['agreement.view.v1'], view);
   }
   values['common.settings.device-instance'] = 'native-owned';
-  slots.installed({ reason: 'install' }); await settle();
+  slots.installed({ reason: 'install' }); await nextTurn();
   assert.equal(tabs.length, 1);
 });
 
@@ -609,6 +637,35 @@ test('clicked consent survives restart and retries exactly the original POST aft
   assert.equal(f.memory[intentKey], undefined);
 });
 
+test('frequent toolbar changes preserve a queued explicit decision and allow signing while learning is off', async () => {
+  const f = fixture({decisions:true});
+  const doc = grip(await f.run('refresh'));
+  await f.run('prepare', doc);
+  f.advance(5000);
+  f.failPost('before');
+  assert.equal((await f.run('accept', doc)).phase, 'sync-pending');
+  const pending = structuredClone(f.memory[intentKey]);
+  const calls = f.reads.length;
+  for (const on of [false,true,false,true,false]) f.switchLearning(on);
+  assert.equal(f.reads.length, calls);
+  assert.deepEqual(f.memory[intentKey], pending);
+  f.failPost();
+  f.advance(300000);
+  assert.equal((await f.run('refresh')).phase, 'accepted');
+  assert.deepEqual(decisionPosts(f)[1], decisionPosts(f)[0]);
+  assert.equal((await f.run('authorize', {base, keyHash:proof})).allowed, false);
+  assert.equal((await f.run('prepare-withdraw', doc)).withdrawReady, true);
+  assert.equal((await f.run('withdraw', doc)).phase, 'withdrawn');
+  const after = f.reads.length;
+  for (const on of [true,false,true]) {
+    f.switchLearning(on);
+    assert.equal((await f.authority()).state, 'withdrawn');
+    assert.equal((await f.run('refresh')).phase, 'withdrawn');
+    assert.equal((await f.run('authorize', {base, keyHash:proof})).allowed, false);
+  }
+  assert.equal(f.reads.length, after);
+});
+
 test('an unconfirmed local choice is discarded on new version, later withdrawal or identity change', async () => {
   for (const cause of ['publish', 'withdraw', 'key']) {
     const f = fixture({ decisions: true });
@@ -646,13 +703,176 @@ test('consent and deliberate same-device withdrawal use the pre-click epoch and 
   out = await f.run('prepare-withdraw', grip(signed));
   assert.equal(out.withdrawReady,true);
   out = await f.run('withdraw', grip(signed));
-  assert.equal(out.phase,'pending');
+  assert.equal(out.phase,'withdrawn');
   assert.equal(out.withdrawResult,'withdrawn');
   assert.equal(decisionPosts(f)[1].epoch,1);
   assert.equal(decisionPosts(f)[1].action,'withdraw');
   assert.match(f.memory['agreement.diagnostics-withdrawal-fence.v1'], /^[a-f0-9-]{36}$/);
   assert.notEqual(decisionPosts(f)[1].request_id,decisionPosts(f)[0].request_id);
   assert.equal((await f.run('authorize', {base,keyHash:proof})).allowed,false);
+});
+
+async function checkLocalOnlySource(f) {
+  const stored = structuredClone(f.memory), hits = f.reads.length;
+  assert.deepEqual(await f.run('source-settings'), {editable:true, serviceBase:base, hasToken:true, website:''});
+  assert.match((await f.run('configure-source', {base:'https://other.fixture.test', key})).sourceError, /当前服务/);
+  assert.deepEqual(await f.run('diagnose'), {state:'agreement-required'});
+  assert.deepEqual(await f.run('authorize', {base,keyHash:proof}), {allowed:false});
+  assert.equal(await f.run('admit-device', {base,keyHash:proof,readOnly:true}), null);
+  assert.deepEqual(f.memory, stored);
+  assert.equal(f.reads.length, hits);
+}
+
+test('withdrawal stops all passive HTTP even after a restart or an ambiguous POST, until a private explicit re-sign', async () => {
+  for (const failure of [undefined, 'before', 'after']) {
+    const f = fixture({ decisions: true });
+    const doc = grip(await f.run('refresh'));
+    await f.run('prepare', doc);
+    f.advance(5000);
+    assert.equal((await f.run('accept', doc)).phase, 'accepted');
+    assert.equal((await f.run('prepare-withdraw', doc)).withdrawReady, true);
+    f.failPost(failure);
+    const pre = f.reads.length;
+    const expected = failure ? 'withdrawal-unconfirmed' : 'withdrawn';
+    const result = await f.run('withdraw', doc);
+    assert.equal(result.phase, expected);
+    assert.equal(result.canSign, false);
+    assert.deepEqual(f.reads.slice(pre).map(x => [x.method,x.endpoint]), [['POST', 'decisions']]);
+    const after = f.reads.length;
+    f.failPost(undefined);
+    for (let i = 0; i < 2; ++i) {
+      f.advance(24 * 60 * 60 * 1000);
+      if (i) f.restart();
+      assert.equal((await f.run('refresh', {online: true})).phase, expected);
+      assert.equal((await f.run('refresh')).document.hash, doc.hash);
+      assert.equal((await f.run('panel-view')).phase, expected);
+      assert.equal((await f.run('authorize', {base, keyHash: proof})).allowed, false);
+      assert.equal(await f.run('admit-device', {base, keyHash: proof}), null);
+      assert.equal((await f.run('diagnose')).state, 'agreement-required');
+      assert.equal((await f.authority()).state, expected);
+      await checkLocalOnlySource(f);
+      assert.equal((await f.run('prepare', doc)).canSign, false);
+      assert.notEqual((await f.run('accept', doc)).phase, 'accepted');
+      assert.equal(f.reads.length, after, 'no passive HTTP before a trusted reader action');
+    }
+    const preview = await f.run('review-withdrawn');
+    assert.equal(preview.canSign, true);
+    await checkLocalOnlySource(f);
+    const readCount = f.reads.length;
+    assert.equal((await f.run('refresh', {online:true}, 'other')).phase, expected);
+    assert.equal((await f.run('prepare', doc, 'other')).canSign, false);
+    assert.equal((await f.run('authorize', {base, keyHash:proof})).allowed, false);
+    assert.equal(f.reads.length, readCount, 'private review cannot reactivate other tabs');
+    await f.run('prepare', doc);
+    f.advance(5000);
+    assert.equal((await f.run('accept', doc)).phase, 'accepted');
+    f.restart();
+    assert.equal((await f.run('source-settings')).editable, true);
+    assert.equal((await f.run('authorize', {base, keyHash:proof})).allowed, true);
+    assert.equal(decisionPosts(f).length, failure === 'before' ? 2 : 3);
+  }
+});
+
+test('withdrawn settings can change locally without transferring credentials or restarting traffic', async () => {
+  const f = fixture({decisions:true});
+  const doc = grip(await acceptCurrent(f));
+  await f.run('prepare-withdraw', doc);
+  assert.equal((await f.run('withdraw', doc)).phase, 'withdrawn');
+  const count = f.reads.length;
+  const lan = 'http://192.168.1.8:8680';
+  assert.match((await f.run('configure-source', {base:lan})).sourceError, /确认/);
+  assert.equal((await f.run('configure-source', {base:lan, allowLAN:true})).sourceSaved, true);
+  assert.deepEqual(await f.run('source-settings'), {editable:true, serviceBase:lan, hasToken:false, website:''});
+  assert.equal((await f.run('configure-source', {base:lan, allowLAN:true, key:'replacement'})).sourceSaved, true);
+  f.restart();
+  assert.deepEqual(await f.run('source-settings'), {editable:true, serviceBase:lan, hasToken:true, website:''});
+  assert.deepEqual(await f.run('clear-source-key'), {cleared:true});
+  assert.equal((await f.run('source-settings')).hasToken, false);
+  assert.equal((await f.run('refresh', {online:true})).phase, 'withdrawn');
+  assert.equal((await f.run('diagnose')).state, 'agreement-required');
+  assert.equal(f.reads.length, count);
+});
+
+test('changing a source during re-signing retires the old pending decision without contacting the new provider', async () => {
+  for (const op of ['configure-source', 'clear-source-key']) {
+    const f = fixture({decisions:true});
+    const doc = grip(await acceptCurrent(f));
+    await f.run('prepare-withdraw', doc);
+    await f.run('withdraw', doc);
+    await f.run('review-withdrawn');
+    await f.run('prepare', doc);
+    f.advance(5000);
+    f.failPost('before');
+    assert.equal((await f.run('accept', doc)).phase, 'sync-pending');
+    const before = f.reads.length;
+    const pending = structuredClone(f.memory['agreement.pending-consent.v1']);
+    assert.equal((await f.run('configure-source', {base})).sourceSaved, true);
+    assert.deepEqual(f.memory['agreement.pending-consent.v1'], pending, 'unchanged source retains the queued click');
+    const edit = await f.run(op, op === 'configure-source' ? {base:'https://other.fixture.test'} : {});
+    assert.ok(edit.cleared || edit.sourceSaved);
+    assert.equal(f.memory['agreement.pending-consent.v1'], undefined);
+    f.restart();
+    f.failPost(undefined);
+    f.advance(300001);
+    assert.equal((await f.run('refresh', {online:true})).phase, 'withdrawal-unconfirmed');
+    assert.equal((await f.run('diagnose')).state, 'agreement-required');
+    assert.equal(f.reads.length, before);
+  }
+});
+
+test('an older withdrawal keeps network operations locked until a re-sign receives confirmation', async () => {
+  const f = fixture({decisions:true});
+  const doc = grip(await acceptCurrent(f));
+  await f.run('prepare-withdraw', doc);
+  assert.equal((await f.run('withdraw', doc)).phase, 'withdrawn');
+  const lock = 'agreement.settings-locked.v1', hold = 'agreement.withdrawal-hold.v1';
+  assert.ok(f.writes.some(row => row[hold] === 'withdrawal-unconfirmed' && row[lock] === true));
+  delete f.memory[lock]; // Earlier builds persisted only the hold.
+  f.restart();
+  await checkLocalOnlySource(f);
+  f.offline();
+  assert.equal((await f.run('review-withdrawn')).reviewFailed, true);
+  await checkLocalOnlySource(f);
+  f.online();
+  assert.equal((await f.run('review-withdrawn')).canSign, true);
+  await f.run('prepare', doc);
+  f.advance(5000);
+  f.failPost('before');
+  assert.equal((await f.run('accept', doc)).phase, 'sync-pending');
+  assert.equal(f.memory[hold], undefined);
+  assert.equal(f.memory[lock], true);
+  f.restart();
+  await checkLocalOnlySource(f);
+  f.failPost(undefined);
+  f.advance(300001);
+  const sync = f.run('refresh');
+  const stale = f.run('clear-source-key');
+  assert.equal((await sync).phase, 'accepted');
+  assert.deepEqual(await stale, {cleared:false}, 'a stale write queued before confirmation remains blocked');
+  assert.equal(f.memory[lock], undefined);
+  const restored = await f.run('source-settings');
+  assert.equal(restored.editable, true);
+  assert.equal(restored.serviceBase, base);
+  assert.equal(restored.hasToken, true);
+});
+
+test('private re-sign cannot authorize an early click, a stale decision, or a previous reader after restart', async () => {
+  const f = fixture({ decisions:true });
+  const doc = grip(await acceptCurrent(f));
+  await f.run('prepare-withdraw', doc);
+  assert.equal((await f.run('withdraw', doc)).phase, 'withdrawn');
+  for (const cause of ['early', 'stale', 'restart']) {
+    assert.equal((await f.run('review-withdrawn')).canSign, true);
+    assert.equal((await f.run('prepare', doc)).canSign, true);
+    const before = f.reads.length;
+    f.advance(cause === 'early' ? 4999 : 5000);
+    if (cause === 'restart') f.restart();
+    if (cause === 'stale') { f.reviseDecision(true); f.reviseDecision(false); }
+    assert.equal((await f.run('accept', doc)).phase, 'withdrawn');
+    assert.equal((await f.authority()).state, 'withdrawn');
+    assert.equal(decisionPosts(f).length, 2);
+    if (cause !== 'stale') assert.equal(f.reads.length, before);
+  }
 });
 
 test('stale read and a replayed click cannot accept after a device withdrawal', async () => {
@@ -713,6 +933,7 @@ test('worker does not accept withdrawal messages from content, framed or wrong-o
     {...trustedShape,id:'different-extension'}
   ]) {
     assert.equal(listener(key,sender,()=>assert.fail('untrusted caller got a result')),false);
+    assert.equal(listener({kind:key.kind, operation:'review-withdrawn'},sender,()=>assert.fail('untrusted caller could resume')),false);
   }
   assert.equal(listener({...key,epoch:2},trustedShape,()=>assert.fail('caller-supplied epoch accepted')),false);
 });
@@ -777,7 +998,15 @@ test('worker only exposes non-secret source settings to the dedicated extension 
   }
   for (const settings of [sender, { ...sender, frameId: 0, tab: { id: 2, url: sender.url } }]) {
     const safe = await new Promise(resolve => assert.equal(listener(message, settings, resolve), true));
-    assert.deepEqual(safe, { serviceBase: base, editable: true });
+    assert.deepEqual(safe, { serviceBase: base, editable: true, hasToken: true, website: new URL(base).origin + '/' });
   }
+  const local = 'http://127.0.0.1:8060/subpath';
+  const peek = () => new Promise(resolve => assert.equal(listener(message, sender, resolve), true));
+  memory['common.settings.tiku-adapter.baseurl'] = local;
+  assert.equal((await peek()).website, '', 'a raw storage change cannot approve a website');
+  memory['agreement.approved-provider.v1'] = { base: local, rawBase: local, key };
+  assert.deepEqual(await peek(), { serviceBase: local, editable: true, hasToken: true, website: 'http://127.0.0.1:8060/' });
+  memory['common.settings.tiku-adapter.baseurl'] = 'javascript:alert(1)';
+  assert.equal((await peek()).website, '', 'only an approved web origin may be opened');
   assert.equal(memory['common.settings.tiku-adapter.key'], key);
 });

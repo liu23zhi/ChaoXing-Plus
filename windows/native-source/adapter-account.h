@@ -7,7 +7,11 @@
 #include <windows.h>
 
 #define CX_ADAPTER_TOKEN_CAP 4096
-#define CX_ADAPTER_CAPTCHA_IMAGE_CAP 32768
+
+/* LAN HTTP requires a user decision for the exact origin, held only in memory. */
+void cx_adapter_approve_lan(const WCHAR *base);
+BOOL cx_adapter_private_http(const WCHAR *base);
+BOOL cx_adapter_script_http_allowed(const WCHAR *base);
 
 // API 路径前缀（2026-11-14 后端改名 /adapter-service → /api）。
 //
@@ -26,28 +30,9 @@ typedef struct CX_ADAPTER_REPLY {
     DWORD length;
 } CX_ADAPTER_REPLY;
 
-typedef struct CX_ADAPTER_CAPTCHA {
-    WCHAR challengeId[128];
-    char imageData[CX_ADAPTER_CAPTCHA_IMAGE_CAP];
-    WCHAR expiresAt[64];
-} CX_ADAPTER_CAPTCHA;
-
-typedef struct CX_ADAPTER_AUTH_SETTINGS {
-    WCHAR captchaProvider[32];
-    WCHAR captchaApiBaseUrl[CX_ADAPTER_TOKEN_CAP];
-    WCHAR captchaType[64];
-} CX_ADAPTER_AUTH_SETTINGS;
-
-typedef struct CX_ADAPTER_ACCOUNT {
-    WCHAR jwt[CX_ADAPTER_TOKEN_CAP];
-    WCHAR apiKey[CX_ADAPTER_TOKEN_CAP];
-    WCHAR username[256];
-    int accessTokenId;
-} CX_ADAPTER_ACCOUNT;
-
-/* Paths are relative API paths such as L"/public/captcha/challenge".
+/* Paths are relative API paths such as L"/api/user/device-quota".
    baseUrl is the site root (an optional /adapter-service suffix is accepted).
-   Authorization is the complete header value: raw JWT or L"Bearer <key>".
+   Pass a complete authorization header value or NULL for public requests.
    No cookies, implicit Windows authentication, redirects, logging or disk I/O.
    TRUE means HTTP transport completed, including non-2xx status responses.
    The caller owns reply and must call cx_adapter_reply_free, including errors. */
@@ -56,10 +41,21 @@ BOOL cx_adapter_request(const WCHAR *baseUrl, const WCHAR *method,
     DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply,
     WCHAR *error, DWORD errorCap);
 void cx_adapter_reply_free(CX_ADAPTER_REPLY *reply);
-/* Native ordinary agreement: fixed HTTPS transport, no redirects or proof logging. */
+/* Strict HTTPS canonicalizer shared with the exam and diagnostic paths. */
 BOOL cx_adapter_agreement_base(const WCHAR *input, WCHAR *out, DWORD cap);
+/* Same input rule for the native editors, startup and HTTP transport. */
+BOOL cx_ordinary_personal_token(const WCHAR *token);
+/* Ordinary quota and health also accept a personal token on literal 127.0.0.1. */
+BOOL cx_adapter_client_decision(const WCHAR *base, const WCHAR *authorization, const WCHAR *proof,
+    const WCHAR *device, CX_ADAPTER_REPLY *reply, HANDLE stop);
+BOOL cx_adapter_practice_question(const WCHAR *base, const WCHAR *token, const WCHAR *device,
+    const char *question, CX_ADAPTER_REPLY *reply);
 BOOL cx_adapter_ordinary_device_probe(const WCHAR *base, const WCHAR *authorization, const WCHAR *device,
     BOOL quota, CX_ADAPTER_REPLY *reply);
+/* Only this ordinary agreement API accepts NULL authorization. Enrollment
+   uses no credentials. Status, pinned notice and decisions require a valid
+   installation proof. These operations also support literal HTTP 127.0.0.1
+   with an optional port, without following redirects or sending cookies. */
 BOOL cx_adapter_agreement_request(const WCHAR *base, const WCHAR *method, const WCHAR *path,
     const WCHAR *authorization, const WCHAR *proof, const char *json, DWORD limit, CX_ADAPTER_REPLY *reply);
 /* Only the ordinary diagnostic worker supplies stop (a manual-reset event
@@ -101,6 +97,49 @@ typedef struct CX_OWNED_EXAM_READY {
     FILETIME observed;
 } CX_OWNED_EXAM_READY;
 BOOL cx_adapter_report_owned_exam_ready(const CX_OWNED_RUN_GRANT *grant, const CX_OWNED_EXAM_READY *ready);
+/* A verified script grant may report one fixed readiness signal after the
+   service confirms the script's exact notice and policy. Requires a live
+   caller-owned grant. No installation proof, device data or local queue. */
+BOOL cx_adapter_report_script_ready(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context);
+/* A live leased script may upload the complete redacted host audit log once
+   after the run. The server derives owner/device/launch from the grant. */
+BOOL cx_adapter_report_script_run_log(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated);
+/* Streaming variant: sends the cumulative snapshot with an explicit
+   in_progress flag. The server may replace its own unfinished row only by an
+   appended prefix; final=false seals that same launch row. */
+BOOL cx_adapter_report_script_run_log_snapshot(const CX_OWNED_RUN_GRANT *grant,
+    BOOL (*current)(void *, const CX_OWNED_RUN_GRANT *), void *context,
+    const char *text, DWORD length, BOOL truncated, BOOL inProgress);
+/* Only TRUE after the server confirms the active leased exam script signed the
+   exact current v1.0 notice disclosing sanitized error types and own-script
+   stack frames (CX_EXAM_STACK_HASH), or when administrator debugMode is active. */
+BOOL cx_adapter_script_stack_diagnostics_allowed(void);
+void cx_adapter_reset_script_stack_diagnostics(void);
+void cx_adapter_set_script_debug_mode(BOOL enabled);
+BOOL cx_adapter_script_debug_mode(void);
+/* A native-owned multi-browser session uploads its complete redacted host
+   audit log (legacy one-shot or segmented delta chunks). The token +
+   installation proof stay the same receipt-v1 authority; identifiers come
+   from the verified session. */
+#define CX_NATIVE_RUN_LOG_CHUNK_BYTES (32UL * 1024UL)
+typedef enum CX_RUN_LOG_SEGMENT_STATUS {
+    CX_RUN_LOG_SEG_RETRY = 0,
+    CX_RUN_LOG_SEG_OK = 1,
+    CX_RUN_LOG_SEG_MISMATCH = 2,
+    CX_RUN_LOG_SEG_REJECTED = 3
+} CX_RUN_LOG_SEGMENT_STATUS;
+CX_RUN_LOG_SEGMENT_STATUS cx_adapter_report_native_browser_run_log_segment(
+    const WCHAR *base, const WCHAR *token, const WCHAR *proof,
+    const char *version, const char *device, const char *browser,
+    const char *launch, const char *startedAt,
+    DWORD offset, DWORD chunkIndex, BOOL inProgress,
+    const char *text, DWORD length, BOOL truncated, DWORD *outExpectedOffset);
+BOOL cx_adapter_report_native_browser_run_log(const WCHAR *base, const WCHAR *token,
+    const WCHAR *proof, const char *version, const char *device, const char *browser,
+    const char *launch, const char *startedAt, const char *text, DWORD length, BOOL truncated);
 BOOL cx_adapter_request_identity(const WCHAR *baseUrl, const WCHAR *method,
     const WCHAR *path, const WCHAR *authorization, const WCHAR *identity, const char *json,
     DWORD timeoutMs, DWORD bodyLimit, CX_ADAPTER_REPLY *reply, WCHAR *error, DWORD errorCap);
@@ -111,51 +150,26 @@ BOOL cx_adapter_script_address_check(const WCHAR *address, WCHAR *error, DWORD e
 /* Parse a compact command without executing it; HTTP is local-loopback only. */
 BOOL cx_adapter_script_address_parts(const WCHAR *address, WCHAR *url, DWORD urlCap,
     WCHAR *origin, DWORD originCap, WCHAR *error, DWORD errorCap);
-void cx_adapter_account_clear(CX_ADAPTER_ACCOUNT *account);
-
-/* Public auth settings select the only captcha flow the native UI may use.
-   Missing or unrecognized providers must not be treated as local. */
-BOOL cx_adapter_auth_settings(const WCHAR *baseUrl, CX_ADAPTER_AUTH_SETTINGS *settings,
-    WCHAR *error, DWORD errorCap);
-/* Local image challenge; callers must first confirm captchaProvider == local. */
-BOOL cx_adapter_captcha_begin(const WCHAR *baseUrl, CX_ADAPTER_CAPTCHA *captcha,
-    WCHAR *error, DWORD errorCap);
-/* The returned bitmap belongs to the caller (DeleteObject). No disk files. */
-HBITMAP cx_adapter_captcha_bitmap(const CX_ADAPTER_CAPTCHA *captcha,
-    WCHAR *error, DWORD errorCap);
-BOOL cx_adapter_captcha_verify(const WCHAR *baseUrl, const WCHAR *challengeId,
-    const WCHAR *answer, WCHAR *captchaToken, DWORD tokenCap,
-    WCHAR *error, DWORD errorCap);
-BOOL cx_adapter_account_login(const WCHAR *baseUrl, const WCHAR *username,
-    const WCHAR *password, const WCHAR *captchaToken,
-    CX_ADAPTER_ACCOUNT *account, WCHAR *error, DWORD errorCap);
-
-/* Reuses the newest enabled, readable token from the existing account API.
-   When there is no token, createIfMissing explicitly permits creating one.
-   POST is never retried; a network failure may leave a token server-side. */
-BOOL cx_adapter_account_token(const WCHAR *baseUrl, BOOL createIfMissing,
-    CX_ADAPTER_ACCOUNT *account, WCHAR *error, DWORD errorCap);
-BOOL cx_adapter_key_check(const WCHAR *baseUrl, const WCHAR *apiKey,
-    WCHAR *error, DWORD errorCap);
 
 /* Downloads the same-origin package advertised by /extensions/{source}/latest.
    Validates advertised size and SHA-256 before handing data to the CRX loader.
-   This public request never includes the account JWT or API key. */
+   This public request never includes credentials. */
 BOOL cx_adapter_extension_fetch(const WCHAR *baseUrl, const WCHAR *source,
     BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap,
     WCHAR *error, DWORD errorCap);
 
-/*
-   Fetches a verified extension package and optionally reuses a local cache.
-   cacheDir is a host-owned directory; no files are read or written when
-   noDiskWrite is TRUE. forceRefresh bypasses a valid cache and replaces it
-   with the newly verified online package. Cache failures are treated as
-   misses/write diagnostics: a verified online package is still returned.
-   The consumer must still verify the CRX signature and expected extension ID,
-   including cache hits; on failure it may retry once with forceRefresh.
-*/
+typedef BOOL (*CX_EXTENSION_VERIFIER)(const BYTE *package, DWORD size,
+    const WCHAR *expectedID, WCHAR *error, DWORD cap);
+typedef struct CX_EXTENSION_TEST {
+    WCHAR id[33];
+    WCHAR sha256[65];
+} CX_EXTENSION_TEST;
+
+/* A test package is obtained afresh only from an eligible private origin.
+   The cache contains only packages checked by the store verifier. */
 BOOL cx_adapter_extension_fetch_cached(const WCHAR *baseUrl, const WCHAR *source,
     const WCHAR *cacheDir, BOOL noDiskWrite, BOOL forceRefresh,
+    const WCHAR *expectedID, CX_EXTENSION_VERIFIER verify, CX_EXTENSION_TEST *test,
     BYTE **data, DWORD *size, WCHAR *version, DWORD versionCap,
     WCHAR *error, DWORD errorCap);
 

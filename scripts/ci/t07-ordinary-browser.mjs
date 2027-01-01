@@ -23,6 +23,7 @@ const deviceSetting = 'common.settings.device-id';
 const hostInstanceSetting = 'common.settings.device-instance';
 const confirmedSetting = 'agreement.device-admission.v1';
 const pendingSetting = 'agreement.pending-device-admission.v1';
+const learningKey = 'common.settings.extension-enabled';
 const diagnosticsEnabledSetting = 'extension.diagnostics.enabled.v2';
 const outboxSetting = 'extension.diagnostics.outbox.v2';
 const launchSetting = 'extension.diagnostics.launch.receipt-v1';
@@ -75,7 +76,23 @@ async function installScratchRoot(root, caFile) {
     env[key] = join(root, dir);
     await mkdir(env[key], {mode: 0o700});
   }
-  await runFile('python3', [importer, env.HOME, caFile], {env, timeout: 10000, maxBuffer: 65536});
+  try {
+    const {stdout} = await runFile('python3', [importer, env.HOME, caFile], {env, timeout: 20000, maxBuffer: 65536});
+    requireFixture(stdout.trim() === 'NSS_PRIVATE_DB_READY trust=C,,', 'private-ca-unconfirmed');
+  } catch (error) {
+    // The importer can include system paths in errors. Keep the CI marker fixed.
+    if (error instanceof FixtureFailure) throw error;
+    const message = String(error.stderr || '');
+    if (error.killed) throw new FixtureFailure('private-ca-timeout');
+    if (error.code === 'ENOENT') throw new FixtureFailure('private-ca-python');
+    if (message.includes('mode 0700')) throw new FixtureFailure('private-ca-directory-mode');
+    if (message.includes('cannot open shared object')) throw new FixtureFailure('private-ca-library');
+    if (message.includes('failed (NSS')) throw new FixtureFailure('private-ca-nss');
+    throw new FixtureFailure('private-ca-import');
+  }
+  if (process.env.CHROME_DEVEL_SANDBOX === '/opt/google/chrome/chrome-sandbox') {
+    env.CHROME_DEVEL_SANDBOX = process.env.CHROME_DEVEL_SANDBOX;
+  }
   return env;
 }
 
@@ -93,14 +110,14 @@ async function scratchExtension(root, origin) {
   const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
   requireFixture(manifest.manifest_version === 3 && manifest.background?.service_worker === 'extension-worker.js' &&
     !manifest.version_name?.includes('普通 Windows 原生通道') &&
-    ![...(manifest.permissions ?? []), ...(manifest.optional_permissions ?? [])].includes('nativeMessaging'),
+    manifest.permissions?.includes('nativeMessaging'),
     'ordinary-bundle-manifest');
   const configFile = join(extension, 'extension-agreement-config.js');
   await plainFile(configFile, 'bundle-config-file', 16384);
   const sourceConfig = await readFile(configFile, 'utf8');
   const defaultBase = /^export const defaultBase = "(?:[^"\\]|\\.)*";$/gm;
   requireFixture([...sourceConfig.matchAll(defaultBase)].length === 1 &&
-    /^export const ordinaryNative = false;$/m.test(sourceConfig) &&
+    /^export const ordinaryNative = globalThis\.chrome.*getManifest.*version_name === '普通 Windows 原生通道 v1';$/m.test(sourceConfig) &&
     /^export const d04ProviderOrigin = "";$/m.test(sourceConfig), 'ordinary-bundle-config');
   await writeFile(configFile, sourceConfig.replace(defaultBase, () => 'export const defaultBase = ' + JSON.stringify(origin) + ';'));
   return extension;
@@ -180,11 +197,11 @@ async function withdrawAgreement(page, scope) {
   requireFixture(prepared?.phase === 'accepted' && prepared.scope === scope && prepared.withdrawReady === true,
     'withdraw-prepared');
   const withdrawn = await agreement(page, 'withdraw', {version, hash: digest});
-  requireFixture(withdrawn?.phase === 'pending' && withdrawn.scope === scope && withdrawn.withdrawResult === 'withdrawn',
+  requireFixture(withdrawn?.phase === 'withdrawn' && !withdrawn.canSign && withdrawn.scope === scope && withdrawn.withdrawResult === 'withdrawn',
     'withdraw-confirmed');
 }
 
-async function verifyWithdrawnTarget(browser, internal) {
+async function verifyWithdrawnTarget(browser, internal, oldPreference) {
   const page = await openDiagnosticPage(browser);
   const popup = await browser.newPage();
   try {
@@ -194,16 +211,18 @@ async function verifyWithdrawnTarget(browser, internal) {
     await page.waitForFunction(url => document.documentElement.dataset.cxPlusInjected === btoa(url).replace(/=+$/, ''),
       {timeout: 12000}, diagnosticPageURL);
     await popup.goto(internal('popup.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
-    await eventually(() => popup.evaluate(async ({outboxKey, launchKey, optOutKey}) => {
+    await eventually(() => popup.evaluate(async ({outboxKey, launchKey, optOutKey, oldPreference}) => {
       const result = await chrome.runtime.sendMessage({kind: 'chaoxing-plus:extension-diagnostics', op: 'inspect'});
       const [local, session] = await Promise.all([
         chrome.storage.local.get([outboxKey, optOutKey]), chrome.storage.session.get(launchKey)
       ]);
-      // The persisted withdrawal blocks even a remote policy check. Keep
-      // the ordinary preference on to prove this is the consent boundary.
-      return result?.state === 'waiting-agreement' && local[optOutKey] !== false &&
+      // Preserve the pre-upgrade preference even if this notice made
+      // diagnostics automatic. Withdrawal itself must stop all networking.
+      return result?.state === 'withdrawn' && (local[optOutKey] === false) === oldPreference &&
         !Object.hasOwn(local, outboxKey) && !Object.hasOwn(session, launchKey);
-    }, {outboxKey: outboxSetting, launchKey: launchSetting, optOutKey: diagnosticsEnabledSetting}), 'withdrawn-cold-policy');
+    }, {outboxKey: outboxSetting, launchKey: launchSetting, optOutKey: diagnosticsEnabledSetting, oldPreference}), 'withdrawn-cold-policy');
+    await popup.goto(internal('extension-tiku-settings.html'), {waitUntil: 'domcontentloaded', timeout: 12000});
+    requireFixture((await agreement(popup, 'diagnose'))?.state === 'agreement-required', 'withdrawn-health-check-denied');
   } finally {
     await popup.close();
     await page.close();
@@ -292,7 +311,9 @@ async function main() {
     const matchCommitted = (state, device) => state.device === device && state.pending === null && state.hostInstance === null &&
       state.confirmed?.deviceId === device && state.confirmed.keyHash === keyHash && state.confirmed.base === cfg.origin;
     stage = 'scratch';
-    root = await mkdtemp('/tmp/t07-browser-');
+    const tmp = process.env.TMPDIR ?? '';
+    const parent = /^\/(tmp|dev\/shm)\/t08-browser\.[A-Za-z0-9]{8}$/.test(tmp) ? tmp : '/tmp';
+    root = await mkdtemp(join(parent, 't07-browser-'));
     await chmod(root, 0o700);
     stage = 'private-root';
     const env = await installScratchRoot(root, cfg.caFile);
@@ -302,9 +323,11 @@ async function main() {
     let workerURL;
     const internal = path => new URL(path, workerURL).href;
     const launch = async () => {
+      const useAPI = process.env.CX_T08_EXTENSION_MODE === 'api';
       browser = await puppeteer.launch({headless: true, pipe: true, acceptInsecureCerts: false, enableExtensions: true, signal: timeout,
-        userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 25000, protocolTimeout: 18000,
-        args: [...diagnosticBrowserArgs, '--load-extension=' + extension]});
+        userDataDir: join(root, 'profile'), executablePath: executable, env, timeout: 30000, protocolTimeout: 30000,
+        args: useAPI ? diagnosticBrowserArgs : [...diagnosticBrowserArgs, '--load-extension=' + extension]});
+      if (useAPI) await browser.installExtension(extension);
       if (!workerURL) {
         const worker = await browser.waitForTarget(t => t.type() === 'service_worker' &&
           /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(t.url()), {timeout: 15000});
@@ -365,8 +388,8 @@ async function main() {
 
     stage = 'legacy-admission';
     const first = await launch();
-    // Keep diagnostics explicitly off in the admission-only fixture. An
-    // agreement decision is not an instruction to exercise receipt transport.
+    // Keep the old disabled preference in admission-only scenarios. New
+    // notices may still allow a switch snapshot after verified admission.
     await first.reader.evaluate(fields => chrome.storage.local.set(fields), {
       [deviceSetting]: cfg.legacyDevice, ...((doubleConflict || crossTabAdmission) ? {[diagnosticsEnabledSetting]: false} : {})
     });
@@ -412,6 +435,22 @@ async function main() {
         tabs.push({page, watch});
       }
       stage = 'replacement-admission';
+    }
+    const oldPreference = withdrawal && (
+      (pending.document?.version === 'v1.3-extension' &&
+        pending.document.hash === '2fea41dd85cd09aa84eb89a163a13c48b37eade993ecff7bcedfb11379fcdf94') ||
+      (pending.document?.version === 'v1.0' && [
+        'a6036a4ee6e194bc2a085447417596a6f1f4cb585cb6fe4be3d257567aed2a54',
+        '6870b60240f47a3db880ba7cde2cfcfa5ee19cbfccc48a98ddbfea0a2bbce887',
+        '881bbf7472d15bbb8e1a4e3da809c4efe9bb2c46f9d22b6e5ec91c23874aaf1b',
+        '0762f23028b441737c54785ed58f3a6cbcca27aa92a2d692a03928f3fb42c016',
+        '93a4c6d73427092e5b2f0154549bf40b70dfcae81f65a41128e3abdc9739b1c2',
+        '30c6544c1425ede959e7ce6f5611990a67e7f2c83665e0b6f328d8c567caa305',
+        '3f4434fa3d06ba0dc285ed3ad9cafa27b4046440c4e11a788f57de9eac643ca0'
+      ].includes(pending.document.hash))
+    );
+    if (oldPreference) {
+      await second.reader.evaluate(key => chrome.storage.local.set({[key]: false}), diagnosticsEnabledSetting);
     }
     const newScope = await confirmAgreement(second.reader, 'replacement-consent');
     requireFixture(newScope === pending.scope, 'replacement-consent-scope');
@@ -492,6 +531,23 @@ async function main() {
     if (withdrawal) {
       stage = 'withdraw-agreement';
       await marker('T07_CHROME_BEFORE_WITHDRAW');
+      if (oldPreference) {
+        for (const enabled of [false, true]) {
+          const next = await readLine(iter, 20000, 'learning-switch-permission');
+          requireFixture(next === (enabled ? 'ENABLE_LEARNING' : 'DISABLE_LEARNING'), 'learning-switch-order');
+          await second.reader.evaluate((key, value) => chrome.storage.local.set({[key]: value}), learningKey, enabled);
+          if (!enabled) {
+            const review = await agreement(second.reader, 'refresh', {online: true});
+            requireFixture(review?.phase === 'accepted' && review.scope === newScope && review.canWithdraw === true
+              && review.document?.hash === pending.document.hash, 'disabled-learning-reader-available');
+            requireFixture(await admit(second.reader) === null, 'disabled-learning-admission-denied');
+          }
+          requireFixture(matchCommitted(await currentDevice(second.reader), candidate), 'learning-switch-preserved-admission');
+          const receipt = await inspectReceipt(second.reader, candidate, true);
+          requireFixture(receipt?.launchId === firstReceipt.launchId && receipt.nextSeq === firstReceipt.nextSeq,
+            'learning-switch-preserved-receipt');
+        }
+      }
       requireFixture(await readLine(iter, 20000, 'withdraw-agreement-line') === 'WITHDRAW_AGREEMENT',
         'withdraw-permission');
       await withdrawAgreement(second.reader, newScope);
@@ -502,17 +558,21 @@ async function main() {
       requireFixture(Number.isSafeInteger(third.pid) && third.pid !== first.pid && third.pid !== second.pid,
         'withdrawal-cold-browser');
       const cold = await agreement(third.reader, 'refresh', {online: true});
-      requireFixture(cold?.phase === 'pending' && cold.scope === newScope && cold.canSign === true,
+      requireFixture(cold?.phase === 'withdrawn' && cold.scope === newScope && cold.canSign === false,
         'withdrawal-persists-after-restart');
       const retained = await admit(third.reader);
-      requireFixture(retained?.deviceId === candidate && uuid.test(retained.clientInstance) &&
-        retained.clientInstance !== assigned.clientInstance && matchCommitted(await currentDevice(third.reader), candidate),
+      requireFixture(retained === null && matchCommitted(await currentDevice(third.reader), candidate),
         'withdrawal-is-not-business-unbind');
       await marker('T07_CHROME_COLD_WITHDRAWAL');
       requireFixture(await readLine(iter, 20000, 'withdrawn-target-line') === 'OPEN_WITHDRAWN_TARGET',
         'withdrawn-target-permission');
       stage = 'withdrawn-cold-target';
-      await verifyWithdrawnTarget(browser, internal);
+      if (oldPreference) {
+        for (const enabled of [false, true]) {
+          await third.reader.evaluate((key, value) => chrome.storage.local.set({[key]: value}), learningKey, enabled);
+        }
+      }
+      await verifyWithdrawnTarget(browser, internal, oldPreference);
       await close();
       stage = 'cleanup';
       await rm(root, {recursive: true, force: true, maxRetries: 3});

@@ -1,35 +1,36 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <shellapi.h>
 #include "account-window.h"
-#include "adapter-account.h"
+#include "ordinary-source.h"
+#include "ordinary-website.h"
+#include "ordinary-ui.h"
+#include "ordinary-edit.h"
 #include "resource.h"
 
 #define ACCOUNT_CLASS L"CXPlusNativeAccount"
-#define ACCOUNT_REFRESH 1601
-#define ACCOUNT_LOGIN 1602
-#define ACCOUNT_KEY 1603
-#define ACCOUNT_CANCEL 1604
-#define ACCOUNT_OPEN_LOGIN 1605
-#define ACCOUNT_CREATE_TOKEN 1606
-#define ACCOUNT_DONE (WM_APP + 25)
+#define ACCOUNT_WIDTH 552
+#define ACCOUNT_HEIGHT 336
+#define ACCOUNT_ADDRESS 1607
+#define ACCOUNT_TOKEN 1608
+#define ACCOUNT_STATUS 1609
+#define ACCOUNT_DELETE 1610
+#define ACCOUNT_SITE 1611
+#define ACCOUNT_HINT 1612
+#define ACCOUNT_TITLE 1613
+#define ACCOUNT_ADDRESS_LABEL 1614
+#define ACCOUNT_TOKEN_LABEL 1615
+
+static const WCHAR tokenHint[] = L"如需更新，请输入新令牌。";
 
 typedef struct ACCOUNT_WINDOW {
-    HWND window, parent, base, username, password, answer, image, key, status, create;
-    HWND openLogin;
-    HANDLE worker;
-    DWORD operation;
-    DWORD dpi;
-    HFONT font;
+    HWND window, base, key, status;
     CX_HOME_CONFIG *config;
-    CX_ADAPTER_AUTH_SETTINGS authSettings;
-    CX_ADAPTER_CAPTCHA captcha;
-    CX_ADAPTER_ACCOUNT account;
-    HBITMAP bitmap;
-    WCHAR baseText[CX_HOME_ADAPTER_URL_CAP], userText[256], passwordText[256], answerText[128];
-    WCHAR keyText[CX_HOME_API_KEY_CAP], error[512];
-    WCHAR captchaToken[CX_ADAPTER_TOKEN_CAP], captchaBase[CX_HOME_ADAPTER_URL_CAP];
-    BOOL ok, accepted, createIfMissing, closing, captchaSettingsLoaded;
+    CX_ACCOUNT_SITE_OPENER openSite;
+    DWORD dpi;
+    HFONT font, titleFont, labelFont, noteFont;
+    BOOL accepted, signedHere, validationError;
+    /* One extra character detects a paste beyond the configuration capacity. */
+    WCHAR address[CX_HOME_ADAPTER_URL_CAP + 1], token[CX_HOME_API_KEY_CAP + 1];
 } ACCOUNT_WINDOW;
 
 static DWORD aw_ui_dpi(void) {
@@ -50,280 +51,296 @@ static DWORD aw_ui_dpi(void) {
     return value ? value : 96;
 }
 static int aw_scale(const ACCOUNT_WINDOW *state, int value) { return MulDiv(value, (int)state->dpi, 96); }
-static void aw_status(ACCOUNT_WINDOW *state, const WCHAR *text) { SetWindowTextW(state->status, text); }
-static void aw_buttons(ACCOUNT_WINDOW *state, BOOL enabled) {
-    EnableWindow(GetDlgItem(state->window, ACCOUNT_REFRESH), enabled);
-    EnableWindow(GetDlgItem(state->window, ACCOUNT_LOGIN), enabled);
-    EnableWindow(GetDlgItem(state->window, ACCOUNT_KEY), enabled);
-    EnableWindow(GetDlgItem(state->window, ACCOUNT_OPEN_LOGIN), enabled);
-    EnableWindow(state->base, enabled); EnableWindow(state->username, enabled); EnableWindow(state->password, enabled);
-    EnableWindow(state->answer, enabled); EnableWindow(state->key, enabled); EnableWindow(state->create, enabled);
-    if (enabled) {
-        BOOL localCaptcha = state->captchaSettingsLoaded && !lstrcmpiW(state->authSettings.captchaProvider, L"local");
-        EnableWindow(GetDlgItem(state->window, ACCOUNT_LOGIN), localCaptcha);
-        EnableWindow(state->answer, localCaptcha);
-    }
-}
-static void aw_clear_captcha(ACCOUNT_WINDOW *state) {
-    SendMessageW(state->image, STM_SETIMAGE, IMAGE_BITMAP, 0);
-    if (state->bitmap) DeleteObject(state->bitmap);
-    state->bitmap = NULL;
-    ZeroMemory(&state->captcha, sizeof(state->captcha));
-    state->captchaBase[0] = 0;
-}
-static BOOL aw_starts_with_ci(const WCHAR *text, const WCHAR *prefix) {
-    while (*prefix) {
-        WCHAR left = *text++, right = *prefix++;
-        if (left >= L'A' && left <= L'Z') left += L'a' - L'A';
-        if (right >= L'A' && right <= L'Z') right += L'a' - L'A';
-        if (left != right) return FALSE;
-    }
+
+static BOOL aw_frame(ACCOUNT_WINDOW *state, HWND parent, DWORD style, DWORD exStyle, RECT *bounds) {
+    MONITORINFO monitor;
+    RECT anchor, work, border = {0, 0, 0, 0};
+    int width, height, horizontal, vertical;
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromWindow(parent, MONITOR_DEFAULTTOPRIMARY), &monitor) ||
+        !AdjustWindowRectEx(&border, style, FALSE, exStyle)) return FALSE;
+    work = monitor.rcWork;
+    if (!parent || IsIconic(parent) || !GetWindowRect(parent, &anchor)) anchor = work;
+    horizontal = border.right - border.left;
+    vertical = border.bottom - border.top;
+    /* Keep all buttons reachable even with a large system font on a small display. */
+    width = work.right - work.left - horizontal;
+    height = work.bottom - work.top - vertical;
+    if (width <= 0 || height <= 0) return FALSE;
+    state->dpi = min(state->dpi, (DWORD)min(width * 96 / ACCOUNT_WIDTH, height * 96 / ACCOUNT_HEIGHT));
+    if (!state->dpi) return FALSE;
+    width = aw_scale(state, ACCOUNT_WIDTH) + horizontal;
+    height = aw_scale(state, ACCOUNT_HEIGHT) + vertical;
+    bounds->left = max(work.left, min((anchor.left + anchor.right - width) / 2, work.right - width));
+    bounds->top = max(work.top, min((anchor.top + anchor.bottom - height) / 2, work.bottom - height));
+    bounds->right = bounds->left + width;
+    bounds->bottom = bounds->top + height;
     return TRUE;
 }
-static BOOL aw_build_login_url(const WCHAR *base, WCHAR *url, DWORD cap) {
-    /*
-     * 剥掉 base URL 尾部的 API 前缀后再拼 /login。
-     *
-     * 2026-11-14 后端改名 /adapter-service → /api：用户保存的 base URL 既可能带
-     * 旧前缀也可能带新前缀，两者都要认，否则会拼出
-     * https://host/adapter-service/login 这种不存在的页面路径。
-     *
-     * 长度一律 lstrlenW 现算，不写死 16（旧实现硬编码了旧前缀的字符数）。
-     */
-    static const WCHAR *const prefixes[] = { L"/api", L"/adapter-service" };
-    DWORD length, i;
-    if (!base || !url || cap < 8) return FALSE;
-    lstrcpynW(url, base, (int)cap);
-    length = (DWORD)lstrlenW(url);
-    while (length && (url[length - 1] == L' ' || url[length - 1] == L'\t')) url[--length] = 0;
-    if (!aw_starts_with_ci(url, L"http://") && !aw_starts_with_ci(url, L"https://")) return FALSE;
-    while (length && url[length - 1] == L'/') url[--length] = 0;
-    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-        DWORD suffixLength = (DWORD)lstrlenW(prefixes[i]);
-        if (length >= suffixLength && !lstrcmpiW(url + length - suffixLength, prefixes[i])) {
-            length -= suffixLength; url[length] = 0;
-            while (length && url[length - 1] == L'/') url[--length] = 0;
-            break;
-        }
-    }
-    if (!length || length + 7 >= cap) return FALSE;
-    lstrcatW(url, L"/login"); return TRUE;
-}
+
 static HWND aw_control(ACCOUNT_WINDOW *state, const WCHAR *className, const WCHAR *text, DWORD style,
     int x, int y, int width, int height, int id) {
-    BOOL edit = lstrcmpW(className, L"EDIT") == 0;
-    HWND result = CreateWindowExW(edit ? WS_EX_CLIENTEDGE : 0,
-        className, text, WS_CHILD | WS_VISIBLE | style | (edit || !lstrcmpW(className, L"BUTTON") ? WS_TABSTOP : 0), aw_scale(state, x), aw_scale(state, y), aw_scale(state, width), aw_scale(state, height),
-        state->window, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
-    SendMessageW(result, WM_SETFONT, (WPARAM)state->font, TRUE);
-    return result;
-}
-static DWORD WINAPI aw_work(LPVOID context) {
-    ACCOUNT_WINDOW *state = (ACCOUNT_WINDOW *)context;
-    state->error[0] = 0; state->ok = FALSE;
-    if (state->operation == ACCOUNT_REFRESH) {
-        state->captchaSettingsLoaded = FALSE;
-        ZeroMemory(&state->authSettings, sizeof(state->authSettings));
-        state->ok = cx_adapter_auth_settings(state->baseText, &state->authSettings, state->error, 512);
-        if (state->ok) {
-            state->captchaSettingsLoaded = TRUE;
-            if (!lstrcmpiW(state->authSettings.captchaProvider, L"local"))
-                state->ok = cx_adapter_captcha_begin(state->baseText, &state->captcha, state->error, 512);
-        }
-    } else if (state->operation == ACCOUNT_LOGIN) {
-        state->captchaToken[0] = 0;
-        state->ok = cx_adapter_captcha_verify(state->baseText, state->captcha.challengeId,
-            state->answerText, state->captchaToken, CX_ADAPTER_TOKEN_CAP, state->error, 512)
-            && cx_adapter_account_login(state->baseText, state->userText, state->passwordText,
-                state->captchaToken, &state->account, state->error, 512)
-            && cx_adapter_account_token(state->baseText, state->createIfMissing,
-                &state->account, state->error, 512);
-        SecureZeroMemory(state->captchaToken, sizeof(state->captchaToken));
-        SecureZeroMemory(state->passwordText, sizeof(state->passwordText));
+    BOOL edit = !lstrcmpW(className, L"EDIT");
+    HFONT face = state->font;
+    HWND control = CreateWindowExW(edit ? WS_EX_CLIENTEDGE : 0,
+        className, text, WS_CHILD | WS_VISIBLE | style, aw_scale(state, x), aw_scale(state, y),
+        aw_scale(state, width), aw_scale(state, height), state->window, (HMENU)(INT_PTR)id,
+        GetModuleHandleW(NULL), NULL);
+    if (!control) return NULL;
+    if (id == ACCOUNT_TITLE) face = state->titleFont;
+    else if (id == ACCOUNT_TOKEN_LABEL || id == ACCOUNT_ADDRESS_LABEL) face = state->labelFont;
+    else if (id == ACCOUNT_HINT || id == ACCOUNT_STATUS) face = state->noteFont;
+    SendMessageW(control, WM_SETFONT, (WPARAM)face, TRUE);
+    if (edit) {
+        cx_ui_edit(control, state->dpi);
+    } else if (!lstrcmpW(className, L"BUTTON")) {
+        cx_ui_button(control, id == IDOK ? CX_UI_PRIMARY : id == ACCOUNT_DELETE ? CX_UI_DANGER
+            : id == ACCOUNT_SITE ? CX_UI_QUIET : CX_UI_SECONDARY);
     }
-    PostMessageW(state->window, ACCOUNT_DONE, 0, 0);
-    return 0;
+    return control;
 }
-static void aw_start(ACCOUNT_WINDOW *state, DWORD operation) {
-    if (state->worker || state->closing) return;
-    GetWindowTextW(state->base, state->baseText, CX_HOME_ADAPTER_URL_CAP);
-    GetWindowTextW(state->username, state->userText, 256);
-    GetWindowTextW(state->password, state->passwordText, 256);
-    GetWindowTextW(state->answer, state->answerText, 128);
-    GetWindowTextW(state->key, state->keyText, CX_HOME_API_KEY_CAP);
-    state->operation = operation;
-    state->createIfMissing = SendMessageW(state->create, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    if (!state->baseText[0]) { aw_status(state, L"请填写 tikuAdapter 服务地址。"); return; }
-    if (operation == ACCOUNT_KEY) {
-        /* Configuration is local. The agreement service authenticates the
-           key before the home can contact any business endpoint. */
-        if (lstrlenW(state->keyText) <= 3 || CompareStringOrdinal(state->keyText, 3, L"tk_", 3, FALSE) != CSTR_EQUAL) {
-            aw_status(state, L"请填写有效的个人访问令牌。"); return;
-        }
-        if (lstrcmpW(state->config->apiKey, state->keyText)) state->config->accountLoginKey = FALSE;
-        lstrcpynW(state->config->adapterBaseUrl, state->baseText, CX_HOME_ADAPTER_URL_CAP);
-        lstrcpynW(state->config->apiKey, state->keyText, CX_HOME_API_KEY_CAP);
-        state->accepted = TRUE;
-        DestroyWindow(state->window);
+
+static BOOL aw_controls(ACCOUNT_WINDOW *state) {
+    if (!aw_control(state, L"STATIC", L"服务与令牌", SS_CENTERIMAGE, 24, 18, 504, 32, ACCOUNT_TITLE) ||
+        !aw_control(state, L"STATIC", L"服务地址", SS_CENTERIMAGE, 24, 60, 504, 24, ACCOUNT_ADDRESS_LABEL)) return FALSE;
+    state->base = aw_control(state, L"EDIT", state->config->adapterBaseUrl,
+        WS_TABSTOP | ES_AUTOHSCROLL, 24, 90, 504, 34, ACCOUNT_ADDRESS);
+    if (!state->base || !aw_control(state, L"STATIC", L"访问令牌", SS_CENTERIMAGE,
+        24, 140, 108, 24, ACCOUNT_TOKEN_LABEL)) return FALSE;
+    if (!aw_control(state, L"STATIC", state->signedHere ? L"留空则继续使用原令牌。" : L"请先查看并签署用户协议。",
+        SS_NOPREFIX | SS_RIGHT | SS_CENTERIMAGE, 144, 140, 384, 24, ACCOUNT_HINT)) return FALSE;
+    state->key = aw_control(state, L"EDIT", L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+        24, 170, 504, 34, ACCOUNT_TOKEN);
+    if (!state->key) return FALSE;
+    EnableWindow(state->key, state->signedHere);
+    SendMessageW(state->base, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP, 0);
+    SendMessageW(state->key, EM_SETLIMITTEXT, CX_HOME_API_KEY_CAP, 0);
+    state->status = aw_control(state, L"STATIC", state->signedHere ? tokenHint : L"签署后即可设置访问令牌。",
+        SS_NOPREFIX | SS_EDITCONTROL, 24, 214, 504, 48, ACCOUNT_STATUS);
+    return state->status &&
+        aw_control(state, L"BUTTON", L"删除已保存的令牌", WS_TABSTOP | (state->signedHere && state->config->apiKey[0] ? 0 : WS_DISABLED),
+            24, 274, 152, 38, ACCOUNT_DELETE) &&
+        aw_control(state, L"BUTTON", L"跳转到网站", WS_TABSTOP | (state->signedHere ? 0 : WS_DISABLED), 184, 274, 120, 38, ACCOUNT_SITE) &&
+        aw_control(state, L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON, 334, 274, 92, 38, IDOK) &&
+        aw_control(state, L"BUTTON", L"取消", WS_TABSTOP, 436, 274, 92, 38, IDCANCEL);
+}
+
+static void aw_focus(HWND field) {
+    SetFocus(field);
+    SendMessageW(field, EM_SETSEL, 0, -1);
+}
+
+static void aw_feedback(ACCOUNT_WINDOW *state, const WCHAR *text, HWND invalid) {
+    state->validationError = invalid != NULL;
+    cx_ui_edit_error(state->base, invalid == state->base);
+    cx_ui_edit_error(state->key, invalid == state->key);
+    SetWindowTextW(state->status, text);
+    if (invalid == state->base || invalid == state->key) aw_focus(invalid);
+}
+
+static void aw_delete_token(ACCOUNT_WINDOW *state) {
+    if (!state->signedHere || !state->config->apiKey[0]) return;
+    if (MessageBoxW(state->window,
+        L"确认删除本机保存的访问令牌吗？\r\n网站上的令牌不会被撤销。未保存的修改将被丢弃。",
+        L"删除已保存的令牌", MB_OKCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) != IDOK) return;
+    SecureZeroMemory(state->config->apiKey, sizeof(state->config->apiKey));
+    state->accepted = TRUE;
+    DestroyWindow(state->window);
+}
+
+static void aw_visit(ACCOUNT_WINDOW *state) {
+    const WCHAR *saved = state->config->adapterBaseUrl;
+    if (!state->signedHere) return;
+    if (GetWindowTextLengthW(state->key) || GetWindowTextLengthW(state->base) >= CX_HOME_ADAPTER_URL_CAP ||
+        GetWindowTextW(state->base, state->address, ARRAYSIZE(state->address)) != lstrlenW(saved) ||
+        CompareStringOrdinal(state->address, -1, saved, -1, FALSE) != CSTR_EQUAL) {
+        aw_feedback(state, L"请先保存或取消修改，再跳转到网站。",
+            IsWindowEnabled(state->key) && GetWindowTextLengthW(state->key) ? state->key : state->base);
         return;
     }
-    if (operation == ACCOUNT_LOGIN && (!state->captchaSettingsLoaded
-        || lstrcmpiW(state->authSettings.captchaProvider, L"local"))) {
-        if (!state->captchaSettingsLoaded)
-            aw_status(state, L"请先检测服务端验证码配置；配置读取失败时不会显示本地图验证码。可使用下方 API key 验证。");
-        else aw_status(state, L"当前服务端使用远程验证码，原生窗口不支持该交互。请在浏览器登录服务并创建访问令牌，再粘贴下方 API key 验证。");
+    if (!cx_ordinary_home_page(saved, state->address, ARRAYSIZE(state->address))) {
+        aw_feedback(state, L"请先保存有效的服务地址。", state->base);
         return;
     }
-    if (operation == ACCOUNT_LOGIN && lstrcmpW(state->captchaBase, state->baseText)) {
-        state->captcha.challengeId[0] = 0; aw_status(state, L"服务地址已改变，请重新获取验证码。"); return;
-    }
-    if (operation == ACCOUNT_LOGIN && (!state->captcha.challengeId[0] || !state->userText[0] || !state->passwordText[0] || !state->answerText[0])) {
-        aw_status(state, L"请先获取验证码，并填写账号、密码与验证码。"); return;
-    }
-    if (operation == ACCOUNT_REFRESH) {
-        state->captchaSettingsLoaded = FALSE;
-        aw_clear_captcha(state);
-        SetWindowTextW(state->answer, L"");
-    }
-    aw_buttons(state, FALSE); aw_status(state, L"正在连接 tikuAdapter...");
-    state->worker = CreateThread(NULL, 0, aw_work, state, 0, NULL);
-    if (!state->worker) { aw_buttons(state, TRUE); aw_status(state, L"无法创建网络工作线程。"); }
+    if (!state->openSite(state->window, state->address)) {
+        WCHAR failure[128];
+        cx_website_failure(failure, GetLastError());
+        aw_feedback(state, failure, GetDlgItem(state->window, ACCOUNT_SITE));
+    } else aw_feedback(state, tokenHint, NULL);
 }
+
+static void aw_apply(ACCOUNT_WINDOW *state) {
+    WCHAR error[256] = {0};
+    int tokenLength = GetWindowTextLengthW(state->key);
+    if (tokenLength && (!state->signedHere || !cx_ordinary_same_input(state->base, state->config))) {
+        cx_ordinary_token_field(state->key, FALSE);
+        aw_feedback(state, L"签署后即可设置访问令牌。", state->base);
+        return;
+    }
+    if (GetWindowTextLengthW(state->base) >= CX_HOME_ADAPTER_URL_CAP ||
+        tokenLength >= CX_HOME_API_KEY_CAP) {
+        aw_feedback(state, L"输入内容过长，请检查后重试。",
+            tokenLength >= CX_HOME_API_KEY_CAP ? state->key : state->base);
+        return;
+    }
+    if (!GetWindowTextW(state->base, state->address, ARRAYSIZE(state->address))) state->address[0] = 0;
+    if (GetWindowTextW(state->key, state->token, ARRAYSIZE(state->token)) == tokenLength) {
+        state->accepted = cx_ordinary_source_apply(state->config, state->address,
+            tokenLength ? state->token : NULL, error, ARRAYSIZE(error));
+    }
+    SecureZeroMemory(state->token, sizeof(state->token));
+    if (state->accepted) DestroyWindow(state->window);
+    else aw_feedback(state, error[0] ? error : L"无法应用设置，请检查服务地址和访问令牌。",
+        tokenLength ? state->key : state->base);
+}
+
 static LRESULT CALLBACK aw_proc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     ACCOUNT_WINDOW *state = (ACCOUNT_WINDOW *)GetWindowLongPtrW(window, GWLP_USERDATA);
     if (message == WM_NCCREATE) {
         state = (ACCOUNT_WINDOW *)((CREATESTRUCTW *)lParam)->lpCreateParams;
-        state->window = window; SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)state);
+        state->window = window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)state);
     }
     if (!state) return DefWindowProcW(window, message, wParam, lParam);
-    if (message == WM_COMMAND) {
-        DWORD action = LOWORD(wParam);
-        if (action == IDOK) action = GetFocus() == state->key ? ACCOUNT_KEY : ACCOUNT_LOGIN;
-        if (action == IDCANCEL) action = ACCOUNT_CANCEL;
-        if (action == ACCOUNT_OPEN_LOGIN) {
-            WCHAR *url = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, CX_HOME_ADAPTER_URL_CAP * sizeof(WCHAR));
-            HINSTANCE opened = NULL;
-            GetWindowTextW(state->base, state->baseText, CX_HOME_ADAPTER_URL_CAP);
-            if (url && aw_build_login_url(state->baseText, url, CX_HOME_ADAPTER_URL_CAP))
-                opened = ShellExecuteW(window, L"open", url, NULL, NULL, SW_SHOWNORMAL);
-            if (!url || (INT_PTR)opened <= 32) aw_status(state, L"无法打开服务登录页，请检查上方 tikuAdapter 地址。");
-            else aw_status(state, L"已打开服务登录页；请在浏览器登录后进入 /access-tokens 创建令牌，再粘贴 API key。");
-            if (url) HeapFree(GetProcessHeap(), 0, url);
-            return 0;
-        }
-        if (action == ACCOUNT_REFRESH || action == ACCOUNT_LOGIN || action == ACCOUNT_KEY) { aw_start(state, action); return 0; }
-        if (action == ACCOUNT_CANCEL) { SendMessageW(window, WM_CLOSE, 0, 0); return 0; }
+    switch (message) {
+    case WM_CTLCOLORSTATIC: {
+        int id = GetDlgCtrlID((HWND)lParam);
+        COLORREF color = CX_UI_TEXT;
+        if (id == ACCOUNT_TOKEN) break; /* Keep the system disabled edit colors. */
+        if (id == ACCOUNT_HINT) color = CX_UI_MUTED;
+        if (id == ACCOUNT_STATUS) color = state->validationError ? CX_UI_ERROR : CX_UI_MUTED;
+        return (LRESULT)cx_ui_static((HDC)wParam, color);
     }
-    if (message == ACCOUNT_DONE) {
-        if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
-        if (state->closing) { DestroyWindow(window); return 0; }
-        aw_buttons(state, TRUE);
-        if (state->operation == ACCOUNT_LOGIN) { SetWindowTextW(state->password, L""); state->captcha.challengeId[0] = 0; }
-        if (!state->ok) { aw_status(state, state->error[0] ? state->error : L"请求失败，请重试。账号登录失败后请刷新验证码。"); return 0; }
-        if (state->operation == ACCOUNT_REFRESH) {
-            if (lstrcmpiW(state->authSettings.captchaProvider, L"local")) {
-                aw_clear_captcha(state);
-                if (!lstrcmpiW(state->authSettings.captchaProvider, L"remote"))
-                    aw_status(state, L"服务端使用远程验证码，原生窗口不支持该交互，因此未显示本地图验证码。请在浏览器登录服务并打开“/access-tokens”创建访问令牌，再粘贴下方 API key 验证。");
-                else
-                    aw_status(state, L"服务端验证码类型无法由原生窗口处理；未显示本地图验证码。请在浏览器登录服务并创建访问令牌，再粘贴下方 API key 验证。");
-                return 0;
+    case WM_COMMAND: {
+        int action = LOWORD(wParam);
+        if (action == IDOK) aw_apply(state);
+        else if (action == IDCANCEL) DestroyWindow(window);
+        else if (action == ACCOUNT_DELETE) aw_delete_token(state);
+        else if (action == ACCOUNT_SITE && HIWORD(wParam) == BN_CLICKED &&
+            (HWND)lParam == GetDlgItem(window, ACCOUNT_SITE)) aw_visit(state);
+        else if (state->status && HIWORD(wParam) == EN_CHANGE &&
+            (action == ACCOUNT_ADDRESS || action == ACCOUNT_TOKEN)) {
+            BOOL allowed = state->signedHere && cx_ordinary_same_input(state->base, state->config);
+            if (action == ACCOUNT_ADDRESS) {
+                if (!allowed && GetFocus() == state->key) SetFocus(state->base);
+                cx_ordinary_token_field(state->key, allowed);
+                SetDlgItemTextW(window, ACCOUNT_HINT, allowed ? L"留空则继续使用原令牌。" : L"请先查看并签署用户协议。");
             }
-            HBITMAP bitmap = cx_adapter_captcha_bitmap(&state->captcha, state->error, 512);
-            if (!bitmap) { aw_status(state, state->error); return 0; }
-            SendMessageW(state->image, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)bitmap);
-            if (state->bitmap) DeleteObject(state->bitmap);
-            state->bitmap = bitmap;
-            lstrcpynW(state->captchaBase, state->baseText, CX_HOME_ADAPTER_URL_CAP);
-            EnableWindow(GetDlgItem(state->window, ACCOUNT_LOGIN), TRUE);
-            EnableWindow(state->answer, TRUE);
-            aw_status(state, L"服务器已配置站内图形验证码。登录后使用已有访问令牌；如无令牌，请先勾选创建选项。");
-        } else {
-            lstrcpynW(state->config->adapterBaseUrl, state->baseText, CX_HOME_ADAPTER_URL_CAP);
-            state->config->accountLoginKey = TRUE;
-            lstrcpynW(state->config->apiKey, state->account.apiKey, CX_HOME_API_KEY_CAP);
-            state->accepted = TRUE; DestroyWindow(window);
+            aw_feedback(state, allowed ? tokenHint : L"签署后即可设置访问令牌。", NULL);
         }
         return 0;
     }
-    if (message == WM_CLOSE) {
-        if (state->worker) { state->closing = TRUE; aw_status(state, L"请求结束后自动关闭，请稍候。"); EnableWindow(GetDlgItem(window, ACCOUNT_CANCEL), FALSE); return 0; }
-        DestroyWindow(window); return 0;
-    }
-    if (message == WM_DESTROY) {
-        /* A cross-thread SendMessage can destroy the HWND inside GetMessage. */
-        PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0); return 0;
+    case WM_CLOSE:
+        DestroyWindow(window);
+        return 0;
+    case WM_DESTROY:
+        if (state->key) {
+            SetWindowTextW(state->key, L"");
+            SendMessageW(state->key, EM_EMPTYUNDOBUFFER, 0, 0);
+        }
+        /* Cross-thread SendMessage can destroy this HWND inside GetMessage. */
+        PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
+        return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
-BOOL cx_account_window(HWND parent, CX_HOME_CONFIG *config) {
-    ACCOUNT_WINDOW *state; WNDCLASSEXW klass; MSG message; HICON icon; BOOL accepted, sawQuit = FALSE, ownerEnabled; int quitCode = 0, result; RECT bounds;
-    if (!config || config->examTestPage || config->autoStartExam || config->scriptIdentity[0]) return FALSE;
+
+BOOL cx_ordinary_open_website(HWND owner, const WCHAR *homePage) {
+    IShellDispatch2 *shell = NULL;
+    HRESULT init;
+    BOOL opened;
+    DWORD failure;
+    if (!IsWindow(owner)) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(init) && init != RPC_E_CHANGED_MODE) { SetLastError((DWORD)init); return FALSE; }
+    /* Select exactly one handler before dispatch. Never retry a rejected or
+       cancelled action with a different security context. */
+    if (cx_user_shell_context()) opened = cx_user_open_home(owner, homePage, ShellExecuteExW);
+    else {
+        shell = cx_desktop_shell();
+        opened = shell && cx_desktop_open_home(shell, homePage);
+    }
+    failure = GetLastError();
+    if (shell) shell->lpVtbl->Release(shell);
+    if (SUCCEEDED(init)) CoUninitialize();
+    if (!opened) SetLastError(failure);
+    return opened;
+}
+
+BOOL cx_account_window(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere) {
+    return cx_account_window_with_opener(parent, config, signedHere, cx_ordinary_open_website);
+}
+
+BOOL cx_account_window_with_opener(HWND parent, CX_HOME_CONFIG *config, BOOL signedHere, CX_ACCOUNT_SITE_OPENER openSite) {
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    ACCOUNT_WINDOW *state;
+    WNDCLASSEXW klass;
+    MSG message;
+    HICON icon;
+    BOOL accepted, sawQuit = FALSE, ownerEnabled;
+    int quitCode = 0, result;
+    RECT bounds;
+    if (!config || !openSite || config->examTestPage || config->autoStartExam || config->scriptIdentity[0]) return FALSE;
     state = (ACCOUNT_WINDOW *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*state));
     if (!state) return FALSE;
-    state->parent = parent; state->config = config; state->dpi = aw_ui_dpi();
-    state->font = CreateFontW(-aw_scale(state, 16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    if (!state->font) goto failed;
-    ZeroMemory(&klass, sizeof(klass)); klass.cbSize = sizeof(klass); klass.lpfnWndProc = aw_proc; klass.hInstance = GetModuleHandleW(NULL);
-    klass.lpszClassName = ACCOUNT_CLASS; klass.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    klass.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    icon = LoadIconW(klass.hInstance, MAKEINTRESOURCEW(CX_RESOURCE_APP_ICON)); klass.hIcon = icon; klass.hIconSm = icon;
-    if (!RegisterClassExW(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) goto failed;
-    bounds.left = bounds.top = 0; bounds.right = aw_scale(state, 650); bounds.bottom = aw_scale(state, 400);
-    AdjustWindowRectEx(&bounds, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT);
-    if (!CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, ACCOUNT_CLASS, L"超星学习助手 - 账号或 API key",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
-        parent, NULL, klass.hInstance, state)) goto failed;
-    SendMessageW(state->window, WM_SETICON, ICON_BIG, (LPARAM)icon); SendMessageW(state->window, WM_SETICON, ICON_SMALL, (LPARAM)icon);
-    aw_control(state, L"STATIC", L"服务地址", 0, 24, 24, 100, 24, 0);
-    state->base = aw_control(state, L"EDIT", config->adapterBaseUrl, ES_AUTOHSCROLL, 130, 20, 480, 28, 0);
-    SendMessageW(state->base, EM_SETLIMITTEXT, CX_HOME_ADAPTER_URL_CAP - 1, 0);
-    aw_control(state, L"STATIC", L"账号", 0, 24, 70, 100, 24, 0);
-    state->username = aw_control(state, L"EDIT", L"", ES_AUTOHSCROLL, 130, 66, 210, 28, 0);
-    SendMessageW(state->username, EM_SETLIMITTEXT, 255, 0);
-    aw_control(state, L"STATIC", L"密码", 0, 360, 70, 60, 24, 0);
-    state->password = aw_control(state, L"EDIT", L"", ES_AUTOHSCROLL | ES_PASSWORD, 420, 66, 190, 28, 0);
-    SendMessageW(state->password, EM_SETLIMITTEXT, 255, 0);
-    state->image = aw_control(state, L"STATIC", L"", SS_BITMAP | SS_CENTERIMAGE, 24, 110, 200, 70, 0);
-    aw_control(state, L"BUTTON", L"检测 / 刷新验证码", 0, 240, 115, 145, 30, ACCOUNT_REFRESH);
-    state->answer = aw_control(state, L"EDIT", L"", ES_AUTOHSCROLL, 370, 115, 100, 28, 0);
-    SendMessageW(state->answer, EM_SETLIMITTEXT, 127, 0);
-    aw_control(state, L"BUTTON", L"账号登录", 0, 490, 115, 120, 30, ACCOUNT_LOGIN);
-    state->create = aw_control(state, L"BUTTON", L"没有访问令牌时创建原生客户端专用令牌", BS_AUTOCHECKBOX, 240, 157, 370, 28, ACCOUNT_CREATE_TOKEN);
-    SendMessageW(state->create, BM_SETCHECK, BST_CHECKED, 0);
-    aw_control(state, L"STATIC", L"或使用 API key", 0, 24, 220, 110, 24, 0);
-    state->key = aw_control(state, L"EDIT", config->apiKey, ES_PASSWORD | ES_AUTOHSCROLL, 140, 215, 330, 28, 0);
-    SendMessageW(state->key, EM_SETLIMITTEXT, CX_HOME_API_KEY_CAP - 1, 0);
-    aw_control(state, L"BUTTON", L"使用访问令牌", 0, 490, 215, 120, 30, ACCOUNT_KEY);
-    state->status = aw_control(state, L"STATIC", L"登录时请先检测验证码。访问令牌将在核对用户协议时验证，仅保留在当前进程内存中。", 0, 24, 275, 585, 65, 0);
-    state->openLogin = aw_control(state, L"BUTTON", L"打开服务登录页", 0, 24, 350, 170, 30, ACCOUNT_OPEN_LOGIN);
-    aw_control(state, L"BUTTON", L"取消", 0, 500, 350, 110, 30, ACCOUNT_CANCEL);
-    aw_buttons(state, TRUE);
+    state->config = config;
+    state->signedHere = signedHere;
+    state->openSite = openSite;
+    state->dpi = aw_ui_dpi();
+    if (!aw_frame(state, parent, style, exStyle, &bounds)) goto done;
+    state->font = cx_ui_font(state->dpi, 15, FALSE);
+    state->titleFont = cx_ui_font(state->dpi, 21, TRUE);
+    state->labelFont = cx_ui_font(state->dpi, 15, TRUE);
+    state->noteFont = cx_ui_font(state->dpi, 14, FALSE);
+    if (!state->font || !state->titleFont || !state->labelFont || !state->noteFont) goto done;
+    ZeroMemory(&klass, sizeof(klass));
+    klass.cbSize = sizeof(klass);
+    klass.lpfnWndProc = aw_proc;
+    klass.hInstance = GetModuleHandleW(NULL);
+    klass.lpszClassName = ACCOUNT_CLASS;
+    klass.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    klass.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+    icon = LoadIconW(klass.hInstance, MAKEINTRESOURCEW(CX_RESOURCE_APP_ICON));
+    klass.hIcon = icon; klass.hIconSm = icon;
+    if (!RegisterClassExW(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) goto done;
+    if (!CreateWindowExW(exStyle, ACCOUNT_CLASS, L"超星学习助手 - 服务地址与访问令牌", style,
+        bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+        parent, NULL, klass.hInstance, state)) goto done;
+    SendMessageW(state->window, WM_SETICON, ICON_BIG, (LPARAM)icon);
+    SendMessageW(state->window, WM_SETICON, ICON_SMALL, (LPARAM)icon);
+    if (!aw_controls(state)) goto done;
     ownerEnabled = parent && IsWindowEnabled(parent);
     if (ownerEnabled) EnableWindow(parent, FALSE);
-    ShowWindow(state->window, SW_SHOW); ShowWindow(state->window, SW_SHOW); UpdateWindow(state->window); SetFocus(state->base);
+    ShowWindow(state->window, SW_SHOW);
+    if (!IsWindowVisible(state->window)) ShowWindow(state->window, SW_SHOW);
+    UpdateWindow(state->window);
+    aw_focus(signedHere && !config->apiKey[0] ? state->key : state->base);
     while (IsWindow(state->window)) {
         result = GetMessageW(&message, NULL, 0, 0);
         if (result <= 0) {
             if (!result) { sawQuit = TRUE; quitCode = (int)message.wParam; }
-            state->closing = TRUE;
-            if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
-            DestroyWindow(state->window); break;
+            DestroyWindow(state->window);
+            break;
         }
-        if (!IsDialogMessageW(state->window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
+        if (!IsDialogMessageW(state->window, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
     }
-    if (state->worker) { WaitForSingleObject(state->worker, INFINITE); CloseHandle(state->worker); state->worker = NULL; }
-    if (ownerEnabled && IsWindow(parent)) EnableWindow(parent, TRUE);
-    if (!sawQuit && parent && IsWindow(parent)) SetForegroundWindow(parent);
+    if (ownerEnabled && IsWindow(parent)) {
+        EnableWindow(parent, TRUE);
+        if (!sawQuit) SetForegroundWindow(parent);
+    }
+done:
+    if (state->window && IsWindow(state->window)) DestroyWindow(state->window);
     accepted = state->accepted;
-    if (state->bitmap) DeleteObject(state->bitmap);
-    DeleteObject(state->font);
-    SecureZeroMemory(state, sizeof(*state)); HeapFree(GetProcessHeap(), 0, state);
+    if (state->noteFont) DeleteObject(state->noteFont);
+    if (state->labelFont) DeleteObject(state->labelFont);
+    if (state->titleFont) DeleteObject(state->titleFont);
+    if (state->font) DeleteObject(state->font);
+    SecureZeroMemory(state, sizeof(*state));
+    HeapFree(GetProcessHeap(), 0, state);
     if (sawQuit) PostQuitMessage(quitCode);
     return accepted;
-failed:
-    if (state->window && IsWindow(state->window)) DestroyWindow(state->window);
-    if (state->font) DeleteObject(state->font);
-    HeapFree(GetProcessHeap(), 0, state); return FALSE;
 }

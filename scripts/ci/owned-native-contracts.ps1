@@ -37,7 +37,10 @@ function Build-OwnedFixture([string]$Name, [string[]]$Units, [string[]]$ExtraLin
     $sources = @($Units | ForEach-Object { (Get-Item -LiteralPath (Join-Path $src $_)).FullName })
     $flags = @('/nologo', '/TC', '/utf-8', '/DUNICODE', '/D_UNICODE', '/O1', '/Gy', '/MT', "/Fe:$Name.exe")
     Invoke-Checked "compile $Name (x86)" $cl ($flags + $ExtraCompile + $sources + @(
-        '/link', '/INCREMENTAL:NO', '/OPT:REF', '/MACHINE:X86', 'user32.lib', 'gdi32.lib'
+        '/link', '/INCREMENTAL:NO', '/OPT:REF', '/MACHINE:X86', 'user32.lib', 'gdi32.lib',
+        # home.c always includes the local practice WebView2 surface, so every
+        # fixture that compiles home.c needs the COM import libraries.
+        'ole32.lib', 'oleaut32.lib', 'uuid.lib'
     ) + $ExtraLink)
 }
 
@@ -55,11 +58,15 @@ try {
         return
     }
 
-    Build-OwnedFixture 'owned-cold-host-lifecycle' @(
-        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-        'tests/owned-cold-host-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedColdHostLifecycleMain', 'kernel32.lib', 'shell32.lib',
-        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl', '/DCX_OWNED_COLD_HOST_LIFECYCLE')
+    # home-tests.c includes home.c, whose in-memory run log uses the real audit module.
+    # The cold-start test substitutes quota, and the lease-end test includes script-lease.c itself.
+    $homeCommon = @('memory.c', 'json.c', 'options.c', 'config-store.c', 'adapter-account.c', 'audit.c')
+    $homeDependencies = $homeCommon + @('device-quota.c', 'script-lease.c')
+    $homeTests = @('tests/home-tests.c') + $homeDependencies
+    $coldSources = @('tests/home-tests.c', 'tests/owned-cold-host-quota.c', 'script-lease.c') + $homeCommon
+    Build-OwnedFixture 'owned-cold-host-lifecycle' $coldSources @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedColdHostLifecycleMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
+        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl', '/DCX_OWNED_COLD_HOST_LIFECYCLE')
     $coldHost = Join-Path $scratch.FullName 'owned-cold-host-lifecycle.exe'
     $coldProfile = New-Item -ItemType Directory -Path (Join-Path $scratch.FullName 'owned-cold-host')
     Push-Location -LiteralPath $coldProfile.FullName
@@ -90,17 +97,14 @@ try {
     Build-OwnedFixture 'ordinary-result-only' @('tests/ordinary-channel-tests.c') @('shell32.lib', 'advapi32.lib')
     Invoke-Checked 'ordinary result-only Win32 runtime' (Join-Path $scratch.FullName 'ordinary-result-only.exe') @()
 
-    Build-OwnedFixture 'ordinary-agreement-backoff' @(
-        'tests/owned-native-host-agreement-tests.c', 'memory.c', 'json.c', 'options.c',
-        'config-store.c', 'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedAgreementBackoffMain', 'kernel32.lib', 'shell32.lib',
-        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+    Build-OwnedFixture 'ordinary-agreement-backoff' (@('tests/owned-native-host-agreement-tests.c') + $homeDependencies) @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeOwnedAgreementBackoffMain', 'kernel32.lib', 'shell32.lib',
+        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
+        'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary agreement read and disk backoff' (Join-Path $scratch.FullName 'ordinary-agreement-backoff.exe') @()
 
-    Build-OwnedFixture 'owned-lease-end' @(
-        'tests/owned-native-lease-end.c', 'memory.c', 'json.c', 'options.c',
-        'config-store.c', 'device-quota.c', 'adapter-account.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedLeaseEndMain', 'kernel32.lib', 'shell32.lib',
+    Build-OwnedFixture 'owned-lease-end' (@('tests/owned-native-lease-end.c', 'device-quota.c') + $homeCommon) @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedLeaseEndMain', 'kernel32.lib', 'shell32.lib',
         'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'owned lease end, visible normal exit and timeout fallback' (Join-Path $scratch.FullName 'owned-lease-end.exe') @()
 
@@ -109,22 +113,20 @@ try {
     ) @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary native diagnostic cold replay' (Join-Path $scratch.FullName 'ordinary-receipts.exe') @()
 
-    Build-OwnedFixture 'ordinary-exit-diagnostic' @(
-        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-        'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeExitDiagnosticTestMain', 'kernel32.lib',
-        'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+    Build-OwnedFixture 'ordinary-exit-diagnostic' $homeTests @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:HomeExitDiagnosticTestMain', 'kernel32.lib',
+        'shell32.lib', 'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
+        'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary HWND exit cancels held diagnostic without losing pending bytes' (Join-Path $scratch.FullName 'ordinary-exit-diagnostic.exe') @()
 
-    $diagnosticHomeSources = @('tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-        'device-quota.c', 'adapter-account.c', 'script-lease.c')
     foreach ($fixture in @(
         @{ Name = 'ordinary-ready-retry'; Entry = 'HomeReadyUnknownTestMain' }
-        @{ Name = 'exam-diagnostic-opt-in'; Entry = 'HomeExamDiagnosticTestMain' }
+        @{ Name = 'exam-diagnostic-script'; Entry = 'HomeExamDiagnosticTestMain' }
     )) {
-        Build-OwnedFixture $fixture.Name $diagnosticHomeSources @(
+        Build-OwnedFixture $fixture.Name $homeTests @(
             '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', ('/ENTRY:' + $fixture.Entry), 'kernel32.lib', 'shell32.lib',
-            'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib'
+            'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib',
+            'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'user32.lib', 'gdi32.lib'
         ) @('/GS-', '/Gs9999999', '/Zl')
         Invoke-Checked $fixture.Name (Join-Path $scratch.FullName ($fixture.Name + '.exe')) @()
     }
@@ -151,18 +153,29 @@ try {
             Invoke-Checked 'ordinary D04 origin and exact WinHTTP routes' (Join-Path $scratch.FullName 'ordinary-d04-transport.exe') @()
         }
     } finally { $env:D04_PROVIDER_ORIGIN = $oldPin }
-    Build-OwnedFixture 'ordinary-d04-inspection' @(
-        'tests/owned-native-d04-inspection.c', 'memory.c', 'json.c', 'options.c',
-        'config-store.c', 'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedD04InspectionMain', 'kernel32.lib', 'shell32.lib',
+    Build-OwnedFixture 'ordinary-d04-inspection' (@('tests/owned-native-d04-inspection.c') + $homeDependencies) @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OwnedD04InspectionMain', 'kernel32.lib', 'shell32.lib',
         'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
     Invoke-Checked 'ordinary D04 bounded observation and actor fence' (Join-Path $scratch.FullName 'ordinary-d04-inspection.exe') @()
 
-    Build-OwnedFixture 'ordinary-home-layout' @(
-        'tests/home-tests.c', 'memory.c', 'json.c', 'options.c', 'config-store.c',
-        'device-quota.c', 'adapter-account.c', 'script-lease.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib',
-        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib') @('/GS-', '/Gs9999999', '/Zl')
+    # The picker sees only files in its private fixture. The exercise server
+    # binds loopback, uses the real static page and never contacts a provider.
+    Build-OwnedFixture 'practice-picker' @('tests/practice-picker-tests.c') @('shell32.lib', 'comdlg32.lib')
+    Invoke-Checked 'owned installation chooser and scan cancellation' (Join-Path $scratch.FullName 'practice-picker.exe') @()
+    $practiceHtml = (Get-Item -LiteralPath (Join-Path $repo 'windows/share-file/practice.html')).FullName.Replace('\', '\\')
+    $practiceRc = Join-Path $scratch.FullName 'practice.rc'
+    $practiceRes = Join-Path $scratch.FullName 'practice.res'
+    @('#include "resource.h"', ('CX_RESOURCE_PRACTICE_PAGE RCDATA "' + $practiceHtml + '"')) |
+        Set-Content -LiteralPath $practiceRc -Encoding Unicode
+    $rc = (Get-Command rc.exe -CommandType Application -ErrorAction Stop).Source
+    Invoke-Checked 'embed the exercise page' $rc @('/nologo', ('/i' + $src), ('/fo' + $practiceRes), $practiceRc)
+    Build-OwnedFixture 'practice-page' @('tests/practice-page-tests.c') @('ws2_32.lib', $practiceRes)
+    Invoke-Checked 'offline and linked practice page' (Join-Path $scratch.FullName 'practice-page.exe') @()
+
+    Build-OwnedFixture 'ordinary-home-layout' $homeTests @(
+        '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:OrdinaryHomeLayoutMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib',
+        'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
+        'user32.lib', 'gdi32.lib') @('/GS-', '/Gs9999999', '/Zl')
     $previousHomeDpi = $env:CXPLUS_NATIVE_UI_DPI
     try {
         foreach ($dpi in @(96, 192)) {
@@ -171,16 +184,37 @@ try {
         }
     } finally { $env:CXPLUS_NATIVE_UI_DPI = $previousHomeDpi }
 
+    # The local shortcut fixture records launch requests. Keep asset lookup
+    # real but embed only inert comments, never release scripts or binaries.
+    $shortcutRc = Join-Path $scratch.FullName 'shortcut.rc'
+    $shortcutRes = Join-Path $scratch.FullName 'shortcut.res'
+    @(
+        '#include "resource.h"'
+        'CX_RESOURCE_BOOTSTRAP RCDATA BEGIN "/* fixture */" END'
+        'CX_RESOURCE_BUNDLE RCDATA BEGIN "/* fixture */" END'
+        'CX_RESOURCE_TRAMPOLINE RCDATA BEGIN "/* fixture */" END'
+        'CX_RESOURCE_SWAL_STYLE RCDATA BEGIN "/* fixture */" END'
+    ) | Set-Content -LiteralPath $shortcutRc -Encoding Unicode
+    Invoke-Checked 'embed inert shortcut test resources' $rc @('/nologo', ('/i' + $src), ('/fo' + $shortcutRes), $shortcutRc)
     Build-OwnedFixture 'owned-read-only-script-url' @(
         'tests/elevation-host-tests.c', 'net.c', 'process.c', 'discovery.c', 'options.c',
         'assets.c', 'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c',
         'elevation.c', 'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c',
         'browser-session.c', 'adapter-account.c', 'account-window.c', 'home.c', 'device-quota.c',
         'script-lease.c', 'json.c', 'memory.c'
-    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib',
+    ) @($shortcutRes, '/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:ElevationScriptInputTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib',
         'shell32.lib', 'comdlg32.lib', 'ws2_32.lib', 'advapi32.lib', 'iphlpapi.lib', 'version.lib'
     ) @('/GS-', '/Gs9999999', '/Zl')
-    Invoke-Checked 'standalone read-only script URL dispatch (no network or launch)' (Join-Path $scratch.FullName 'owned-read-only-script-url.exe') @()
+    Invoke-Checked 'read-only script URL and local shortcuts (private roots and recorded open requests)' (Join-Path $scratch.FullName 'owned-read-only-script-url.exe') @()
+    Invoke-Checked 'six no-argument Windows shortcuts (owned argv probe)' $node @((Join-Path $repo 'scripts/ci/run-suite.mjs'), 'shortcuts')
+    Build-OwnedFixture 'local-client-picker' @(
+        'tests/selection-tests.c', 'memory.c', 'process.c', 'discovery.c', 'selection.c', 'assets.c'
+    ) @('/NODEFAULTLIB', '/SUBSYSTEM:CONSOLE', '/ENTRY:SelectionTestMain', 'kernel32.lib', 'shell32.lib',
+        'comdlg32.lib', 'advapi32.lib', 'ws2_32.lib', 'iphlpapi.lib', 'version.lib') @('/GS-', '/Gs9999999', '/Zl')
+    $picker = Join-Path $scratch.FullName 'local-client-picker.exe'
+    $sampleClient = Join-Path $scratch.FullName 'CXExam.exe'
+    Copy-Item -LiteralPath $picker -Destination $sampleClient
+    Invoke-Checked 'ordinary local chooser (confirm, cancel and request a scan)' $picker @('--local-picker', $sampleClient)
 
     if ($env:GITHUB_ACTIONS -ceq 'true') {
         if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
@@ -190,7 +224,7 @@ try {
         $oldCwd = [Environment]::CurrentDirectory
         try {
             [Environment]::CurrentDirectory = $repo
-            Invoke-Checked 'build the distinct signed-package input variant' $node @('build.mjs', '--ordinary-native')
+            Invoke-Checked 'build the shared browser extension for the signed package fixture' $node @('build.mjs')
         } finally {
             [Environment]::CurrentDirectory = $oldCwd
             Pop-Location
@@ -208,11 +242,11 @@ try {
             Invoke-Checked 'real ordinary Chrome and Edge result-only native channel' $node @(
                 'scripts/ci/ordinary-native-browser.mjs', (Join-Path $scratch.FullName 'ordinary-browser.exe')
             )
-            Invoke-Checked 'real Chrome first device admission and storage' $node @('--test', 'scripts/device-identity-persistence.browser.test.mjs')
+            Invoke-Checked 'real Chrome first device admission and storage' $node @('scripts/ci/run-suite.mjs', 'identity')
             $oldParameterParser = $env:CX_NATIVE_PARAMETER_PARSER_EXE
             try {
                 $env:CX_NATIVE_PARAMETER_PARSER_EXE = Join-Path $scratch.FullName 'native-parameter-export.exe'
-                Invoke-Checked 'native-only offline export through the actual Win32 parser' $node @('--test', 'scripts/windows-parameter-generator.test.mjs')
+                Invoke-Checked 'native-only offline export through the actual Win32 parser' $node @('scripts/ci/run-suite.mjs', 'preferences')
             } finally { $env:CX_NATIVE_PARAMETER_PARSER_EXE = $oldParameterParser }
         } finally {
             [Environment]::CurrentDirectory = $oldCwd
@@ -238,13 +272,13 @@ try {
         'selection.c', 'session.c', 'audit.c', 'config-store.c', 'diagnostics.c', 'elevation.c',
         'dpi.c', 'silent.c', 'purge.c', 'wipe.c', 'browser-extension.c', 'browser-session.c',
         'adapter-account.c', 'account-window.c', 'device-quota.c', 'script-lease.c', 'json.c', 'memory.c'
-    ) @('/SUBSYSTEM:WINDOWS', '/ENTRY:SilentEntryTestMain', 'kernel32.lib', 'shell32.lib', 'comdlg32.lib', 'ws2_32.lib',
+    ) @('/SUBSYSTEM:WINDOWS', '/ENTRY:SilentEntryTestMain', 'kernel32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib', 'shell32.lib', 'comdlg32.lib', 'ws2_32.lib',
         'advapi32.lib', 'iphlpapi.lib', 'version.lib')
     $previousSilentEntry = $env:CX_NATIVE_SILENT_ENTRY_EXE
     try {
         $env:CX_NATIVE_SILENT_ENTRY_EXE = Join-Path $scratch.FullName 'silent-entry-tests.exe'
         Push-Location -LiteralPath $repo
-        try { Invoke-Checked 'real silent CMD and actual HWND lifecycle' $node @('--test', 'scripts/windows-native-silent-entry.test.mjs') }
+        try { Invoke-Checked 'real silent CMD and actual HWND lifecycle' $node @('scripts/ci/run-suite.mjs', 'entry') }
         finally { Pop-Location }
     } finally { $env:CX_NATIVE_SILENT_ENTRY_EXE = $previousSilentEntry }
     $passed = $true
