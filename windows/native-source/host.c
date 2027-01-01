@@ -5035,7 +5035,18 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
     }
     h_client_pid = 0; h_duration = 0; h_bundles_completed = 0;
     if (options->silentScenario) {
-        cx_silent_init(&h_silent, TRUE);
+        if (options->selfDestructKeysSet) {
+            /* A managed bootstrap may explicitly send zero keys to disable only
+               the shortcut trigger. Fullscreen-exit cleanup remains part of
+               the silent profile. Older bootstraps omit the list entirely and
+               keep the historical two-key default. */
+            const WCHAR *keys[4];
+            int k;
+            for (k = 0; k < options->selfDestructKeyCount && k < 4; ++k) keys[k] = options->selfDestructKeys[k];
+            cx_silent_configure(&h_silent, keys, options->selfDestructKeyCount, TRUE);
+        } else {
+            cx_silent_init(&h_silent, TRUE);
+        }
         h_silent_active = TRUE;
         h_silent_simulate = options->silentDeleteSimulate;
     /* 兜底必须在第一次真实删除之前登记：关机自毁、开机续删与重启后删除。 */
@@ -5947,7 +5958,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
             : "\"selfDestructReleaseFiles\":false,\"traceOnlyCleanup\":true,");
         h_print_utf8(
             "\"wipePolicies\":[\"retry\",\"background\",\"ignore\",\"abort\"],\"wipeRetries\":[1,20],\"wipeRetryDelayMs\":[50,5000],"
-            "\"wipeRuntimeIntervalSec\":[1,86400],\"selfDestructDelayMs\":[0,60000],\"selfDestructKeyMax\":4,\"injectModes\":[\"auto\",\"cdp-port\",\"cdp-pipe\",\"dll-proxy\"],\"injectModeSupport\":{\"auto\":true,\"cdp-port\":true,\"cdp-pipe\":false,\"dll-proxy\":true},\"injectEvidence\":[\"endpoint-ready\",\"proxy-hook\",\"bundle-sentinel\"]}\n");
+            "\"wipeRuntimeIntervalSec\":[1,86400],\"selfDestructDelayMs\":[0,60000],\"selfDestructKeyMax\":4,\"injectModes\":[\"auto\",\"cdp-port\",\"cdp-pipe\",\"dll-proxy\"],\"injectModeSupport\":{\"auto\":true,\"cdp-port\":true,\"cdp-pipe\":false,\"dll-proxy\":true},\"injectEvidence\":[\"endpoint-ready\",\"proxy-hook\",\"bundle-sentinel\"],"
+            "\"scriptOptions\":{\"format\":1,\"snapshotSchema\":1,\"features\":[\"interaction.answerMode\",\"interaction.answerKey\",\"interaction.manualAnswerCount\",\"interaction.panelMode\",\"interaction.panelShortcut\",\"interaction.deepThinking\",\"interaction.debugMode\",\"interaction.exitShortcut\"]}}\n");
         h_out_flush();
         return 0;
     }
@@ -6166,8 +6178,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
 void __stdcall WinMainCRTStartup(void) {
     ExitProcess((UINT)WinMain(GetModuleHandleW(NULL), NULL, NULL, SW_HIDE));
 }
-
-
 
 
 

@@ -140,6 +140,7 @@ $assetSources = [ordered]@{
     PROXY_CRYPT32 = Join-Path $hookDir 'crypt32.dll'
     PROXY_IPHLPAPI = Join-Path $hookDir 'iphlpapi.dll'
     PROXY_OLEACC = Join-Path $hookDir 'oleacc.dll'
+    SCRIPT_OPTIONS = Join-Path $root 'windows\script-options-capabilities.json'
 }
 $resourceSource = Get-Content -LiteralPath (Join-Path $sourceRoot 'assets.rc.in') -Raw -Encoding UTF8
 foreach ($entry in $assetSources.GetEnumerator()) {
@@ -160,7 +161,7 @@ $resourceSource | Set-Content -LiteralPath $resourceFile -Encoding Unicode
 if ($LASTEXITCODE -ne 0) { throw 'Native resource compilation failed.' }
 $multiResourceFile = Join-Path $build 'multi-assets.rc'
 $multiResourceObject = Join-Path $build 'multi-assets.res'
-$multiResourceSource = (Get-Content -LiteralPath (Join-Path $sourceRoot 'multi-assets.rc.in') -Raw -Encoding UTF8).Replace('@APP_ICON@', $iconResourcePath).Replace('@PRACTICE_PAGE@', $practicePage).Replace('@WEBVIEW2_LOADER@', $webview2Loader)
+$multiResourceSource = (Get-Content -LiteralPath (Join-Path $sourceRoot 'multi-assets.rc.in') -Raw -Encoding UTF8).Replace('@APP_ICON@', $iconResourcePath).Replace('@PRACTICE_PAGE@', $practicePage).Replace('@WEBVIEW2_LOADER@', $webview2Loader).Replace('@SCRIPT_OPTIONS@', (Resolve-Path -LiteralPath $assetSources['SCRIPT_OPTIONS']).Path.Replace('\', '\\'))
 $multiResourceSource | Set-Content -LiteralPath $multiResourceFile -Encoding Unicode
 & $resourceCompiler /nologo ('/i' + $sourceRoot) ('/fo' + $multiResourceObject) $multiResourceFile
 if ($LASTEXITCODE -ne 0) { throw 'Multi-file icon compilation failed.' }
