@@ -90,10 +90,24 @@ async function startAlert(frame) {
   });
 }
 
+async function clickTopButton(page, selector) {
+  // SweetAlert briefly shows the popup at opacity 0 before starting its slide.
+  // Wait for the final hit target before Puppeteer samples mouse coordinates.
+  await page.waitForFunction((selector) => {
+    const button = document.querySelector(selector);
+    const popup = button?.closest('.swal2-popup:not(.swal2-hide)');
+    if (!popup || button.disabled || getComputedStyle(popup).opacity !== '1' ||
+        popup.getAnimations().some((animation) => animation.playState !== 'finished')) return false;
+    const rect = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  }, {}, selector);
+  await page.click(selector);
+}
+
 async function confirmAlert(page, frame) {
   await page.waitForSelector('.swal2-confirm', { visible: true });
   assert.equal(await frame.$('.swal2-container'), null);
-  await page.click('.swal2-confirm');
+  await clickTopButton(page, '.swal2-confirm');
   await frame.waitForFunction(() => window.__resolved === true);
 }
 
@@ -170,7 +184,7 @@ test('cross-origin confirmation cancellation denial and timer results return to 
         void window.__modalTest.confirm('Confirm in the top page').then((result) => { window.__result = result; });
       });
       await page.waitForSelector(button, { visible: true });
-      await page.click(button);
+      await clickTopButton(page, button);
       await frame.waitForFunction(() => typeof window.__result === 'boolean');
       assert.equal(await frame.evaluate(() => window.__result), expected);
     }
@@ -179,7 +193,7 @@ test('cross-origin confirmation cancellation denial and timer results return to 
       void window.__modalTest.alert({ content: 'Optional denial', denyButtonText: 'Skip', onDeny: () => { window.__denied = true; } });
     });
     await page.waitForSelector('.swal2-deny', { visible: true });
-    await page.click('.swal2-deny');
+    await clickTopButton(page, '.swal2-deny');
     await frame.waitForFunction(() => window.__denied === true);
     assert.equal(await frame.evaluate(() => window.__modalTest.confirm({
       content: 'Default on timer', timer: 80, defaultConfirmed: true
@@ -210,7 +224,7 @@ test('automatic-answer confirmation ignores backdrop and Escape dismissal while 
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(await frame.evaluate(() => window.__settled), false);
     assert.equal(await page.$$eval('.swal2-container', (elements) => elements.length), 1);
-    await page.click('.swal2-confirm');
+    await clickTopButton(page, '.swal2-confirm');
     await frame.waitForFunction(() => window.__settled === true);
     assert.equal(await frame.evaluate(() => window.__result), true);
 
@@ -218,7 +232,7 @@ test('automatic-answer confirmation ignores backdrop and Escape dismissal while 
     await page.mouse.click(3, 3);
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(await frame.evaluate(() => window.__settled), false);
-    await page.click('.swal2-cancel');
+    await clickTopButton(page, '.swal2-cancel');
     await frame.waitForFunction(() => window.__settled === true);
     assert.equal(await frame.evaluate(() => window.__result), false);
 
@@ -253,7 +267,7 @@ test('removing a cross-origin caller leaves the top alert usable for a replaceme
     await startAlert(frame);
     await page.waitForSelector('.swal2-confirm', { visible: true });
     await page.$eval('iframe', (element) => element.remove());
-    await page.click('.swal2-confirm');
+    await clickTopButton(page, '.swal2-confirm');
     const replacement = await addFrame(page, 'b.chaoxing.com');
     await installRuntime(replacement);
     await startAlert(replacement);
