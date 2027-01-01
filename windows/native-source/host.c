@@ -5005,9 +5005,8 @@ static BOOL h_run(CX_OPTIONS *options, WCHAR *error, DWORD errorCap) {
         if (auditError[0]) h_audit_event("warn", "audit", "本地日志文件暂不可用，继续使用内存缓冲与远端上报");
         {
             char osVer[64], startMsg[256];
-            BOOL isAdmin = FALSE;
+            BOOL isAdmin = cx_log_process_is_elevated();
             cx_log_os_version_utf8(osVer, sizeof(osVer));
-            (void)cx_elevation_query(&isAdmin);
             wsprintfA(startMsg, "原生考试宿主已启动（宿主PID=%lu，系统=%s，宿主架构=x86，管理员权限=%s，打包形态=%s）",
                       (unsigned long)GetCurrentProcessId(), osVer,
                       isAdmin ? "是" : "否",
@@ -5526,8 +5525,8 @@ done:
                           "宿主结束运行，正在主动关闭仍在运行的托管考试客户端（客户端PID=%lu，宿主停止原因=%s(%s)）",
                           (unsigned long)h_client_pid, cx_log_stop_reason_zh(stopCode), stopCode);
                 h_audit_event("warn", "client-exit", killMsg);
-                proc_stop_owned(h_client_pid); WaitForSingleObject(client, 5000);
             }
+            proc_stop_owned(h_client_pid); WaitForSingleObject(client, 5000);
         }
         h_client_handle = NULL;
         CloseHandle(client);

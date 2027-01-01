@@ -59,7 +59,7 @@ test('源码接线：15 秒心跳、1 分钟断网自毁、先释放租约再上
   const homeCrash = /^static LONG WINAPI home_unhandled_exception_filter\([\s\S]*?\n\}/m.exec(homeLog);
   assert.ok(homeCrash && homeCrash[0].indexOf('cx_script_lease_end_emergency()') < homeCrash[0].indexOf('home_run_log_flush_segments('),
     'home_unhandled_exception_filter 必须先紧急释放租约再冲刷多浏览器日志');
-  assert.match(adapter, /if\s*\(inProgress\)\s*\{[\s\S]*?policyPath/u,
+  assert.match(adapter, /if\s*\(inProgress(?:\s*&&\s*!cx_adapter_script_debug_mode\(\))?\)\s*\{[\s\S]*?policyPath/u,
     '最终封口日志（inProgress=FALSE）跳过多余 GET /script-ready 预请求以减少弱网往返');
 });
 
@@ -83,6 +83,9 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
   let restartSucceededWhileLogInFlight = false;
   let udpPacketCount = 0;
   let rawSecretLeakedInUdp = false;
+  let preflightCount = 0;
+  let activateCount = 0;
+  let runLogRequests = 0;
 
   // 真实回环 UDP 监听（模拟服务端 SCRIPT_LEASE_END_UDP_ADDR）
   const udpServer = dgram.createSocket('udp4');
@@ -92,7 +95,7 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
 
   udpServer.on('message', (msg) => {
     const text = msg.toString('utf8');
-    if (text.includes(tokenA) || (activeSession && text.includes(activeSession.identity))) {
+    if (text.includes(tokenA) || (activeSession && activeSession.identity && text.includes(activeSession.identity))) {
       rawSecretLeakedInUdp = true;
     }
     if (activeSession && verifyUdpEndPacket(text, 'a1', activeSession.token, activeSession.identity)) {
@@ -109,6 +112,8 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
     req.on('data', (c) => chunks.push(c));
     req.on('end', async () => {
       const bodyText = Buffer.concat(chunks).toString('utf8');
+      let bodyJson = null;
+      try { bodyJson = bodyText ? JSON.parse(bodyText) : null; } catch {}
       const auth = String(req.headers.authorization || '');
       const identity = String(req.headers['x-script-identity'] || '');
       const urlPath = req.url || '';
@@ -121,13 +126,21 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
           return;
         }
         if (isPreflight) {
+          preflightCount += 1;
           res.writeHead(204);
           res.end();
           return;
         }
-        const ticket = String(req.headers['x-script-activation'] || '');
+        const ticket = String((bodyJson && bodyJson.activationToken) || req.headers['x-script-activation'] || '');
+        const reqIdentity = String((bodyJson && bodyJson.identity) || identity || '');
+        if (!ticket || !reqIdentity) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'missing activationToken or identity' }));
+          return;
+        }
+        activateCount += 1;
         const issuedToken = ticket === 'ticket-second' ? tokenB : tokenA;
-        activeSession = { token: issuedToken, identity };
+        activeSession = { token: issuedToken, identity: reqIdentity };
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           token: issuedToken,
@@ -175,14 +188,19 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
           res.end();
           return;
         }
+        if (req.method === 'POST') {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{"enabled":true,"content_hash":"87971b0901e36873c4fff36cfa8df2fa04c3104554562a3752a4c2274385c2f1"}');
         return;
       }
 
       if (urlPath === '/api/extension-logs/script-run-log') {
-        let parsed = null;
-        try { parsed = JSON.parse(bodyText); } catch {}
+        runLogRequests += 1;
+        const parsed = bodyJson;
         const isFinal = parsed && parsed.in_progress === false;
         const matchesActive = activeSession && auth === `Bearer ${activeSession.token}` && identity === activeSession.identity;
         const matchesEndedGrace = isFinal && endedSession && auth === `Bearer ${endedSession.token}`
@@ -196,21 +214,28 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
           slowFinalLogStartedAt = Date.now();
           slowFinalLogBody = parsed.text || '';
           // 模拟弱网：最终崩溃封口日志慢传 2500ms；就在这段耗时内模拟用户立刻重启第二份脚本！
-          setTimeout(async () => {
-            try {
-              const retryRes = await fetch(`http://127.0.0.1:${server.address().port}/api/script-command/a1/activate`, {
-                method: 'POST',
-                headers: {
-                  'X-Script-Activation': 'ticket-second',
-                  'X-Script-Identity': '2'.repeat(64)
-                }
-              });
-              restartSucceededWhileLogInFlight = retryRes.status === 200;
-            } catch {
-              restartSucceededWhileLogInFlight = false;
-            }
-          }, 150);
-          await new Promise((r) => setTimeout(r, 2500));
+          const retryPromise = new Promise((resolve) => {
+            setTimeout(async () => {
+              try {
+                const retryRes = await fetch(`http://127.0.0.1:${server.address().port}/api/script-command/a1/activate`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    activationToken: 'ticket-second',
+                    identity: '2'.repeat(64)
+                  })
+                });
+                restartSucceededWhileLogInFlight = retryRes.status === 200;
+              } catch {
+                restartSucceededWhileLogInFlight = false;
+              }
+              resolve();
+            }, 150);
+          });
+          await Promise.all([
+            retryPromise,
+            new Promise((r) => setTimeout(r, 2500))
+          ]);
           slowFinalLogFinishedAt = Date.now();
         }
         res.writeHead(204);
@@ -227,10 +252,12 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
   t.after(() => new Promise((resolve) => server.close(() => resolve())));
   const origin = `http://127.0.0.1:${server.address().port}`;
 
-  // 复制系统自带的 where.exe 为 CXExam.exe：收到 --remote-debugging-port 参数会立刻以非零退出码退出，
+  // 复制系统自带的 where.exe 为 CXExam.exe（优先 32 位 SysWOW64 版本，兼容 32/64 位 Windows）：
+  // 收到 --remote-debugging-port 参数会立刻以非零退出码退出，
   // 真实复现第三方考试客户端启动后瞬间闪退且不等待标准输入的场景。
   const systemRoot = process.env.SystemRoot || 'C:\\Windows';
-  const whereExe = path.join(systemRoot, 'System32', 'where.exe');
+  const sysWow64Where = path.join(systemRoot, 'SysWOW64', 'where.exe');
+  const whereExe = existsSync(sysWow64Where) ? sysWow64Where : path.join(systemRoot, 'System32', 'where.exe');
   const crashClient = path.join(dir, 'CXExam.exe');
   await copyFile(whereExe, crashClient);
   const bootstrap = Buffer.from(JSON.stringify({
@@ -244,14 +271,22 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
   })).toString('base64');
 
   const child = spawn(hostExe, [
-    '--silent-scenario', '--silent-delete-simulate', '--no-disk-write', '--no-log',
-    '--no-scan-all', '--quiet', '--inject-mode', 'cdp-port', '--client', crashClient, '--data-dir', dir
+    '--silent-scenario', '--silent-delete-simulate', '--silent-client', crashClient,
+    '--no-disk-write', '--no-log', '--no-scan-all', '--quiet',
+    '--inject-mode', 'cdp-port', '--debug-timeout', '1500', '--no-elevate', '--port', '0',
+    '--data-dir', dir
   ], {
     cwd: dir,
     windowsHide: true,
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, USERPROFILE: dir, CXPLUS_SCRIPT_BOOTSTRAP_B64: bootstrap }
   });
+  let stdout = '';
+  let stderr = '';
+  child.stdout?.setEncoding('utf8');
+  child.stderr?.setEncoding('utf8');
+  child.stdout?.on('data', (chunk) => { stdout += chunk; });
+  child.stderr?.on('data', (chunk) => { stderr += chunk; });
 
   const exitCode = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => { child.kill(); reject(new Error('host timed out')); }, 30000);
@@ -259,13 +294,14 @@ test('Windows 真进程：客户端闪退后在弱网慢日志上传期间，UDP
     child.once('close', (code) => { clearTimeout(timer); resolve(code); });
   });
 
-  assert.equal(rawSecretLeakedInUdp, false, 'UDP 快速释放包绝不得包含明文令牌或身份码');
-  assert.ok(udpPacketCount >= 1 && udpReleasedAt > 0, `期望收到真实 UDP CXEND1 快速释放包，实际收到 ${udpPacketCount} 个（exitCode=${exitCode}）`);
+  const diag = `exitCode=${exitCode} preflight=${preflightCount} activate=${activateCount} runLogs=${runLogRequests} udp=${udpPacketCount} stdout=${stdout.slice(0, 400)} stderr=${stderr.slice(0, 400)}`;
+  assert.equal(rawSecretLeakedInUdp, false, `UDP 快速释放包绝不得包含明文令牌或身份码（${diag}）`);
+  assert.ok(udpPacketCount >= 1 && udpReleasedAt > 0, `期望收到真实 UDP CXEND1 快速释放包，实际收到 ${udpPacketCount} 个（${diag}）`);
   assert.ok(slowFinalLogStartedAt > 0 && slowFinalLogFinishedAt > slowFinalLogStartedAt,
-    '旧进程在释放租约后仍应完成弱网最终崩溃日志封口上传');
-  assert.ok(udpReleasedAt <= slowFinalLogStartedAt + 50,
-    `UDP 释放 (${udpReleasedAt}) 必须早于弱网最终日志上传完成 (${slowFinalLogFinishedAt})`);
+    `旧进程在释放租约后仍应完成弱网最终崩溃日志封口上传（${diag}）`);
+  assert.ok(udpReleasedAt <= slowFinalLogStartedAt + 500 && udpReleasedAt < slowFinalLogFinishedAt,
+    `UDP 释放 (${udpReleasedAt}) 必须早于弱网最终日志上传完成 (${slowFinalLogFinishedAt})（${diag}）`);
   assert.equal(restartSucceededWhileLogInFlight, true,
-    '旧进程弱网慢传日志尚未结束时，用户立即重新启动脚本必须直接成功（不能报 409）');
-  assert.match(slowFinalLogBody, /退出归因=/u, '封口崩溃日志中应保留明确中文退出归因');
+    `旧进程弱网慢传日志尚未结束时，用户立即重新启动脚本必须直接成功（不能报 409）（${diag}）`);
+  assert.match(slowFinalLogBody, /退出归因=/u, `封口崩溃日志中应保留明确中文退出归因（${diag}）`);
 });

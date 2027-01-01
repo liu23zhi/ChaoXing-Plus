@@ -212,6 +212,21 @@ static void cx_log_os_version_utf8(char *out, DWORD cap) {
     }
 }
 
+/* 仅用于启动诊断日志查询当前进程是否具备管理员权限，不经由提权决策入口 cx_elevation_query。 */
+static BOOL cx_log_process_is_elevated(void) {
+    HANDLE token = NULL;
+    TOKEN_ELEVATION info;
+    DWORD size = 0;
+    BOOL elevated = FALSE;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return FALSE;
+    ZeroMemory(&info, sizeof(info));
+    if (GetTokenInformation(token, TokenElevation, &info, sizeof(info), &size)) {
+        elevated = info.TokenIsElevated != 0;
+    }
+    CloseHandle(token);
+    return elevated;
+}
+
 /* 提取异常地址所属模块的纯文件名（绝不输出含用户名的本地路径）和 RVA 偏移。 */
 static void cx_log_module_from_addr(PVOID addr, char *nameOut, DWORD nameCap, DWORD *rvaOut) {
     HMODULE mod = NULL;

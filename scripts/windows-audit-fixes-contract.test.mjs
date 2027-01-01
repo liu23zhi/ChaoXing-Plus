@@ -65,7 +65,8 @@ test('P0-3: remote destruct transitions silent state machine, skips confirm/dela
   assert.match(reqFn, /h_report\.stopReason = "remote-destruct";/);
   assert.match(reqFn, /h_silent_begin_destruct_ex\(FALSE, TRUE\);/);
 
-  assert.match(sessionInc, /if \(h_remote_destruct_requested\(\)\s*\|\|\s*\(h_silent_done && InterlockedCompareExchange\(&h_silent_destruct_requested, FALSE, FALSE\)\)\)/);
+  assert.match(sessionInc, /if \(h_remote_destruct_requested\(\)\) \{[\s\S]{0,200}ok = TRUE;\s*goto done;\s*\}/);
+  assert.match(sessionInc, /if \(h_silent_done && InterlockedCompareExchange\(&h_silent_destruct_requested, FALSE, FALSE\)\) \{[\s\S]{0,240}ok = TRUE;\s*goto done;\s*\}/);
   assert.match(hostC, /options->selfDestructCompleted = TRUE; ok = TRUE; h_exit_code = 0;\s*if \(!h_report\.stopReason \|\| lstrcmpA\(h_report\.stopReason, "remote-destruct"\) != 0\)/);
 });
 
@@ -350,11 +351,23 @@ test('P3-20: handle leaks, preflight query append, noDiskWrite sim guard, option
   assert.doesNotMatch(debugCmd, /--stage-boot/);
 });
 
+test('host.c startup log avoids cx_elevation_query inflation and done: always stops owned client on failure', () => {
+  const hostC = readWin('native-source/host.c');
+  const crashUtil = readWin('native-source/crash-log-util.h');
+  const runFn = fnBody(hostC, 'static BOOL h_run(');
+
+  assert.match(crashUtil, /static BOOL cx_log_process_is_elevated\(void\)/);
+  assert.match(runFn, /BOOL isAdmin = cx_log_process_is_elevated\(\);/);
+  assert.doesNotMatch(runFn, /cx_elevation_query\(/);
+  assert.match(runFn, /if \(!options->selfDestructCompleted && \(!ok \|\| options->stopClientOnExit \|\| cx_script_lease_active\(\)\)\) \{\s*if \(h_client_pid && proc_alive\(h_client_pid\)\) \{[\s\S]*?h_audit_event\("warn", "client-exit", killMsg\);\s*\}\s*proc_stop_owned\(h_client_pid\); WaitForSingleObject\(client, 5000\);/);
+});
+
 test('NODEFAULTLIB guard: modified native C sources introduce no forbidden CRT calls', () => {
   const files = [
     'native-source/silent.c',
     'native-source/host.c',
     'native-source/host-session.inc',
+    'native-source/crash-log-util.h',
     'native-source/purge.c',
     'native-source/wipe.c',
     'native-source/net.c',

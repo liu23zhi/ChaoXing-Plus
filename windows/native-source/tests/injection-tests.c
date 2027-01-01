@@ -716,19 +716,30 @@ static void test_bundle_sentinel(void) {
     }
 
     /* #2 探测次数用尽仍未确认 → bundleInPage=false 且 bundleSentinelRejected=false（不诬告）
-       这条正是当前缺陷的钉子：绝不该把"我没问到"记成"页面说没跑"。 */
+       这条正是当前缺陷的钉子：绝不该把"我没问到"记成"页面说没跑"。
+       前 6 次按 H_BUNDLE_PROBE_INTERVAL_MS（500ms）重试，后续按弱网退避 H_BUNDLE_PROBE_SLOW_INTERVAL_MS（1500ms）重试。 */
     ZeroMemory(&h_report, sizeof(h_report)); ZeroMemory(&page, sizeof(page));
     page.ws = (NET_WS *)1; page.nextId = 1;
     scriptReplyMode = 2; calls = 0; transportErrorMode = FALSE; /* 永远 undefined */
     h_schedule_bundle_probe(&page);
     {
         DWORD i;
+        BOOL slowBackoffRespected = TRUE;
         for (i = 0; i < H_BUNDLE_PROBE_MAX + 3; ++i) {
-            T89_ADVANCE_MS(H_BUNDLE_PROBE_INTERVAL_MS + 1);
+            if (i == 6) {
+                /* 第 6 次探针结束后必须进入 1500ms 弱网慢探间隔，仅推进 501ms 不得提前触发第 7 次。 */
+                T89_ADVANCE_MS(H_BUNDLE_PROBE_INTERVAL_MS + 1);
+                h_probe_bundle_sentinel(&page);
+                if (page.bundleProbeCount != 6) slowBackoffRespected = FALSE;
+                T89_ADVANCE_MS(H_BUNDLE_PROBE_SLOW_INTERVAL_MS - H_BUNDLE_PROBE_INTERVAL_MS);
+            } else {
+                T89_ADVANCE_MS((i < 6 ? H_BUNDLE_PROBE_INTERVAL_MS : H_BUNDLE_PROBE_SLOW_INTERVAL_MS) + 1);
+            }
             h_probe_bundle_sentinel(&page);
         }
         check("t89 #2 exhausted probes stay unconfirmed and never claim the page rejected",
-              !h_report.injectEvidence.bundleInPage
+              slowBackoffRespected
+              && !h_report.injectEvidence.bundleInPage
               && !h_report.injectEvidence.bundleSentinelRejected
               && page.bundleProbeCount == H_BUNDLE_PROBE_MAX);
     }

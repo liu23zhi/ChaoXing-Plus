@@ -469,7 +469,7 @@ BOOL test_http_get_timeout(USHORT port, const char *path, char **body, DWORD *le
     *body = NULL; *length = 0; h_error(error, cap, L"fixture blocks HTTP without network I/O"); return FALSE;
 }
 static void check(BOOL ok, const char *name) {
-    h_print_utf8(ok ? "PASS " : "FAIL "); h_print_utf8(name); h_print_utf8("\n"); if (!ok) ++failures;
+    h_print_utf8(ok ? "\nPASS " : "\nFAIL "); h_print_utf8(name); h_print_utf8("\n"); if (!ok) ++failures;
 }
 static void reset(void) {
     DWORD i;
