@@ -4,13 +4,13 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:https';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
 import { diagnosticBrowserArgs, openDiagnosticPage } from './test-helpers/local-diagnostic-page.mjs';
+import { openssl } from './test-helpers/openssl.mjs';
 
 const deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 const deviceCredential = 'agd_' + 'a'.repeat(43);
@@ -52,8 +52,6 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   const ext = join(root,'extension');
   await cp(resolve('dist'),ext,{recursive:true});
   const certFile=join(root,'tls.crt'), keyFile=join(root,'tls.key');
-  const windowsGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe');
-  const openssl = process.platform === 'win32' && existsSync(windowsGit) ? windowsGit : 'openssl';
   execFileSync(openssl,['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=owned-withdrawal',
     '-addext','subjectAltName=IP:127.0.0.1,DNS:fixture.chaoxing.com','-keyout',keyFile,'-out',certFile], {stdio:'ignore',windowsHide:true});
   const cert=await readFile(certFile), key=await readFile(keyFile);
@@ -112,9 +110,9 @@ test('real owned Chromium: source save, two-stage private withdrawal, cross-tab 
   listener.listen(0,'127.0.0.1');await once(listener,'listening');
   const base='https://127.0.0.1:'+listener.address().port;
   await writeFile(join(ext,'extension-agreement-config.js'),'export const defaultBase = '+JSON.stringify(base)+';\n');
-  browser=await puppeteer.launch({headless:true,pipe:true,enableExtensions:true,executablePath:process.env.CX_BROWSER_EXECUTABLE,
+  browser=await puppeteer.launch({headless:true,pipe:true,enableExtensions:[ext],executablePath:process.env.CX_BROWSER_EXECUTABLE,
     userDataDir:join(root,'profile'),args:[...diagnosticBrowserArgs.map(arg=>arg.replace('MAP * ~NOTFOUND','MAP fixture.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND')),
-      '--load-extension='+ext,'--ignore-certificate-errors-spki-list='+pin]});
+      '--ignore-certificate-errors-spki-list='+pin]});
   const worker=await browser.waitForTarget(target=>target.type()==='service_worker'&&
     /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()),{timeout:15000});
   const readerURL=new URL('extension-agreement.html',worker.url()).href;

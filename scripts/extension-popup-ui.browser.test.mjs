@@ -466,7 +466,7 @@ test('real ordinary extension reload keeps older stored preferences and never re
   if (baseline !== dist) {
     // Replacing an unpacked directory while the browser is closed does not
     // reinstall its service worker. Exercise the explicit developer reload.
-    const id = await browser.installExtension(ext);
+    const { id } = await browser.installExtension(ext);
     assert.equal(id, new URL(previous.address).hostname);
     next.page = await browser.newPage();
     await next.page.goto(next.address);

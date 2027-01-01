@@ -128,6 +128,13 @@ export function verifyJob(job, dir = reportDir) {
     if (lines[0] !== 'TAP version 13' ||
         lines[files.length + 1] !== 'ok ' + (files.length + 1) + ' - ' + suite + ' verification' ||
         lines[files.length + 2] !== '1..' + (files.length + 1)) throw Error('Unverified invocation: ' + suite);
+    // report() writes a single TAP plan. Only source can append a Node coverage table.
+    const tail = lines.slice(files.length + 3);
+    if (tail.at(-1) === '') tail.pop();
+    const isCoverage = suite === 'source' && tail.length >= 3 &&
+      tail[0] === '# start of coverage report' && tail.at(-1) === '# end of coverage report' &&
+      tail.slice(1, -1).every(row => row.startsWith('# ') && row !== tail[0] && row !== tail.at(-1));
+    if (tail.length && !isCoverage) throw Error('Unexpected report content: ' + suite);
     files.forEach((file, i) => {
       const prefix = 'ok ' + (i + 1) + ' - ' + file + ' ';
       const record = lines[i + 1];

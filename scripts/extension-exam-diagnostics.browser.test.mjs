@@ -128,14 +128,28 @@ test('packed MV3 requires agreement on exam pages without invoking the preview a
   const checkBlocked = async (path, entry, frame, reason) => {
     const before = statusReads;
     const output = await open(path, inFrame('runtime-ready', frame), inFrame('entry-skipped', frame));
-    assert.ok(output.some(record => record.event === 'runtime-ready' && record.frame === frame), JSON.stringify(output));
-    assert.deepEqual(output.filter(record => record.event === 'entry-skipped'),
-      [{ mode: 'browser-extension', event: 'entry-skipped', entry, frame, reason }], JSON.stringify(output));
-    assert.ok(output.every(record => ['runtime-waiting', 'runtime-ready', 'entry-skipped'].includes(record.event)), JSON.stringify(output));
     const expected = frame === 'top' ? path : answering + '?enc=' + privateMarker;
     const exam = page.frames().find(candidate => candidate.url() === origin + expected);
     assert.ok(exam);
     assert.equal(exam === page.mainFrame(), frame === 'top');
+    const ready = output.some(inFrame('runtime-ready', frame));
+    if (frame === 'iframe' && !ready) {
+      // The hosted reporter keeps error codes but discards assertion values.
+      // Record only fixed markers, never a URL, raw console text or response.
+      const loaded = await exam.evaluate(() => document.readyState === 'complete');
+      const code = [
+        'ERR_IFRAME_READY_MISSING', loaded ? 'LOADED' : 'LOADING',
+        output.some(inFrame('runtime-waiting', frame)) ? 'WAIT' : 'NO_WAIT',
+        output.some(inFrame('entry-skipped', frame)) ? 'SKIP' : 'NO_SKIP',
+        statusReads > before ? 'STATUS' : 'NO_STATUS',
+        errors.length ? 'PAGE_ERROR' : 'NO_ERROR'
+      ].join('_');
+      throw Object.assign(new Error('The owned iframe did not report runtime-ready'), { code });
+    }
+    assert.ok(ready, JSON.stringify(output));
+    assert.deepEqual(output.filter(record => record.event === 'entry-skipped'),
+      [{ mode: 'browser-extension', event: 'entry-skipped', entry, frame, reason }], JSON.stringify(output));
+    assert.ok(output.every(record => ['runtime-waiting', 'runtime-ready', 'entry-skipped'].includes(record.event)), JSON.stringify(output));
     assert.equal(await exam.evaluate(() => window.previewCalls), 0);
     assert.equal(await exam.$('.swal2-confirm'), null);
     if (reason === 'agreement-required') {

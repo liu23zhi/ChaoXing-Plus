@@ -62,6 +62,48 @@ test('job verification rejects an omitted earlier run, short counts or incomplet
   assert.throws(() => verifyJob('service-contract', dir), /Unverified invocation/);
 });
 
+test('job reports end at the plan except for one source coverage block', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx report '));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const plan = JSON.parse(readFileSync(new URL('./test-manifest.json', import.meta.url), 'utf8'));
+  const coverage = [
+    '# start of coverage report',
+    '# ----------------------------',
+    '# all files | 100.00 | 100.00 | 100.00 | ',
+    '# end of coverage report',
+  ].join('\r\n');
+  const report = suite => {
+    const files = plan.suites[suite];
+    return [
+      'TAP version 13',
+      ...files.map((file, i) => `ok ${i + 1} - ${file} (1/1 passed)`),
+      `ok ${files.length + 1} - ${suite} verification`, `1..${files.length + 1}`, ''
+    ].join('\r\n');
+  };
+  for (const suite of plan.jobs['windows-native'].filter(id => id !== 'shortcuts')) {
+    writeFileSync(join(dir, suite + '.tap'), report(suite));
+  }
+  const native = () => verifyJob('windows-native', dir);
+  assert.throws(native, /shortcuts\.tap/);
+  const shortcuts = join(dir, 'shortcuts.tap');
+  writeFileSync(shortcuts, report('shortcuts'));
+  native();
+  for (const extra of ['not ok 3 - late failure\n', report('shortcuts'), coverage]) {
+    writeFileSync(shortcuts, report('shortcuts') + extra);
+    assert.throws(native, /Unexpected report content: shortcuts/);
+  }
+
+  const source = () => verifyJob('source-checks', dir);
+  const writeSource = tail => writeFileSync(join(dir, 'source.tap'), report('source') + tail);
+  writeSource(coverage + '\r\n');
+  source();
+  for (const extra of [coverage + '\n' + coverage, coverage + '\nnot ok 1 - failed',
+    coverage.replace('# end', 'not ok 1 - failed\n# end'), '# start of coverage report\n']) {
+    writeSource(extra);
+    assert.throws(source, /Unexpected report content: source/);
+  }
+});
+
 test('hosted diagnostics show test source coordinates but omit raw provider errors', () => {
   assert.equal(failureContext("  error: 'OWNED_SESSION_WINDOW_NOT_FOUND'"), 'OWNED_SESSION_WINDOW_NOT_FOUND');
   assert.equal(failureContext('    at test (file:///temp/private/scripts/ci/example.test.mjs:7:9)'), 'scripts/ci/example.test.mjs:7:9');

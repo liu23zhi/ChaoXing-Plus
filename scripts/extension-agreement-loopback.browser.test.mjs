@@ -125,11 +125,11 @@ test('built MV3: private HTTP requires deliberate source confirmation before con
     await cp(resolve('dist'), extension, { recursive: true });
     await writeFile(join(extension, 'extension-agreement-config.js'), 'export const defaultBase = ' + JSON.stringify(base) + ';\n');
     browser = await puppeteer.launch({
-      executablePath: process.env.CX_BROWSER_EXECUTABLE, headless: true, pipe: true, enableExtensions: true,
+      executablePath: process.env.CX_BROWSER_EXECUTABLE, headless: true, pipe: true, enableExtensions: [extension],
       userDataDir: join(root, 'profile'),
       args: ['--no-sandbox', '--disable-background-networking', '--disable-component-update',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE ::1',
-        '--proxy-server=' + base, '--load-extension=' + extension]
+        '--proxy-server=' + base]
     });
     const worker = await browser.waitForTarget(target => target.type() === 'service_worker' &&
       /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()), { timeout: 15000 });

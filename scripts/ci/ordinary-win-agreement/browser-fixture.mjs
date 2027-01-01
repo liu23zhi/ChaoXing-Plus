@@ -172,13 +172,13 @@ export async function launchOwnedBrowser(puppeteer, directory, profile, identity
   const browser = await puppeteer.launch({
     headless: true,
     pipe: true,
-    // Chrome for Testing loads this exact fixture at startup, without relying
-    // on CDP Extensions.loadUnpacked availability or its asynchronous install.
-    enableExtensions: true,
+    // Install just the temporary fixture. The worker handshake below
+    // still has to confirm the expected extension identity and readiness.
+    enableExtensions: [directory],
     userDataDir: profile,
     executablePath: process.env.CX_BROWSER_EXECUTABLE || undefined,
     env: browserEnvironment(),
-    args: [...diagnosticBrowserArgs, '--load-extension=' + directory],
+    args: diagnosticBrowserArgs,
     timeout: 25_000,
     protocolTimeout: 15_000,
     signal

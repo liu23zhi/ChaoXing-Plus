@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, X509Certificate } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { appendFile, cp, readFile, writeFile } from 'node:fs/promises';
 import { createServer as createHTTPServer } from 'node:http';
 import { createServer } from 'node:https';
@@ -11,6 +10,7 @@ import { join, resolve } from 'node:path';
 import puppeteer from 'puppeteer';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs';
+import { openssl } from './test-helpers/openssl.mjs';
 
 // Build in the disposable profile's parent without touching either release
 // directory. The real worker verifies the sender and private session locator.
@@ -74,8 +74,6 @@ for (const address of ['HTTPS', 'literal loopback HTTP']) test(
         && name === 'org.cxplus.ordinary_' + input.instance.replaceAll('-', '')});
     };
   `);
-  const windowsGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe');
-  const openssl = process.platform === 'win32' && existsSync(windowsGit) ? windowsGit : 'openssl';
   const certPath = join(dir, 'cert.pem'), keyPath = join(dir, 'key.pem');
   execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-subj', '/CN=fixture.chaoxing.com', '-addext', 'subjectAltName=DNS:fixture.chaoxing.com',
@@ -114,9 +112,9 @@ for (const address of ['HTTPS', 'literal loopback HTTP']) test(
     t.after(async () => { api.closeAllConnections(); await new Promise(resolve => api.close(resolve)); });
     base = 'http://127.0.0.1:' + api.address().port;
   }
-  const browser = await puppeteer.launch({ headless: true, pipe: true, enableExtensions: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
+  const browser = await puppeteer.launch({ headless: true, pipe: true, enableExtensions: [ext], executablePath: process.env.CX_BROWSER_EXECUTABLE,
     userDataDir: join(dir, 'profile'), args: [...diagnosticBrowserArgs.map(s => s.replace('MAP * ~NOTFOUND', 'MAP fixture.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND')),
-      '--load-extension=' + ext, '--ignore-certificate-errors-spki-list=' + pin] });
+      '--ignore-certificate-errors-spki-list=' + pin] });
   t.after(() => browser.close());
   const target = await browser.waitForTarget(item => item.type() === 'service_worker' && item.url().endsWith('/extension-worker.js'));
   const worker = await target.worker();
@@ -158,9 +156,9 @@ for (const address of ['HTTPS', 'literal loopback HTTP']) test(
     assert.ok(file.length > 100 && !file.includes('owned answer') && !file.includes(token));
     assert.equal(await page.evaluate(() => localStorage.getItem('common.apps.question-caches')), null);
     assert.equal(await worker.evaluate(async () => Object.hasOwn(await chrome.storage.local.get(null), 'common.apps.question-caches')), false);
-    const other = await puppeteer.launch({ headless: true, pipe: true, enableExtensions: true, executablePath: process.env.CX_BROWSER_EXECUTABLE,
+    const other = await puppeteer.launch({ headless: true, pipe: true, enableExtensions: [ext], executablePath: process.env.CX_BROWSER_EXECUTABLE,
       userDataDir: join(dir, 'other-profile'), args: [...diagnosticBrowserArgs.map(s => s.replace('MAP * ~NOTFOUND', 'MAP fixture.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND')),
-        '--load-extension=' + ext, '--ignore-certificate-errors-spki-list=' + pin] });
+        '--ignore-certificate-errors-spki-list=' + pin] });
     try {
       const w = await (await other.waitForTarget(t => t.type() === 'service_worker' && t.url().endsWith('/extension-worker.js'))).worker();
       // Only the encrypted native file crosses between profiles, never browser

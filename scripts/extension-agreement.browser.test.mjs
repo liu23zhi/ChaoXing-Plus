@@ -4,10 +4,11 @@ import { createServer } from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import puppeteer from 'puppeteer';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
+import { openssl } from './test-helpers/openssl.mjs';
 
 const access = 'local-integration-fixture';
 const secondAccess = 'second-owned-fixture';
@@ -15,8 +16,6 @@ const deviceId = '7075530c-7398-40eb-b5b1-9f1ce331f762';
 const credential = 'agd_' + 'a'.repeat(43);
 const acceptedAt = '2026-11-01T00:00:00Z';
 const statusWithAcceptance = 'application/vnd.tikuhelper.agreement-status+json';
-const windowsGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe');
-const openssl = process.platform === 'win32' && existsSync(windowsGit) ? windowsGit : 'openssl';
 const sha = value => createHash('sha256').update(value).digest('hex');
 const body = version => ('测试专用，非正式发布 <img src="/danger"> ' + version + '\n').repeat(150);
 const sha256Spki = certPath => {
@@ -251,8 +250,8 @@ test('built MV3: owned HTTPS agreement, consent lifecycle, ordinary metadata, ex
   const browser = await puppeteer.launch({
     headless: true, defaultViewport: { width: 1200, height: 900 },
     userDataDir: profile, executablePath: process.env.CX_BROWSER_EXECUTABLE,
-    pipe: true, enableExtensions: true,
-    args: ['--load-extension=' + extensionPath, '--no-sandbox', '--ignore-certificate-errors-spki-list=' + fixtureSpki, '--disable-background-networking', '--no-proxy-server',
+    pipe: true, enableExtensions: [extensionPath],
+    args: ['--no-sandbox', '--ignore-certificate-errors-spki-list=' + fixtureSpki, '--disable-background-networking', '--no-proxy-server',
       '--host-resolver-rules=MAP owned.chaoxing.com 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1']
   });
   t.after(() => browser.close());

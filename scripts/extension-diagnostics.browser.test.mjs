@@ -6,11 +6,11 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { cp, readFile, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
 import { diagnosticBrowserArgs, openDiagnosticPage } from './test-helpers/local-diagnostic-page.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { openssl } from './test-helpers/openssl.mjs';
 
 const puppeteer = createRequire(resolve(process.env.CX_BROWSER_DEPENDENCIES || '.', 'package.json'))('puppeteer');
 const outboxKey = 'extension.diagnostics.outbox.v2';
@@ -48,8 +48,6 @@ async function eventually(check, title) {
 }
 async function tlsFixture(root) {
   const certPath = join(root, 'tls.crt'), keyPath = join(root, 'tls.key');
-  const windowsGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe');
-  const openssl = process.platform === 'win32' && existsSync(windowsGit) ? windowsGit : 'openssl';
   execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-subj', '/CN=owned-diagnostic-loopback', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyPath, '-out', certPath],
   {stdio: 'ignore', windowsHide: true});
@@ -154,9 +152,9 @@ test('packaged ordinary browser: authenticated consent, exact durable receipt, s
   // worker, transport, UI, outbox and manifest are the actual build outputs.
   await writeFile(join(ext, 'extension-agreement-config.js'), 'export const defaultBase = ' + JSON.stringify(base) + ';\n');
   async function launch() {
-    browser = await puppeteer.launch({headless:true, pipe:true, userDataDir:profile, enableExtensions: true,
+    browser = await puppeteer.launch({headless:true, pipe:true, userDataDir:profile, enableExtensions: [ext],
       executablePath: process.env.CX_BROWSER_EXECUTABLE, timeout: 25_000, protocolTimeout: 18_000,
-      args: [...diagnosticBrowserArgs, '--load-extension=' + ext, '--ignore-certificate-errors-spki-list=' + tls.sha]});
+      args: [...diagnosticBrowserArgs, '--ignore-certificate-errors-spki-list=' + tls.sha]});
     return browser.waitForTarget(target => target.type() === 'service_worker'
       && /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()), {timeout: 15_000});
   }

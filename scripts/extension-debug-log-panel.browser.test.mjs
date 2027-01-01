@@ -19,7 +19,7 @@ test('built MV3 log window defaults to off and follows only the extension prefer
   });
   t.after(() => browser.close());
 
-  const id = await browser.installExtension(resolve(process.env.CX_LOG_PANEL_DIST || 'dist'));
+  const { id } = await browser.installExtension(resolve(process.env.CX_LOG_PANEL_DIST || 'dist'));
   const settings = await browser.newPage();
   await settings.goto('chrome-extension://' + id + '/popup.html');
   const page = await openDiagnosticPage(browser);

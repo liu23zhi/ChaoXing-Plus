@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { cp, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:https';
 import { join, resolve } from 'node:path';
@@ -11,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
 import { diagnosticBrowserArgs } from './test-helpers/local-diagnostic-page.mjs';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
+import { openssl } from './test-helpers/openssl.mjs';
 
 const hostURL = 'https://fixture.chaoxing.com/owned-deep-thinking';
 const guidePath = 'extension-deep-thinking-settings.html';
@@ -62,8 +62,6 @@ test('packaged MV3 opens a trusted, narrow in-tab Swal choice after agreement; o
   await cp(resolve('dist'), extension, { recursive: true });
   await writeFile(join(extension, 'test-deep-thinking-control.html'), '<!doctype html><title>Owned test control</title>');
   const key = join(scratch, 'tls.key'), cert = join(scratch, 'tls.crt');
-  const windowsGit = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'openssl.exe');
-  const openssl = process.platform === 'win32' && existsSync(windowsGit) ? windowsGit : 'openssl';
   execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-subj', '/CN=owned-deep-thinking-loopback', '-addext', 'subjectAltName=IP:127.0.0.1',
     '-keyout', key, '-out', cert], { stdio: 'ignore', windowsHide: true });

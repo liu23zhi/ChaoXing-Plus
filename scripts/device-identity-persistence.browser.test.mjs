@@ -148,10 +148,10 @@ async function openFixture(t, {collision = false, rejectReplacement = false} = {
   }
   t.after(close);
   async function launch() {
-    browser = await puppeteer.launch({headless: true, pipe: true, enableExtensions: true,
+    browser = await puppeteer.launch({headless: true, pipe: true, enableExtensions: [extension],
       userDataDir: join(root, 'profile'), executablePath: process.env.CX_BROWSER_EXECUTABLE,
       timeout: 25000, protocolTimeout: 18000, signal: t.signal,
-      args: [...diagnosticBrowserArgs, '--load-extension=' + extension]});
+      args: diagnosticBrowserArgs});
     if (!url) {
       const target = await browser.waitForTarget(item => item.type() === 'service_worker' && item.url().endsWith('/worker.js'), {timeout: 15000});
       url = new URL('extension-agreement.html', target.url()).href;

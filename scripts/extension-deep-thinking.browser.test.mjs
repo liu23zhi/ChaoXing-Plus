@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import puppeteer from 'puppeteer';
 import { createTestDirectory } from './test-helpers/temp-directory.mjs';
+import { openssl } from './test-helpers/openssl.mjs';
 
 const keys = ['deepThinkingEnabled', 'hasPromptedDeepThinking', 'cx.new.study.deepThinking'];
 const dialog = '#cx-plus-deep-thinking-dialog';
@@ -31,11 +32,11 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     writeFileSync(manifestPath, JSON.stringify({ ...manifest, version: '0.0.0.1' }));
   }
   const keyPath = join(dir, 'key.pem'), certPath = join(dir, 'cert.pem');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+  execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
     '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,DNS:guide.chaoxing.com,DNS:outside.test',
-    '-keyout', keyPath, '-out', certPath], { stdio: 'ignore' });
-  const spki = hash(execFileSync('openssl', ['pkey', '-pubin', '-outform', 'DER'], {
-    input: execFileSync('openssl', ['x509', '-in', certPath, '-noout', '-pubkey'])
+    '-keyout', keyPath, '-out', certPath], { stdio: 'ignore', windowsHide: true });
+  const spki = hash(execFileSync(openssl, ['pkey', '-pubin', '-outform', 'DER'], {
+    input: execFileSync(openssl, ['x509', '-in', certPath, '-noout', '-pubkey'])
   })).digest('base64');
   let consents = 0, searchCalls = 0;
   const service = createServer({ key: readFileSync(keyPath), cert: readFileSync(certPath) }, (req, res) => {
@@ -71,10 +72,8 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     await new Promise(resolve => service.close(resolve));
   });
   const launch = () => puppeteer.launch({ userDataDir: join(dir, 'profile'), headless: true,
-    executablePath: process.env.CX_BROWSER_EXECUTABLE, enableExtensions: oldDist ? true : [path],
-    ignoreDefaultArgs: oldDist ? ['--disable-extensions'] : undefined,
-    args: [...(oldDist ? ['--load-extension=' + path] : []),
-      '--no-sandbox', '--disable-background-networking', '--no-proxy-server',
+    executablePath: process.env.CX_BROWSER_EXECUTABLE, enableExtensions: [path],
+    args: ['--no-sandbox', '--disable-background-networking', '--no-proxy-server',
       '--ignore-certificate-errors-spki-list=' + spki,
       '--host-resolver-rules=MAP guide.chaoxing.com 127.0.0.1, MAP outside.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE localhost']
   });
@@ -269,6 +268,9 @@ test('ordinary MV3: consent first, explicit choice, trusted isolation and produc
     assert.equal(consents, 1, 'the same-scope accepted page did not need another consent submission');
     t.diagnostic('T02 fixture: real same-ID upgrade preserved completed T04 without an agreement tab; target page remains accepted');
   }
+  // Opening popup.html for storage assertions leaves the guide's tab hidden.
+  // Bring its owner back to the foreground before checking the rendered dialog.
+  await first.bringToFront();
   let offered = await guide(first);
   assert.equal(upgradeAgreementTabs.size, 0, 'no delayed agreement tab while the accepted target and guide start');
   t.diagnostic('T02 fixture: guide opened');

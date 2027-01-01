@@ -6,6 +6,9 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { createTestDirectory, resolveTestPath } from '../test-helpers/temp-directory.mjs';
+import {
+  expectProbe, extensionIdentity, launchOwnedBrowser, makeExtension, readStockFiles, startOwnedPage
+} from './ordinary-win-agreement/browser-fixture.mjs';
 import { diagnosticBrowserArgs, openDiagnosticPage } from '../test-helpers/local-diagnostic-page.mjs';
 
 const puppeteer = createRequire(resolve(process.env.CX_BROWSER_DEPENDENCIES || resolveTestPath(), 'package.json'))('puppeteer');
@@ -43,9 +46,9 @@ test('three live native-owned profiles keep their distinct identities without an
     await new Promise((ok,fail) => {server.once('error',fail);server.listen(0,'127.0.0.1',ok);});
     const base = 'http://127.0.0.1:' + server.address().port;
     for (const [i, id] of ids.entries()) {
-      const browser = await puppeteer.launch({headless:true, pipe:true, enableExtensions:true, userDataDir:join(root,'p'+i),
+      const browser = await puppeteer.launch({headless:true, pipe:true, enableExtensions:[ext], userDataDir:join(root,'p'+i),
         executablePath:process.env.CX_BROWSER_EXECUTABLE, timeout:25_000, protocolTimeout:18_000, signal:t.signal,
-        args:[...diagnosticBrowserArgs,'--load-extension='+ext]});
+        args: diagnosticBrowserArgs});
       browsers.push(browser);
       const worker = await browser.waitForTarget(target => target.type() === 'service_worker'
         && /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/.test(target.url()), {timeout:15_000});
@@ -75,5 +78,28 @@ test('three live native-owned profiles keep their distinct identities without an
     server.closeAllConnections();
     if (server.listening) await new Promise(ok => server.close(ok));
     for (const result of closed) if (result.status === 'rejected') throw result.reason;
+  }
+});
+
+test('an isolated extension without a native host cannot authorize a loopback operation', { timeout: 45_000 }, async t => {
+  // Exercise the same browser startup path locally without registering a native
+  // host. The hosted positive and revocation cases remain separate.
+  const root = createTestDirectory('owned-browser-no-host');
+  const directory = join(root, 'extension');
+  const identity = extensionIdentity();
+  const stock = await readStockFiles(resolveTestPath('dist'));
+  const owned = await startOwnedPage();
+  try {
+    await makeExtension(directory, stock, identity, owned);
+    const browser = await launchOwnedBrowser(puppeteer, directory, join(root, 'profile'), identity, t.signal);
+    try {
+      await expectProbe(browser, owned, owned.url, false, 'no native host');
+      await expectProbe(browser, owned, owned.otherUrl, false, 'off-scope page');
+      assert.equal(owned.calls(), 0);
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await owned.close();
   }
 });
