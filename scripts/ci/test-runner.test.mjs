@@ -68,6 +68,8 @@ test('hosted diagnostics show test source coordinates but omit raw provider erro
   assert.equal(failureContext("  location: 'D:\\a\\repo\\scripts\\unit.test.mjs:2:4'"), 'scripts/unit.test.mjs:2:4');
   assert.equal(failureContext("  error: 'provider data'"), undefined);
   assert.equal(failureContext('    Authorization: sample'), undefined);
+  assert.equal(failureContext('# Owned T04 candidate-accepted-probe: hidden detail'), 'T04 fixture stage candidate-accepted-probe');
+  assert.equal(failureContext('# Owned T04 unknown-value: hidden detail'), undefined);
   const summary = 'Fixture summary exit=1 cases=98 failed=2,15';
   assert.equal(failureContext('# ' + summary), summary);
   assert.equal(failureContext('# ' + summary + ' extra text'), undefined);
