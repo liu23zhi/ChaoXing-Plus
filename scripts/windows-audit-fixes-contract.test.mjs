@@ -362,6 +362,14 @@ test('host.c startup log avoids cx_elevation_query inflation and done: always st
   assert.match(runFn, /if \(!options->selfDestructCompleted && \(!ok \|\| options->stopClientOnExit \|\| cx_script_lease_active\(\)\)\) \{\s*if \(h_client_pid && proc_alive\(h_client_pid\)\) \{[\s\S]*?h_audit_event\("warn", "client-exit", killMsg\);\s*\}\s*proc_stop_owned\(h_client_pid\); WaitForSingleObject\(client, 5000\);/);
 });
 
+test('Gs9999999 guard: injection-tests.c allocates CX_OPTIONS on heap instead of stack', () => {
+  const injectionTests = readWin('native-source/tests/injection-tests.c');
+  const debugFn = fnBody(injectionTests, 'static void test_debug_mode_logging(void)');
+  assert.doesNotMatch(debugFn, /\bCX_OPTIONS\s+[a-zA-Z_]\w*\s*;/,
+    'CX_OPTIONS exceeds one 4KB stack guard page and causes 0xC0000005 under /Gs9999999 if allocated on the stack');
+  assert.match(debugFn, /HeapAlloc\(GetProcessHeap\(\), HEAP_ZERO_MEMORY, sizeof\(CX_OPTIONS\)\)/);
+});
+
 test('NODEFAULTLIB guard: modified native C sources introduce no forbidden CRT calls', () => {
   const files = [
     'native-source/silent.c',

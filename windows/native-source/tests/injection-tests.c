@@ -1002,31 +1002,37 @@ static void test_debug_mode_logging(void) {
     DWORD exprLen = 0, snapLen = 0, snapLines = 0;
     const char *snapText = NULL;
     BOOL snapTrunc = FALSE;
-    CX_OPTIONS opts;
-    H_NATIVE_PAGE page;
+    CX_OPTIONS *opts = (CX_OPTIONS *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CX_OPTIONS));
+    H_NATIVE_PAGE *page = (H_NATIVE_PAGE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(H_NATIVE_PAGE));
 
-    cx_options_init(&opts);
-    opts.quiet = TRUE;
-    opts.noDiskWrite = TRUE;
-    opts.debugMode = FALSE;
+    if (!opts || !page) {
+        if (opts) HeapFree(GetProcessHeap(), 0, opts);
+        if (page) HeapFree(GetProcessHeap(), 0, page);
+        check("debug mode logging fixture allocates", FALSE);
+        return;
+    }
+
+    cx_options_init(opts);
+    opts->quiet = TRUE;
+    opts->noDiskWrite = TRUE;
+    opts->debugMode = FALSE;
     check("normal page config omits __CX_WIN_DEBUG_MODE__",
-        h_build_page_config(&opts, "body{}", 6, &expr, &exprLen, error, HOST_ERROR_CAP)
+        h_build_page_config(opts, "body{}", 6, &expr, &exprLen, error, HOST_ERROR_CAP)
         && expr && !text_contains(expr, "__CX_WIN_DEBUG_MODE__"));
     if (expr) { HeapFree(GetProcessHeap(), 0, expr); expr = NULL; }
 
-    opts.debugMode = TRUE;
+    opts->debugMode = TRUE;
     check("debug page config injects __CX_WIN_DEBUG_MODE__=true",
-        h_build_page_config(&opts, "body{}", 6, &expr, &exprLen, error, HOST_ERROR_CAP)
+        h_build_page_config(opts, "body{}", 6, &expr, &exprLen, error, HOST_ERROR_CAP)
         && expr && text_contains(expr, ";window.__CX_WIN_DEBUG_MODE__=true"));
     if (expr) { HeapFree(GetProcessHeap(), 0, expr); expr = NULL; }
 
-    h_zero(&page, sizeof(page));
-    page.state = cx_session_create("https://exam.example/test", TRUE, TRUE);
-    h_current_page = &page;
+    page->state = cx_session_create("https://exam.example/test", TRUE, TRUE);
+    h_current_page = page;
     lstrcpynA(h_instance, "native", sizeof(h_instance));
 
     /* 1. Normal mode preserves strict redaction and whitelist filtering. */
-    h_audit = cx_audit_create(&opts, error, HOST_ERROR_CAP);
+    h_audit = cx_audit_create(opts, error, HOST_ERROR_CAP);
     h_debug_mode = FALSE;
     h_capture_console = TRUE;
     cx_adapter_reset_script_stack_diagnostics();
@@ -1050,7 +1056,7 @@ static void test_debug_mode_logging(void) {
     if (h_audit) { cx_audit_close(h_audit); h_audit = NULL; }
 
     /* 2. Debug mode bypasses all whitelists and records full raw logs. */
-    h_audit = cx_audit_create(&opts, error, HOST_ERROR_CAP);
+    h_audit = cx_audit_create(opts, error, HOST_ERROR_CAP);
     h_debug_mode = TRUE;
     h_capture_console = TRUE;
     cx_adapter_reset_script_stack_diagnostics();
@@ -1078,7 +1084,9 @@ static void test_debug_mode_logging(void) {
     h_debug_mode = FALSE;
     cx_adapter_reset_script_stack_diagnostics();
     h_current_page = NULL;
-    if (page.state) cx_session_free(page.state);
+    if (page->state) cx_session_free(page->state);
+    HeapFree(GetProcessHeap(), 0, page);
+    HeapFree(GetProcessHeap(), 0, opts);
 }
 
 void __stdcall InjectionTestMain(void) {
