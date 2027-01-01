@@ -123,10 +123,31 @@ test('P0-5 & P3-20f: winmm-proxy.c and build-proxy.ps1 fix rel32 relocation, hot
 
 test('P1-28: h_audit_page_message checks JSON booleans with type == \'p\' and jeq("true")', () => {
   const hostC = readWin('native-source/host.c');
-  const auditMsg = fnBody(hostC, 'static void h_audit_page_message(');
-  assert.doesNotMatch(auditMsg, /\.type == 't'/);
-  const boolChecks = auditMsg.match(/\.type == 'p'\s*&& jeq\([^;]+,\s*"true"\)/g) || [];
-  assert.equal(boolChecks.length, 4, 'expected 4 JSON boolean checks (hasKey, hasIdentity, panel hasKey, fullscreen)');
+  const auditMsg = fnBody(hostC, 'static BOOL h_audit_page_message(');
+  assert.doesNotMatch(auditMsg, /\.type\s*==\s*'t'/);
+
+  // Bind each boolean check to its latest lookup: "flag" is reused and
+  // "hasKey" appears in two different objects.
+  const fields = new Map();
+  const checked = [];
+  const lookup = /(\w+)\s*=\s*jkey\(h_page_message \+ i, h_page_message_tokens, (\w+), "(\w+)"\)/g;
+  const boolean = /\b(\w+)\s*>=\s*0\s*&&\s*h_page_message_tokens\[\1\]\.type\s*==\s*'p'\s*&&\s*jeq\(h_page_message \+ i, h_page_message_tokens, \1, "true"\)/g;
+  const reads = auditMsg.matchAll(lookup);
+  let read = reads.next();
+  for (const match of auditMsg.matchAll(boolean)) {
+    while (!read.done && read.value.index < match.index) {
+      const [, token, object, key] = read.value;
+      fields.set(token, `${object}.${key}`);
+      read = reads.next();
+    }
+    checked.push(fields.get(match[1]));
+  }
+  assert.deepEqual(checked.sort(), [
+    'pageDetail.hasKey', 'pageDetail.hasIdentity', 'pageDetail.hasBaseurl',
+    'pageDetail.noDiskWrite', 'pageDetail.answerBlocked', 'panelDetail.hasKey',
+    'panelDetail.hasShortcut', 'shellDetail.collapsed', 'stateDetail.initial',
+    'rDetail.top', 'silentDetail.fullscreen'
+  ].sort());
 });
 
 test('P1-29: DPAPI credential encryption passes WCHAR counts (lstrlenW), not UTF-8 byte counts', () => {

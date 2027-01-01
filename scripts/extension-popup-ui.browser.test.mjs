@@ -446,9 +446,9 @@ test('real ordinary extension reload keeps older stored preferences and never re
   t.after(async () => { await browser?.close(); });
   async function open() {
     browser = await puppeteer.launch({ headless:true, pipe:true, userDataDir:profile,
-      enableExtensions:true, executablePath:process.env.CX_BROWSER_EXECUTABLE,
+      enableExtensions:[ext], executablePath:process.env.CX_BROWSER_EXECUTABLE,
       timeout:25_000, protocolTimeout:18_000, defaultViewport:viewport,
-      args:[...chromeArgs,'--load-extension=' + ext] });
+      args:[...chromeArgs] });
     const worker = await browser.waitForTarget(t => t.type()==='service_worker' &&
       /^chrome-extension:\/\/[a-p]{32}\/extension-worker\.js$/u.test(t.url()), {timeout:22000});
     const page = await browser.newPage();
@@ -501,9 +501,9 @@ test('the toolbar sizes the packaged action popup from its content, not its init
   const ext = join(root, 'extension');
   await cp(dist, ext, { recursive: true });
   await writeFile(join(ext, 'extension-agreement-config.js'), "export const defaultBase = '';\n");
-  const browser = await puppeteer.launch({ headless: false, pipe: true, enableExtensions: true, defaultViewport: null,
+  const browser = await puppeteer.launch({ headless: false, pipe: true, enableExtensions: [ext], defaultViewport: null,
     userDataDir: join(root, 'profile'), executablePath: process.env.CX_BROWSER_EXECUTABLE,
-    args: [...chromeArgs, '--load-extension=' + ext, '--window-size=1280,800'] });
+    args: [...chromeArgs, '--window-size=1280,800'] });
   t.after(() => browser.close());
   const target = await browser.waitForTarget(t => t.type() === 'service_worker' && t.url().endsWith('/extension-worker.js'));
   const worker = await target.worker();
@@ -512,7 +512,8 @@ test('the toolbar sizes the packaged action popup from its content, not its init
   await tab.bringToFront();
   await worker.evaluate(() => chrome.action.openPopup());
   const url = new URL('popup.html', target.url()).href;
-  const popup = await browser.waitForTarget(t => t.url() === url, { timeout: 8000 });
+  // A tab and its page can have the same URL. Only the page can evaluate the popup DOM.
+  const popup = await browser.waitForTarget(t => t.type() === 'page' && t.url() === url, { timeout: 8000 });
   const contexts = await worker.evaluate(() => chrome.runtime.getContexts({ contextTypes: ['POPUP'] }));
   assert.ok(contexts.some(c => c.documentUrl === url && c.tabId === -1));
   const cdp = await popup.createCDPSession();
