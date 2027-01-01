@@ -1,6 +1,6 @@
 # 超星学习助手
 
-[![持续集成](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml/badge.svg)](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)
+[![持续集成](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci.yml/badge.svg)](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci.yml)
 
 内部项目，不接受外部贡献。
 
@@ -86,7 +86,7 @@ Windows 多浏览器签收含自动回传说明的设备协议后，必要诊断
 
 ## 联合 CI 与人工验收
 
-每个发往 `main` 的 PR、合并后的 `main` 推送以及手动触发都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci-linux.yml)，全部跑在 GitHub 托管 runner（不使用自托管 Windows runner），不按路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过：
+每个发往 `main` 的 PR、合并后的 `main` 推送以及手动触发都运行[同一个工作流](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/ci.yml)，全部跑在 GitHub 托管 runner（不使用自托管 Windows runner），不按路径跳过检查。最终的 **三模式联合门禁** 只有在以下检查全部成功时才通过；失败、取消或跳过都不能当作通过：
 
 - **Ubuntu 源码与服务契约**：运行工作流/清单守卫、类型检查、扩展构建与 7.0.1 扩展 ZIP 核验、单元与分组覆盖率；新旧两版 `TiKuHelper` 服务契约和隔离 Chrome + 真实 Gin 离线网络回归分别独立执行。
 - **Windows 完整构建、第一方与完整产品发行验收**：统一由 `windows-build` 编译 7.0.1 完整原生单文件/多文件宿主（含全部 5 个代理 DLL、`.com` 控制台入口、`package-to-single` 及全部原生测试 EXE，并执行 `proxy-test.exe`）。下游托管 Windows 作业分别执行原有 9 组第一方回归、完整原生宿主与可见窗口/浏览器注入回归、`windows-release` 完整产品打包/复制后全入口 `--self-check` / `release_archive.py` 同口径归档核验，并上传 `Windows 发布包与校验和`。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the full joint workflow guard and its real aggregate gate step."""
+"""Exercise the unified single-file joint workflow guard and its real aggregate gate step."""
 import copy
 import importlib.util
 import json
@@ -21,24 +21,23 @@ spec.loader.exec_module(guard)
 
 class JointWorkflowTest(unittest.TestCase):
     def setUp(self):
-        self.workflow = self.load("ci-linux.yml")
-        self.windows = self.load("ci.yml")
+        self.workflow = self.load("ci.yml")
 
     @staticmethod
     def load(name):
         return yaml.load((WORKFLOWS / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
-    def test_committed_workflows_pass(self):
+    def test_committed_workflows_pass_and_legacy_ci_linux_is_removed(self):
+        self.assertFalse((WORKFLOWS / "ci-linux.yml").exists())
         self.assertEqual([], guard.validate(self.workflow))
-        self.assertEqual([], guard.validate_windows(self.windows))
 
     def test_job_or_workflow_env_cannot_reference_runner_context(self):
         changed = copy.deepcopy(self.workflow)
         changed["jobs"]["build-guest-image"]["env"]["BAD_PATH"] = "${{ runner.temp }}/foo"
         self.assertTrue(guard.validate(changed))
-        win = copy.deepcopy(self.windows)
-        win["jobs"]["windows-release"]["env"]["BAD_PATH"] = "${{ runner.temp }}/bar"
-        self.assertTrue(guard.validate_windows(win))
+        changed = copy.deepcopy(self.workflow)
+        changed["jobs"]["windows-release"]["env"]["BAD_PATH"] = "${{ runner.temp }}/bar"
+        self.assertTrue(guard.validate(changed))
 
     def test_no_workflow_uses_self_hosted_runners(self):
         for path in sorted((*WORKFLOWS.glob("*.yml"), *WORKFLOWS.glob("*.yaml"))):
@@ -49,60 +48,54 @@ class JointWorkflowTest(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertNotIn("self-hosted", json.dumps(loaded, ensure_ascii=False).casefold())
 
-    def test_windows_cannot_be_skipped_or_inherit_secrets(self):
+    def test_windows_jobs_cannot_be_skipped_or_reintroduce_reusable_delegation(self):
+        for job_id in ("windows-native", "windows-release", "windows-full-host", "windows-destructive"):
+            with self.subTest(job=job_id):
+                changed = copy.deepcopy(self.workflow)
+                changed["jobs"][job_id]["if"] = "false"
+                self.assertTrue(guard.validate(changed))
         changed = copy.deepcopy(self.workflow)
-        changed["jobs"]["windows-contract"]["if"] = "false"
+        changed["jobs"]["windows-native"]["uses"] = "./.github/workflows/other.yml"
         self.assertTrue(guard.validate(changed))
-        changed = copy.deepcopy(self.workflow)
-        changed["jobs"]["windows-contract"]["secrets"] = "inherit"
-        self.assertTrue(guard.validate(changed))
-        self.windows["jobs"]["windows-native"]["if"] = "false"
-        self.assertTrue(guard.validate_windows(self.windows))
-        self.windows["jobs"]["windows-release"]["if"] = "false"
-        self.assertTrue(guard.validate_windows(self.windows))
 
     def test_private_checkout_requires_exact_pins_and_strict_ssh(self):
-        for workflow, validate in [(self.workflow, guard.validate), (self.windows, guard.validate_windows)]:
-            for job_id in guard.PROVIDERS.keys() & workflow["jobs"].keys():
-                steps = workflow["jobs"][job_id]["steps"]
-                for i, step in enumerate(steps):
-                    if "repository" not in step.get("with", {}):
-                        continue
-                    for key, value in [
-                        ("repository", "other/project"), ("ref", "main"), ("path", "another-folder"),
-                        ("ssh-key", "${{ secrets.OTHER }}"), ("ssh-strict", "false"),
-                        ("persist-credentials", "true"), ("github-server-url", "https://example.org"),
-                    ]:
-                        with self.subTest(job=job_id, step=i, key=key):
-                            changed = copy.deepcopy(workflow)
-                            changed["jobs"][job_id]["steps"][i]["with"][key] = value
-                            self.assertTrue(validate(changed))
-                changed = copy.deepcopy(workflow)
-                changed["jobs"][job_id]["steps"][0]["with"]["ssh-key"] = guard.PROVIDER_KEY
-                self.assertTrue(validate(changed))
+        for job_id in guard.PROVIDERS:
+            steps = self.workflow["jobs"][job_id]["steps"]
+            for i, step in enumerate(steps):
+                if "repository" not in step.get("with", {}):
+                    continue
+                for key, value in [
+                    ("repository", "other/project"), ("ref", "main"), ("path", "another-folder"),
+                    ("ssh-key", "${{ secrets.OTHER }}"), ("ssh-strict", "false"),
+                    ("persist-credentials", "true"), ("github-server-url", "https://example.org"),
+                ]:
+                    with self.subTest(job=job_id, step=i, key=key):
+                        changed = copy.deepcopy(self.workflow)
+                        changed["jobs"][job_id]["steps"][i]["with"][key] = value
+                        self.assertTrue(guard.validate(changed))
+            changed = copy.deepcopy(self.workflow)
+            changed["jobs"][job_id]["steps"][0]["with"]["ssh-key"] = guard.PROVIDER_KEY
+            self.assertTrue(guard.validate(changed))
 
-    def test_deploy_key_is_limited_to_provider_checkouts_and_the_reusable_call(self):
-        for workflow, validate in [(self.workflow, guard.validate), (self.windows, guard.validate_windows)]:
-            for value in [guard.PROVIDER_KEY, "${{ secrets['OTHER'] }}", "${{ toJSON(secrets) }}"]:
-                changed = copy.deepcopy(workflow)
-                changed["env"] = {"UNRELATED": value}
-                self.assertTrue(validate(changed))
-        call = self.workflow["jobs"]["windows-contract"]
-        call["secrets"]["EXTRA"] = "${{ secrets.EXTRA }}"
-        self.assertTrue(guard.validate(self.workflow))
-        del self.windows["on"]["workflow_call"]["secrets"]
-        self.assertTrue(guard.validate_windows(self.windows))
+    def test_deploy_key_is_limited_to_provider_checkouts(self):
+        for value in [guard.PROVIDER_KEY, "${{ secrets['OTHER'] }}", "${{ toJSON(secrets) }}"]:
+            changed = copy.deepcopy(self.workflow)
+            changed["env"]["UNRELATED"] = value
+            self.assertTrue(guard.validate(changed))
+        changed = copy.deepcopy(self.workflow)
+        changed["jobs"]["windows-release"]["secrets"] = "inherit"
+        self.assertTrue(guard.validate(changed))
 
-    def test_windows_cannot_accept_direct_dispatch_or_drop_release_artifact(self):
-        changed = copy.deepcopy(self.windows)
-        changed["on"]["workflow_dispatch"] = {}
-        self.assertTrue(guard.validate_windows(changed))
-        changed = copy.deepcopy(self.windows)
+    def test_cannot_drop_release_artifact_or_output(self):
+        changed = copy.deepcopy(self.workflow)
         steps = changed["jobs"]["windows-release"]["steps"]
         changed["jobs"]["windows-release"]["steps"] = [
             s for s in steps if (s.get("with") or {}).get("name") != "Windows 发布包与校验和"
         ]
-        self.assertTrue(guard.validate_windows(changed))
+        self.assertTrue(guard.validate(changed))
+        changed = copy.deepcopy(self.workflow)
+        changed["jobs"]["windows-release"].pop("outputs", None)
+        self.assertTrue(guard.validate(changed))
 
     def test_intermediate_artifacts_stay_slim_and_short_lived(self):
         changed = copy.deepcopy(self.workflow)
@@ -121,13 +114,13 @@ class JointWorkflowTest(unittest.TestCase):
         build_upload["with"]["retention-days"] = "7"
         self.assertTrue(guard.validate(changed))
 
-        win = copy.deepcopy(self.windows)
+        changed = copy.deepcopy(self.workflow)
         real_upload = next(
-            s for s in win["jobs"]["windows-real-client"]["steps"]
+            s for s in changed["jobs"]["windows-real-client"]["steps"]
             if s.get("uses", "").startswith("actions/upload-artifact@")
         )
         real_upload["with"]["compression-level"] = "0"
-        self.assertTrue(guard.validate_windows(win))
+        self.assertTrue(guard.validate(changed))
 
     def test_runner_changes_and_self_hosted_fail_guard(self):
         for runner in ("windows-2025", ["self-hosted", "Windows"], "${{ matrix.os }}"):
@@ -137,9 +130,9 @@ class JointWorkflowTest(unittest.TestCase):
                 self.assertTrue(guard.validate(workflow))
         for runner in (["self-hosted", "windows", "cx-exam"], "${{ vars.REAL_CLIENT_RUNNER }}"):
             with self.subTest(runner=runner):
-                win = copy.deepcopy(self.windows)
-                win["jobs"]["windows-real-client"]["runs-on"] = runner
-                self.assertTrue(guard.validate_windows(win))
+                workflow = copy.deepcopy(self.workflow)
+                workflow["jobs"]["windows-real-client"]["runs-on"] = runner
+                self.assertTrue(guard.validate(workflow))
 
     def test_all_platform_and_destruct_checks_remain_mandatory(self):
         workflow = copy.deepcopy(self.workflow)
@@ -178,20 +171,21 @@ class JointWorkflowTest(unittest.TestCase):
 
     def test_required_command_cannot_be_commented_out_or_softened(self):
         for replacement in ("# ", "echo ", "exit 0 # "):
-            changed = copy.deepcopy(self.windows)
+            changed = copy.deepcopy(self.workflow)
             step = next(
                 s for s in changed["jobs"]["windows-panels"]["steps"] if s.get("run", "").endswith("mjs panels")
             )
             step["run"] = replacement + step["run"]
-            self.assertTrue(guard.validate_windows(changed))
-        self.windows["jobs"]["windows-device-current"]["steps"][-1]["continue-on-error"] = "true"
-        self.assertTrue(guard.validate_windows(self.windows))
-        changed = copy.deepcopy(self.windows)
+            self.assertTrue(guard.validate(changed))
+        changed = copy.deepcopy(self.workflow)
+        changed["jobs"]["windows-device-current"]["steps"][-1]["continue-on-error"] = "true"
+        self.assertTrue(guard.validate(changed))
+        changed = copy.deepcopy(self.workflow)
         changed["jobs"]["windows-wiring-probe"]["continue-on-error"] = "true"
-        self.assertTrue(guard.validate_windows(changed))
+        self.assertTrue(guard.validate(changed))
 
     def test_second_native_script_cannot_mask_first_failure(self):
-        steps = self.windows["jobs"]["windows-native"]["steps"]
+        steps = self.workflow["jobs"]["windows-native"]["steps"]
         native = "./scripts/ci/owned-native-contracts.ps1"
         step = next(step for step in steps if native in step.get("run", "").splitlines())
         self.assertEqual(step["shell"], "pwsh")
@@ -205,9 +199,10 @@ class JointWorkflowTest(unittest.TestCase):
         ])
 
     def test_current_and_legacy_providers_cannot_be_substituted(self):
-        provider = self.windows["jobs"]["windows-device-current"]["steps"][1]["with"]
+        changed = copy.deepcopy(self.workflow)
+        provider = changed["jobs"]["windows-device-current"]["steps"][1]["with"]
         provider["ref"] = guard.PROVIDERS["windows-device-legacy"][".d04-owned-provider"]
-        self.assertTrue(guard.validate_windows(self.windows))
+        self.assertTrue(guard.validate(changed))
 
     def test_browser_fixture_and_service_contract_keep_their_own_provider_versions(self):
         for job in ("linux-browser", "service-contract"):
@@ -218,6 +213,11 @@ class JointWorkflowTest(unittest.TestCase):
             opts["ref"] = guard.PROVIDERS[other][".current-service"]
             self.assertTrue(guard.validate(changed))
 
+    def test_real_client_matrix_name_cannot_truncate_on_slash(self):
+        changed = copy.deepcopy(self.workflow)
+        changed["jobs"]["windows-real-client"]["name"] = "真实客户端注入 ${{ matrix.client }} / 数据库 ${{ matrix.database }}"
+        self.assertTrue(guard.validate(changed))
+
     def test_real_archive_check_is_read_only(self):
         workflow = self.load("release-integrity.yml")
         self.assertEqual([], guard.validate_release(workflow))
@@ -227,7 +227,7 @@ class JointWorkflowTest(unittest.TestCase):
             if key == "permissions":
                 w["permissions"]["contents"] = "write"
             elif key == "steps":
-                job["steps"].append({"run": "echo extra"})
+                job["steps"].append({"name": "额外步骤", "run": "echo extra"})
             elif key == "if":
                 job["if"] = "false"
             elif key == "checkout":
@@ -275,14 +275,19 @@ class JointWorkflowTest(unittest.TestCase):
                     self.assertIn("真实第三方客户端注入（3 客户端 × 2 数据库） | 通过", report)
                     self.assertIn("破坏性清理与真重启关机自毁（四层全托管） | 通过", report)
 
-        # Fork PR disclosure keeps real-client explicitly marked as fork-skipped without hiding failures.
+        # Fork PR disclosure allows skipping ONLY the two real-client jobs while still failing on any other skip/failure.
+        fork_needs = {
+            **success,
+            "windows-real-client-discovery": {"result": "skipped"},
+            "windows-real-client": {"result": "skipped"},
+        }
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "fork-summary.md"
             run = subprocess.run(
                 [sys.executable, "-B", "-c", script],
                 env={
                     **os.environ,
-                    "REQUIRED_RESULTS": json.dumps(success),
+                    "REQUIRED_RESULTS": json.dumps(fork_needs),
                     "RELEASE_ARTIFACT_URL": "",
                     "RUN_REAL_CLIENT": "false",
                     "GITHUB_STEP_SUMMARY": str(summary),
@@ -294,13 +299,37 @@ class JointWorkflowTest(unittest.TestCase):
             self.assertEqual(0, run.returncode, run.stderr)
             self.assertIn("外部 fork PR 跳过", summary.read_text(encoding="utf-8"))
 
+        for bad_needs in (
+            {**fork_needs, "windows-release": {"result": "skipped"}},
+            {**fork_needs, "windows-real-client": {"result": "failure"}},
+        ):
+            with self.subTest(bad_fork=bad_needs), tempfile.TemporaryDirectory() as tmp:
+                summary = Path(tmp) / "bad-fork-summary.md"
+                run = subprocess.run(
+                    [sys.executable, "-B", "-c", script],
+                    env={
+                        **os.environ,
+                        "REQUIRED_RESULTS": json.dumps(bad_needs),
+                        "RELEASE_ARTIFACT_URL": "",
+                        "RUN_REAL_CLIENT": "false",
+                        "GITHUB_STEP_SUMMARY": str(summary),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(1, run.returncode, run.stderr)
+
     def test_rejects_unnamed_or_english_only_steps(self):
-        changed = copy.deepcopy(self.windows)
+        changed = copy.deepcopy(self.workflow)
         changed["jobs"]["windows-browser"]["steps"][0].pop("name", None)
-        self.assertTrue(any("Chinese display name" in err for err in guard.validate_windows(changed)))
+        self.assertTrue(any("Chinese display name" in err for err in guard.validate(changed)))
         english = copy.deepcopy(self.workflow)
         english["jobs"]["source-checks"]["steps"][0]["name"] = "Checkout code"
         self.assertTrue(any("Chinese display name" in err for err in guard.validate(english)))
+        no_wf_cn = copy.deepcopy(self.workflow)
+        no_wf_cn["name"] = "Joint CI"
+        self.assertTrue(any("Chinese display name" in err for err in guard.validate(no_wf_cn)))
 
 
 if __name__ == "__main__":

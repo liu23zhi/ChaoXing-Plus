@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the shape of the full joint Linux/Windows CI, release, real-client and destruct gates."""
+"""Check the shape of the unified single-file joint Linux/Windows CI, release, real-client and destruct gates."""
 from collections import Counter
 import json
 import subprocess
@@ -24,19 +24,21 @@ ALLOWED_ACTION_RE = re.compile(
 DISALLOWED_JOB_ENV_CONTEXT_RE = re.compile(r"\$\{\{[^}]*\b(?:runner|steps|job)\.", re.IGNORECASE)
 CHINESE_RE = re.compile(r"[\u3400-\u9fff]")
 
-REQUIRED_RUN = {
+SHARED_BUILD_ARTIFACT = "Windows 原生测试可执行文件-${{ github.sha }}"
+SAME_REPO_EXPR = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+
+LINUX_RUN = {
     "source-checks": (
         *BUILD,
         "python3 -B scripts/ci/release-archive.test.py",
         "bash scripts/ci/qemu-win-guest-scripts.test.sh",
         "node scripts/ci/owned-unit.mjs",
         'node scripts/ci/check-coverage.mjs "$RUNNER_TEMP/cx-ci/source.tap"',
-        "/usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci-linux.yml .github/workflows/ci.yml",
+        "/usr/bin/python3 -B scripts/ci/check-joint-workflow.py .github/workflows/ci.yml",
         "/usr/bin/python3 -B scripts/ci/check-joint-workflow.test.py",
     ),
     "service-contract": ("npm ci", RUN_SUITE + "legacy-service", RUN_SUITE + "current-service"),
     "linux-browser": (*BUILD, "go mod download", "bash scripts/ci/t08-ordinary-browser-linux.sh --all"),
-    "windows-build": (*BUILD, "npm run build:windows -- --release", "npm run build:native"),
     "kvm-probe": (),
     "qemu-destruct-linux-guest": (
         "bash scripts/ci/qemu-guest-destruct-linux.test.sh",
@@ -68,8 +70,8 @@ REQUIRED_RUN = {
     ),
 }
 
-WINDOWS_JOB = "windows-contract"
 WINDOWS_RUN = {
+    "windows-build": (*BUILD, "npm run build:windows -- --release", "npm run build:native"),
     "windows-browser": (*BUILD, RUN_SUITE + "extension"),
     "windows-panels": (*WEB_ASSETS, RUN_SUITE + "panels"),
     "windows-content": (*WEB_ASSETS, RUN_SUITE + "content"),
@@ -119,7 +121,19 @@ for profile in ("legacy", "current"):
         WIN + "d04-winhttp/test-hosted.ps1 -ProviderProfile " + profile,
     )
 
-NEEDS = set(REQUIRED_RUN) | {WINDOWS_JOB}
+REQUIRED_RUN = {**LINUX_RUN, **WINDOWS_RUN}
+WINDOWS_JOBS = set(WINDOWS_RUN)
+WINDOWS_BUILD_CONSUMERS = {
+    "windows-full-host",
+    "windows-full-browser",
+    "windows-full-window",
+    "windows-destructive",
+    "windows-wiring-probe",
+    "windows-release",
+}
+REAL_CLIENT_JOBS = {"windows-real-client-discovery", "windows-real-client"}
+
+NEEDS = set(REQUIRED_RUN)
 STACK = NEEDS | {"joint-gate"}
 LINUX_TAP_JOBS = {"source-checks", "service-contract", "linux-browser"}
 WINDOWS_TAP_JOBS = {
@@ -264,6 +278,7 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
     providers = {}
     tap_uploads = 0
     release_uploads = 0
+    shared_build_downloads = 0
     for idx, step in enumerate(job.get("steps", []), 1):
         require(
             bool(CHINESE_RE.search(str(step.get("name", "")))),
@@ -276,6 +291,9 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
             require("continue-on-error" not in step, f"{job_id}: no soft failure")
         require(not action or bool(ALLOWED_ACTION_RE.fullmatch(action)), f"{job_id}: only pinned official actions ({action})")
         opts = step.get("with", {}) or {}
+        if action.startswith("actions/download-artifact@"):
+            if opts.get("name") == SHARED_BUILD_ARTIFACT:
+                shared_build_downloads += 1
         if action.startswith("actions/upload-artifact@"):
             name = opts.get("name", "")
             raw_days = str(opts.get("retention-days", "")).strip()
@@ -343,28 +361,19 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
                 providers[path] = opts.get("ref")
     require(providers == PROVIDERS.get(job_id, {}), f"{job_id}: missing or incorrect pinned providers")
     require(tap_uploads == int(job_id in TAP_JOBS), f"{job_id}: wrong number of TAP uploads")
+    if job_id in WINDOWS_BUILD_CONSUMERS | {"windows-real-client"}:
+        require(shared_build_downloads == 1, f"{job_id}: must download shared Windows build artifact once")
     if job_id == "windows-release":
         require(release_uploads == 1, "windows-release: must upload Windows 发布包与校验和 artifact")
 
 
-def check_secret_scope(require, raw_json, *, windows):
-    # Mask only the explicit call boundary and the checked provider inputs. A
-    # JSON round trip keeps YAML aliases in other positions independently visible.
+def check_secret_scope(require, raw_json):
+    # Mask only the checked provider inputs. A JSON round trip keeps YAML aliases
+    # in other positions independently visible.
     workflow = json.loads(raw_json)
     jobs = workflow.get("jobs", {})
     if not isinstance(jobs, dict):
         return
-    if windows:
-        events = workflow.get("on", {})
-        call = events.get("workflow_call", {}) if isinstance(events, dict) else {}
-        expected = {PROVIDER_SECRET: {"required": "true"}}
-    else:
-        call = jobs.get(WINDOWS_JOB, {})
-        expected = {PROVIDER_SECRET: PROVIDER_KEY}
-    require(
-        isinstance(call, dict) and call.pop("secrets", None) == expected,
-        "Windows workflow must declare and forward only the read-only TiKuHelper deploy key",
-    )
     for job_id in PROVIDERS:
         for step in jobs.get(job_id, {}).get("steps", []):
             opts = step.get("with") or {}
@@ -400,8 +409,9 @@ def validate(workflow):
         if not condition:
             errors.append(message)
 
+    require(bool(CHINESE_RE.search(str(workflow.get("name", "")))), "workflow must have a Chinese display name")
     raw_json = json.dumps(workflow, ensure_ascii=False)
-    check_secret_scope(require, raw_json, windows=False)
+    check_secret_scope(require, raw_json)
     require("self-hosted" not in raw_json.lower(), "joint CI must not require self-hosted runners")
     require("add-windowscapability" not in raw_json.lower(), "joint CI must not invoke Add-WindowsCapability")
     check_env_contexts(require, workflow, "joint")
@@ -425,28 +435,64 @@ def validate(workflow):
         return errors + ["missing jobs"]
     require(set(jobs) == STACK, f"unexpected joint workflow jobs: {sorted(set(jobs) ^ STACK)}")
 
-    win_call = jobs.get(WINDOWS_JOB, {})
-    require(
-        isinstance(win_call, dict)
-        and win_call.get("uses") == "./.github/workflows/ci.yml"
-        and win_call.get("needs") == ["windows-build"]
-        and set((win_call.get("with") or {}).keys()) == {"build_artifact_name", "run_real_client"}
-        and not ({"if", "continue-on-error"} & set(win_call)),
-        "windows-contract must call local ci.yml after windows-build without skips",
-    )
-
     for job_id, job in jobs.items():
-        if job_id == WINDOWS_JOB:
-            continue
-        expected_runner = "windows-2025" if job_id == "windows-build" else "ubuntu-24.04"
+        expected_runner = "windows-2025" if job_id in WINDOWS_JOBS else "ubuntu-24.04"
         require(job.get("runs-on") == expected_runner, f"{job_id}: must use fixed {expected_runner} runner")
         require(
-            not ({"uses", "permissions", "secrets", "continue-on-error", "strategy"} & set(job)),
-            f"{job_id}: no delegation, privileges, matrix or soft failure",
+            not ({"uses", "permissions", "secrets", "continue-on-error"} & set(job)),
+            f"{job_id}: no delegation, privileges or soft failure",
         )
-        if job_id != "joint-gate":
-            require("if" not in job, f"{job_id}: top-level required job must not be conditional")
-        check_step_actions(require, job_id, job)
+        if job_id != "windows-real-client":
+            require("strategy" not in job, f"{job_id}: unexpected strategy matrix")
+
+        if job_id == "joint-gate":
+            pass
+        elif job_id == "windows-real-client-discovery":
+            require("needs" not in job, "windows-real-client-discovery: must not wait on unrelated jobs")
+            require(
+                SAME_REPO_EXPR in str(job.get("if", "")),
+                "windows-real-client-discovery: must gate only on same-repo/non-fork condition",
+            )
+        elif job_id == "windows-real-client":
+            require(
+                set(job.get("needs", [])) == {"windows-build", "windows-real-client-discovery"},
+                "windows-real-client: must depend on windows-build and windows-real-client-discovery",
+            )
+            cond = str(job.get("if", ""))
+            require(
+                SAME_REPO_EXPR in cond
+                and "needs.windows-build.result == 'success'" in cond
+                and "needs.windows-real-client-discovery.result == 'success'" in cond,
+                "windows-real-client: must require same-repo, windows-build success and discovery success",
+            )
+            require(isinstance(job.get("strategy"), dict) and "matrix" in job["strategy"], "real-client must use matrix")
+            job_json = json.dumps(job, ensure_ascii=False)
+            require("windows-real-client-injection.ps1" in job_json, "real-client must invoke injection script")
+            require("-PanelAllPages" in job_json, "real-client must pass -PanelAllPages")
+            job_name = str(job.get("name", ""))
+            require(
+                " / " not in job_name and "${{ matrix.client }}" in job_name and "${{ matrix.database }}" in job_name,
+                "windows-real-client: display name must show client and database without ' / ' truncation",
+            )
+        elif job_id in WINDOWS_BUILD_CONSUMERS or job_id == "build-guest-image":
+            require("if" not in job, f"{job_id}: required job must not be conditional")
+            require(job.get("needs") == ["windows-build"], f"{job_id}: must depend on windows-build")
+        elif job_id == "qemu-shutdown-destruct":
+            require("if" not in job, f"{job_id}: required job must not be conditional")
+            require(
+                set(job.get("needs", [])) == {"windows-build", "build-guest-image"},
+                "qemu-shutdown-destruct must wait for both windows-build and build-guest-image",
+            )
+        else:
+            require("if" not in job and "needs" not in job, f"{job_id}: must run unconditionally in parallel")
+
+        check_step_actions(
+            require,
+            job_id,
+            job,
+            allow_lfs=(job_id == "windows-real-client"),
+            allow_prep_soft_fail=(job_id == "windows-real-client"),
+        )
 
     for name, commands in REQUIRED_RUN.items():
         job = jobs.get(name, {})
@@ -456,79 +502,33 @@ def validate(workflow):
     require("proxy-test.exe" in win_build_text, "windows-build must run proxy-test.exe")
     require("Windows 原生测试可执行文件-" in win_build_text, "windows-build must upload shared build artifact")
 
-    qemu_win = jobs.get("qemu-shutdown-destruct", {})
+    win_release = jobs.get("windows-release", {})
     require(
-        set(qemu_win.get("needs", [])) == {"windows-build", "build-guest-image"},
-        "qemu-shutdown-destruct must wait for both windows-build and build-guest-image",
+        isinstance(win_release.get("outputs"), dict) and "release-artifact-url" in win_release["outputs"],
+        "windows-release must expose release-artifact-url output",
     )
+
+    qemu_win = jobs.get("qemu-shutdown-destruct", {})
     require("fail-on-cache-miss" in json.dumps(qemu_win), "qemu-shutdown-destruct must require guest cache")
 
     final = jobs.get("joint-gate", {})
     require(set(final.get("needs", [])) == NEEDS, "gate must wait for all required Linux, Windows and KVM jobs")
     require(final.get("if") in ("always()", "$" + "{{ always() }}"), "gate must run even on failed/skipped needs")
+    gate_env = (final.get("steps") or [{}])[0].get("env") or {}
+    require(
+        gate_env.get("RELEASE_ARTIFACT_URL") == "${{ needs.windows-release.outputs.release-artifact-url }}",
+        "joint-gate must read release-artifact-url directly from windows-release",
+    )
     gate_run = "\n".join(str(step.get("run", "")) for step in final.get("steps", []))
     for marker in SUMMARY_MARKERS:
         require(marker in gate_run, f"joint-gate summary missing required disclosure: {marker}")
     return errors
 
 
-def validate_windows(workflow):
-    errors = []
-
-    def require(condition, message):
-        if not condition:
-            errors.append(message)
-
-    raw_json = json.dumps(workflow, ensure_ascii=False)
-    check_secret_scope(require, raw_json, windows=True)
-    require("self-hosted" not in raw_json.lower(), "Windows: no self-hosted runners")
-    require("add-windowscapability" not in raw_json.lower(), "Windows: no Add-WindowsCapability")
-    check_env_contexts(require, workflow, "Windows")
-
-    events = workflow.get("on", {})
-    wc = events.get("workflow_call", {}) if isinstance(events, dict) else {}
-    require(
-        isinstance(events, dict)
-        and set(events) == {"workflow_call"}
-        and set((wc.get("inputs") or {}).keys()) == {"build_artifact_name", "run_real_client"}
-        and "release-artifact-url" in (wc.get("outputs") or {}),
-        "Windows: reusable workflow_call must declare build_artifact_name, run_real_client and release-artifact-url",
-    )
-    require(workflow.get("permissions") == {"contents": "read"}, "Windows: read-only permissions")
-
-    jobs = workflow.get("jobs")
-    if not isinstance(jobs, dict):
-        return errors + ["Windows: missing jobs"]
-    require(set(jobs) == set(WINDOWS_RUN), f"Windows: unexpected checks: {sorted(set(jobs) ^ set(WINDOWS_RUN))}")
-
-    for job_id, commands in WINDOWS_RUN.items():
-        job = jobs.get(job_id, {})
-        require(job.get("runs-on") == "windows-2025", f"{job_id}: must use fixed windows-2025 runner")
-        require(not ({"uses", "permissions", "secrets", "continue-on-error"} & set(job)), f"{job_id}: no soft fail or privileges")
-        if job_id not in ("windows-real-client-discovery", "windows-real-client"):
-            require(not ({"if", "needs", "strategy"} & set(job)), f"{job_id}: must run unconditionally in parallel")
-        elif job_id == "windows-real-client-discovery":
-            require("inputs.run_real_client" in str(job.get("if", "")), "discovery must gate only on inputs.run_real_client")
-        else:
-            require(job.get("needs") == ["windows-real-client-discovery"], "real-client must depend on discovery")
-            require(isinstance(job.get("strategy"), dict) and "matrix" in job["strategy"], "real-client must use matrix")
-            require("windows-real-client-injection.ps1" in json.dumps(job), "real-client must invoke injection script")
-            require("-PanelAllPages" in json.dumps(job), "real-client must pass -PanelAllPages")
-
-        check_step_actions(
-            require,
-            job_id,
-            job,
-            allow_lfs=(job_id == "windows-real-client"),
-            allow_prep_soft_fail=(job_id == "windows-real-client"),
-        )
-        check_commands(require, job_id, job, commands)
-
-    return errors
-
-
 def validate_release(workflow):
     """Verification of published archives runs separately from the PR and push gate."""
+    if not CHINESE_RE.search(str(workflow.get("name", ""))):
+        return ["release: workflow must have a Chinese display name"]
     events = workflow.get("on", {})
     if (
         set(events) != {"workflow_dispatch", "release"}
@@ -552,6 +552,10 @@ def validate_release(workflow):
         )
     ):
         return ["release: expected one mandatory read-only job"]
+    if not CHINESE_RE.search(str(job.get("name", ""))) or any(
+        not CHINESE_RE.search(str(step.get("name", ""))) for step in steps
+    ):
+        return ["release: job and steps must have Chinese display names"]
     checkout, verify = steps
     if not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", checkout.get("uses", "")) or checkout.get("with") != {
         "ref": "main",
@@ -569,13 +573,14 @@ def validate_release(workflow):
 
 
 def main():
-    if len(sys.argv) > 3:
-        sys.exit("Usage: check-joint-workflow.py [joint.yml [windows.yml]]")
-    path = Path(sys.argv[1]) if len(sys.argv) >= 2 else Path(".github/workflows/ci-linux.yml")
-    windows = Path(sys.argv[2]) if len(sys.argv) == 3 else path.with_name("ci.yml")
+    if len(sys.argv) > 2:
+        sys.exit("Usage: check-joint-workflow.py [ci.yml]")
+    path = Path(sys.argv[1]) if len(sys.argv) == 2 else Path(".github/workflows/ci.yml")
+    errors = []
+    if path.with_name("ci-linux.yml").exists():
+        errors.append("legacy ci-linux.yml must remain removed after merging into ci.yml")
     # BaseLoader keeps YAML 1.1's 'on' as a string, as GitHub Actions does.
-    errors = validate(yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
-    errors += validate_windows(yaml.load(windows.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
+    errors += validate(yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
     release = path.with_name("release-integrity.yml")
     errors += validate_release(yaml.load(release.read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
     plan = json.loads(MANIFEST.read_text(encoding="utf-8"))
@@ -591,7 +596,7 @@ def main():
     print(f"Selected {count} Node files, {sum(map(len, plan['drivers'].values()))} driver inputs.")
     for item in plan["excluded"]:
         print(f"Not scheduled ({len(item['files'])}): {item['reason']}")
-    print("OK: full Linux/Windows CI, release acceptance, real-client matrix and hosted destruct checks stay mandatory")
+    print("OK: unified single-file Linux/Windows CI, release acceptance, real-client matrix and hosted destruct checks stay mandatory")
     return 0
 
 
