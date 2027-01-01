@@ -108,7 +108,18 @@ export async function makeExtension(directory, stock, identity, owned, hostName)
     'extension-agreement-core.js': stock.core,
     'ordinary-provider.js': stock.provider,
     'ordinary-native-authority.js': stock.ordinaryNativeAuthority,
-    'fixture-worker.js': "import { registerAgreement } from './extension-agreement-worker.js';\nregisterAgreement(chrome, " + JSON.stringify(shapeBase) + ");\n",
+    // The owned profile must already be a host when agreement listeners
+    // start. Otherwise first install can create a private extension identity.
+    'fixture-worker.js': [
+      "import { registerAgreement } from './extension-agreement-worker.js';",
+      "self.ownedDisplayReady = chrome.storage.local.set({",
+      "  'common.settings.device-instance': 'synthetic-ordinary-host'",
+      "}).then(() => {",
+      "  registerAgreement(chrome, " + JSON.stringify(shapeBase) + ");",
+      "  return true;",
+      "});",
+      "self.addEventListener('install', event => event.waitUntil(self.ownedDisplayReady));"
+    ].join('\n') + '\n',
     'extension-agreement.html': '<!doctype html><title>Owned ordinary agreement settings fixture</title>',
     'probe.js': probe
   };
@@ -179,13 +190,22 @@ export async function launchOwnedBrowser(puppeteer, directory, profile, identity
     const worker = await target.worker();
     if (!worker) throw new Error('Expected owned extension worker is unavailable');
     note('worker-seed');
-    // Only the exact owned fixture worker receives this fixed storage setup, not
-    // an arbitrary page or a private extension URL opened via page navigation.
+    // The target can become visible either side of install. Do not write the
+    // other settings until the initial profile can be identified as our fixture.
+    const installed = await worker.evaluate(async () => {
+      const deadline = Date.now() + 5000;
+      do {
+        if (self.ownedDisplayReady) return await self.ownedDisplayReady;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      } while (Date.now() < deadline);
+      return false;
+    });
+    assert.equal(installed, true, 'owned worker settings did not finish installing');
+    note('worker-display');
     const seeded = await worker.evaluate(async base => {
       const storage = chrome.storage.local, viewKey = 'agreement.view.v1';
       await storage.set({
         'common.settings.tiku-adapter.baseurl': base,
-        'common.settings.device-instance': 'synthetic-ordinary-host',
         'common.settings.extension-enabled': true
       });
       const deadline = Date.now() + 5000;
@@ -200,7 +220,9 @@ export async function launchOwnedBrowser(puppeteer, directory, profile, identity
       return { host: false };
     }, shapeBase);
     assert.equal(seeded.host, true, 'host mode not observed before forging display phase');
+    note('worker-negative-view');
     assert.equal(seeded.forgedPhase, 'accepted', 'the negative fixture must actually seed a forged display phase');
+    note('worker-storage');
     const inertSettings = new Set(['common.settings.tiku-adapter.baseurl', 'common.settings.device-instance',
       'common.settings.extension-enabled', 'agreement.view.v1', 'agreement.install.v1']);
     assert.ok(seeded.localKeys.every(key => inertSettings.has(key)), 'browser storage contains a non-fixture field');
