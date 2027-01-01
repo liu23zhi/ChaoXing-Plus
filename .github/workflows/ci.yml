@@ -3,6 +3,9 @@ name: Windows 全量与验收回归
 # Reused by ci-linux.yml; single-run orchestration on GitHub-hosted Windows runners only.
 'on':
   workflow_call:
+    secrets:
+      TIKUHELPER_READONLY_DEPLOY_KEY:
+        required: true
     inputs:
       build_artifact_name:
         description: 'windows-build 上传的共享构建产物名'
@@ -121,12 +124,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
+          ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
+          ssh-strict: true
           ref: 724b497a03ad6b8d27377cd437e440007de70341
           path: .joint-service
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
+          ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
+          ssh-strict: true
           ref: 323227b75fa8ae2151a5f0cb361d1006a6c1aa2a
           path: .t04-owned-provider
           persist-credentials: false
@@ -265,6 +272,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
+          ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
+          ssh-strict: true
           ref: 82a8017e48d9051a13f878691bd188b70ab254d8
           path: .d04-owned-provider
           persist-credentials: false
@@ -292,6 +301,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: liu23zhi/TiKuHelper
+          ssh-key: ${{ secrets.TIKUHELPER_READONLY_DEPLOY_KEY }}
+          ssh-strict: true
           ref: a04db1d49b72ecc1c8c53ffe8162c28a99fd395c
           path: .d04-owned-provider
           persist-credentials: false

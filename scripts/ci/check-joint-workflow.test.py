@@ -49,7 +49,7 @@ class JointWorkflowTest(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertNotIn("self-hosted", json.dumps(loaded, ensure_ascii=False).casefold())
 
-    def test_windows_cannot_be_skipped_or_given_secrets(self):
+    def test_windows_cannot_be_skipped_or_inherit_secrets(self):
         changed = copy.deepcopy(self.workflow)
         changed["jobs"]["windows-contract"]["if"] = "false"
         self.assertTrue(guard.validate(changed))
@@ -59,6 +59,38 @@ class JointWorkflowTest(unittest.TestCase):
         self.windows["jobs"]["windows-native"]["if"] = "false"
         self.assertTrue(guard.validate_windows(self.windows))
         self.windows["jobs"]["windows-release"]["if"] = "false"
+        self.assertTrue(guard.validate_windows(self.windows))
+
+    def test_private_checkout_requires_exact_pins_and_strict_ssh(self):
+        for workflow, validate in [(self.workflow, guard.validate), (self.windows, guard.validate_windows)]:
+            for job_id in guard.PROVIDERS.keys() & workflow["jobs"].keys():
+                steps = workflow["jobs"][job_id]["steps"]
+                for i, step in enumerate(steps):
+                    if "repository" not in step.get("with", {}):
+                        continue
+                    for key, value in [
+                        ("repository", "other/project"), ("ref", "main"), ("path", "another-folder"),
+                        ("ssh-key", "${{ secrets.OTHER }}"), ("ssh-strict", "false"),
+                        ("persist-credentials", "true"), ("github-server-url", "https://example.org"),
+                    ]:
+                        with self.subTest(job=job_id, step=i, key=key):
+                            changed = copy.deepcopy(workflow)
+                            changed["jobs"][job_id]["steps"][i]["with"][key] = value
+                            self.assertTrue(validate(changed))
+                changed = copy.deepcopy(workflow)
+                changed["jobs"][job_id]["steps"][0]["with"]["ssh-key"] = guard.PROVIDER_KEY
+                self.assertTrue(validate(changed))
+
+    def test_deploy_key_is_limited_to_provider_checkouts_and_the_reusable_call(self):
+        for workflow, validate in [(self.workflow, guard.validate), (self.windows, guard.validate_windows)]:
+            for value in [guard.PROVIDER_KEY, "${{ secrets['OTHER'] }}", "${{ toJSON(secrets) }}"]:
+                changed = copy.deepcopy(workflow)
+                changed["env"] = {"UNRELATED": value}
+                self.assertTrue(validate(changed))
+        call = self.workflow["jobs"]["windows-contract"]
+        call["secrets"]["EXTRA"] = "${{ secrets.EXTRA }}"
+        self.assertTrue(guard.validate(self.workflow))
+        del self.windows["on"]["workflow_call"]["secrets"]
         self.assertTrue(guard.validate_windows(self.windows))
 
     def test_windows_cannot_accept_direct_dispatch_or_drop_release_artifact(self):

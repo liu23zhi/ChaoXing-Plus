@@ -137,6 +137,9 @@ WINDOWS_TAP_JOBS = {
 TAP_JOBS = LINUX_TAP_JOBS | WINDOWS_TAP_JOBS
 DRIVER_GROUPS = {"workflow", "contracts", "device", "modules", "package", "full-host", "full-product", "destructive"}
 
+PROVIDER_SECRET = "TIKUHELPER_READONLY_DEPLOY_KEY"
+PROVIDER_KEY = "${{ secrets." + PROVIDER_SECRET + " }}"
+PROVIDER_CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 CURRENT = "a04db1d49b72ecc1c8c53ffe8162c28a99fd395c"
 PROVIDERS = {
     "service-contract": {".joint-service": "56acb76dc6a92b875abf26781bfab44e787a3880", ".current-service": CURRENT},
@@ -302,7 +305,9 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
                         "windows-build: exclude intermediate build/release directories from shared build artifact",
                     )
         if action.startswith("actions/checkout@"):
-            forbidden_opts = {"submodules", "token", "ssh-key"}
+            forbidden_opts = {"submodules", "token"}
+            if "repository" not in opts:
+                forbidden_opts.add("ssh-key")
             if not allow_lfs:
                 forbidden_opts.add("lfs")
             require(
@@ -312,17 +317,53 @@ def check_step_actions(require, job_id, job, *, allow_lfs=False, allow_prep_soft
             if allow_lfs:
                 require(opts.get("lfs") == "true", f"{job_id}: real-client job must enable Git LFS checkout")
             if "repository" in opts:
-                providers[opts.get("path")] = opts.get("ref")
+                path = opts.get("path")
+                pinned = PROVIDERS.get(job_id, {})
                 require(
-                    job_id in PROVIDERS
-                    and opts["repository"] == "liu23zhi/TiKuHelper"
-                    and bool(re.fullmatch(r"[0-9a-f]{40}", opts.get("ref", ""))),
-                    f"{job_id}: external checkout must use a pinned first-party service",
+                    path in pinned and path not in providers
+                    and action == PROVIDER_CHECKOUT
+                    and set(step) == {"uses", "with"}
+                    and opts == {
+                        "repository": "liu23zhi/TiKuHelper",
+                        "path": path,
+                        "ref": pinned[path],
+                        "ssh-key": PROVIDER_KEY,
+                        "ssh-strict": "true",
+                        "persist-credentials": "false",
+                    },
+                    f"{job_id}: expected a pinned, read-only TiKuHelper checkout with strict SSH verification",
                 )
+                providers[path] = opts.get("ref")
     require(providers == PROVIDERS.get(job_id, {}), f"{job_id}: missing or incorrect pinned providers")
     require(tap_uploads == int(job_id in TAP_JOBS), f"{job_id}: wrong number of TAP uploads")
     if job_id == "windows-release":
         require(release_uploads == 1, "windows-release: must upload Windows 发布包与校验和 artifact")
+
+
+def check_secret_scope(require, raw_json, *, windows):
+    # Mask only the explicit call boundary and the checked provider inputs. A
+    # JSON round trip keeps YAML aliases in other positions independently visible.
+    workflow = json.loads(raw_json)
+    jobs = workflow.get("jobs", {})
+    if not isinstance(jobs, dict):
+        return
+    if windows:
+        events = workflow.get("on", {})
+        call = events.get("workflow_call", {}) if isinstance(events, dict) else {}
+        expected = {PROVIDER_SECRET: {"required": "true"}}
+    else:
+        call = jobs.get(WINDOWS_JOB, {})
+        expected = {PROVIDER_SECRET: PROVIDER_KEY}
+    require(
+        isinstance(call, dict) and call.pop("secrets", None) == expected,
+        "Windows workflow must declare and forward only the read-only TiKuHelper deploy key",
+    )
+    for job_id in PROVIDERS:
+        for step in jobs.get(job_id, {}).get("steps", []):
+            opts = step.get("with") or {}
+            if step.get("uses") == PROVIDER_CHECKOUT and opts.get("repository") == "liu23zhi/TiKuHelper":
+                opts.pop("ssh-key", None)  # check_step_actions validates the full input mapping.
+    require(not re.search(r"\bsecrets\b", json.dumps(workflow), re.I), "secrets outside provider checkout")
 
 
 def check_env_contexts(require, workflow, label):
@@ -353,7 +394,7 @@ def validate(workflow):
             errors.append(message)
 
     raw_json = json.dumps(workflow, ensure_ascii=False)
-    require("secrets." not in raw_json.lower(), "joint CI must not require repository secrets")
+    check_secret_scope(require, raw_json, windows=False)
     require("self-hosted" not in raw_json.lower(), "joint CI must not require self-hosted runners")
     require("add-windowscapability" not in raw_json.lower(), "joint CI must not invoke Add-WindowsCapability")
     check_env_contexts(require, workflow, "joint")
@@ -383,8 +424,8 @@ def validate(workflow):
         and win_call.get("uses") == "./.github/workflows/ci.yml"
         and win_call.get("needs") == ["windows-build"]
         and set((win_call.get("with") or {}).keys()) == {"build_artifact_name", "run_real_client"}
-        and not ({"if", "secrets", "continue-on-error"} & set(win_call)),
-        "windows-contract must call local ci.yml after windows-build without secrets or skips",
+        and not ({"if", "continue-on-error"} & set(win_call)),
+        "windows-contract must call local ci.yml after windows-build without skips",
     )
 
     for job_id, job in jobs.items():
@@ -432,7 +473,7 @@ def validate_windows(workflow):
             errors.append(message)
 
     raw_json = json.dumps(workflow, ensure_ascii=False)
-    require("secrets." not in raw_json.lower(), "Windows: no repository secrets")
+    check_secret_scope(require, raw_json, windows=True)
     require("self-hosted" not in raw_json.lower(), "Windows: no self-hosted runners")
     require("add-windowscapability" not in raw_json.lower(), "Windows: no Add-WindowsCapability")
     check_env_contexts(require, workflow, "Windows")
