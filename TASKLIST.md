@@ -9,7 +9,7 @@
 
 ## 历史合并记录
 
-> 下列是当时的记录，不是现行 CI 的作业清单。当前口径见 [联合 CI 与人工验收](README.md#联合-ci-与人工验收)。
+> 下列是当时的记录，不是现行 CI 的作业清单。当前口径见内部文档仓库（`TikuDoc`）与工作流 `.github/workflows/ci.yml`。
 
 - **注入可观测性**：#4 ABSENT 态 + 三级断言 + PR 可跑 fixture 判定层；#6 修 bundle 哨兵「只探一次 + 三态退化」
 - **关机自毁 CI**：#3 Linux guest 真实关机自毁 job；#1 `ci-vm.yml` 并入 `ci.yml`；#14 修 `qemu-shutdown-destruct` 三层假绿（引号 / `pipefail` / teardown 配对判据）；#12 #15 `purge-tests.exe` 走 artifact 下载并与上传侧对齐；#11 Windows 客机镜像独立构建
