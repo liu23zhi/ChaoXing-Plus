@@ -57,7 +57,7 @@ ssh_opts() {
 run_ssh() {
   local opts=()
   mapfile -t opts < <(ssh_opts)
-  ssh -n "${opts[@]}" "$USER_HOST" "$@"
+  timeout 60 ssh -n "${opts[@]}" "$USER_HOST" "$@"
 }
 
 run_ssh_retry() {
@@ -67,7 +67,7 @@ run_ssh_retry() {
     run_ssh "$@"
     rc=$?
     set -e
-    if [ "$rc" -ne 255 ]; then
+    if [ "$rc" -ne 255 ] && [ "$rc" -ne 124 ]; then
       return "$rc"
     fi
     sleep 3
@@ -86,29 +86,47 @@ emu_http() {
 
 upload_base64_file() {
   local local_file="$1" remote_path="$2" add_bom="$3" log_file="$4"
-  local local_size local_sha ps_script ps_enc out_line remote_size remote_sha bom_status expect_size
-  local attempt opts=()
+  local b64 local_size local_sha tmp_b64 idx total blocks part chunk_size=5120
+  local ps_script ps_enc out_line remote_size remote_sha bom_status expect_size attempt
+  b64=$(base64 -w0 "$local_file")
   local_size=$(stat -c %s "$local_file")
   local_sha=$(sha256sum "$local_file" | awk '{print toupper($1)}')
-  echo "  传输 $(basename "$local_file") -> $remote_path (本地=${local_size}B bom=${add_bom})" | tee -a "$log_file"
+  tmp_b64="${remote_path}.b64"
+  echo "  传输 $(basename "$local_file") -> $remote_path (本地=${local_size}B base64=${#b64}B bom=${add_bom})" | tee -a "$log_file"
+
+  run_ssh_retry "powershell -NoProfile -NonInteractive -InputFormat None -Command Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue" >> "$log_file" 2>&1 || true
+
+  idx=0
+  total=${#b64}
+  blocks=0
+  while [ "$idx" -lt "$total" ]; do
+    part="${b64:$idx:$chunk_size}"
+    [ -n "$part" ] || break
+    if ! run_ssh_retry "powershell -NoProfile -NonInteractive -InputFormat None -Command [IO.File]::AppendAllText('${tmp_b64}','${part}')" >> "$log_file" 2>&1; then
+      echo "::error title=分块传输失败::$remote_path offset=$idx" | tee -a "$log_file"
+      return 1
+    fi
+    idx=$(( idx + chunk_size ))
+    blocks=$(( blocks + 1 ))
+    sleep 0.5
+  done
 
   if [ "$add_bom" = "yes" ]; then
-    ps_script="\$b=[Console]::In.ReadToEnd().Trim(); \$raw=[Convert]::FromBase64String(\$b); \$bom=[byte[]](0xEF,0xBB,0xBF); [IO.File]::WriteAllBytes('${remote_path}',\$bom+\$raw); \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$bomOk=(\$disk.Length -ge 3 -and \$disk[0] -eq 239 -and \$disk[1] -eq 187 -and \$disk[2] -eq 191); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk,3,\$disk.Length-3)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=' + \$bomOk + ' sha256=' + \$sha)"
+    ps_script="\$b=[IO.File]::ReadAllText('${tmp_b64}'); \$raw=[Convert]::FromBase64String(\$b); \$bom=[byte[]](0xEF,0xBB,0xBF); [IO.File]::WriteAllBytes('${remote_path}',\$bom+\$raw); Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue; \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$bomOk=(\$disk.Length -ge 3 -and \$disk[0] -eq 239 -and \$disk[1] -eq 187 -and \$disk[2] -eq 191); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk,3,\$disk.Length-3)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=' + \$bomOk + ' sha256=' + \$sha)"
   else
-    ps_script="\$b=[Console]::In.ReadToEnd().Trim(); \$raw=[Convert]::FromBase64String(\$b); [IO.File]::WriteAllBytes('${remote_path}',\$raw); \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=na sha256=' + \$sha)"
+    ps_script="\$b=[IO.File]::ReadAllText('${tmp_b64}'); \$raw=[Convert]::FromBase64String(\$b); [IO.File]::WriteAllBytes('${remote_path}',\$raw); Remove-Item -LiteralPath '${tmp_b64}' -ErrorAction SilentlyContinue; \$disk=[IO.File]::ReadAllBytes('${remote_path}'); \$sha=[BitConverter]::ToString(([Security.Cryptography.SHA256]::Create()).ComputeHash(\$disk)).Replace('-',''); Write-Output ('UPLOAD_OK size=' + \$disk.Length + ' bom=na sha256=' + \$sha)"
   fi
   ps_enc=$(printf '%s' "$ps_script" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
-  mapfile -t opts < <(ssh_opts)
 
   out_line=""
   for attempt in 1 2 3 4; do
     set +e
-    out_line=$(base64 -w0 "$local_file" | ssh "${opts[@]}" "$USER_HOST" "powershell -NoProfile -NonInteractive -EncodedCommand $ps_enc" 2>>"$log_file" | tr -d '\r' | grep '^UPLOAD_OK ' | tail -n 1)
+    out_line=$(run_ssh "powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand $ps_enc" 2>>"$log_file" | tr -d '\r' | grep '^UPLOAD_OK ' | tail -n 1)
     set -e
     if [ -n "$out_line" ]; then
       break
     fi
-    echo "  上传重试 attempt=$attempt ($remote_path)" | tee -a "$log_file"
+    echo "  解码校验重试 attempt=$attempt ($remote_path)" | tee -a "$log_file"
     sleep 3
   done
 
@@ -128,21 +146,22 @@ upload_base64_file() {
   fi
   echo "  SHA-256 本地=$local_sha 客机=${remote_sha:-?}" | tee -a "$log_file"
   [ "${remote_sha:-}" = "$local_sha" ] || { echo "::error title=SHA-256 校验失败::$remote_path" | tee -a "$log_file"; return 1; }
-  echo "  完成 $(basename "$local_file")（单流传输）" | tee -a "$log_file"
+  echo "  完成 $(basename "$local_file")（$blocks 块）" | tee -a "$log_file"
 }
 
 run_guest_phase() {
   local gphase="$1" log_file="$2"
-  local rc=0 problems=0 attempt ps_cmd ps_enc safe_text
+  local rc=0 problems=0 attempt ps_cmd ps_enc safe_text opts=()
+  mapfile -t opts < <(ssh_opts)
   safe_text=${EXPECTED_KBD_TEXT//\'/\'\'}
   ps_cmd="& 'C:/cx/scripts/vm/qemu-guest-ch552.ps1' -Phase '${gphase}' -ExpectedSn '${EXPECTED_SN}' -ExpectedText '${safe_text}' -ProbeExe '${GUEST_PROBE_EXE}'; exit \$LASTEXITCODE"
   ps_enc=$(printf '%s' "$ps_cmd" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
   for attempt in 1 2 3; do
     set +e
-    run_ssh "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${ps_enc}" 2>&1 | tee -a "$log_file"
+    timeout 180 ssh -n "${opts[@]}" "$USER_HOST" "powershell -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -EncodedCommand ${ps_enc}" 2>&1 | tee -a "$log_file"
     rc=${PIPESTATUS[0]}
     set -e
-    if [ "$rc" -ne 255 ]; then
+    if [ "$rc" -ne 255 ] && [ "$rc" -ne 124 ]; then
       break
     fi
     echo "  SSH 连接断开 (rc=255)，重试 guest phase=${gphase} attempt=${attempt}" | tee -a "$log_file"
