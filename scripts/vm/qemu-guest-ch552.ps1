@@ -1,4 +1,4 @@
-<#
+﻿<#
 在 QEMU + KVM 的 Windows Server 2022 客机内验证 CH552 芯片唯一 ID 采集与双接口 HID 通信：
   -Phase wait-device          等待 Windows PnP 枚举虚拟 CH552 (VID_1209&PID_C55D)，校验 Stage 0 WMI/PnP
                               与生产 C 代码 (aux-device-sn.c) 均采集到完全一致的 8 位芯片 SN；
@@ -82,8 +82,8 @@ if ($problems.Count -eq 0) {
             $usbDev = $null
             $hidDevs = @()
             while ((Get-Date) -lt $deadline) {
-                $usbList = Get-Ch552UsbPnp
-                $hidDevs = Get-Ch552HidPnp
+                $usbList = @(Get-Ch552UsbPnp)
+                $hidDevs = @(Get-Ch552HidPnp)
                 if ($usbList.Count -ge 1 -and $hidDevs.Count -ge 2) {
                     $okHid = @($hidDevs | Where-Object { $_.Status -eq 'OK' })
                     if ($okHid.Count -ge 2) {
@@ -259,8 +259,8 @@ if ($problems.Count -eq 0) {
             $pnpDeadline = (Get-Date).AddSeconds(30)
             $removed = $false
             while ((Get-Date) -lt $pnpDeadline) {
-                $usbLeft = Get-Ch552UsbPnp
-                $hidLeft = Get-Ch552HidPnp
+                $usbLeft = @(Get-Ch552UsbPnp)
+                $hidLeft = @(Get-Ch552HidPnp)
                 if ($usbLeft.Count -eq 0 -and $hidLeft.Count -eq 0) {
                     $removed = $true
                     break
