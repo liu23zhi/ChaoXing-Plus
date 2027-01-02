@@ -1,4 +1,4 @@
-﻿<#
+<#
 在 QEMU + KVM 的 Windows Server 2022 客机内验证 CH552 芯片唯一 ID 采集与双接口 HID 通信：
   -Phase wait-device          等待 Windows PnP 枚举虚拟 CH552 (VID_1209&PID_C55D)，校验 Stage 0 WMI/PnP
                               与生产 C 代码 (aux-device-sn.c) 均采集到完全一致的 8 位芯片 SN；
@@ -304,5 +304,6 @@ if ($problems.Count -gt 0) {
     Write-Error "$Phase 阶段发现 $($problems.Count) 个问题"
     exit 1
 }
+Write-Output "GUEST_PHASE_OK=$Phase"
 Write-Output "$Phase 阶段通过。"
 exit 0

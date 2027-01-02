@@ -154,7 +154,7 @@ run_guest_phase() {
   local rc=0 problems=0 attempt ps_cmd ps_enc safe_text opts=()
   mapfile -t opts < <(ssh_opts)
   safe_text=${EXPECTED_KBD_TEXT//\'/\'\'}
-  ps_cmd="& 'C:/cx/scripts/vm/qemu-guest-ch552.ps1' -Phase '${gphase}' -ExpectedSn '${EXPECTED_SN}' -ExpectedText '${safe_text}' -ProbeExe '${GUEST_PROBE_EXE}'; exit \$LASTEXITCODE"
+  ps_cmd="\$ErrorActionPreference='Stop'; & 'C:/cx/scripts/vm/qemu-guest-ch552.ps1' -Phase '${gphase}' -ExpectedSn '${EXPECTED_SN}' -ExpectedText '${safe_text}' -ProbeExe '${GUEST_PROBE_EXE}'; if (-not \$?) { exit 1 }; exit \$LASTEXITCODE"
   ps_enc=$(printf '%s' "$ps_cmd" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
   for attempt in 1 2 3; do
     set +e
@@ -172,6 +172,7 @@ run_guest_phase() {
   echo "guest phase=${gphase} exit=${rc} problems=${problems}" | tee -a "$log_file"
   [ "$rc" -eq 0 ] || { echo "::error title=CH552 客机阶段 ${gphase} 失败::exit=$rc"; return 1; }
   [ "$problems" -eq 0 ] || { echo "::error title=CH552 客机阶段 ${gphase} 报告 problem::$problems 项"; return 1; }
+  grep -q "^GUEST_PHASE_OK=${gphase}\$" "$log_file" || { echo "::error title=CH552 客机阶段 ${gphase} 缺少完成标记::未见到 GUEST_PHASE_OK=${gphase}"; return 1; }
 }
 
 case "$PHASE" in
@@ -313,6 +314,14 @@ deploy)
 
   run_ssh_retry 'powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path C:\cx\scripts\vm, C:\cx\evidence, C:\cx\work, C:\cx\native | Out-Null; Test-Path C:\cx\scripts\vm"' >> "$DEPLOY_LOG" 2>&1
   upload_base64_file "scripts/vm/qemu-guest-ch552.ps1" "C:/cx/scripts/vm/qemu-guest-ch552.ps1" "yes" "$DEPLOY_LOG"
+  SYNTAX_PS='$errs=@(); $null=[System.Management.Automation.PSParser]::Tokenize([IO.File]::ReadAllText("C:/cx/scripts/vm/qemu-guest-ch552.ps1"), [ref]$errs); if ($errs.Count -gt 0) { Write-Output ("SYNTAX-ERR count=" + $errs.Count); exit 3 } else { Write-Output "SYNTAX-OK" }'
+  SYNTAX_ENC=$(printf '%s' "$SYNTAX_PS" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
+  SYNTAX_OUT=$(run_ssh_retry "powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand $SYNTAX_ENC" 2>&1 | tr -d '\r')
+  echo "$SYNTAX_OUT" | tee -a "$DEPLOY_LOG"
+  case "$SYNTAX_OUT" in
+    *SYNTAX-OK*) ;;
+    *) echo "::error title=CH552 客机脚本语法错误::$SYNTAX_OUT"; exit 1 ;;
+  esac
   upload_base64_file "$LOCAL_PROBE_EXE" "$GUEST_PROBE_EXE" "no" "$DEPLOY_LOG"
   say '已部署 qemu-guest-ch552.ps1 与最新 ch552-hid-probe.exe'
   ;;
