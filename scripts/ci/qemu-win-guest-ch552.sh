@@ -179,7 +179,7 @@ run_guest_phase() {
   echo "guest phase=${gphase} exit=${rc} problems=${problems}" | tee -a "$log_file"
   [ "$rc" -eq 0 ] || { echo "::error title=CH552 客机阶段 ${gphase} 失败::exit=$rc"; return 1; }
   [ "$problems" -eq 0 ] || { echo "::error title=CH552 客机阶段 ${gphase} 报告 problem::$problems 项"; return 1; }
-  grep -q "^GUEST_PHASE_OK=${gphase}\$" "$log_file" || { echo "::error title=CH552 客机阶段 ${gphase} 缺少完成标记::未见到 GUEST_PHASE_OK=${gphase}"; return 1; }
+  tr -d '\r' < "$log_file" | grep -qx "GUEST_PHASE_OK=${gphase}" || { echo "::error title=CH552 客机阶段 ${gphase} 缺少完成标记::未见到 GUEST_PHASE_OK=${gphase}"; return 1; }
 }
 
 case "$PHASE" in
