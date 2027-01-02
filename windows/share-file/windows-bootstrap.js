@@ -51,7 +51,7 @@
   var SHARED_STORE_EXCLUDED_KEYS = ['common.work-results.results'];
   var SHARED_STORE_EXACT_KEYS = ['common.apps.question-caches'];
 
-  // ---- 按键：手动答题键与“按住显示面板”键 ----
+  // ---- 按键：手动答题键与面板切换键（兼容旧配置值 hold） ----
   // 面板显示模式与显示面板按键是脚本所有者设置的 script.ui.* 偏好，由宿主原样下发；
   // 答题键沿用 common.settings.windows-answer-*，与业务 runtimeStore 同源。
   var ANSWER_MODE_KEY = 'common.settings.windows-answer-mode';
@@ -63,6 +63,8 @@
   var PANEL_HOLD_STYLE_ID = 'chaoxing-plus-windows-panel-hold-style';
   var HELD_NOTICE_ID = 'chaoxing-plus-windows-held-notice';
   var PANEL_HOLD_ENTER_EVENT = 'chaoxing-plus:windows-panel-hold-enter';
+  // 短按切换常驻显示状态；达到该时长仍未松开则只做紧急隐藏，不再切换。
+  var PANEL_LONG_PRESS_MS = 650;
   // 合成的键盘事件带这个标记，避免本文件的监听把自家派发的事件当成真实按键（会重复放行）。
   var SYNTHETIC_FLAG = '__cxWinSyntheticKey';
   var MODIFIER_ALIASES = { ctrl: 'ctrl', control: 'ctrl', alt: 'alt', shift: 'shift', meta: 'meta', win: 'meta', windows: 'meta', command: 'meta' };
@@ -155,6 +157,9 @@
   var panelBaseCode = null;
   var panelModifiers = {};
   var panelIsShown = false;
+  var panelPressActive = false;
+  var panelLongPressFired = false;
+  var panelLongPressTimer = null;
 
   function changePanelHold(visible, report) {
     if (panelIsShown === visible) return;
@@ -163,9 +168,53 @@
     if (report) send('hotkey', { action: visible ? 'panel-show' : 'panel-hide' });
   }
 
+  function clearPanelLongPressTimer() {
+    if (panelLongPressTimer !== null && typeof win.clearTimeout === 'function') {
+      win.clearTimeout(panelLongPressTimer);
+    }
+    panelLongPressTimer = null;
+  }
+
+  function cancelPanelPress() {
+    clearPanelLongPressTimer();
+    panelPressActive = false;
+    panelLongPressFired = false;
+  }
+
+  function beginPanelPress() {
+    cancelPanelPress();
+    panelPressActive = true;
+    if (typeof win.setTimeout !== 'function') {
+      return;
+    }
+    panelLongPressTimer = win.setTimeout(function () {
+      panelLongPressTimer = null;
+      if (!panelPressActive) {
+        return;
+      }
+      panelLongPressFired = true;
+      if (panelIsShown) {
+        changePanelHold(false, false);
+      } else {
+        setHeldPanelVisible(false);
+      }
+      // 即使面板原本已隐藏也上报，宿主可据此区分长按紧急隐藏与普通切换。
+      send('hotkey', { action: 'panel-hide', gesture: 'long-press' });
+    }, PANEL_LONG_PRESS_MS);
+  }
+
+  function finishPanelPress() {
+    var emergency = panelLongPressFired;
+    cancelPanelPress();
+    if (!emergency) {
+      changePanelHold(!panelIsShown, true);
+    }
+  }
+
   function resetPanelHold(report) {
     panelBaseCode = null;
     panelModifiers = {};
+    cancelPanelPress();
     // A same-origin frame can have shown the top document's panel.
     if (panelIsShown) changePanelHold(false, report);
     else setHeldPanelVisible(false);
@@ -196,33 +245,60 @@
     var modifier = panelModifier(event);
     var base = panelEventKey(event) === shortcut.key;
     var activeBase = panelBaseCode && code ? panelBaseCode === code : base;
-    if (modifier && shortcut[modifier]) {
-      if (!event.repeat) panelModifiers[modifier] = down;
-    } else if (down && base && !event.repeat) {
-      panelBaseCode = code;
-      activeBase = true;
-    } else if (!down && (activeBase || (!code && (!key || key === 'Unidentified') && !event.keyCode))) {
-      resetPanelHold(true);
+    if (!down) {
+      var releasesBase = activeBase && ((code && panelBaseCode === code) || (!code && base));
+      var releasesModifier = Boolean(modifier && shortcut[modifier]);
+      if (panelPressActive && (releasesBase || releasesModifier || !code)) {
+        panelBaseCode = null;
+        panelModifiers = {};
+        finishPanelPress();
+        return true;
+      }
+      if (releasesModifier) {
+        panelModifiers[modifier] = false;
+        return false;
+      }
+      if (releasesBase) {
+        panelBaseCode = null;
+      }
       return false;
     }
-    // A modifier's own release takes precedence over a stale event snapshot.
-    // Other events may omit flags despite a preceding modifier keydown.
+    if (modifier && shortcut[modifier]) {
+      if (!event.repeat) panelModifiers[modifier] = true;
+      else if (panelPressActive) return true;
+    } else if (base && !event.repeat && !panelPressActive) {
+      panelBaseCode = code;
+      activeBase = true;
+    } else if (event.repeat && panelPressActive && activeBase) {
+      return true;
+    }
+    // Track modifiers from both the event snapshot and prior keydown events.
     function pressed(name) {
-      if (modifier === name) return down;
+      if (modifier === name) return true;
       return Boolean(event[name + 'Key'] || panelModifiers[name]);
     }
     var complete = panelBaseCode !== null &&
       pressed('ctrl') === shortcut.ctrl && pressed('alt') === shortcut.alt &&
       pressed('shift') === shortcut.shift && pressed('meta') === shortcut.meta;
-    if (!complete) changePanelHold(false, true);
-    else if (down && !event.repeat && (activeBase || (modifier && shortcut[modifier]))) {
-      changePanelHold(true, true);
-      return true;
+    if (!complete) {
+      if (panelPressActive && !event.repeat) {
+        // An extra modifier or malformed chord aborts the pending toggle and hides.
+        resetPanelHold(true);
+      }
+      return false;
     }
-    return down && activeBase && panelIsShown;
+    var chordMember = activeBase || Boolean(modifier && shortcut[modifier]);
+    if (!chordMember) {
+      return false;
+    }
+    if (!panelPressActive) {
+      beginPanelPress();
+    }
+    // 命中组合键后的自动重复、补按修饰键与松开前事件都不得透传给客户端。
+    return true;
   }
 
-  // 按住显示模式默认不展开面板，按键没配好时也保留这个设置。
+  // 协议值 hold 兼容旧脚本；实际交互是短按切换、长按紧急隐藏，默认隐藏挂载。
   function panelHoldMode() {
     return Boolean(config) && config[PANEL_MODE_KEY] === 'hold';
   }
@@ -273,7 +349,7 @@
     }
   }
 
-  // 面板可能挂在顶层文档，也可能挂在被注入的 frame 里；按下/松开都要对所有可访问文档生效。
+  // 面板可能挂在顶层文档，也可能挂在被注入的 frame 里；切换或紧急隐藏都要对所有可访问文档生效。
   function panelDocuments() {
     var documents = [doc];
     function add(target) {
@@ -489,9 +565,7 @@
       win.addEventListener('keyup', function (event) {
         var hold = panelHoldShortcut();
         if (hold && event && !event[SYNTHETIC_FLAG]) {
-          var wasShown = panelIsShown;
-          updatePanelHold(event, hold, false);
-          if (wasShown && !panelIsShown) {
+          if (updatePanelHold(event, hold, false)) {
             consumeHotkeyEvent(event);
           }
         }
@@ -1452,7 +1526,7 @@ function isExamRelatedUrl(url) {
         }
       };
       var observer = new win.MutationObserver(function () {
-        // 合并高频 DOM 突变，避免 CEF75 在按住切换面板或答题渲染时触发同步回流和 CDP 控制台洪泛。
+        // 合并高频 DOM 突变，避免 CEF75 在切换面板或答题渲染时触发同步回流和 CDP 控制台洪泛。
         if (panelObserverTimer !== null) {
           return;
         }
@@ -1504,7 +1578,7 @@ function isExamRelatedUrl(url) {
   }
 
   function isPanelEnabled() {
-    // “按住显示”模式必须先挂上面板壳（再由按键决定是否可见），
+    // 面板按键切换模式必须先挂上面板壳（再由按键决定是否可见），
     // 否则壳和业务面板都不会存在，按键就永远没有可显示的东西。
     return config[PANEL_ENABLED_KEY] !== false || panelHoldMode();
   }

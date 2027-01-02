@@ -183,6 +183,15 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
 
   const intervals = new Map();
   let nextIntervalId = 1;
+  const timeouts = new Map();
+  let nextTimeoutId = 1;
+  let fakeNow = 0;
+  windowObject.setTimeout = (callback, milliseconds = 0) => {
+    const id = nextTimeoutId++;
+    timeouts.set(id, { callback, due: fakeNow + Math.max(0, Number(milliseconds) || 0) });
+    return id;
+  };
+  windowObject.clearTimeout = (id) => { timeouts.delete(id); };
   const sandbox = {
     window: windowObject,
     document: documentObject,
@@ -227,6 +236,19 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
     for (const { callback } of [...intervals.values()]) callback();
   }
 
+  function advanceTime(milliseconds) {
+    fakeNow += Math.max(0, Number(milliseconds) || 0);
+    let runs = 0;
+    while (runs < 1000) {
+      const due = [...timeouts.entries()].filter(([, timer]) => timer.due <= fakeNow)
+        .sort((a, b) => a[1].due - b[1].due || a[0] - b[0])[0];
+      if (!due) break;
+      timeouts.delete(due[0]);
+      due[1].callback();
+      runs += 1;
+    }
+  }
+
   return {
     window: windowObject,
     document: documentObject,
@@ -240,6 +262,8 @@ function createHarness({ config = {}, instance = 'test-instance', styleText = '/
     fireWindowEvent,
     fireDocumentEvent,
     tickIntervals,
+    advanceTime,
+    timeouts,
     intervals
   };
 }
@@ -925,7 +949,7 @@ test('客户端取证抓屏窗口期可以隐藏面板（__CX_WIN_CAPTURE_GUARD_
   assert.doesNotMatch(injection, /WriteAllBytes\([^)]*\.(exe|dll)/iu, '不得在客户端目录落盘可执行文件');
 });
 
-test('按住显示面板：未按下隐藏、按下显示、松开/失焦收起', async () => {
+test('面板按键切换：短按显示或隐藏，长按立即紧急隐藏，失焦收起', async () => {
   const harness = createHarness({
     config: {
       'common.settings.extension-enabled': true,
@@ -937,9 +961,9 @@ test('按住显示面板：未按下隐藏、按下显示、松开/失焦收起'
   await harness.run();
 
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-hold'), '1',
-    '按住显示模式必须给文档根打标记，CSS 才有作用对象');
+    '按键切换模式必须给文档根打标记，CSS 才有作用对象');
   assert.ok(harness.document.body.children.some((child) => child.id === 'panel-common-work-results'),
-    '按住显示模式必须先挂面板壳，否则按键没有可显示的东西');
+    '按键切换模式必须先挂面板壳，否则按键没有可显示的东西');
   const style = harness.document.getElementById('chaoxing-plus-windows-panel-hold-style');
   assert.ok(style, '必须注入隐藏规则');
   const css = style.children.map((node) => node.textContent).join('');
@@ -950,20 +974,94 @@ test('按住显示面板：未按下隐藏、按下显示、松开/失焦收起'
   assert.match(css, /#cx-plus-top-center-notice\{display:none/u);
   assert.match(css, /#chaoxing-plus-windows-held-notice\{display:block/u);
 
-  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
-  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), '1',
-    '按下显示面板按键要让它可见');
-  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
-  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null,
-    '松开必须收起');
+  const visible = () => harness.document.documentElement.getAttribute('data-cx-win-panel-visible') === '1';
+  const tap = () => {
+    harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+    harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  };
 
   harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(visible(), false, '完整按下仍处于短按判定窗口，不先闪现面板');
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(visible(), true, '短按松开后切换为显示');
+  harness.advanceTime(1000);
+  assert.equal(visible(), true, '短按抬起后旧定时器不得把已显示的面板隐藏');
+
+  tap();
+  assert.equal(visible(), false, '再次短按切换为隐藏');
+  tap();
+  assert.equal(visible(), true, '第三次短按重新显示');
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  harness.advanceTime(649);
+  assert.equal(visible(), true, '未到长按阈值不得提前隐藏');
+  harness.advanceTime(1);
+  assert.equal(visible(), false, '长按达到阈值必须立即紧急隐藏');
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(visible(), false, '长按后的松键不得再次切换成显示');
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  harness.advanceTime(650);
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(visible(), false, '原本隐藏时长按也不得闪现或切换显示');
+
+  tap();
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  harness.advanceTime(100);
   harness.fireWindowEvent({ type: 'blur' });
-  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null,
-    '失焦必须收起，避免面板卡在屏幕上');
+  assert.equal(visible(), false, '失焦必须收起，避免面板卡在屏幕上');
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(visible(), false, '失焦取消的按键在松键时不得重新切换');
+  harness.advanceTime(1000);
+  assert.equal(harness.timeouts.size, 0, '已取消或完成的按键不得遗留定时器');
 
   const hotkeys = harness.parseMessages().filter((message) => message.kind === 'hotkey');
-  assert.deepEqual(hotkeys.map((message) => message.detail.action), ['panel-show', 'panel-hide', 'panel-show', 'panel-hide']);
+  assert.deepEqual(hotkeys.map((message) => message.detail.action),
+    ['panel-show', 'panel-hide', 'panel-show', 'panel-hide', 'panel-hide', 'panel-show', 'panel-hide']);
+  assert.equal(hotkeys[3].detail.gesture, 'long-press');
+  assert.equal(hotkeys[4].detail.gesture, 'long-press');
+});
+
+test('面板切换键完整消费按下、自动重复和松开事件，组合键不向页面下游透传', async () => {
+  const harness = createHarness({
+    config: {
+      'common.settings.extension-enabled': true,
+      'script.ui.panelMode': 'hold',
+      'script.ui.panelShortcut': 'Ctrl+Alt+H'
+    }
+  });
+  await harness.run();
+  const visible = () => harness.document.documentElement.getAttribute('data-cx-win-panel-visible') === '1';
+  const fire = (type, extra = {}) => {
+    const event = {
+      type, key: 'H', code: 'KeyH', ctrlKey: true, altKey: true, shiftKey: false, repeat: false,
+      defaultPrevented: false, propagationStopped: false, immediatePropagationStopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+      stopImmediatePropagation() { this.immediatePropagationStopped = true; },
+      ...extra
+    };
+    harness.fireWindowEvent(event);
+    return event;
+  };
+  for (const [index, event] of [fire('keydown'), fire('keydown', { repeat: true }), fire('keydown', { repeat: true }), fire('keyup')].entries()) {
+    assert.equal(event.defaultPrevented, true, `event ${index} must prevent default`);
+    assert.equal(event.propagationStopped, true, `event ${index} must stop propagation`);
+    assert.equal(event.immediatePropagationStopped, true, `event ${index} must stop immediate propagation`);
+  }
+  assert.equal(visible(), true, '一次短按只切换一次');
+
+  for (const event of [fire('keydown'), fire('keydown', { repeat: true })]) {
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(event.immediatePropagationStopped, true);
+  }
+  harness.advanceTime(650);
+  assert.equal(visible(), false, '第二次按住达到阈值只执行紧急隐藏');
+  const release = fire('keyup');
+  assert.equal(release.defaultPrevented, true);
+  assert.equal(release.immediatePropagationStopped, true);
+  assert.equal(visible(), false);
+  assert.equal(harness.timeouts.size, 0);
 });
 
 test('原始客户端的退出或吞键组合不启用手动答题和显示面板热键', async () => {
@@ -979,7 +1077,7 @@ test('原始客户端的退出或吞键组合不启用手动答题和显示面�
   assert.equal(panelMode.detail.hasShortcut, true, '原始配置仍来自宿主，便于诊断');
   assert.equal(panelMode.detail.hasKey, false, '已证实会退出客户端的组合必须判定为不可用');
   assert.ok(blockedPanel.document.documentElement.getAttribute('data-cx-win-panel-hold'),
-    '按住显示仍保持默认隐藏的挂载语义');
+    '面板按键切换仍保持默认隐藏的挂载语义');
   blockedPanel.fireWindowEvent({ type: 'keydown', key: 'Q', code: 'KeyQ', ctrlKey: true, shiftKey: true });
   assert.equal(blockedPanel.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
   assert.deepEqual(blockedPanel.parseMessages().filter((message) => message.kind === 'hotkey'), []);
@@ -1012,7 +1110,7 @@ test('原始客户端的退出或吞键组合不启用手动答题和显示面�
     '危险组合不应生成合成键盘事件');
 });
 
-test('按键只匹配完整组合：缺少修饰键或多按修饰键都不显示', async () => {
+test('按键只匹配完整组合：缺少或多按修饰键都不切换', async () => {
   const harness = createHarness({
     config: {
       'common.settings.extension-enabled': true,
@@ -1025,11 +1123,15 @@ test('按键只匹配完整组合：缺少修饰键或多按修饰键都不显�
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
   harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: true });
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null);
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: true });
   harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), null,
+    '完整组合在松开前只进入短按判定，不提前显示');
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-visible'), '1');
 });
 
-test('面板组合键可先按主键再补修饰键，左右修饰键均可用，重复按键不会重复触发', async () => {
+test('面板组合键可先按主键再补修饰键，自动重复不重复切换，松开只切换一次', async () => {
   const harness = createHarness({
     config: {
       'common.settings.extension-enabled': true,
@@ -1044,16 +1146,23 @@ test('面板组合键可先按主键再补修饰键，左右修饰键均可用�
   harness.fireWindowEvent({ type: 'keydown', key: 'Control', code: 'ControlRight', ctrlKey: true });
   assert.equal(visible(), false);
   harness.fireWindowEvent({ type: 'keydown', key: 'Alt', code: 'AltLeft', ctrlKey: true, altKey: true });
-  assert.equal(visible(), true);
+  assert.equal(visible(), false, '组合补齐后仍要等松开才执行短按切换');
   harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true, repeat: true });
+  harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true, repeat: true });
+  assert.equal(visible(), false, '按住产生的自动重复不得反复显示或隐藏');
   harness.fireWindowEvent({ type: 'keyup', key: 'Alt', code: 'AltLeft', ctrlKey: true });
-  assert.equal(visible(), false);
-  harness.fireWindowEvent({ type: 'keydown', key: 'Alt', code: 'AltLeft', ctrlKey: true, altKey: true });
-  assert.equal(visible(), true, '主键尚未松开，可以再次按下修饰键');
+  assert.equal(visible(), true, '完整组合的一次按压只切换为显示');
   harness.fireWindowEvent({ type: 'keyup', key: 'Unidentified', code: 'KeyH', ctrlKey: true, altKey: true });
-  assert.equal(visible(), false);
+  harness.fireWindowEvent({ type: 'keyup', key: 'Control', code: 'ControlRight', ctrlKey: false });
+  assert.equal(visible(), true, '其余修饰键松开不得再次改变状态');
+
+  harness.fireWindowEvent({ type: 'keydown', key: 'Control', code: 'ControlLeft', ctrlKey: true });
+  harness.fireWindowEvent({ type: 'keydown', key: 'Alt', code: 'AltRight', ctrlKey: true, altKey: true });
+  harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true });
+  harness.fireWindowEvent({ type: 'keyup', key: 'Unidentified', code: '', ctrlKey: true, altKey: true });
+  assert.equal(visible(), false, '旧内核无法识别松开的键时，仍完成已经命中的一次短按切换');
   const actions = harness.parseMessages().filter(({ kind }) => kind === 'hotkey').map(({ detail }) => detail.action);
-  assert.deepEqual(actions, ['panel-show', 'panel-hide', 'panel-show', 'panel-hide']);
+  assert.deepEqual(actions, ['panel-show', 'panel-hide']);
 });
 
 test('仅在 key 不可用时用 code 或旧内核 keyCode 识别主键，保留布局和输入法语义', async () => {
@@ -1071,24 +1180,29 @@ test('仅在 key 不可用时用 code 或旧内核 keyCode 识别主键，保留
   const release = (event) => harness.fireWindowEvent({ type: 'keyup', ctrlKey: true, ...event });
   press({ key: 'a', code: 'KeyH', keyCode: 72 });
   assert.equal(visible(), false, '有效的布局字符优先于键位');
+  release({ key: 'a', code: 'KeyH', keyCode: 72 });
   press({ key: 'Unidentified', code: 'KeyH', isComposing: true });
+  release({ key: 'Unidentified', code: 'KeyH', isComposing: true });
   press({ key: 'Process', code: 'KeyH', keyCode: 229 });
+  release({ key: 'Process', code: 'KeyH', keyCode: 229 });
   press({ key: 'Dead', code: 'KeyH' });
+  release({ key: 'Dead', code: 'KeyH' });
   press({ key: 'Unidentified', code: 'MediaPlayPause', keyCode: 72 });
+  release({ key: 'Unidentified', code: 'MediaPlayPause', keyCode: 72 });
   assert.equal(visible(), false, '不把输入法、死键或媒体键当成快捷键');
   press({ key: 'Unidentified', code: 'KeyH' });
-  assert.equal(visible(), true);
+  assert.equal(visible(), false, '命中后松开前仍处于短按判定');
   release({ key: 'h', code: 'KeyH' });
-  assert.equal(visible(), false);
+  assert.equal(visible(), true, '松开后切换为显示');
   press({ key: '\u0008', code: 'KeyH' });
   assert.equal(visible(), true, '旧内核可能只给出 Ctrl 组合产生的控制字符');
   release({ key: 'Control', ctrlKey: false });
   assert.equal(visible(), false);
   release({ key: 'h', code: 'KeyH' });
   press({ key: 'Unidentified', keyCode: 72 });
-  assert.equal(visible(), true);
-  release({ key: 'Unidentified', keyCode: 72 });
   assert.equal(visible(), false);
+  release({ key: 'Unidentified', keyCode: 72 });
+  assert.equal(visible(), true);
 });
 
 test('面板组合键不由 AltGr、失焦后的重复键或不完整组合触发', async () => {
@@ -1106,12 +1220,13 @@ test('面板组合键不由 AltGr、失焦后的重复键或不完整组合触�
     getModifierState: (name) => name === 'AltGraph' });
   assert.equal(visible(), false);
   harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true });
-  assert.equal(visible(), true);
+  assert.equal(visible(), false);
   harness.fireWindowEvent({ type: 'blur' });
   harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true, repeat: true });
   harness.fireWindowEvent({ type: 'keydown', key: 'Alt', code: 'AltRight', ctrlKey: true, altKey: true });
   assert.equal(visible(), false);
   harness.fireWindowEvent({ type: 'keydown', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true });
+  harness.fireWindowEvent({ type: 'keyup', key: 'h', code: 'KeyH', ctrlKey: true, altKey: true });
   assert.equal(visible(), true);
   harness.fireDocumentEvent({ type: 'visibilitychange' });
   assert.equal(visible(), false);
@@ -1133,11 +1248,13 @@ test('Ctrl+Shift+A 在修饰键快照缺失时仍遵循当前窗口的按下和�
       key('keydown', shift);
       assert.equal(visible(), false);
       key('keydown', 'KeyA', { key: '\u0001' });
-      assert.equal(visible(), true, '缺少修饰键标志，窗口已收到 Ctrl 和 Shift');
+      assert.equal(visible(), false, '缺少修饰键标志时仍能识别完整组合，但松开前不提前显示');
       key('keyup', shift, { ctrlKey: true, shiftKey: true });
-      assert.equal(visible(), false, '即使修饰键快照滞后，收到松键也收起');
+      assert.equal(visible(), true, '即使修饰键快照滞后，松开一次也只切换一次');
       key('keyup', 'KeyA');
       key('keyup', ctrl);
+      harness.fireDocumentEvent({ type: 'visibilitychange' });
+      assert.equal(visible(), false);
     }
   }
   key('keydown', 'KeyA', { key: 'A', ctrlKey: true });
@@ -1155,16 +1272,16 @@ test('Ctrl+Shift+A 在修饰键快照缺失时仍遵循当前窗口的按下和�
   key('keydown', 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true, keyCode: 229 });
   assert.equal(visible(), false, '保留输入法编辑键');
   key('keydown', 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true });
-  assert.equal(visible(), true);
+  assert.equal(visible(), false);
   harness.fireDocumentEvent({ type: 'compositionstart' });
   assert.equal(visible(), false);
   key('keydown', 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true });
-  assert.equal(visible(), true);
+  assert.equal(visible(), false);
   key('keyup', 'Unidentified', { ctrlKey: true, shiftKey: true });
-  assert.equal(visible(), false, '无法识别松开的键时不保留显示状态');
+  assert.equal(visible(), true, '无法识别松开的键时仍完成已经命中的一次短按');
   key('keydown', 'KeyA', { key: 'A', ctrlKey: true, shiftKey: true });
   harness.fireWindowEvent({ type: 'pagehide' });
-  assert.equal(visible(), false, '页面离开后不保留按住状态');
+  assert.equal(visible(), false, '页面离开后不保留显示状态');
   key('keydown', 'ControlRight');
   key('keydown', 'ShiftLeft');
   harness.window.__CX_WIN_ON_CONFIG__({ kind: 'config', values: { 'script.ui.panelShortcut': 'Ctrl+Shift+B' } });
@@ -1172,7 +1289,7 @@ test('Ctrl+Shift+A 在修饰键快照缺失时仍遵循当前窗口的按下和�
   assert.equal(visible(), false, '切换配置后重新按键');
 });
 
-test('宿主完整配置刷新不丢失面板显示模式；任一组合键松开即收起', async () => {
+test('宿主完整配置刷新保留面板切换模式；新配置生效前取消进行中的按压', async () => {
   const config = {
     'common.settings.windows-panel-enabled': true,
     'script.ui.panelMode': 'hold',
@@ -1186,9 +1303,9 @@ test('宿主完整配置刷新不丢失面板显示模式；任一组合键松�
   assert.equal(root.getAttribute('data-cx-win-panel-visible'), null);
 
   harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true });
-  assert.equal(root.getAttribute('data-cx-win-panel-visible'), '1');
-  harness.fireWindowEvent({ type: 'keyup', key: 'Control', altKey: true });
   assert.equal(root.getAttribute('data-cx-win-panel-visible'), null);
+  harness.fireWindowEvent({ type: 'keyup', key: 'Control', altKey: true });
+  assert.equal(root.getAttribute('data-cx-win-panel-visible'), '1');
 
   harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true });
   harness.window.__CX_WIN_ON_CONFIG__({ kind: 'config', replace: true, values: {
@@ -1196,6 +1313,8 @@ test('宿主完整配置刷新不丢失面板显示模式；任一组合键松�
   } });
   assert.equal(root.getAttribute('data-cx-win-panel-visible'), null);
   harness.fireWindowEvent({ type: 'keydown', key: 'F9' });
+  assert.equal(root.getAttribute('data-cx-win-panel-visible'), null);
+  harness.fireWindowEvent({ type: 'keyup', key: 'F9' });
   assert.equal(root.getAttribute('data-cx-win-panel-visible'), '1');
   harness.window.__CX_WIN_ON_CONFIG__({ kind: 'config', replace: true, values: {
     'common.settings.windows-panel-enabled': true,
@@ -1242,7 +1361,7 @@ test('答题键补发到其它可访问文档，且不在当前文档重复放�
   assert.equal(topEvents.length, 1, '组合不完整时不得补发');
 });
 
-test('按住显示在按键缺失时仍然隐藏面板，不退化成一直显示', async () => {
+test('面板按键切换在按键缺失时仍然隐藏面板，不退化成一直显示', async () => {
   const harness = createHarness({
     config: {
       'common.settings.extension-enabled': true,
@@ -1293,7 +1412,7 @@ test('非手动模式或未配置答题键时不安装答题键转发', async ()
   assert.deepEqual(harness.parseMessages().filter((message) => message.kind === 'hotkey'), []);
 });
 
-test('按住显示在 documentElement 尚未建立时于 DOM 就绪后补应用', async () => {
+test('面板按键切换在 documentElement 尚未建立时于 DOM 就绪后补应用', async () => {
   const harness = createHarness({
     config: {
       'common.settings.extension-enabled': true,
@@ -1313,13 +1432,13 @@ test('按住显示在 documentElement 尚未建立时于 DOM 就绪后补应用'
   harness.fireDomContentLoaded();
 
   assert.equal(harness.document.documentElement.getAttribute('data-cx-win-panel-hold'), '1',
-    'DOM 就绪后必须补上按住模式标记，否则面板会一直可见');
+    'DOM 就绪后必须补上面板切换模式标记，否则面板会一直可见');
   assert.ok(harness.document.getElementById('chaoxing-plus-windows-panel-hold-style'), '隐藏规则必须补注入');
   assert.ok(harness.document.body.children.some((child) => child.id === 'panel-common-work-results'),
     '面板壳在 DOM 就绪后才挂载，必须同时已处于隐藏状态');
 });
 
-test('焦点在子 frame 时按住显示作用于顶层文档里的面板', async () => {
+test('焦点在子 frame 时短按切换作用于顶层文档里的面板', async () => {
   const topDocument = {
     documentElement: new FakeElement('html'),
     head: null,
@@ -1343,8 +1462,11 @@ test('焦点在子 frame 时按住显示作用于顶层文档里的面板', asyn
   await harness.run();
 
   harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
+  assert.equal(topDocument.documentElement.getAttribute('data-cx-win-panel-visible'), null);
+  harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
   assert.equal(topDocument.documentElement.getAttribute('data-cx-win-panel-visible'), '1',
-    '面板挂在顶层文档时，子 frame 里的按键也要把它显示出来');
+    '面板挂在顶层文档时，子 frame 里的一次短按也要切换显示状态');
+  harness.fireWindowEvent({ type: 'keydown', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
   harness.fireWindowEvent({ type: 'keyup', key: 'H', ctrlKey: true, altKey: true, shiftKey: false });
   assert.equal(topDocument.documentElement.getAttribute('data-cx-win-panel-visible'), null);
 });

@@ -3175,8 +3175,8 @@ static BOOL h_hotkey_exit_logged = FALSE;
 static const char *h_hotkey_action_zh(const char *action) {
     if (!action || !action[0]) return "未知按键动作";
     if (!lstrcmpA(action, "answer")) return "手动答题键";
-    if (!lstrcmpA(action, "panel-show")) return "按住显示面板-按下";
-    if (!lstrcmpA(action, "panel-hide")) return "按住显示面板-松开";
+    if (!lstrcmpA(action, "panel-show")) return "面板快捷键-显示";
+    if (!lstrcmpA(action, "panel-hide")) return "面板快捷键-隐藏";
     if (!lstrcmpA(action, "panel-blocked")) return "面板快捷键(被拦截)";
     if (!lstrcmpA(action, "answer-blocked")) return "答题快捷键(被拦截)";
     return action;
@@ -3511,7 +3511,7 @@ static BOOL h_audit_page_message(const char *json, const JT *tokens, int params)
                     h_last_hotkey_at = GetTickCount();
                     h_last_hotkey_action = "panel-show";
                     h_hotkey_exit_logged = FALSE;
-                    wsprintfA(hMsg, "页面收到「按住显示面板」按下，已切换为显示面板%s", keyExtra);
+                    wsprintfA(hMsg, "页面收到面板快捷键，已切换为显示面板%s", keyExtra);
                     h_audit_event("info", "hotkey", hMsg);
                     h_run_log_urgent_tick();
                 } else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-hide")) {
@@ -3519,7 +3519,7 @@ static BOOL h_audit_page_message(const char *json, const JT *tokens, int params)
                     h_last_hotkey_at = GetTickCount();
                     h_last_hotkey_action = "panel-hide";
                     h_hotkey_exit_logged = FALSE;
-                    wsprintfA(hMsg, "页面收到「按住显示面板」松开，已恢复隐藏面板%s", keyExtra);
+                    wsprintfA(hMsg, "页面收到面板快捷键，已隐藏面板%s", keyExtra);
                     h_audit_event("info", "hotkey", hMsg);
                     h_run_log_urgent_tick();
                 } else if (jeq(h_page_message + i, h_page_message_tokens, action, "panel-blocked")) {
@@ -3565,7 +3565,7 @@ static BOOL h_audit_page_message(const char *json, const JT *tokens, int params)
                 wsprintfA(text, "页面凭据核对：题库密钥=%s，脚本身份=%s，题库地址=%s，面板模式=%s，无盘模式=%s%s",
                           hasKey ? "已下发" : "缺失", hasIdentity ? "已下发" : "缺失",
                           hasBaseurl ? "已下发" : "缺失",
-                          !lstrcmpA(safeMode, "hold") ? "按住显示"
+                          !lstrcmpA(safeMode, "hold") ? "按一次切换（长按紧急隐藏）"
                               : (!lstrcmpA(safeMode, "always") ? "常显"
                               : (!lstrcmpA(safeMode, "never") ? "隐藏" : "默认")),
                           noDisk ? "是" : "否",
@@ -3614,10 +3614,10 @@ static BOOL h_audit_page_message(const char *json, const JT *tokens, int params)
                           jkey(h_page_message + i, h_page_message_tokens, panelDetail, "mode"), mode, 16)) mode[0] = 0;
                 if (!lstrcmpA(mode, "hold"))
                     h_audit_event(keyPresent ? "info" : "warn", "panel", keyPresent
-                        ? "面板模式生效：按住快捷键显示（快捷键有效可用）"
+                        ? "面板模式生效：按一次切换显示/隐藏，长按紧急隐藏（快捷键有效可用）"
                         : (shortcutConfigured
-                            ? "面板模式生效：按住快捷键显示，但配置的快捷键因安全限制不可用，面板将保持隐藏"
-                            : "面板模式生效：按住快捷键显示，但未配置显示快捷键，面板将保持隐藏"));
+                            ? "面板模式生效：按一次切换显示/隐藏，长按紧急隐藏，但配置的快捷键因安全限制不可用，面板将保持隐藏"
+                            : "面板模式生效：按一次切换显示/隐藏，长按紧急隐藏，但未配置面板快捷键，面板将保持隐藏"));
                 else if (!lstrcmpA(mode, "always")) h_audit_event("info", "panel", "面板模式生效：始终显示悬浮面板");
                 else if (!lstrcmpA(mode, "never")) h_audit_event("info", "panel", "面板模式生效：始终隐藏悬浮面板");
                 else h_audit_event("warn", "panel", "未下发指定面板显示模式，沿用宿主默认策略");
@@ -6207,7 +6207,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, in
 void __stdcall WinMainCRTStartup(void) {
     ExitProcess((UINT)WinMain(GetModuleHandleW(NULL), NULL, NULL, SW_HIDE));
 }
-
 
 
 

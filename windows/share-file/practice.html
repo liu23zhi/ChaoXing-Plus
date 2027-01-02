@@ -286,13 +286,13 @@
         <legend>面板显示模式</legend>
         <div class="segments">
           <label><input type="radio" name="panelMode" value="always" checked><span>一直显示</span></label>
-          <label><input type="radio" name="panelMode" value="hold"><span>按住显示</span></label>
+          <label><input type="radio" name="panelMode" value="hold"><span>按键切换</span></label>
           <label><input type="radio" name="panelMode" value="never"><span>一直不显示</span></label>
         </div>
         <div id="panelFields" hidden>
-          <label class="field-title" for="panelKey">显示面板按键</label>
+          <label class="field-title" for="panelKey">面板切换按键</label>
           <div class="key"><input id="panelKey" data-shortcut readonly autocomplete="off" placeholder="点击录制" aria-describedby="recordHelp"></div>
-          <small>按住整组键显示，松开任一键即收起。</small>
+          <small>按一次切换显示或隐藏，长按紧急隐藏。</small>
         </div>
       </fieldset>
       <p id="recordHelp" class="muted" role="status">组合键先按修饰键，再按主键。仅在此页生效。</p>
@@ -413,6 +413,9 @@
   let recording = null;
   let recordingError = false;
   let held = null;
+  let panelOn = false;
+  let panelLongPressTimer = null;
+  const PANEL_LONG_PRESS_MS = 650;
   const pressed = new Set();
   const running = () => !!run && run.state === 'running';
   const activeSettings = () => running() ? run.cfg : settings();
@@ -524,7 +527,7 @@
     byId('source').classList.toggle('linked', cfg.linked);
     write('source', !cfg.linked ? '离线样题' : blocked ? '联测已停止' : run && run.cfg.linked ? '题库联测' : '联测待开始');
     write('deepHint', cfg.linked ? '联测会传递此选项，实际处理方式由题库决定。' : '离线使用固定答案，此选项仅在题库联测时传递。');
-    write('keyHelp', (cfg.panelMode === 'hold' ? '按住 ' + (cfg.panelKey || '已录制的组合键') + ' 显示面板。' :
+    write('keyHelp', (cfg.panelMode === 'hold' ? '按一次 ' + (cfg.panelKey || '已录制的组合键') + ' 切换显示或隐藏，长按紧急隐藏。' :
       cfg.panelMode === 'never' ? '面板已隐藏，可在此查看状态。' : '拖动面板标题可调整位置。') +
       (cfg.exitKey ? '按 ' + cfg.exitKey + ' 测试自毁按键提示。' : ''));
     let title = '准备就绪';
@@ -650,19 +653,19 @@
 
   function panelVisibility() {
     const { panelMode, panelKey } = activeSettings();
-    const visible = panelMode === 'always' || (panelMode === 'hold' && !!held);
+    const visible = panelMode === 'always' || (panelMode === 'hold' && panelOn);
     panel.hidden = !visible;
     byId('dockHint').hidden = visible && !position;
     if (!visible) {
       drag = null;
       write('dockHint', panelMode === 'never' ? '面板已隐藏。作答状态和按键反馈仍会更新。' :
-        panelKey ? '按住 ' + panelKey + ' 显示面板，松开任一键即收起。' : '请先录制显示面板按键。');
+        panelKey ? '按一次 ' + panelKey + ' 切换显示或隐藏，长按紧急隐藏。' : '请先录制面板切换按键。');
     } else if (innerWidth <= 24 || innerHeight <= 16) {
       // A minimized viewport cannot fit the panel margins. Preserve its position.
       return;
     } else if (position) {
       movePanel(position.left, position.top);
-    } else if (held) {
+    } else if (panelOn) {
       const rect = panel.getBoundingClientRect();
       if (rect.top < 0 || rect.bottom > innerHeight) {
         panel.style.width = Math.min(rect.width, innerWidth - 24) + 'px';
@@ -714,7 +717,10 @@
 
   function clearKeys() {
     pressed.clear();
-    held = drag = null;
+    if (panelLongPressTimer !== null) clearTimeout(panelLongPressTimer);
+    panelLongPressTimer = null;
+    held = null;
+    drag = null;
     stopRecording();
     panelVisibility();
   }
@@ -722,6 +728,7 @@
   function changed() {
     if (running()) return;
     edited = true;
+    panelOn = false;
     byId('error').hidden = true;
     clearKeys();
     render();
@@ -774,15 +781,49 @@
     });
   }
 
-  function releasePanel() {
+  function clearPanelLongPress() {
+    if (panelLongPressTimer !== null) clearTimeout(panelLongPressTimer);
+    panelLongPressTimer = null;
+  }
+
+  function hidePanel(message) {
+    clearPanelLongPress();
     held = null;
+    panelOn = false;
     panelVisibility();
-    notify('已松开按键，面板收起');
+    notify(message || '面板已隐藏');
+  }
+
+  function beginPanelPress(code, modifiers, key) {
+    clearPanelLongPress();
+    held = { code, modifiers, key, longPress: false };
+    panelLongPressTimer = setTimeout(() => {
+      panelLongPressTimer = null;
+      if (!held) return;
+      held.longPress = true;
+      panelOn = false;
+      panelVisibility();
+      notify('长按 ' + key + '，已紧急隐藏面板');
+    }, PANEL_LONG_PRESS_MS);
+  }
+
+  function finishPanelPress() {
+    const press = held;
+    if (!press) return;
+    clearPanelLongPress();
+    held = null;
+    if (press.longPress) {
+      notify('已松开，面板保持隐藏');
+      return;
+    }
+    panelOn = !panelOn;
+    panelVisibility();
+    notify(panelOn ? '已切换显示面板' : '已切换隐藏面板');
   }
 
   window.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.isComposing || recording) return;
-    if (held && (modifierKeys(event).join('+') !== held.modifiers || event.metaKey)) releasePanel();
+    if (held && (modifierKeys(event).join('+') !== held.modifiers || event.metaKey)) hidePanel('组合键已中断，面板已隐藏');
     if (event.target instanceof HTMLInputElement) return;
     if (event.target.closest && event.target.closest('button,summary') && (event.key === 'Enter' || event.key === ' ')) return;
     const key = chord(event);
@@ -799,9 +840,8 @@
     if (key === cfg.exitKey) {
       notify('自毁按键命中 ' + key + '，仅作提示。');
     } else if (key === cfg.panelKey) {
-      held = { code, modifiers: modifierKeys(event).join('+') };
-      panelVisibility();
-      notify('已按住 ' + key + '，面板显示');
+      beginPanelPress(code, modifierKeys(event).join('+'), key);
+      notify('已按下 ' + key + '，松开切换面板');
     } else if (!running()) {
       notify('答题按键命中 ' + key + '，请先开始测试。');
     } else if (run.busy) {
@@ -814,10 +854,10 @@
   window.addEventListener('keyup', event => {
     const code = event.code || event.key;
     pressed.delete(code);
-    if (held && (code === held.code || modifierKeys(event).join('+') !== held.modifiers)) releasePanel();
+    if (held && (code === held.code || modifierKeys(event).join('+') !== held.modifiers)) finishPanelPress();
   });
   function lostFocus() {
-    if (held) releasePanel();
+    if (held || panelOn) hidePanel('窗口失焦，面板已隐藏');
     clearKeys();
   }
   window.addEventListener('blur', lostFocus);
@@ -833,6 +873,7 @@
     edited = false;
     current = 0;
     results = [];
+    panelOn = false;
     clearKeys();
     const answer = initial.answerMode === 'manual' ? 'manual' : 'auto';
     const mode = ['always', 'hold', 'never'].includes(initial.panelMode) ? initial.panelMode : 'always';

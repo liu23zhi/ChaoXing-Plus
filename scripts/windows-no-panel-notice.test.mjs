@@ -228,7 +228,7 @@ async function visibleNotice(page, selector) {
   }, selector);
 }
 
-test('Windows hold gates the real missing-key warning and top notice without locking the page', { timeout: 15000 }, async (t) => {
+test('Windows panel toggle keeps missing-key notices hidden until a short press, then toggles and long-press hides', { timeout: 15000 }, async (t) => {
   const page = await nativeNoticePage(t);
   await page.focus('#page-input');
   await page.evaluate(() => {
@@ -246,16 +246,30 @@ test('Windows hold gates the real missing-key warning and top notice without loc
   await page.keyboard.press('F7');
   assert.equal(await visibleNotice(page, heldNotice), false);
   await page.keyboard.down('F6');
+  assert.equal(await visibleNotice(page, topNotice), false, 'pressing down alone must not flash the panel');
+  assert.equal(await visibleNotice(page, heldNotice), false);
+  await page.keyboard.up('F6');
   assert.equal(await visibleNotice(page, topNotice), true);
   assert.equal(await visibleNotice(page, heldNotice), true);
   assert.match(await page.$eval(heldNotice, el => el.textContent), /请先填写题库 key/);
   assert.deepEqual(await page.evaluate(() => window.__jumped), []);
+  await page.keyboard.down('F6');
   await page.keyboard.up('F6');
   assert.equal(await visibleNotice(page, heldNotice), false);
   assert.equal(await visibleNotice(page, topNotice), false);
 
-  // The warning persists so it is still available on the next key hold.
   await page.keyboard.down('F6');
+  await page.keyboard.up('F6');
+  assert.equal(await visibleNotice(page, heldNotice), true, 'a short press toggles the panel back on');
+  await page.keyboard.down('F6');
+  await new Promise((resolve) => setTimeout(resolve, 750));
+  assert.equal(await visibleNotice(page, heldNotice), false, 'holding past the threshold hides immediately');
+  await page.keyboard.up('F6');
+  assert.equal(await visibleNotice(page, heldNotice), false, 'release after a long press must not toggle it back on');
+
+  // The warning persists so it is still available on the next short press.
+  await page.keyboard.down('F6');
+  await page.keyboard.up('F6');
   const jump = await page.$eval(heldNotice, el => {
     const action = Array.from(el.querySelectorAll('button')).find(button => button.textContent === '跳转');
     action?.click();
@@ -264,9 +278,10 @@ test('Windows hold gates the real missing-key warning and top notice without loc
   assert.equal(jump, true);
   assert.deepEqual(await page.evaluate(() => window.__jumped), ['https://fixture.invalid']);
   assert.equal(await visibleNotice(page, heldNotice), false);
-  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
-  assert.equal(await visibleNotice(page, topNotice), false, 'blur dismisses the held view');
+  await page.keyboard.down('F6');
   await page.keyboard.up('F6');
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  assert.equal(await visibleNotice(page, topNotice), false, 'blur dismisses the toggled view');
 });
 
 test('Windows hold hides automatically created notifications but leaves explicit confirmations modal', { timeout: 15000 }, async (t) => {
@@ -308,7 +323,10 @@ test('Windows full native config reload keeps hold gating and retires old notice
   await page.keyboard.press('F6');
   assert.equal(await visibleNotice(page, heldNotice), false);
   await page.keyboard.down('F7');
+  assert.equal(await visibleNotice(page, heldNotice), false);
+  await page.keyboard.up('F7');
   assert.equal(await visibleNotice(page, heldNotice), true);
+  await page.keyboard.down('F7');
   await page.keyboard.up('F7');
   assert.equal(await visibleNotice(page, heldNotice), false);
 

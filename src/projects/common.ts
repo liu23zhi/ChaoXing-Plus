@@ -2285,7 +2285,7 @@ function createExamDisplayChip(title: string, metric: string, value: string) {
 /**
  * Windows 考试客户端的紧凑 HUD 界面：只显示考试答题助手的当前状态、答题进度、
  * 搜题进度与答案优先的双栏答题结果。外层面板免滚动即可在常见分辨率（含 720p /
- * 1080p@150% 缩放）下完整呈现，便于“按住快捷键显示 UI”时一眼读取当前题答案。
+ * 1080p@150% 缩放）下完整呈现，便于切换显示 UI 时一眼读取当前题答案。
  */
 function createExamAnswerAssistantPanel(stats: ReturnType<typeof getWorkResultStats>) {
   const viewportWidth = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0

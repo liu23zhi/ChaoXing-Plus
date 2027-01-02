@@ -191,7 +191,7 @@ test('manual count and chord recording reject missing, unsafe and overlapping ac
   });
 });
 
-test('hold is a live combination, releasing any key or leaving the window hides the panel', async () => {
+test('panel shortcut toggles on short press, hides immediately on long press, and losing focus hides it', async () => {
   await practice(async page => {
     assert.equal(await value(page, '#panelKey'), 'Ctrl+Shift+8');
     assert.equal(await visible(page, '#panel'), false);
@@ -199,13 +199,45 @@ test('hold is a live combination, releasing any key or leaving the window hides 
     await page.keyboard.down('Shift');
     await page.keyboard.down('Control');
     await page.keyboard.down('Digit8');
-    assert.equal(await visible(page, '#panel'), true);
+    assert.equal(await visible(page, '#panel'), false, 'pressing the chord only arms the short-press gesture');
     await page.keyboard.up('Shift');
-    assert.equal(await visible(page, '#panel'), false);
-    await page.keyboard.down('Shift');
-    assert.equal(await visible(page, '#panel'), false, 'the main key must be pressed last');
+    assert.equal(await visible(page, '#panel'), true, 'one short press toggles the panel on');
     await page.keyboard.up('Digit8');
+    await page.keyboard.up('Control');
+    assert.equal(await visible(page, '#panel'), true, 'releasing the remaining modifiers must not hide the toggled panel');
+
+    await page.keyboard.down('Shift');
+    await page.keyboard.down('Control');
     await page.keyboard.down('Digit8');
+    await page.keyboard.up('Digit8');
+    await page.keyboard.up('Control');
+    await page.keyboard.up('Shift');
+    assert.equal(await visible(page, '#panel'), false, 'a second short press toggles the panel off');
+
+    await page.keyboard.down('Shift');
+    await page.keyboard.down('Control');
+    await page.keyboard.down('Digit8');
+    await page.keyboard.up('Digit8');
+    await page.keyboard.up('Control');
+    await page.keyboard.up('Shift');
+    assert.equal(await visible(page, '#panel'), true);
+
+    await page.keyboard.down('Shift');
+    await page.keyboard.down('Control');
+    await page.keyboard.down('Digit8');
+    await new Promise(resolve => setTimeout(resolve, 750));
+    assert.equal(await visible(page, '#panel'), false, 'holding past the threshold hides before key release');
+    await page.keyboard.up('Digit8');
+    assert.equal(await visible(page, '#panel'), false, 'releasing after a long press must not toggle the panel back on');
+    await page.keyboard.up('Control');
+    await page.keyboard.up('Shift');
+
+    await page.keyboard.down('Shift');
+    await page.keyboard.down('Control');
+    await page.keyboard.down('Digit8');
+    await page.keyboard.up('Digit8');
+    await page.keyboard.up('Control');
+    await page.keyboard.up('Shift');
     assert.equal(await visible(page, '#panel'), true);
     const other = await browser.newPage();
     try {
@@ -215,9 +247,6 @@ test('hold is a live combination, releasing any key or leaving the window hides 
       await other.close();
       await page.bringToFront();
     }
-    await page.keyboard.up('Digit8');
-    await page.keyboard.up('Shift');
-    await page.keyboard.up('Control');
     await page.keyboard.press('F8');
     assert.match(await text(page, '#keyFeedback'), /自毁按键命中 F8.*仅作提示/);
     assert.equal(await text(page, '#progress'), '0 / 6');

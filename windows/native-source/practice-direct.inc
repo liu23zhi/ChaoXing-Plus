@@ -41,7 +41,7 @@ static void home_direct_interaction_defaults(const HOME_STATE *state, CX_PRACTIC
 }
 
 static void home_direct_interaction_summary(const CX_PRACTICE_INTERACTION *io, WCHAR *out, DWORD cap) {
-    static const WCHAR *const panels[] = { L"面板一直显示", L"面板按住显示", L"面板一直不显示" };
+        static const WCHAR *const panels[] = { L"面板一直显示", L"面板按键切换", L"面板一直不显示" };
     WCHAR number[16];
     if (!out || !cap) return;
     out[0] = 0;
@@ -375,8 +375,8 @@ static BOOL cx_ds_controls(CX_DIRECT_DIALOG *d) {
         && cx_ds_control(d, L"STATIC", L"一次答几题", SS_CENTERIMAGE, 24, 158, 118, 28, CX_DS_COUNT_LABEL, 0)
         && cx_ds_control(d, L"STATIC", L"1 至 100", SS_CENTERIMAGE, 252, 158, 120, 28, CX_DS_COUNT_HINT, 0)
         && cx_ds_control(d, L"STATIC", L"面板显示", SS_CENTERIMAGE, 24, 194, 118, 28, CX_DS_PANEL_LABEL, 0)
-        && cx_ds_control(d, L"STATIC", L"显示面板按键", SS_CENTERIMAGE, 24, 230, 118, 28, CX_DS_PANEL_KEY_LABEL, 0)
-        && cx_ds_control(d, L"STATIC", L"按住显示时使用，例如 Ctrl+Shift+A", SS_CENTERIMAGE, 352, 230, 300, 28, CX_DS_PANEL_KEY_HINT, 0)
+        && cx_ds_control(d, L"STATIC", L"面板切换按键", SS_CENTERIMAGE, 24, 230, 118, 28, CX_DS_PANEL_KEY_LABEL, 0)
+        && cx_ds_control(d, L"STATIC", L"短按切换，长按紧急隐藏，如 Ctrl+Shift+A", SS_CENTERIMAGE, 352, 230, 300, 28, CX_DS_PANEL_KEY_HINT, 0)
         && cx_ds_control(d, L"BUTTON", L"取消", WS_TABSTOP, 444, 352, 96, 36, IDCANCEL, CX_UI_QUIET)
         && cx_ds_control(d, L"BUTTON", L"保存设置", WS_TABSTOP, 550, 352, 114, 36, CX_DS_SAVE, CX_UI_PRIMARY);
 }
@@ -391,7 +391,7 @@ static BOOL home_direct_settings_dialog(HWND owner, CX_PRACTICE_INTERACTION *io)
     int width, height, left, top, result = 1;
     DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     static const WCHAR *const modes[] = { L"自动答题", L"手动答题" };
-    static const WCHAR *const panels[] = { L"一直显示", L"按住显示", L"一直不显示" };
+    static const WCHAR *const panels[] = { L"一直显示", L"按键切换", L"一直不显示" };
     if (!IsWindow(owner) || !IsWindowEnabled(owner) || !GetWindowRect(owner, &anchor) || !io) return FALSE;
     ZeroMemory(&d, sizeof(d));
     ZeroMemory(&message, sizeof(message));
