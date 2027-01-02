@@ -142,6 +142,9 @@ class JointWorkflowTest(unittest.TestCase):
         workflow["jobs"]["qemu-shutdown-destruct"]["if"] = "false"
         self.assertTrue(guard.validate(workflow))
         workflow = copy.deepcopy(self.workflow)
+        workflow["jobs"]["qemu-ch552-win-guest"]["if"] = "false"
+        self.assertTrue(guard.validate(workflow))
+        workflow = copy.deepcopy(self.workflow)
         workflow["jobs"]["kvm-probe"]["continue-on-error"] = "true"
         self.assertTrue(guard.validate(workflow))
 
@@ -274,6 +277,7 @@ class JointWorkflowTest(unittest.TestCase):
                 if expected == 0:
                     self.assertIn("真实第三方客户端注入（3 客户端 × 2 数据库） | 通过", report)
                     self.assertIn("破坏性清理与真重启关机自毁（四层全托管） | 通过", report)
+                    self.assertIn("Windows 客机 CH552 唯一 ID 采集与双接口 HID 验证（QEMU + KVM） | 通过", report)
 
         # Fork PR disclosure allows skipping ONLY the two real-client jobs while still failing on any other skip/failure.
         fork_needs = {

@@ -31,6 +31,7 @@ LINUX_RUN = {
     "source-checks": (
         *BUILD,
         "python3 -B scripts/ci/release-archive.test.py",
+        "python3 -B scripts/ci/ch552-usbredir-emu.test.py",
         "bash scripts/ci/qemu-win-guest-scripts.test.sh",
         "node scripts/ci/owned-unit.mjs",
         'node scripts/ci/check-coverage.mjs "$RUNNER_TEMP/cx-ci/source.tap"',
@@ -67,6 +68,18 @@ LINUX_RUN = {
         "bash scripts/ci/qemu-win-guest-destruct.sh --phase reboot",
         "bash scripts/ci/qemu-win-guest-destruct.sh --phase replay",
         "bash scripts/ci/qemu-win-guest-destruct.sh --phase teardown",
+    ),
+    "qemu-ch552-win-guest": (
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase check-cache",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase kvm-qemu",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase check-wiring",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase boot",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase deploy",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase verify-sn",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase verify-vendor-hid",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase verify-keyboard-hid",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase verify-unplug-persist",
+        "bash scripts/ci/qemu-win-guest-ch552.sh --phase teardown",
     ),
 }
 
@@ -172,6 +185,7 @@ SUMMARY_MARKERS = (
     "Windows 完整产品构建、自检与归档核验",
     "真实第三方客户端注入",
     "破坏性清理与真重启关机自毁",
+    "Windows 客机 CH552 唯一 ID 采集与双接口 HID 验证",
     "Windows 物理真机与生产上线验收",
 )
 LEGACY_ATTACH_EXCLUDED_MJS = {
@@ -228,9 +242,11 @@ def inventory_errors(plan, available):
             errors.append(f"mandatory test missing from {suite_name}: {path}")
     mandatory_drivers = (
         ("workflow", "scripts/ci/release-archive.test.py"),
+        ("workflow", "scripts/ci/ch552-usbredir-emu.test.py"),
         ("workflow", "scripts/ci/qemu-win-guest-scripts.test.sh"),
         ("destructive", "scripts/ci/qemu-guest-destruct-linux.test.sh"),
         ("destructive", "windows/native-source/tests/purge-tests.c"),
+        ("destructive", "windows/native-source/tests/ch552-hid-probe.c"),
         ("full-host", "windows/hook-source/tests/proxy-test.c"),
     )
     for group_name, path in mandatory_drivers:
@@ -477,11 +493,11 @@ def validate(workflow):
         elif job_id in WINDOWS_BUILD_CONSUMERS or job_id == "build-guest-image":
             require("if" not in job, f"{job_id}: required job must not be conditional")
             require(job.get("needs") == ["windows-build"], f"{job_id}: must depend on windows-build")
-        elif job_id == "qemu-shutdown-destruct":
+        elif job_id in {"qemu-shutdown-destruct", "qemu-ch552-win-guest"}:
             require("if" not in job, f"{job_id}: required job must not be conditional")
             require(
                 set(job.get("needs", [])) == {"windows-build", "build-guest-image"},
-                "qemu-shutdown-destruct must wait for both windows-build and build-guest-image",
+                f"{job_id} must wait for both windows-build and build-guest-image",
             )
         else:
             require("if" not in job and "needs" not in job, f"{job_id}: must run unconditionally in parallel")
@@ -510,6 +526,8 @@ def validate(workflow):
 
     qemu_win = jobs.get("qemu-shutdown-destruct", {})
     require("fail-on-cache-miss" in json.dumps(qemu_win), "qemu-shutdown-destruct must require guest cache")
+    qemu_ch552 = jobs.get("qemu-ch552-win-guest", {})
+    require("fail-on-cache-miss" in json.dumps(qemu_ch552), "qemu-ch552-win-guest must require guest cache")
 
     final = jobs.get("joint-gate", {})
     require(set(final.get("needs", [])) == NEEDS, "gate must wait for all required Linux, Windows and KVM jobs")

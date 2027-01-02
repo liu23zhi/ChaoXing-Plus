@@ -315,6 +315,7 @@
   },
   "drivers": {
     "workflow": [
+      "scripts/ci/ch552-usbredir-emu.test.py",
       "scripts/ci/check-joint-workflow.test.py",
       "scripts/ci/qemu-win-guest-scripts.test.sh",
       "scripts/ci/release-archive.test.py"
@@ -399,6 +400,7 @@
     ],
     "destructive": [
       "scripts/ci/qemu-guest-destruct-linux.test.sh",
+      "windows/native-source/tests/ch552-hid-probe.c",
       "windows/native-source/tests/purge-tests.c"
     ]
   },

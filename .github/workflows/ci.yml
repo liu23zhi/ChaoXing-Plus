@@ -54,6 +54,7 @@ jobs:
         shell: bash
         run: |
           python3 -B scripts/ci/release-archive.test.py
+          python3 -B scripts/ci/ch552-usbredir-emu.test.py
           bash scripts/ci/qemu-win-guest-scripts.test.sh
       - name: 安装锁定版本的 Node 依赖
         run: npm ci
@@ -237,6 +238,7 @@ jobs:
             'windows/native-build/hook/oleacc.dll',
             'windows/native-build/hook/tests/proxy-test.exe',
             'windows/native-build/bin/purge-tests.exe',
+            'windows/native-build/bin/ch552-hid-probe.exe',
             'windows/native-build/bin/injection-tests.exe',
             'windows/native-build/bin/home-tests.exe',
             'windows/native-build/bin/selection-tests.exe',
@@ -1350,6 +1352,73 @@ jobs:
         if: ${{ always() }}
         run: bash scripts/ci/qemu-win-guest-destruct.sh --phase teardown
 
+  qemu-ch552-win-guest:
+    name: Windows 客机 CH552 芯片唯一 ID 采集与 HID 通信验证（QEMU + KVM）
+    needs: [windows-build, build-guest-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: cx-qemu-ch552-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      CX_QEMU_GUEST_SSH_USER: runner
+      CX_CH552_GUEST_PROBE_EXE: C:/cx/native/ch552-hid-probe.exe
+      CX_CH552_HOSTFWD_SSH: '2224'
+      CX_CH552_CTRL_PORT: '18552'
+      CX_CH552_TEST_SN: '1A2B3C4D'
+      CX_CH552_TEST_KBD_TEXT: 'Ch552_Hid-OK!1A2B3C4D'
+      CX_QEMU_BOOT_TIMEOUT_SEC: '900'
+    steps:
+      - name: 检出本仓库代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: 从 Actions Cache 恢复 Windows 客机镜像
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/guest-cache
+          key: ${{ env.GUEST_IMAGE_CACHE_KEY }}
+          fail-on-cache-miss: true
+      - name: 下载本次提交编译的最新 ch552-hid-probe.exe
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Windows 原生测试可执行文件-${{ github.sha }}
+          path: ${{ runner.temp }}/win-build
+      - name: 核验缓存镜像、配对密钥与最新 CH552 探针
+        env:
+          CX_LOCAL_CH552_PROBE_EXE: ${{ runner.temp }}/win-build/windows/native-build/bin/ch552-hid-probe.exe
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase check-cache
+      - name: 核验 KVM 加速设备
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase kvm-qemu
+      - name: CH552 仿真器单测与客机脚本接线预检
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase check-wiring
+      - name: 启动虚拟 CH552 USB 设备与 Windows 客机并等待 SSH 握手
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase boot
+      - name: 部署客机侧 CH552 脚本并同步最新 ch552-hid-probe.exe
+        env:
+          CX_LOCAL_CH552_PROBE_EXE: ${{ runner.temp }}/win-build/windows/native-build/bin/ch552-hid-probe.exe
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase deploy
+      - name: 验证 Windows 客机采集 CH552 芯片唯一 ID
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase verify-sn
+      - name: 验证 CH552 Vendor WebHID 双向 Protocol v3 通信
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase verify-vendor-hid
+      - name: 验证 CH552 Boot Keyboard HID 按键输入与 LED 交互
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase verify-keyboard-hid
+      - name: 验证 CH552 首步采集后立即热拔出持久化与跨 UAC 透传
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase verify-unplug-persist
+      - name: 上传 Windows 客机 CH552 测试证据
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: Windows 客机 CH552 测试证据
+          path: |
+            ${{ runner.temp }}/ch552-guest-snapshot/
+          if-no-files-found: warn
+          retention-days: 2
+      - name: 关停客机、虚拟 CH552 服务端并清理临时私钥
+        if: ${{ always() }}
+        run: bash scripts/ci/qemu-win-guest-ch552.sh --phase teardown
+
   joint-gate:
     name: 三模式联合门禁
     needs:
@@ -1378,6 +1447,7 @@ jobs:
       - qemu-destruct-linux-guest
       - build-guest-image
       - qemu-shutdown-destruct
+      - qemu-ch552-win-guest
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -1422,11 +1492,17 @@ jobs:
               "build-guest-image",
               "qemu-shutdown-destruct",
           }
+          ch552_jobs = {
+              "windows-build",
+              "build-guest-image",
+              "qemu-ch552-win-guest",
+          }
           wanted = (
               {"source-checks", "service-contract", "linux-browser"}
               | windows_core_jobs
               | real_client_jobs
               | destruct_jobs
+              | ch552_jobs
           )
           verdict = {job: needs.get(job, {}).get("result", "missing") for job in sorted(wanted)}
           print(verdict)
@@ -1436,6 +1512,7 @@ jobs:
           win_ok = all(verdict[j] == "success" for j in windows_core_jobs)
           real_client_ok = all(verdict[j] == "success" for j in real_client_jobs)
           destruct_ok = all(verdict[j] == "success" for j in destruct_jobs)
+          ch552_ok = all(verdict[j] == "success" for j in ch552_jobs)
           real_client_label = status(real_client_ok) if run_real_client else "外部 fork PR 跳过（无仓库私有变量）"
           release_url = os.environ.get("RELEASE_ARTIFACT_URL", "").strip()
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
@@ -1447,6 +1524,7 @@ jobs:
               out.write(f"| Windows 完整产品构建、自检与归档核验 | {status(win_ok)}（另支持 [独立只读核验](https://github.com/liu23zhi/ChaoXing-Plus/actions/workflows/release-integrity.yml)） |\n")
               out.write(f"| 真实第三方客户端注入（3 客户端 × 2 数据库） | {real_client_label} |\n")
               out.write(f"| 破坏性清理与真重启关机自毁（四层全托管） | {status(destruct_ok)} |\n")
+              out.write(f"| Windows 客机 CH552 唯一 ID 采集与双接口 HID 验证（QEMU + KVM） | {status(ch552_ok)} |\n")
               if release_url:
                   out.write(f"\nWindows 发行产物：[下载 Windows 发布包与校验和]({release_url})\n")
               out.write("\nWindows 物理真机与生产上线验收（商店签名配对、真实超星线上页、Win7/8 实机 HTA 等）：另按现场清单核对。\n")
