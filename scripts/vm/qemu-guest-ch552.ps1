@@ -54,10 +54,11 @@ function Invoke-ProbeSync {
         throw "ch552-hid-probe.exe 超时 (${TimeoutSec}s): $($psi.Arguments)"
     }
     $code = $p.ExitCode
+    $lines = @()
     if (Test-Path -LiteralPath $OutLog) {
-        Get-Content -LiteralPath $OutLog -Encoding utf8 | ForEach-Object { Write-Output $_ }
+        $lines = @(Get-Content -LiteralPath $OutLog -Encoding utf8)
     }
-    return $code
+    return [pscustomobject]@{ ExitCode = $code; Lines = $lines }
 }
 
 function Get-Ch552UsbPnp {
@@ -124,7 +125,9 @@ if ($problems.Count -eq 0) {
 
                 # 2. 验证 ChaoXing-Plus 生产 C 代码 (aux-device-sn.c) 采集唯一 ID + 双 HID 接口
                 $snLog = Join-Path $evidenceDir 'ch552-check-sn.log'
-                $rc = Invoke-ProbeSync -ArgList @('--check-sn', $ExpectedSn, '--out', $snLog) -OutLog $snLog
+                $res = Invoke-ProbeSync -ArgList @('--check-sn', $ExpectedSn, '--out', $snLog) -OutLog $snLog
+                foreach ($line in $res.Lines) { Write-Output $line }
+                $rc = [int]$res.ExitCode
                 Write-Output "CHECK_SN_RC=$rc"
                 if ($rc -ne 0) {
                     Fail "ch552-hid-probe.exe --check-sn 失败 (exit=$rc)"
@@ -134,7 +137,9 @@ if ($problems.Count -eq 0) {
 
         'verify-vendor-hid' {
             $vLog = Join-Path $evidenceDir 'ch552-vendor-hid.log'
-            $rc = Invoke-ProbeSync -ArgList @('--check-vendor-hid', $ExpectedSn, '--out', $vLog) -OutLog $vLog
+            $res = Invoke-ProbeSync -ArgList @('--check-vendor-hid', $ExpectedSn, '--out', $vLog) -OutLog $vLog
+            foreach ($line in $res.Lines) { Write-Output $line }
+            $rc = [int]$res.ExitCode
             Write-Output "CHECK_VENDOR_HID_RC=$rc"
             if ($rc -ne 0) {
                 Fail "ch552-hid-probe.exe --check-vendor-hid 失败 (exit=$rc)"
