@@ -86,11 +86,18 @@ emu_http() {
 
 upload_base64_file() {
   local local_file="$1" remote_path="$2" add_bom="$3" log_file="$4"
+  local src_file="$local_file" tmp_nobom=""
   local b64 local_size local_sha tmp_b64 idx total blocks part chunk_size=5120
   local ps_script ps_enc out_line remote_size remote_sha bom_status expect_size attempt
-  b64=$(base64 -w0 "$local_file")
-  local_size=$(stat -c %s "$local_file")
-  local_sha=$(sha256sum "$local_file" | awk '{print toupper($1)}')
+  if [ "$add_bom" = "yes" ] && [ "$(head -c 3 "$local_file" | od -An -tx1 | tr -d ' \n')" = "efbbbf" ]; then
+    tmp_nobom=$(mktemp)
+    tail -c +4 "$local_file" > "$tmp_nobom"
+    src_file="$tmp_nobom"
+  fi
+  b64=$(base64 -w0 "$src_file")
+  local_size=$(stat -c %s "$src_file")
+  local_sha=$(sha256sum "$src_file" | awk '{print toupper($1)}')
+  [ -z "$tmp_nobom" ] || rm -f "$tmp_nobom"
   tmp_b64="${remote_path}.b64"
   echo "  传输 $(basename "$local_file") -> $remote_path (本地=${local_size}B base64=${#b64}B bom=${add_bom})" | tee -a "$log_file"
 
