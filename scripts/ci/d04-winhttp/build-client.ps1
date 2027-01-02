@@ -20,7 +20,7 @@ try {
     Write-Host 'D04_BUILD_STAGE=pin'
     $env:D04_PROVIDER_ORIGIN = 'https://127.0.0.1:37441'
     & (Join-Path $src 'write-native-d04-pin.ps1') -OutputPath $pin
-    $units = @('memory.c','json.c','options.c','config-store.c','device-quota.c','adapter-account.c','script-lease.c','audit.c','browser-session.c','browser-extension.c','account-window.c') |
+    $units = @('memory.c','json.c','options.c','config-store.c','device-quota.c','aux-device-sn.c','adapter-account.c','script-lease.c','audit.c','browser-session.c','browser-extension.c','account-window.c') |
         ForEach-Object { Join-Path $src $_ }
     Write-Host 'D04_BUILD_STAGE=compile'
     & cl.exe /nologo /TC /utf-8 /DUNICODE /D_UNICODE /O1 /Gy /GS- /Gs9999999 /Zl ("/FI" + $pin) /Fe:client.exe `

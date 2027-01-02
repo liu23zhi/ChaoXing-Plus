@@ -26,7 +26,8 @@ const INTERNAL_FLAGS = new Set([
   '--self-destruct-delay',
   '--self-destruct-on-fullscreen-exit',
   '--no-self-destruct-confirm',
-  '--silent-client'
+  '--silent-client',
+  '--aux-device-sn'
 ]);
 
 // 用户可见且容易漏写的参数：必须在 --help 文本里出现。

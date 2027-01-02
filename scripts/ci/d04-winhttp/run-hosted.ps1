@@ -113,7 +113,7 @@ function Get-BuildFailureLabel([string]$Diagnostic) {
         if ($line -cmatch '^D04_BUILD_STAGE=(tools|pin|compile)$') { $phase = $Matches[1]; continue }
         if ($codes.Count -ge 6 -or $line -cnotmatch '\b(?:C|D|LNK|RC)[0-9]{4}\s*:') { continue }
         $label = $Matches[0].TrimEnd(':').TrimEnd()
-        if ($line -cmatch '(?:^|[\\/])((?:native-client|home|adapter-account|account-window|audit|json|memory|options|config-store|device-quota|script-lease|browser-session|browser-extension)\.(?:c|h|obj)(?:\([0-9]{1,6}(?:,[0-9]{1,4})?\))?)\s*:') {
+        if ($line -cmatch '(?:^|[\\/])((?:native-client|home|aux-device-sn|adapter-account|account-window|audit|json|memory|options|config-store|device-quota|script-lease|browser-session|browser-extension)\.(?:c|h|obj)(?:\([0-9]{1,6}(?:,[0-9]{1,4})?\))?)\s*:') {
             $label += '@' + $Matches[1]
         }
         if (!$codes.Contains($label)) { $codes.Add($label) }

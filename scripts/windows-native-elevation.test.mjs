@@ -35,7 +35,8 @@ test('compiled UAC tests exercise quoting, token checks and shell handoff withou
     assert.match(result.stdout, /NATIVE ELEVATION TESTS PASS/);
     assert.match(result.stdout, /early restart argv roundtrip preserves every argument without an elevated-client marker/);
     assert.match(result.stdout, /early runas hands off without preselecting a client/);
-    assert.match(result.stdout, /UAC command line carries only a pipe address, never the activation ticket/);
+    assert.match(result.stdout, /UAC command line carries pipe address and normalized aux-device-sn, never the activation ticket/);
+    assert.match(result.stdout, /invalid placeholder aux SN is never forwarded across UAC/);
     assert.match(result.stdout, /fragmented multi-buffer bootstrap without an environment or disk file/);
     assert.deepEqual(await readdir(directory), [], 'shell test must not write files');
   } finally {

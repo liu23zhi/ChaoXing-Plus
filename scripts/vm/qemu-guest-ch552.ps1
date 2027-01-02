@@ -222,23 +222,25 @@ if ($problems.Count -eq 0) {
             $capFile = Join-Path $workDir 'unplug-captured.txt'
             $goFile = Join-Path $workDir 'unplug-go.txt'
             $uLog = Join-Path $evidenceDir 'ch552-unplug.log'
+            $taskName = 'CX-CH552-UNPLUG-PROBE'
             Remove-Item -LiteralPath $capFile, $goFile, $uLog -Force -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 
-            $psi = [System.Diagnostics.ProcessStartInfo]::new()
-            $psi.FileName = $ProbeExe
-            $psi.Arguments = "--capture-then-wait-unplug $ExpectedSn `"$capFile`" `"$goFile`" --out `"$uLog`""
-            $psi.UseShellExecute = $false
-            $psi.CreateNoWindow = $true
-            $proc = [System.Diagnostics.Process]::Start($psi)
-            Write-Output "UNPLUG_PROBE_PID=$($proc.Id)"
+            # 通过计划任务脱离 sshd Job Object 启动，防止本 SSH 会话结束时杀掉等待热拔出的探针进程
+            $argStr = "--capture-then-wait-unplug $ExpectedSn `"$capFile`" `"$goFile`" --out `"$uLog`""
+            $action = New-ScheduledTaskAction -Execute $ProbeExe -Argument $argStr
+            $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+            Start-ScheduledTask -TaskName $taskName
 
-            $deadline = (Get-Date).AddSeconds(20)
+            $deadline = (Get-Date).AddSeconds(25)
             while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $capFile)) {
                 Start-Sleep -Milliseconds 200
             }
             if (-not (Test-Path -LiteralPath $capFile)) {
                 if (Test-Path -LiteralPath $uLog) { Get-Content -LiteralPath $uLog | ForEach-Object { Write-Output $_ } }
-                Fail "拔出前首步采集进程 20s 内未写出 $capFile"
+                Fail "拔出前首步采集进程 25s 内未写出 $capFile"
             } else {
                 $capTxt = (Get-Content -LiteralPath $capFile -Raw).Trim()
                 Write-Output "PRE_UNPLUG_CAPTURE=$capTxt"
@@ -251,6 +253,7 @@ if ($problems.Count -eq 0) {
         'finish-unplug-capture' {
             $goFile = Join-Path $workDir 'unplug-go.txt'
             $uLog = Join-Path $evidenceDir 'ch552-unplug.log'
+            $taskName = 'CX-CH552-UNPLUG-PROBE'
 
             # 等待 Windows PnP 真正检测到虚拟 CH552 已热拔出
             $pnpDeadline = (Get-Date).AddSeconds(30)
@@ -279,6 +282,7 @@ if ($problems.Count -eq 0) {
                 Start-Sleep -Milliseconds 300
             }
             Get-Process -Name 'ch552-hid-probe' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
 
             if (-not (Test-Path -LiteralPath $uLog)) {
                 Fail "缺少热拔出续传验证日志: $uLog"
